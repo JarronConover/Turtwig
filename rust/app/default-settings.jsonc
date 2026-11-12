@@ -3191,6 +3191,10 @@
     "terminal_mouse": false,             // tmux mouse mode on terminal shells (wheel scrolls tmux history)
     "terminal_history_limit": null,
     "chat_tmux_cols": 220, "chat_tmux_rows": 60, "rc_url_wait_secs": 45, "chat_send_pause_secs": 0.5, "supervise_secs": 30,
+    // The supervisor stops a running chat whose conversation hasn't moved in idle_stop_secs (0: never),
+    // and doesn't relaunch one after a restart, unless a tool shell still runs under it or it dispatches
+    // a /ship-feature with legs left. Sending to it, or starting it, resumes it.
+    "idle_stop_secs": 7200,
     // When the supervisor relaunches a chat by resuming it and the chat's Claude session owns a
     // /ship-feature lock in dispatcher_ledger (its newest <PARENT>.lock), it sends resume_dispatcher_note
     // ({parent}) once the prompt is up, unless that parent's ledger digest has every leg done.

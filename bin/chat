@@ -76,6 +76,9 @@ AGENTS = {
         "rc_url_pattern": r"https://claude\.ai/code/session_[A-Za-z0-9]+",
         "transcripts_root": "~/.claude/projects", "backup_dir": "projects",
         "process_names": ["claude"], "process_session_pattern": r"--(?:resume|session-id)[ =]([0-9a-f]{8}-[0-9a-f-]{27})",
+        # idle_stop_secs: transcript entries of these types are conversation (a resume's bridge_status
+        # lines are not), and a process under the chat matching busy_process_pattern is a running shell.
+        "turn_entry_types": ["user", "assistant"], "busy_process_pattern": r"shell-snapshots/snapshot-",
         "hooks_file": "~/.claude/settings.json", "hooks_installer": "claude-hooks", "provider": "anthropic",
         "hook_events": ["UserPromptSubmit", "PreToolUse", "PostToolUse", "Notification", "PermissionRequest", "Stop",
                         "SubagentStop", "SessionStart", "SessionEnd"],
@@ -886,7 +889,7 @@ def cmd_start(args):
     if not tmux_alive(tmux_name(chat)):
         stop_elsewhere(chat)
     launch(chat, resume=True, wait_rc=False)
-    chat["status"] = "running"
+    chat["status"], chat["started_at"] = "running", time.time()
     save(chat, f"chat start: {chat['name']}")
     after_launch(chat)
 
@@ -1925,13 +1928,91 @@ def give_up(chat, why):
           "--chat", chat["id"], "--source", "supervisor", "--key", f"supervisor:{chat['id']}")
 
 
+def last_turn_at(path, types):
+    """When the newest entry of one of `types` in a transcript was written, from its tail; the file's mtime
+    when the agent names no types or the tail holds none."""
+    if not types:
+        return path.stat().st_mtime
+    with open(path, "rb") as f:
+        f.seek(max(0, f.seek(0, os.SEEK_END) - int(option("idle_tail_bytes", 262144))))
+        lines = f.read().decode("utf-8", "replace").splitlines()
+    for line in reversed(lines):
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(entry, dict) and entry.get("type") in types and entry.get("timestamp"):
+            return datetime.datetime.fromisoformat(entry["timestamp"].replace("Z", "+00:00")).timestamp()
+    return path.stat().st_mtime
+
+
+def last_turn(chat):
+    """When the chat's conversation, or one of its subagents', last moved (None: no transcript yet)."""
+    t = transcript(chat)
+    if not (t and t.exists()):
+        return None
+    types = agent_def(chat).get("turn_entry_types")
+    return max(last_turn_at(p, types) for p in [t, *(t.parent / t.stem / "subagents").glob("*.jsonl")])
+
+
+def busy_shells(chat, table):
+    """Processes under the chat's tmux pane matching its agent's `busy_process_pattern`: a shell a tool
+    started, in the foreground or background. table: `ps` lines (pid ppid command)."""
+    pattern = agent_def(chat).get("busy_process_pattern")
+    pane = run(["tmux", "list-panes", "-t", "=" + tmux_name(chat), "-F", "#{pane_pid}"],
+               check=False, capture_output=True).stdout.split()
+    if not (pattern and pane):
+        return []
+    children, commands = {}, {}
+    for line in table:
+        pid, ppid, command = (line.split(None, 2) + ["", "", ""])[:3]
+        children.setdefault(ppid, []).append(pid)
+        commands[pid] = command
+    found, todo = [], list(pane)
+    while todo:
+        pid = todo.pop()
+        if re.search(pattern, commands.get(pid, "")):
+            found.append(pid)
+        todo += children.get(pid, [])
+    return found
+
+
+def idle_for(chat, table):
+    """Seconds since the chat's last turn once that's past `idle_stop_secs` (0 or null: never) and nothing
+    still runs: no tool shell under it and no /ship-feature it dispatches. None while it should keep running.
+    A `chat start` restarts the clock, so a chat opened to read isn't stopped again before it's used."""
+    limit = option("idle_stop_secs", 7200)
+    last = last_turn(chat) if limit else None
+    if last is not None:
+        last = max(last, chat.get("started_at") or 0)
+    if last is None or time.time() - last < limit:
+        return None
+    if busy_shells(chat, table) or dispatcher_parent(session_of(chat)):
+        return None
+    return time.time() - last
+
+
 def cmd_supervise(args):
     """Keep every running chat on this host alive; runs forever. A chat whose folder is gone, or that keeps
-    exiting (`supervise_crash_limit` relaunches within `supervise_crash_window_secs`), is stopped instead."""
+    exiting (`supervise_crash_limit` relaunches within `supervise_crash_window_secs`), is stopped instead.
+    So is one idle past `idle_stop_secs` (see idle_for), relaunched or not; sending to it resumes it."""
     while True:
         pull_state()
+        table = None
         for chat in all_chats():
             if chat["host"] != HOST or chat["status"] != "running":
+                continue
+            if table is None:
+                table = run(["ps", "-A", "-o", "pid=,ppid=,command="], check=False, capture_output=True).stdout.splitlines()
+            try:
+                idle = idle_for(chat, table)
+            except (OSError, ValueError) as err:  # an unreadable transcript never stops the supervisor
+                print(f"{now()} idle check failed for {chat['name']}: {one_line(err)}", flush=True)
+                idle = None
+            if idle is not None:
+                set_status(chat, "stopped")
+                RELAUNCHES.pop(chat["id"], None)
+                print(f"{now()} stopped {chat['name']}: idle {idle / 3600:.1f}h", flush=True)
                 continue
             if tmux_alive(tmux_name(chat)):
                 if session_of(chat) is None:

@@ -197,5 +197,43 @@ class Dispatchers(unittest.TestCase):
         self.assertEqual(chat.dispatcher_parent("s1"), "AIOPSUP-1")
 
 
+class IdleStop(unittest.TestCase):
+    def setUp(self):
+        self.dir = os.path.join(HOME, "idle")
+        os.makedirs(self.dir, exist_ok=True)
+        self.chat = {"id": "11111111-2222-3333-4444-555555555555", "dir": self.dir}
+        self.path = chat.transcript(self.chat)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.addCleanup(setattr, chat, "run", chat.run)
+        chat.run = lambda cmd, **kw: chat.subprocess.CompletedProcess(cmd, 0, "100\n", "")
+
+    def write(self, path, *entries):
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_text("".join(json.dumps(e) + "\n" for e in entries))
+
+    def stamp(self, hours_ago):
+        return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() - hours_ago * 3600))
+
+    def test_a_resumes_status_lines_dont_count_as_a_turn(self):
+        self.write(self.path, {"type": "user", "timestamp": self.stamp(5)},
+                   {"type": "system", "subtype": "bridge_status", "timestamp": self.stamp(0)}, {"type": "bridge-session"})
+        self.assertAlmostEqual(chat.idle_for(self.chat, []) / 3600, 5, places=1)
+
+    def test_a_subagents_turn_or_a_start_keeps_it_running(self):
+        self.write(self.path, {"type": "assistant", "timestamp": self.stamp(5)})
+        sub = self.path.parent / self.path.stem / "subagents" / "agent-a.jsonl"
+        self.write(sub, {"type": "assistant", "timestamp": self.stamp(0.5)})
+        self.assertIsNone(chat.idle_for(self.chat, []))
+        sub.unlink()
+        self.assertIsNone(chat.idle_for(dict(self.chat, started_at=time.time() - 60), []))
+
+    def test_a_shell_under_the_pane_keeps_it_running(self):
+        self.write(self.path, {"type": "assistant", "timestamp": self.stamp(5)})
+        table = ["100 1 agent-env claude", "200 100 claude --resume x", "300 200 npx mcp-server",
+                 "400 200 /bin/bash -c source ~/.claude/shell-snapshots/snapshot-bash-1.sh && sleep 900"]
+        self.assertIsNone(chat.idle_for(self.chat, table))
+        self.assertIsNotNone(chat.idle_for(self.chat, table[:3]))
+
+
 if __name__ == "__main__":
     unittest.main()
