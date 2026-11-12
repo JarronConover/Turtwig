@@ -1028,6 +1028,14 @@
                       "children": [{ "type": "icon", "props": { "name": "send-to-back", "size": 14, "color": "@text" } }]
                     },
                     {
+                      "id": "composer-dictate",
+                      "type": "box",
+                      "tooltip": "Dictate (or press fn twice in the message box)",
+                      "style": { "width": 28, "height": 28, "shrink": 0, "radius": 14, "align": "center", "justify": "center", "cursor": "pointer", "color": "@text_muted", "hover": { "background": "@hover", "color": "@text" } },
+                      "on": { "click": { "do": "composer.dictate", "chat": "{{ .selected.chat.id }}" } },
+                      "children": [{ "type": "icon", "props": { "name": "mic", "size": 15 } }]
+                    },
+                    {
                       "if": ".selected.chat.state == \"working\"",
                       "id": "composer-stop",
                       "type": "box",
@@ -3029,7 +3037,16 @@
       { "separator": true },
       { "id": "quit", "label": "{{ .settings.strings.menu_quit // \"Quit {app}\" }}", "do": "app.quit" }
     ],
-    "app": [], "menus": []
+    "app": [],
+    // `os` items are the standard Edit commands; macOS adds Start Dictation (fn fn, or the mic key) and
+    // Emoji & Symbols to the menu that has them.
+    "menus": [
+      { "name": "Edit", "items": [
+        { "label": "Undo", "os": "undo" }, { "label": "Redo", "os": "redo" }, { "separator": true },
+        { "label": "Cut", "os": "cut" }, { "label": "Copy", "os": "copy" }, { "label": "Paste", "os": "paste" },
+        { "label": "Select All", "os": "select_all" }
+      ] }
+    ]
   },
 
   "sidebar": {

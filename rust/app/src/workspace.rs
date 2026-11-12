@@ -76,7 +76,7 @@ pub(crate) fn resolve_menus(settings: &Settings, exprs: &crate::ui::expr::Exprs,
             };
             let label = value_text(&exprs.resolve(it.get("label").unwrap_or(&Value::Null), ctx)).replace("{app}", app_name);
             let id = it.get("id").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| format!("{path}{i}"));
-            let mut item = json!({"id": id, "label": label, "checked": flag("checked"), "disabled": flag("disabled"), "shortcut": it.get("shortcut"), "do": it.get("do")});
+            let mut item = json!({"id": id, "label": label, "checked": flag("checked"), "disabled": flag("disabled"), "shortcut": it.get("shortcut"), "do": it.get("do"), "os": it.get("os")});
             if let Some(sub) = it.get("items").and_then(Value::as_array) {
                 item["items"] = Value::Array(items(sub, settings, exprs, ctx, app_name, &format!("{id}.")));
             }
@@ -106,6 +106,21 @@ fn menu_items(list: &[Value], actions: &mut HashMap<String, Value>, cx: &mut App
                 return MenuItem::submenu(Menu { name: label.into(), items: menu_items(sub, actions, cx), disabled: it["disabled"] == true });
             }
             let id = it["id"].as_str().unwrap_or("").to_string();
+            // `os`: a standard Edit item. macOS adds Start Dictation and Emoji & Symbols to the menu that has them.
+            if let Some(os) = it["os"].as_str() {
+                use gpui::OsAction;
+                use gpui_kit::component::input as i;
+                let item = match os {
+                    "undo" => MenuItem::os_action(label, i::Undo, OsAction::Undo),
+                    "redo" => MenuItem::os_action(label, i::Redo, OsAction::Redo),
+                    "cut" => MenuItem::os_action(label, i::Cut, OsAction::Cut),
+                    "copy" => MenuItem::os_action(label, i::Copy, OsAction::Copy),
+                    "paste" => MenuItem::os_action(label, i::Paste, OsAction::Paste),
+                    "select_all" => MenuItem::os_action(label, i::SelectAll, OsAction::SelectAll),
+                    _ => return MenuItem::separator(),
+                };
+                return item.disabled(it["disabled"] == true);
+            }
             let item = match it["do"].as_str() {
                 // These keep working while no window is open.
                 Some("app.quit") => MenuItem::action(label, Quit),
@@ -147,6 +162,14 @@ fn build_menu_bar(settings: &Settings, spec: &Value, cx: &mut App) {
     MENU_ACTIONS.with(|a| *a.borrow_mut() = actions);
     cx.set_menus(menus);
     cx.set_dock_menu(dock_items);
+    // macOS adds its Edit items a moment after each menu bar is set.
+    cx.spawn(async |cx| {
+        for ms in [300, 1500] {
+            cx.background_executor().timer(std::time::Duration::from_millis(ms)).await;
+            cx.update(|_| crate::macos::dedupe_menu_extras());
+        }
+    })
+    .detach();
 }
 
 /** The menu bar before the window exists (its templates see only `.settings`). */
@@ -3423,6 +3446,21 @@ impl Workspace {
             _ => return,
         };
         window.dispatch_action(action, cx);
+    }
+
+    /** `composer.dictate {chat}`: macOS dictation into a chat's composer, once focus has reached it. */
+    pub(crate) fn composer_dictate(&mut self, chat: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(c) = self.composers.get(chat).cloned() else { return };
+        c.update(cx, |s, cx| s.focus(window, cx));
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(60)).await;
+            let _ = this.update(cx, |this, _| {
+                if !crate::macos::start_dictation() {
+                    this.exprs.note("composer.dictate: macOS didn't start dictation".to_string());
+                }
+            });
+        })
+        .detach();
     }
 
     /** `spelling.correct {chat, from, to, text}`: puts `text` in place of the misspelled word at from..to. */

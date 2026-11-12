@@ -209,6 +209,54 @@ pub fn window_number() -> Option<i64> {
     windows.iter().find(|w| w.isVisible()).map(|w| w.windowNumber() as i64)
 }
 
+/** Starts macOS dictation into the focused text field, as Edit > Start Dictation does. False when no
+responder took it. */
+pub fn start_dictation() -> bool {
+    let Some(mtm) = MainThreadMarker::new() else { return false };
+    let app = NSApplication::sharedApplication(mtm);
+    let none: Option<&objc2::runtime::AnyObject> = None;
+    let ok: Bool = unsafe { msg_send![&*app, sendAction: objc2::sel!(startDictation:), to: none, from: none] };
+    ok.as_bool()
+}
+
+/** Takes out repeats of the items macOS adds to the Edit menu (Start Dictation, Emoji & Symbols): it adds
+them once for every menu bar set, even when a newer one replaced it. */
+pub fn dedupe_menu_extras() {
+    use objc2::runtime::{AnyObject, Sel};
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let app = NSApplication::sharedApplication(mtm);
+    let extras = [objc2::sel!(startDictation:), objc2::sel!(orderFrontCharacterPalette:)];
+    unsafe {
+        let bar: *mut AnyObject = msg_send![&*app, mainMenu];
+        if bar.is_null() {
+            return;
+        }
+        let n: isize = msg_send![bar, numberOfItems];
+        for i in 0..n {
+            let top: *mut AnyObject = msg_send![bar, itemAtIndex: i];
+            let menu: *mut AnyObject = msg_send![top, submenu];
+            if menu.is_null() {
+                continue;
+            }
+            let mut seen: Vec<Sel> = vec![];
+            let mut j: isize = 0;
+            while j < msg_send![menu, numberOfItems] {
+                let item: *mut AnyObject = msg_send![menu, itemAtIndex: j];
+                let action: Option<Sel> = msg_send![item, action];
+                match action.filter(|a| extras.contains(a)) {
+                    Some(a) if seen.contains(&a) => {
+                        let _: () = msg_send![menu, removeItemAtIndex: j];
+                        continue;
+                    }
+                    Some(a) => seen.push(a),
+                    None => {}
+                }
+                j += 1;
+            }
+        }
+    }
+}
+
 /** Bounces the Dock icon once, or until the app is active when `critical`. */
 pub fn bounce(critical: bool) {
     let Some(mtm) = MainThreadMarker::new() else { return };

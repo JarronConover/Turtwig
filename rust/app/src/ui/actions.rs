@@ -81,6 +81,7 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("composer.menu", "{chat?, at?}: open the message box's right-click menu (`chat.composer_menu`), with the caret at byte offset `at` first"),
     ("spelling.correct", "{chat?, from, to, text}: replace the misspelled word at from..to (byte offsets, as `.spelling` gives them) with text"),
     ("spelling.learn / spelling.ignore", "{word}: add a word to the Mac's dictionary, or stop marking it until a.box quits"),
+    ("composer.dictate", "{chat?}: start macOS dictation into a chat's message box (what Edit > Start Dictation does there)"),
     ("composer.recall", "{chat?, by?: -1 | 1}: put an earlier message you sent back in the box (-1 older, 1 newer; past the newest empties it)"),
     ("focus", "{area: composer | terminal | none, chat?}: put typing in a chat's message box or the selected worktree's terminal"),
     ("chat.attach_clipboard", "{chat?}: attach the files or image on the clipboard to a chat"),
@@ -1378,6 +1379,11 @@ impl Workspace {
             "composer.edit" => {
                 if let (Some(id), Some(op)) = (chat(), s("op")) {
                     self.composer_edit(&id, &op, window, cx);
+                }
+            }
+            "composer.dictate" => {
+                if let Some(id) = chat() {
+                    self.composer_dictate(&id, window, cx);
                 }
             }
             "composer.menu" => {
