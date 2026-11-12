@@ -234,6 +234,12 @@ pub(crate) struct PaletteView {
     pub(crate) selected: usize,
 }
 
+/** Dictation into a chat's message box (`dictation.toggle`). */
+enum Dictation {
+    Recording { chat: String, rec: crate::dictation::Recorder },
+    Transcribing { chat: String },
+}
+
 pub struct Workspace {
     /** One daemon connection per host (settings `hosts.<name>.connection`, `connection`, `local`). */
     conns: HashMap<String, HostConn>,
@@ -464,6 +470,8 @@ pub struct Workspace {
     pub(crate) window_size: (f32, f32),
     /** Each composer's text as of the last change, for `.composers`. */
     pub(crate) composer_texts: HashMap<String, String>,
+    /** Dictation into a chat's message box: recording, or turning the recording into text. */
+    dictation: Option<Dictation>,
     /** Where `composer.recall` is in each chat's sent messages (0: the newest). */
     recall: HashMap<String, usize>,
     pub(crate) palette_view: Option<PaletteView>,
@@ -753,6 +761,7 @@ impl Workspace {
             fs_watchers: HashMap::new(),
             window_size: (0., 0.),
             composer_texts: HashMap::new(),
+            dictation: None,
             recall: HashMap::new(),
             palette_view: None,
             settings_sheet: false,
@@ -1345,6 +1354,7 @@ impl Workspace {
         let m = &self.settings.motion;
         let mut store = self.motion.borrow_mut();
         store.enabled = m.get("enabled").and_then(Value::as_bool) != Some(false) && self.settings.theme.get("animations").and_then(Value::as_bool) != Some(false);
+        store.log_moves = self.settings.get("inspect.log_moves").and_then(Value::as_array).map(|l| l.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
         store.duration_ms = m.get("move").and_then(|x| x.get("duration")).and_then(Value::as_f64).unwrap_or(280.) as f32;
         store.easing = crate::ui::motion::Easing::parse(m.get("move").and_then(|x| x.get("easing")).and_then(Value::as_str)).with_spring(m.get("move").and_then(|x| x.get("spring")));
     }
@@ -2706,6 +2716,7 @@ impl Workspace {
                 "completion": self.completion.as_ref().map(|(chat, trigger, items, selected)| json!({
                     "chat": chat, "trigger": trigger, "items": crate::completions::to_json(items), "selected": selected
                 })),
+                "dictation": self.dictation_json(),
                 "history_loading": self.history_loading,
                 "connected": self.connected,
                 "removed_projects": removed,
@@ -3461,6 +3472,127 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    /** `dictation.toggle {chat}`: starts recording for a chat's message box, or stops and puts the words in. */
+    pub(crate) fn dictation_toggle(&mut self, chat: &str, wav: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        match self.dictation.take() {
+            None => self.dictation_start(chat, wav, window, cx),
+            Some(Dictation::Recording { chat: c, rec }) => {
+                let audio = rec.finish();
+                self.dictation_transcribe(c, audio, window, cx);
+            }
+            Some(busy) => self.dictation = Some(busy),
+        }
+        cx.notify();
+    }
+
+    /** `dictation.cancel`: stops recording and drops what it heard. */
+    pub(crate) fn dictation_cancel(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.dictation, Some(Dictation::Recording { .. })) {
+            self.dictation = None;
+            cx.notify();
+        }
+    }
+
+    fn dictation_start(&mut self, chat: &str, wav: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let rec = match wav.map_or_else(crate::dictation::Recorder::start, |w| crate::dictation::Recorder::from_wav(&w)) {
+            Ok(r) => r,
+            Err(e) => {
+                let t = self.tr("dictation_failed", "Couldn't dictate: {error}", &[("error", &e)]);
+                self.toast(t, window, cx);
+                return;
+            }
+        };
+        if let Some(c) = self.composers.get(chat).cloned() {
+            c.update(cx, |s, cx| s.focus(window, cx));
+        }
+        self.dictation = Some(Dictation::Recording { chat: chat.to_string(), rec });
+        // The model loads (or downloads) while you talk.
+        let o = crate::dictation::Options::from(self.settings.get("dictation").unwrap_or(&Value::Null));
+        std::thread::spawn(move || {
+            if crate::dictation::ensure_model(&o).is_ok() {
+                let _ = crate::dictation::load(&o.model);
+            }
+        });
+        // The level meter and timer move while it records.
+        cx.spawn_in(window, async move |this, cx| loop {
+            cx.background_executor().timer(std::time::Duration::from_millis(70)).await;
+            let going = this.update(cx, |this, cx| {
+                cx.notify();
+                this.dictation.is_some()
+            });
+            if !matches!(going, Ok(true)) {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    fn dictation_transcribe(&mut self, chat: String, audio: Vec<f32>, window: &mut Window, cx: &mut Context<Self>) {
+        self.dictation = Some(Dictation::Transcribing { chat: chat.clone() });
+        let o = crate::dictation::Options::from(self.settings.get("dictation").unwrap_or(&Value::Null));
+        let (tx, rx) = flume::bounded(1);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::dictation::ensure_model(&o).and_then(|_| crate::dictation::transcribe(&o, &audio)));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = rx.recv_async().await.unwrap_or_else(|_| Err("stopped".into()));
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.dictation = None;
+                match result {
+                    Ok(text) => this.dictation_insert(&chat, &text, window, cx),
+                    Err(e) => {
+                        let t = this.tr("dictation_failed", "Couldn't dictate: {error}", &[("error", &e)]);
+                        this.toast(t, window, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /** Puts dictated words in at the caret, with a space between them and a word before it. */
+    fn dictation_insert(&mut self, chat: &str, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(c) = self.composers.get(chat).cloned() else { return };
+        if text.is_empty() {
+            return;
+        }
+        c.update(cx, |s, cx| {
+            let value = s.value().to_string();
+            let r = s.selected_range();
+            let (from, to) = (r.start.min(value.len()), r.end.min(value.len()));
+            let before = value[..from].chars().last();
+            let after = value[to..].chars().next();
+            let mut words = text.to_string();
+            if before.is_some_and(|b| !b.is_whitespace()) {
+                words.insert(0, ' ');
+            }
+            if after.is_some_and(|a| !a.is_whitespace()) {
+                words.push(' ');
+            }
+            let utf16 = value[..from].encode_utf16().count()..value[..to].encode_utf16().count();
+            gpui_kit::EntityInputHandler::replace_text_in_range(s, Some(utf16), &words, window, cx);
+            s.focus(window, cx);
+        });
+    }
+
+    /** `.app.dictation`: {chat, state: recording | downloading | transcribing, secs, level, progress}. */
+    fn dictation_json(&self) -> Value {
+        match &self.dictation {
+            None => Value::Null,
+            Some(Dictation::Recording { chat, rec }) => json!({
+                "chat": chat, "state": "recording",
+                "secs": rec.started.elapsed().as_secs(),
+                "time": format!("{}:{:02}", rec.started.elapsed().as_secs() / 60, rec.started.elapsed().as_secs() % 60),
+                "level": (rec.level() * 8.).min(1.),
+            }),
+            Some(Dictation::Transcribing { chat }) => match crate::dictation::download_progress() {
+                Some(p) => json!({"chat": chat, "state": "downloading", "progress": p}),
+                None => json!({"chat": chat, "state": "transcribing"}),
+            },
+        }
     }
 
     /** `spelling.correct {chat, from, to, text}`: puts `text` in place of the misspelled word at from..to. */

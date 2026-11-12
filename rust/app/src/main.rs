@@ -5,6 +5,7 @@ mod behavior;
 mod completions;
 mod designer;
 mod diff;
+mod dictation;
 mod jsonc_edit;
 mod live_markdown;
 mod logo;

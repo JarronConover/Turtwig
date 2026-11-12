@@ -41,3 +41,5 @@ objc2-core-foundation = "0.3"
 objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSDockTile", "NSResponder", "NSWindow", "NSGraphics", "NSImage", "NSSound", "NSSpellChecker"] }
 objc2-user-notifications = { version = "0.3", features = ["UNUserNotificationCenter", "UNNotificationContent", "UNNotificationRequest", "UNNotificationSound", "UNNotificationResponse", "UNNotification", "UNNotificationTrigger", "block2"] }
 block2 = "0.6"
+cpal = "0.18"
+whisper-rs = { version = "0.16", features = ["metal"] }

@@ -70,6 +70,8 @@ pub struct MotionStore {
     pub duration_ms: f32,
     pub easing: Easing,
     pub enabled: bool,
+    /** `inspect.log_moves`: ids (prefixes) whose position changes go to ~/.agent-box/log/moves.log. */
+    pub log_moves: Vec<String>,
     viewport: Size<Pixels>,
     snap_frame: u64,
     /** Where nodes with their own `id` ended up this frame, for `inspect.json`. */
@@ -100,6 +102,7 @@ impl Default for MotionStore {
             duration_ms: 280.,
             easing: Easing::Spring(1.2, 2.2),
             enabled: true,
+            log_moves: vec![],
             viewport: Size::default(),
             snap_frame: 0,
             bounds: HashMap::new(),
@@ -176,6 +179,9 @@ impl MotionStore {
         if !(e.seen + 1 >= frame || self.draws.get(&crate::ui::region::owner()).is_some_and(|(_, prev)| e.seen >= *prev)) {
             *e = Entry { rel, from: Point::default(), start: now, seen: frame };
         } else if (rel.x - e.rel.x).abs() > 0.5 || (rel.y - e.rel.y).abs() > 0.5 {
+            if self.log_moves.iter().any(|p| key.starts_with(p.as_str())) {
+                log_move(key, (e.rel.x, e.rel.y), (rel.x, rel.y), (f32::from(origin.x), f32::from(origin.y)), may_move);
+            }
             let cur = if may_move { current(e) } else { Point::default() };
             e.from = if may_move { point(e.rel.x + cur.x - rel.x, e.rel.y + cur.y - rel.y) } else { Point::default() };
             e.start = now;
@@ -189,6 +195,15 @@ impl MotionStore {
         } else {
             Point::default()
         }
+    }
+}
+
+fn log_move(key: &str, from: (f32, f32), to: (f32, f32), at: (f32, f32), glides: bool) {
+    use std::io::Write;
+    let dir = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".agent-box/log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("moves.log")) {
+        let now = chrono::Local::now().format("%H:%M:%S%.3f");
+        let _ = writeln!(f, "{now} {key} {from:?} -> {to:?} at {at:?} glides={glides}");
     }
 }
 

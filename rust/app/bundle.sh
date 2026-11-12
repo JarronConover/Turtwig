@@ -26,6 +26,7 @@ cat > "$app/Contents/Info.plist" << 'PLIST'
   <key>CFBundleShortVersionString</key><string>2.0</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSMicrophoneUsageDescription</key><string>a.box listens while you dictate a message.</string>
 </dict>
 </plist>
 PLIST

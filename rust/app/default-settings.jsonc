@@ -1028,12 +1028,44 @@
                       "children": [{ "type": "icon", "props": { "name": "send-to-back", "size": 14, "color": "@text" } }]
                     },
                     {
+                      "if": ".app.dictation.chat != .selected.chat.id",
                       "id": "composer-dictate",
                       "type": "box",
-                      "tooltip": "Dictate (or press fn twice in the message box)",
+                      "tooltip": "{{ if .app.dictation then \"Dictating in another chat: click to finish it\" else \"Dictate  ⌘⇧M\" end }}",
                       "style": { "width": 28, "height": 28, "shrink": 0, "radius": 14, "align": "center", "justify": "center", "cursor": "pointer", "color": "@text_muted", "hover": { "background": "@hover", "color": "@text" } },
-                      "on": { "click": { "do": "composer.dictate", "chat": "{{ .selected.chat.id }}" } },
+                      "on": { "click": { "do": "dictation.toggle", "chat": "{{ .selected.chat.id }}" } },
                       "children": [{ "type": "icon", "props": { "name": "mic", "size": 15 } }]
+                    },
+                    {
+                      "if": ".app.dictation.chat == .selected.chat.id and .app.dictation.state == \"recording\"",
+                      "id": "composer-dictating",
+                      "type": "row",
+                      "tooltip": "Listening. Click to put the words in (⌘⇧M); Esc throws it away.",
+                      "style": { "height": 28, "shrink": 0, "padding": [0, 10], "gap": 7, "radius": 14, "align": "center", "border": 1, "border_color": "@diff_del", "cursor": "pointer", "font_size": 12.5, "color": "@text", "hover": { "background": "@hover" } },
+                      "on": { "click": { "do": "dictation.toggle", "chat": "{{ .selected.chat.id }}" } },
+                      "children": [
+                        { "type": "box", "style": { "width": 8, "height": 8, "radius": 4, "background": "@diff_del" } },
+                        {
+                          "type": "row", "style": { "gap": 2, "align": "center", "height": 16 },
+                          "children": [
+                            { "type": "box", "style": { "width": 3, "radius": 1.5, "background": "@text_muted", "height": "{{ 3 + (.app.dictation.level * 9) }}" } },
+                            { "type": "box", "style": { "width": 3, "radius": 1.5, "background": "@text_muted", "height": "{{ 3 + (.app.dictation.level * 13) }}" } },
+                            { "type": "box", "style": { "width": 3, "radius": 1.5, "background": "@text_muted", "height": "{{ 3 + (.app.dictation.level * 7) }}" } }
+                          ]
+                        },
+                        { "type": "text", "props": { "text": "{{ .app.dictation.time }}" }, "style": { "font_family": "@font_mono", "font_size": 11.5 } },
+                        { "type": "icon", "props": { "name": "check", "size": 13 } }
+                      ]
+                    },
+                    {
+                      "if": ".app.dictation.chat == .selected.chat.id and .app.dictation.state != \"recording\"",
+                      "id": "composer-transcribing",
+                      "type": "row",
+                      "style": { "height": 28, "shrink": 0, "padding": [0, 10], "gap": 7, "radius": 14, "align": "center", "border": 1, "border_color": "@line", "font_size": 12.5, "color": "@text_muted" },
+                      "children": [
+                        { "type": "spinner", "props": { "size": "xsmall", "color": "@age" } },
+                        { "type": "text", "props": { "text": "{{ if .app.dictation.state == \"downloading\" then \"Getting the speech model \" + (.app.dictation.progress | tostring) + \"%\" else \"Writing it down\" end }}" } }
+                      ]
                     },
                     {
                       "if": ".selected.chat.state == \"working\"",
@@ -2470,6 +2502,9 @@
     { "key": "cmd-alt-[", "do": { "do": "select", "offset": -1 } },
     { "key": "cmd-q", "do": "app.quit" },
     { "key": "escape", "if": ".app.confirm", "do": "confirm.cancel" },
+    // Dictation: start, or stop and put the words in; Esc while it listens throws the recording away.
+    { "key": "cmd-shift-m", "if": ".selected.chat", "do": { "do": "dictation.toggle", "chat": "{{ .app.dictation.chat // .selected.chat.id }}" } },
+    { "key": "escape", "if": ".app.dictation.state == \"recording\"", "do": "dictation.cancel" },
     { "key": "escape", "if": ".state.setup_step == \"tour\"", "do": { "do": "state.set", "key": "setup_step", "value": "done" } },
     { "key": "cmd-w", "if": ".selected.chat", "do": { "do": "if", "cond": "{{ .selected.chat.state == \"working\" or .selected.chat.state == \"waiting\" }}", "then": { "do": "confirm", "title": "Stop “{{ .selected.chat.name }}”?", "text": "It's still working. Closing the tab stops its {{ .agents[.selected.chat.agent].name // \"agent\" }} process; the chat stays under the clock to reopen later.", "confirm": "Stop and close", "cancel": "Keep it running", "then": { "do": "chat.close", "chat": "{{ .selected.chat.id }}" } }, "else": { "do": "chat.close", "chat": "{{ .selected.chat.id }}" } } }
   ],
@@ -3029,6 +3064,16 @@
   // The macOS menu bar: app_menu is the a.box menu ({"splice": "app"} puts `app`'s items there); each of
   // `menus` is a menu of its own ({name, items}). Items: {label, do, if, checked, disabled, shortcut,
   // items (a submenu), id} or {separator: true}; label, if and checked are jq against the context.
+  // Dictation (the mic beside send, ⌘⇧M): Whisper on this Mac turns what the microphone hears into text.
+  // The model downloads once (about 900 MB) to model_dir; model_url's {model} is `model`. language: a
+  // Whisper language code, or "auto" to detect it. prompt: words it should expect (names, jargon).
+  "dictation": {
+    "model": "ggml-large-v3-turbo-q8_0.bin", "model_dir": "~/.agent-box/models",
+    "model_url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{model}",
+    "language": "en", "threads": 8,
+    "prompt": "Worktree, merge request, Slack, GitLab, Linear, Claude, a.box."
+  },
+
   "menu_bar": {
     "app_menu": [
       { "id": "settings", "label": "{{ .settings.strings.menu_settings // \"Settings…\" }}", "do": "settings.open" },
@@ -3078,6 +3123,8 @@
     "hook_events": 50, "transcript_items": 20, "transcript_chars": 2000, "terminal_lines": 40,
     // Presses go in activity.log too ({"input": ..., "node": id, "count": n}), to see where clicks land.
     "log_input": true,
+    // Ids (or their beginnings) whose every position change goes to ~/.agent-box/log/moves.log, to find what jumps.
+    "log_moves": [],
     // inspect.json, activity.log, problems.txt and snapshot.png also go to the other machines' settings
     // folders (at most this often), so agents there see the app; their `abx do` reaches the app too. Only
     // to a machine that relayed an action in the last mirror_active_secs (`abx state` there asks first).

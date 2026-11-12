@@ -81,6 +81,8 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("composer.menu", "{chat?, at?}: open the message box's right-click menu (`chat.composer_menu`), with the caret at byte offset `at` first"),
     ("spelling.correct", "{chat?, from, to, text}: replace the misspelled word at from..to (byte offsets, as `.spelling` gives them) with text"),
     ("spelling.learn / spelling.ignore", "{word}: add a word to the Mac's dictionary, or stop marking it until a.box quits"),
+    ("dictation.toggle", "{chat?}: start recording from the microphone for a chat's message box, or stop and put the words in at the caret (Whisper, on this Mac; `dictation` settings). `.app.dictation` shows what it's doing. `wav` (a 16 kHz mono float WAV) plays in place of the microphone, for testing"),
+    ("dictation.cancel", "stop recording and drop what it heard"),
     ("composer.dictate", "{chat?}: start macOS dictation into a chat's message box (what Edit > Start Dictation does there)"),
     ("composer.recall", "{chat?, by?: -1 | 1}: put an earlier message you sent back in the box (-1 older, 1 newer; past the newest empties it)"),
     ("focus", "{area: composer | terminal | none, chat?}: put typing in a chat's message box or the selected worktree's terminal"),
@@ -1381,6 +1383,12 @@ impl Workspace {
                     self.composer_edit(&id, &op, window, cx);
                 }
             }
+            "dictation.toggle" => {
+                if let Some(id) = chat() {
+                    self.dictation_toggle(&id, s("wav"), window, cx);
+                }
+            }
+            "dictation.cancel" => self.dictation_cancel(cx),
             "composer.dictate" => {
                 if let Some(id) = chat() {
                     self.composer_dictate(&id, window, cx);
