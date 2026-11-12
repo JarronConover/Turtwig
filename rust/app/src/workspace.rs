@@ -2505,6 +2505,7 @@ impl Workspace {
             || (has("working") && c.state == "working")
             || (has("waiting") && c.state == "waiting")
             || (has("running_elsewhere") && c.status == "running_elsewhere")
+            || (has("paused") && c.paused)
             || self.chat_moving_to(c).is_some()
     }
 

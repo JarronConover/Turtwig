@@ -438,6 +438,9 @@ pub struct Chat {
     /** Its agent shows a screen of its own (a menu like Claude Code's /artifacts) in place of its input box. */
     #[serde(default)]
     pub screen: bool,
+    /** Stopped for sitting idle (`idle_stop_secs`), not by you: its tab stays, and using it resumes it. */
+    #[serde(default)]
+    pub paused: bool,
 }
 
 /** A working agent's status line, like Claude Code's "✻ Concocting… (4m 17s · ↓ 6.5k tokens)". */

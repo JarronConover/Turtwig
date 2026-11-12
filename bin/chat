@@ -843,11 +843,16 @@ def cmd_list(args):
         print(f"{c['id'][:8]}  {alive}  {c['host']:3}  {c['status']:8}  {c['kind']:12}  {c['name']}  [{c.get('branch') or c.get('dir')}]")
 
 
-def set_status(chat, status):
+def set_status(chat, status, paused=False):
+    """paused: stopped for sitting idle, so the app keeps its tab (any other change clears it)."""
     if status != "running" and tmux_alive(tmux_name(chat)):
         run(["tmux", "kill-session", "-t", tmux_name(chat)], check=False)
     chat["status"] = status
-    save(chat, f"chat {status}: {chat['name']}")
+    if paused:
+        chat["paused"] = True
+    else:
+        chat.pop("paused", None)
+    save(chat, f"chat {'paused' if paused else status}: {chat['name']}")
 
 
 def cmd_stop(args):
@@ -890,6 +895,7 @@ def cmd_start(args):
         stop_elsewhere(chat)
     launch(chat, resume=True, wait_rc=False)
     chat["status"], chat["started_at"] = "running", time.time()
+    chat.pop("paused", None)
     save(chat, f"chat start: {chat['name']}")
     after_launch(chat)
 
@@ -1995,7 +2001,8 @@ def idle_for(chat, table):
 def cmd_supervise(args):
     """Keep every running chat on this host alive; runs forever. A chat whose folder is gone, or that keeps
     exiting (`supervise_crash_limit` relaunches within `supervise_crash_window_secs`), is stopped instead.
-    So is one idle past `idle_stop_secs` (see idle_for), relaunched or not; sending to it resumes it."""
+    One idle past `idle_stop_secs` (see idle_for) is paused instead, relaunched or not: stopped with its tab
+    kept, and sending to it resumes it."""
     while True:
         pull_state()
         table = None
@@ -2010,9 +2017,9 @@ def cmd_supervise(args):
                 print(f"{now()} idle check failed for {chat['name']}: {one_line(err)}", flush=True)
                 idle = None
             if idle is not None:
-                set_status(chat, "stopped")
+                set_status(chat, "stopped", paused=True)
                 RELAUNCHES.pop(chat["id"], None)
-                print(f"{now()} stopped {chat['name']}: idle {idle / 3600:.1f}h", flush=True)
+                print(f"{now()} paused {chat['name']}: idle {idle / 3600:.1f}h", flush=True)
                 continue
             if tmux_alive(tmux_name(chat)):
                 if session_of(chat) is None:

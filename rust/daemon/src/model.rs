@@ -629,6 +629,7 @@ fn chats(states: &ChatStates) -> Vec<Chat> {
             transcript: transcript.as_ref().map(|p| p.to_string_lossy().into_owned()),
             status_line: activity,
             screen,
+            paused: !is_alive && v.get("paused").and_then(Value::as_bool).unwrap_or(false),
         });
     }
     out
