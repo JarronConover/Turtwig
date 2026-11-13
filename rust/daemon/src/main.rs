@@ -10,6 +10,7 @@ mod elsewhere;
 mod hosts;
 mod model;
 mod server;
+mod system;
 mod term;
 mod titles;
 mod usage;

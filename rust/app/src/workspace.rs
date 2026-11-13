@@ -285,6 +285,8 @@ pub struct Workspace {
     pub(crate) sub_chats: Vec<(String, Chat)>,
     queue_saved: String,
     pub(crate) usage: crate::usage::Usage,
+    /** CPU, memory and disk on each host, for `.system`. */
+    system: crate::system::Meters,
     /** Drafts read at startup, waiting for their chat's message box; and what drafts.json holds. */
     drafts_loaded: HashMap<String, String>,
     drafts_saved: String,
@@ -530,6 +532,17 @@ impl Workspace {
             let Ok(every) = every else { break };
             cx.background_executor().timer(Duration::from_secs_f64(every)).await;
         });
+        // System meters: every `system.poll_secs`, or `system.open_poll_secs` with the busiest processes while
+        // their panel is open.
+        let system_loop = cx.spawn(async move |this, cx| loop {
+            let every = this.update(cx, |ws, cx| {
+                let open = ws.state.get("system_open").and_then(Value::as_bool) == Some(true);
+                ws.refresh_system(open, cx);
+                if open { ws.settings.num("system.open_poll_secs", 2.) } else { ws.settings.num("system.poll_secs", 5.) }.max(1.)
+            });
+            let Ok(every) = every else { break };
+            cx.background_executor().timer(Duration::from_secs_f64(every)).await;
+        });
         // `app.auto_update`: pull a.box's main from its remote and rebuild what changed (the daemon, the app);
         // a new app build restarts the app. So a change pushed from the box ships to the Mac on its own.
         let update_loop = cx.spawn(async move |this, cx| loop {
@@ -631,6 +644,7 @@ impl Workspace {
             queued: std::fs::read_to_string(settings::dir().join("queued.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
             queue_saved: String::new(),
             usage: Default::default(),
+            system: Default::default(),
             drafts_loaded: std::fs::read_to_string(settings::dir().join("drafts.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
             drafts_saved: String::new(),
             just_sent: HashMap::new(),
@@ -780,7 +794,7 @@ impl Workspace {
             diff_geom: Default::default(),
             diff_scroll: HashMap::new(),
             focus: cx.focus_handle(),
-            _tasks: [watch, env_push, designer_listen, usage_loop, update_loop].into_iter().chain(clicks).collect(),
+            _tasks: [watch, env_push, designer_listen, usage_loop, system_loop, update_loop].into_iter().chain(clicks).collect(),
             _subscriptions: vec![],
             live_md: HashMap::new(),
             spelling: HashMap::new(),
@@ -2752,6 +2766,7 @@ impl Workspace {
             },
             "now": now,
             "usage": usage,
+            "system": self.system_json(now),
             "data": self.script_data,
             "designer": {
                 "working": self.designer.working,
@@ -4249,6 +4264,32 @@ impl Workspace {
             .ok();
         })
         .detach();
+    }
+
+    /** Asks every connected host for its CPU, memory and disk (`detail`: and its busiest processes). */
+    pub(crate) fn refresh_system(&mut self, detail: bool, cx: &mut Context<Self>) {
+        let hosts: Vec<(String, Remote)> = self.remotes.iter().filter(|(h, _)| self.host_up.get(*h) == Some(&true)).map(|(h, r)| (h.clone(), r.clone())).collect();
+        for (host, r) in hosts {
+            cx.spawn(async move |this, cx| {
+                let Ok(v) = r.call(Call::System { detail }).await else { return };
+                this.update(cx, |ws, cx| {
+                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.);
+                    let keep = ws.settings.num("system.history", 60.) as usize;
+                    ws.system.record(&host, v, now, keep);
+                    ws.ctx_rev += 1;
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
+    /** `.system`, in `sidebar.host_order`. */
+    fn system_json(&self, now: f64) -> Value {
+        let order: Vec<String> = self.settings.get("sidebar.host_order").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+        let s = |k: &str, d: f64| self.settings.num(&format!("system.{k}"), d);
+        self.system.to_json(&order, self.settings.get("system.labels").unwrap_or(&Value::Null), now, s("warning_percent", 80.), s("danger_percent", 90.), s("stale_secs", 30.))
     }
 
     /** What `usage` reads from settings: which host is this machine, rate fallbacks, strings. */

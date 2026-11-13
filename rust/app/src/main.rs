@@ -19,6 +19,7 @@ mod remote;
 mod spelling;
 mod script;
 mod settings;
+mod system;
 mod terminal;
 mod transcript;
 mod usage;

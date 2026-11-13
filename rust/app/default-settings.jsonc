@@ -775,6 +775,7 @@
           ]
         },
         { "id": "toolbar-drag", "type": "spacer", "style": { "height": "full" }, "on": { "mouse_down": "window.move", "double_click": "window.zoom" } },
+        { "type": "SystemButton", "id": "system" },
         { "type": "CostButton", "id": "usage-cost" },
         { "type": "PlanButton", "id": "usage-plan" },
         {
@@ -2060,6 +2061,132 @@
       ]
     },
 
+    "SystemButton": {
+      "about": "CPU, memory and disk on each machine (`.system.hosts`, from each daemon every `system.poll_secs`): three small bars per machine in the toolbar, and a panel with each meter, its last few minutes, and the busiest programs.",
+      "type": "box",
+      "style": { "position": "relative" },
+      "children": [
+        { "if": "(.system.hosts | length) > 0", "id": "system-pill", "type": "SystemPill" },
+        { "if": "(.system.hosts | length) > 0 and .state.system_open", "id": "system-pill-above", "type": "SystemPill", "layer": "above", "motion": false, "style": { "position": "absolute", "top": 0, "left": 0 } },
+        {
+          "if": ".state.system_open and (.app.dragging | not)",
+          "type": "box", "layer": "top",
+          "style": { "position": "absolute", "left": -4000, "top": -4000, "width": 9000, "height": 9000 },
+          "on": { "click": { "do": "state.set", "key": "system_open", "value": false } }
+        },
+        {
+          "if": ".state.system_open",
+          "id": "system-panel",
+          "type": "column", "layer": "top",
+          "style": { "position": "absolute", "top": 32, "right": -6, "width": 400, "padding": [12, 14], "gap": 12, "radius": 12, "border": 1, "border_color": "@line", "background": "@card", "shadow": "lg", "font_size": 13 },
+          "animate": { "from": { "opacity": 0, "y": -4 }, "duration": 120 },
+          "children": [
+            {
+              "for": ".system.hosts", "as": "h", "key": ".h.host",
+              "type": "column", "style": { "gap": 9 },
+              "children": [
+                {
+                  "type": "row", "style": { "gap": 8, "align": "center" },
+                  "children": [
+                    { "type": "icon", "props": { "name": "{{ .hosts[.h.host].icon // \"server\" }}", "size": 15, "color": "@text_muted" } },
+                    { "type": "text", "props": { "text": "{{ .h.label }}" }, "style": { "font_size": 14, "font_weight": "semibold", "grow": 1 } },
+                    { "if": ".h.stale", "type": "text", "props": { "text": "{{ .h.ago }}s ago" }, "style": { "font_size": 11.5, "color": "@warning" } }
+                  ]
+                },
+                { "type": "SystemMeter", "props": { "label": "CPU", "m": "{{ .h.cpu }}", "history": "{{ .h.cpu_history }}" } },
+                { "type": "SystemMeter", "props": { "label": "Memory", "m": "{{ .h.memory }}", "history": "{{ .h.memory_history }}" } },
+                { "if": ".h.swap", "type": "text", "props": { "text": "{{ .h.swap.text }}" }, "style": { "font_size": 12, "color": "@text_faint", "margin": [-4, 0, 0, 0] } },
+                { "for": ".h.disks", "as": "d", "key": ".d.path", "type": "SystemMeter", "props": { "label": "Disk{{ if (.h.disks | length) > 1 then \" · \" + .d.name else \"\" end }}", "m": "{{ .d + {detail: (.d.text + \" · \" + .d.free_text)} }}" } },
+                {
+                  "if": "(.h.top_cpu | length) > 0",
+                  "type": "row", "style": { "gap": 14, "align": "start" },
+                  "children": [
+                    { "type": "SystemTop", "props": { "title": "Busiest", "rows": "{{ [.h.top_cpu[] | {name, value: .cpu_text}] }}" } },
+                    { "type": "SystemTop", "props": { "title": "Most memory", "rows": "{{ [.h.top_memory[] | {name, value: .memory_text}] }}" } }
+                  ]
+                },
+                { "type": "divider", "style": { "margin": [2, 0, 0, 0] } }
+              ]
+            },
+            { "type": "text", "props": { "text": "Updates every {{ .settings.system.open_poll_secs // 2 }} s while this is open. On a container (the box), CPU and memory are its share: its CPU quota and memory limit." }, "style": { "font_size": 11.5, "color": "@text_faint", "margin": [-6, 0, 0, 0] } }
+          ]
+        }
+      ]
+    },
+
+    "SystemPill": {
+      "about": "The toolbar's system meters: each machine's name and three bars (CPU, memory, fullest disk), colored past `system.warning_percent` / `danger_percent`.",
+      "type": "row",
+      "style": { "height": 26, "padding": [0, 10], "gap": 10, "radius": 13, "border": 1, "border_color": "@line", "align": "center", "cursor": "pointer", "font_size": 12, "color": "@text_muted", "hover": { "background": "@hover" } },
+      "tooltip": "{{ [.system.hosts[] | .label + \": CPU \" + .cpu.text + \", memory \" + .memory.text + (if .disk then \", disk \" + (.disk.percent | floor | tostring) + \"%\" else \"\" end)] | join(\"\\n\") }}",
+      "on": { "click": [{ "do": "state.toggle", "key": "system_open" }, { "do": "state.set", "key": "usage_cost_open", "value": false }, { "do": "state.set", "key": "usage_plan_open", "value": false }, "system.refresh"] },
+      "children": [
+        {
+          "for": ".system.hosts", "as": "h", "key": ".h.host",
+          "type": "row", "style": { "gap": 5, "align": "center", "opacity": "{{ if .h.stale then 0.45 else 1 end }}" },
+          "children": [
+            { "type": "text", "props": { "text": "{{ .h.label }}" } },
+            {
+              "type": "row", "style": { "gap": 2, "align": "end", "height": 14 },
+              "children": [
+                { "type": "SystemBar", "props": { "p": "{{ .h.cpu.percent }}", "level": "{{ .h.cpu.level }}" } },
+                { "type": "SystemBar", "props": { "p": "{{ .h.memory.percent }}", "level": "{{ .h.memory.level }}" } },
+                { "type": "SystemBar", "props": { "p": "{{ .h.disk.percent // 0 }}", "level": "{{ .h.disk.level // \"ok\" }}" } }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+
+    "SystemBar": {
+      "about": "One small vertical bar, `p` percent full, colored by `level`.",
+      "type": "column",
+      "style": { "width": 4, "height": 14, "radius": 1, "background": "@hover", "justify": "end" },
+      "children": [{ "type": "box", "style": { "width": 4, "radius": 1, "height": "{{ ([.props.p, 7] | max | floor | tostring) + \"%\" }}", "background": "{{ {\"danger\": \"@danger\", \"warning\": \"@warning\"}[.props.level] // \"@text_muted\" }}" } }]
+    },
+
+    "SystemMeter": {
+      "about": "A meter: label, percent, detail and a bar (props.m: {percent, level, text, detail}), and a sparkline of props.history (percents) when given.",
+      "type": "column", "style": { "gap": 4 },
+      "children": [
+        {
+          "type": "row", "style": { "gap": 8, "align": "center" },
+          "children": [
+            { "type": "text", "props": { "text": "{{ .props.label }}" }, "style": { "width": 92, "shrink": 0 } },
+            { "type": "text", "props": { "text": "{{ .props.m.detail }}" }, "style": { "grow": 1, "min_width": 0, "truncate": true, "color": "@text_faint", "font_size": 12 } },
+            { "type": "text", "props": { "text": "{{ (.props.m.percent | floor | tostring) + \"%\" }}" }, "style": { "font_family": "@font_mono", "color": "{{ {\"danger\": \"@danger\", \"warning\": \"@warning\"}[.props.m.level] // \"@text\" }}" } }
+          ]
+        },
+        {
+          "if": "(.props.history // [] | length) > 1",
+          "type": "row", "style": { "height": 22, "gap": 1, "align": "end", "justify": "end", "radius": 3, "background": "@hover", "padding": [0, 2] },
+          "children": [{ "for": ".props.history", "as": "v", "type": "box", "style": { "width": 4, "shrink": 0, "radius": 1, "height": "{{ ([.v, 4] | max | floor | tostring) + \"%\" }}", "background": "{{ {\"danger\": \"@danger\", \"warning\": \"@warning\"}[(if .v >= (.settings.system.danger_percent // 90) then \"danger\" elif .v >= (.settings.system.warning_percent // 80) then \"warning\" else \"ok\" end)] // \"@text_faint\" }}" } }]
+        },
+        {
+          "if": "(.props.history // [] | length) <= 1",
+          "type": "box", "style": { "height": 6, "radius": 3, "background": "@hover" },
+          "children": [{ "type": "box", "style": { "height": 6, "radius": 3, "width": "{{ (.props.m.percent | floor | tostring) + \"%\" }}", "background": "{{ {\"danger\": \"@danger\", \"warning\": \"@warning\"}[.props.m.level] // \"@text_muted\" }}" } }]
+        }
+      ]
+    },
+
+    "SystemTop": {
+      "about": "A short list of programs: props.title and props.rows [{name, value}].",
+      "type": "column", "style": { "gap": 3, "grow": 1, "basis": 0, "min_width": 0 },
+      "children": [
+        { "type": "text", "props": { "text": "{{ .props.title }}" }, "style": { "font_size": 12, "color": "@text_faint" } },
+        {
+          "for": ".props.rows", "as": "r",
+          "type": "row", "style": { "gap": 6, "align": "center", "font_size": 12 },
+          "children": [
+            { "type": "text", "props": { "text": "{{ .r.name }}" }, "style": { "grow": 1, "min_width": 0, "truncate": true, "color": "@text_muted" } },
+            { "type": "text", "props": { "text": "{{ .r.value }}" }, "style": { "font_family": "@font_mono" } }
+          ]
+        }
+      ]
+    },
+
     "CostButton": {
       "about": "What the current worktree's conversations cost (API-equivalent, at models.dev rates), with a breakdown: this chat, the worktree, its tabs, and every conversation by time. `.usage` holds the numbers.",
       "type": "box",
@@ -2071,7 +2198,7 @@
          
           "style": { "height": 26, "padding": [0, 10], "radius": 13, "border": 1, "border_color": "@line", "align": "center", "font_size": 12.5, "font_family": "@font_mono", "cursor": "pointer", "hover": { "background": "@hover" } },
           "tooltip": "What this worktree's chats cost",
-          "on": { "click": [{ "do": "state.toggle", "key": "usage_cost_open" }, { "do": "state.set", "key": "usage_plan_open", "value": false }] },
+          "on": { "click": [{ "do": "state.toggle", "key": "usage_cost_open" }, { "do": "state.set", "key": "usage_plan_open", "value": false }, { "do": "state.set", "key": "system_open", "value": false }] },
           "children": [{ "type": "text", "props": { "text": "{{ .usage.worktree_text }}" } }]
         },
         {
@@ -2080,7 +2207,7 @@
          
           "style": { "position": "absolute", "top": 0, "left": 0, "height": 26, "padding": [0, 10], "radius": 13, "border": 1, "border_color": "@line", "align": "center", "font_size": 12.5, "font_family": "@font_mono", "cursor": "pointer", "hover": { "background": "@hover" } },
           "tooltip": "What this worktree's chats cost",
-          "on": { "click": [{ "do": "state.toggle", "key": "usage_cost_open" }, { "do": "state.set", "key": "usage_plan_open", "value": false }] },
+          "on": { "click": [{ "do": "state.toggle", "key": "usage_cost_open" }, { "do": "state.set", "key": "usage_plan_open", "value": false }, { "do": "state.set", "key": "system_open", "value": false }] },
           "children": [{ "type": "text", "props": { "text": "{{ .usage.worktree_text }}" } }]
         },
         {
@@ -2148,7 +2275,7 @@
             "icon_size": 18, "icon_color": "{{ {\"danger\": \"@danger\", \"warning\": \"@warning\", \"ok\": \"@success\"}[.usage.plan.meter.level] // \"@text_muted\" }}",
             "icon": "{{ .usage.plan.meter.icon // \"circle-gauge\" }}", "size": 26,
             "tooltip": "{{ if .usage.plan.meter then .usage.plan.meter.provider_name + \" \" + .usage.plan.meter.name + \": \" + ((.usage.plan.meter.left | floor) | tostring) + \"% left\" else \"Plan usage\" end }}",
-            "do": [{ "do": "state.toggle", "key": "usage_plan_open" }, { "do": "state.set", "key": "usage_cost_open", "value": false }]
+            "do": [{ "do": "state.toggle", "key": "usage_plan_open" }, { "do": "state.set", "key": "usage_cost_open", "value": false }, { "do": "state.set", "key": "system_open", "value": false }]
           }
         },
         {
@@ -2157,7 +2284,7 @@
             "icon_size": 18, "icon_color": "{{ {\"danger\": \"@danger\", \"warning\": \"@warning\", \"ok\": \"@success\"}[.usage.plan.meter.level] // \"@text_muted\" }}",
             "icon": "{{ .usage.plan.meter.icon // \"circle-gauge\" }}", "size": 26,
             "tooltip": "{{ if .usage.plan.meter then .usage.plan.meter.provider_name + \" \" + .usage.plan.meter.name + \": \" + ((.usage.plan.meter.left | floor) | tostring) + \"% left\" else \"Plan usage\" end }}",
-            "do": [{ "do": "state.toggle", "key": "usage_plan_open" }, { "do": "state.set", "key": "usage_cost_open", "value": false }]
+            "do": [{ "do": "state.toggle", "key": "usage_plan_open" }, { "do": "state.set", "key": "usage_cost_open", "value": false }, { "do": "state.set", "key": "system_open", "value": false }]
           }
         },
         {
@@ -3074,6 +3201,15 @@
     "model_url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{model}",
     "language": "en", "threads": 8,
     "prompt": "Worktree, merge request, Slack, GitLab, Linear, Claude, a.box."
+  },
+
+  // The system meters in the toolbar (SystemButton): how often each machine is asked (open_poll_secs while
+  // the panel is open, which also lists the busiest programs), how many readings the sparklines keep, when a
+  // meter turns yellow or red, and each machine's name there.
+  "system": {
+    "poll_secs": 5, "open_poll_secs": 2, "history": 60, "stale_secs": 30,
+    "warning_percent": 80, "danger_percent": 90,
+    "labels": { "mac": "Mac", "box": "Box" }
   },
 
   "menu_bar": {

@@ -104,6 +104,11 @@ pub enum Call {
     TermScroll { session: String, lines: i32 },
     /** Token usage of every Claude Code session on this machine (see the daemon's usage.rs). */
     Usage,
+    /** CPU, memory and disk on this machine (see the daemon's system.rs); `detail` adds the busiest processes. */
+    System {
+        #[serde(default)]
+        detail: bool,
+    },
     /** Ends a terminal's tmux session (closing a terminal tab). */
     TermKill { session: String },
     /** The Mac app's view of itself for agents on this machine: a file of the settings folder

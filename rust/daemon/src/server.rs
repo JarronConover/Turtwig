@@ -897,6 +897,7 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, call: Call) -> Result<Value, S
             return Ok(json!({}));
         }
         Call::Usage => return Ok(crate::usage::scan()),
+        Call::System { detail } => return Ok(crate::system::snapshot(detail)),
         Call::AppFile { name, data } => {
             if !app_files().contains(&name) {
                 return Err(format!("not an app file: {name}"));
