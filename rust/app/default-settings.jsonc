@@ -985,7 +985,8 @@
             { "if": ".selected.chat.screen | not", "id": "waiting", "type": "waiting", "style": { "padding": [0, 28, 10, 28], "width": "full", "max_width": 916, "self": "center" } },
             {
               "if": ".selected.chat and (.selected.chat.screen | not)",
-              "id": "composer-box", "region": true,
+              // It holds still as it grows with what you type (a glide made the buttons bounce).
+              "id": "composer-box", "region": true, "motion": false,
               "type": "box",
               "style": { "shrink": 0, "padding": [4, 20, 14, 20], "width": "full", "max_width": 900, "self": "center", "position": "relative" },
               "children": [
