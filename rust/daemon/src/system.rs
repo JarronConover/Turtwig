@@ -159,11 +159,14 @@ impl Cgroup {
         self.read("memory.max")?.trim().parse().ok()
     }
 
-    /** What the cgroup holds minus page cache it can drop (as `docker stats` counts it). */
+    /** What the cgroup holds minus all page cache and reclaimable slab, which the kernel frees on demand.
+    Active file cache counts too: Bazel's re-reads keep most of it active. Shmem sits in `file` but stays. */
     fn memory_used(&self) -> Option<u64> {
         let current: u64 = self.read("memory.current")?.trim().parse().ok()?;
-        let inactive: u64 = self.read("memory.stat").and_then(|s| s.lines().find_map(|l| l.strip_prefix("inactive_file ")?.trim().parse().ok())).unwrap_or(0);
-        Some(current.saturating_sub(inactive))
+        let stat = self.read("memory.stat").unwrap_or_default();
+        let field = |k: &str| stat.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix(' ')?.trim().parse::<u64>().ok()).unwrap_or(0);
+        let freeable = field("file").saturating_sub(field("shmem")) + field("slab_reclaimable");
+        Some(current.saturating_sub(freeable))
     }
 }
 
