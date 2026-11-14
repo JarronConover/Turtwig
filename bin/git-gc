@@ -8,7 +8,8 @@ set -u
 
 sleep "${GC_FIRST_DELAY_SECS:-1800}"
 while :; do
-  for dir in $(python3 "$AGENT_BOX_DIR/bin/abxcfg.py" get repos | jq -r '.[].primary // empty'); do
+  # The state and sessions clones commit snapshots all day, so they need it too.
+  for dir in $(python3 "$AGENT_BOX_DIR/bin/abxcfg.py" get repos | jq -r '.[].primary // empty') "$AGENT_STATE_DIR" "$AGENT_SESSIONS_DIR"; do
     dir=${dir/#\~/$HOME}
     git -C "$dir" rev-parse --git-dir > /dev/null 2>&1 || continue
     log "gc start $dir"
