@@ -679,6 +679,19 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, call: Call) -> Result<Value, S
                 // Not running: bin/chat resumes it first (send_resumes), which can take a while for a long chat.
                 return chat_tool(&["send", &chat_id, &text], "chat_send_timeout_secs", 150);
             }
+            let prompt = agents::text(&kind, "prompt_char", "❯");
+            // A chat just started (opened, or relaunched after a restart) loses or keeps unsent what lands before
+            // it draws its input box: wait for the box. One up a while that shows a menu takes it as always.
+            let capture = || util::run("tmux", &["capture-pane", "-p", "-e", "-t", &target], &[], None, util::tmux_wait()).stdout;
+            let started = util::run("tmux", &["display-message", "-p", "-t", &target, "#{session_created}"], &[], None, util::tmux_wait()).stdout;
+            let up_for = util::now() - started.trim().parse::<f64>().unwrap_or(0.);
+            let ready_wait = config::secs("send_ready_wait_secs", 60).as_secs_f64();
+            if up_for < ready_wait {
+                let until = std::time::Instant::now() + std::time::Duration::from_secs_f64(ready_wait - up_for);
+                while std::time::Instant::now() < until && !model::input_ready(&capture(), &kind, &prompt) {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
             let buf = format!("abx-{}", &chat_id[..chat_id.len().min(8)]);
             if !(ok(&["set-buffer", "-b", &buf, "--", &text]) && ok(&["paste-buffer", "-p", "-d", "-b", &buf, "-t", &target])) {
                 return Err("couldn't type into the chat".into());
@@ -687,7 +700,6 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, call: Call) -> Result<Value, S
             // again (a few times at most) while the prompt line still holds the text. Not for a slash command:
             // it can open a menu (/artifacts, /model), slow to show, where another Enter picks the first entry.
             std::thread::sleep(config::ms("send_paste_wait_ms", 150));
-            let prompt = agents::text(&kind, "prompt_char", "❯");
             let tries = if text.starts_with('/') { 1 } else { config::count("send_enter_tries", 4).max(1) };
             let head: String = text.trim().lines().next().unwrap_or("").chars().take(20).collect();
             for _ in 0..tries {
@@ -698,7 +710,7 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, call: Call) -> Result<Value, S
                 if prompt.is_empty() {
                     break;
                 }
-                let pane = util::run("tmux", &["capture-pane", "-p", "-e", "-t", &target], &[], None, util::tmux_wait()).stdout;
+                let pane = capture();
                 // A menu's selected row starts with the prompt too: retry only while the input holds this text.
                 if model::typed_input(&pane, &prompt).is_none_or(|t| t.is_empty() || !t.starts_with(&head)) {
                     break;

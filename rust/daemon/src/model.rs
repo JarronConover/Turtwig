@@ -427,6 +427,15 @@ fn own_screen(pane: &str, agent: &str) -> Option<bool> {
     Some(!lines.windows(2).any(|w| w[0].starts_with(rule) && w[1].starts_with(prompt)))
 }
 
+/** Whether the agent has drawn its input box, so what's pasted now lands in it: its `input_box` when it has
+one, else a line starting with its prompt. */
+pub(crate) fn input_ready(pane: &str, agent: &str, prompt: &str) -> bool {
+    match own_screen(pane, agent) {
+        Some(own) => !own,
+        None => prompt.is_empty() || typed_input(pane, prompt).is_some(),
+    }
+}
+
 /** Whether a chat is on its own screen: once it has been for `screen_after_ms`, so a redraw or the agent
 starting up doesn't flash it. */
 fn track_screen(id: &str, now_on: Option<bool>) -> bool {
@@ -758,7 +767,7 @@ pub fn build(caches: &Arc<Caches>, states: &ChatStates, last_seq: i64) -> Model 
 
 #[cfg(test)]
 mod tests {
-    use super::{combine, own_screen, pane_activity, parse_head, parse_remote, suggestion, track_activity, typed_input, GitInfo};
+    use super::{combine, input_ready, own_screen, pane_activity, parse_head, parse_remote, suggestion, track_activity, typed_input, GitInfo};
     use serde_json::json;
 
     #[test]
@@ -798,6 +807,15 @@ mod tests {
         let menu = "   Artifacts  All   Mine   Shared\n   │ ⌕ Search artifacts…  │\n   ❯ ⧉ Verify With Logs   private · 1h ago\n     ⧉ Email Bubble Options\n   Enter to attach · d to delete\n";
         assert_eq!(own_screen(menu, "claude"), Some(true));
         assert_eq!(own_screen(menu, "codex"), None);
+    }
+
+    #[test]
+    fn a_chat_still_starting_has_no_input_box_yet() {
+        let resumed = "❯ an earlier message\n● its answer\n";
+        assert!(!input_ready(resumed, "claude", "❯"));
+        assert!(input_ready(&format!("{resumed}────────────\n❯\u{a0}\n────────────\n"), "claude", "❯"));
+        assert!(!input_ready("", "codex", "›"));
+        assert!(input_ready("\x1b[1m›\x1b[0m \n", "codex", "›"));
     }
 
     #[test]
