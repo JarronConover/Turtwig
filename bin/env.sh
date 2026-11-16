@@ -47,7 +47,9 @@ NO_BACKUP="no backup repo: set daemon.state_repo_url in settings to a private gi
 ensure_branch_clone() {
   local dir=$1 branch=$2 url
   if [ -d "$dir/.git" ]; then
-    url=$(git -C "$dir" remote get-url origin 2> /dev/null)
+    # The configured URL: get-url applies insteadOf rewrites, which never match, and re-adding the
+    # remote drops refs/remotes/origin/*, the last push each sessions snapshot builds on.
+    url=$(git -C "$dir" config --get remote.origin.url 2> /dev/null)
     if [ -z "$AGENT_BOX_REPO_URL" ]; then
       [ -n "$url" ] && git -C "$dir" remote remove origin
     elif [ "$url" != "$AGENT_BOX_REPO_URL" ]; then

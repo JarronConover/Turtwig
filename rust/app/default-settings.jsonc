@@ -3340,6 +3340,9 @@
     "resume_dispatchers": true, "resume_dispatcher_note": "/ship-feature {parent}",
     "dispatcher_ledger": "~/.local/state/redo/ship-feature",
     "sync_transcript_max_mb": 95, "sync_bundle_warn_mb": 50, "sync_lock_wait_secs": 600,
+    // Each sessions backup builds on the last one pushed, so a push sends only what changed; after
+    // sessions_chain_hours the backup starts a fresh history (one full upload) to keep it short.
+    "sessions_chain_hours": 24,
     // How long scripts keep one ssh connection per machine open for the next call (0: a new one each
     // time; through Coder each takes seconds). An app not heard from in config_source_days stops counting
     // toward this machine's merged options (several apps can configure one daemon).
