@@ -153,8 +153,8 @@ pub enum Call {
     },
     /** Snapshot every queued worktree and push this host's sessions branch now (bin/sync-worker, detached). */
     SyncNow,
-    /** The model `Subscribe` sends, once, without subscribing: for scripts on this machine (`abx state` off the
-    Mac), which must not receive the app's relayed actions. */
+    /** The model, built now (so it shows calls that just returned), without subscribing: for scripts on this
+    machine (`abx state` off the Mac), which must not receive the app's relayed actions. */
     Model,
     /** WIP snapshots on every host's sessions branch (one worktree's with `path`): `{wips: [{host, key, path,
     branch, head, at}]}`. */

@@ -910,7 +910,14 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, call: Call) -> Result<Value, S
             return Ok(json!({}));
         }
         Call::Usage => return Ok(crate::usage::scan()),
-        Call::Model => return serde_json::to_value(current_model(shared)).map_err(|e| e.to_string()),
+        Call::Model => {
+            let states = shared.states.lock().unwrap().clone();
+            let mut m = model::build(&shared.caches, &states, shared.last_seq.load(Ordering::SeqCst));
+            if let Ok(db) = db::open() {
+                m.inbox = db::inbox_unread(&db);
+            }
+            return serde_json::to_value(m).map_err(|e| e.to_string());
+        }
         Call::System { detail } => return Ok(crate::system::snapshot(detail)),
         Call::AppFile { name, data } => {
             if !app_files().contains(&name) {
