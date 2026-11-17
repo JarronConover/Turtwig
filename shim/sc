@@ -55,6 +55,66 @@ def real(p):
     return os.path.realpath(str(p))
 
 
+# Bazel output bases: redo's tools/bazel keeps one per worktree at <cache>/redo-<hash>; other repos use Bazel's
+# default <output_user_root>/<md5>. Each names its workspace in DO_NOT_BUILD_HERE.
+BAZEL_ROOTS = [HOME / ".cache" / "bazel", HOME / "Library" / "Caches" / "bazel",
+               Path(f"/private/var/tmp/_bazel_{os.environ.get('USER', '')}")]
+
+
+def bazel_output_bases(workspace):
+    """The output bases built from `workspace` itself (a nested worktree shares its parent's, which names the parent)."""
+    found = []
+    for root in BAZEL_ROOTS:
+        for base in [*root.glob("*"), *root.glob("_bazel_*/*")]:
+            try:
+                if (base / "DO_NOT_BUILD_HERE").read_text().strip() == workspace:
+                    found.append(base)
+            except OSError:
+                pass
+    return found
+
+
+def processes():
+    """(pid, parent pid, command line) of every process."""
+    r = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,command="], capture_output=True, text=True)
+    rows = (line.split(None, 2) for line in r.stdout.splitlines())
+    return [(int(f[0]), int(f[1]), f[2]) for f in rows if len(f) == 3 and f[0].isdigit() and f[1].isdigit()]
+
+
+def purge_bazel(workspace, bases):
+    """Stops each base's Bazel server and deletes the base in the background, so a deleted worktree doesn't leave
+    5-15G behind until redo's daily output-base GC. A base another process still runs from (a service started
+    with `bazel run`) is kept for that GC. Returns the bases it deletes."""
+    purged = []
+    for base in bases:
+        try:
+            server = int((base / "server" / "server.pid.txt").read_text())
+        except (OSError, ValueError):
+            server = None
+        procs = processes()
+        # The server and its persistent workers go with it.
+        if any(server not in (p, pp) and (str(base) in c or f"{workspace}/bazel-" in c) for p, pp, c in procs):
+            continue
+        if server and any(p == server and str(base) in c for p, _, c in procs):
+            try:
+                os.kill(server, 15)
+            except OSError:
+                pass
+        trash = base.with_name(f".abx-trash-{base.name}-{uuid.uuid4().hex[:6]}")
+        try:
+            base.rename(trash)
+        except OSError:
+            continue
+        purged.append(str(base))
+        # Also any trash an earlier delete left behind when it was cut short. Bazel leaves read-only directories;
+        # only directories get chmod, since files may be hardlinks into shared caches.
+        doomed = [str(t) for t in base.parent.glob(".abx-trash-*")]
+        subprocess.Popen(["sh", "-c", 'find "$@" -type d -exec chmod u+w {} + 2>/dev/null; rm -rf "$@"', "sh", *doomed],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    return purged
+
+
 class Store:
     """sc.json under an exclusive lock; committed to the state branch on save."""
 
@@ -299,6 +359,8 @@ def worktree_cmd(args):
                 die("refusing to delete a primary checkout")
             if git("status", "--porcelain", cwd=it["path"]).stdout.strip() and "--force" not in args:
                 die(f"{it['path']} has uncommitted changes")
+            workspace = real(it["path"])
+            bases = bazel_output_bases(workspace)
             tool = abxcfg.worktree_tool(it["project_id"])
             values = {"path": it["path"], "branch": it["branch"] or "", "force": "--force" if "--force" in args else ""}
             argv = tool and it["branch"] and abxcfg.tool_argv(it["project_id"], tool, "remove", **values)
@@ -310,9 +372,10 @@ def worktree_cmd(args):
                                    cwd=REPOS[it["project_id"]], capture_output=True, text=True)
             if r.returncode:
                 die(r.stderr.strip() or "delete failed")
+            purged = purge_bazel(workspace, bases)
             s.data["worktrees"].pop(real(it["path"]), None)
             s.save(f"delete {it['worktree']}")
-            out("worktree_deleted", {"id": it["id"], "path": it["path"]})
+            out("worktree_deleted", {"id": it["id"], "path": it["path"], "bazel_purged": purged})
         else:
             die(f"sc worktree {sub}: not supported on the agent box")
 
