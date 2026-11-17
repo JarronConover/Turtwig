@@ -131,7 +131,8 @@ def _git_local(path):
 
 
 def glab_json(path):
-    r = subprocess.run(["glab", "api", path], capture_output=True, text=True, timeout=30)
+    glabc = Path(__file__).resolve().parent / "glabc"  # the machine's shared GitLab read cache
+    r = subprocess.run([str(glabc) if glabc.exists() else "glab", "api", path], capture_output=True, text=True, timeout=30)
     try:
         return json.loads(r.stdout) if r.returncode == 0 else None
     except ValueError:

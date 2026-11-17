@@ -210,7 +210,10 @@ fn github_mr(project: &str, branch: &str) -> Option<MergeRequest> {
 
 /** The newest MR for a branch, as bin/dashboard's `_mr` reads it. */
 fn gitlab_mr(project: &str, branch: &str) -> Option<MergeRequest> {
-    let glab_json = |p: &str| json_of("glab", &["api", p]);
+    // bin/glabc: the machine's shared GitLab read cache, fresh on each MR's stage cadence.
+    let glabc = util::agent_box_dir().join("bin").join("glabc");
+    let cmd = if glabc.exists() { glabc.to_string_lossy().into_owned() } else { "glab".to_string() };
+    let glab_json = |p: &str| json_of(&cmd, &["api", p]);
     let pid = project.replace('/', "%2F");
     let list = glab_json(&format!(
         "projects/{pid}/merge_requests?source_branch={branch}&order_by=updated_at&per_page=1"
