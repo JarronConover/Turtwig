@@ -62,6 +62,8 @@ BOX_BOOT = {
     "git_insteadof": {"https://gitlab.com/": ["git@gitlab.com:", "ssh://git@gitlab.com/"]},
     # agent-box-gc runs one gc at a time instead.
     "git_config": {"maintenance.auto": "false", "gc.auto": "0"},
+    # Every worktree runs its own Bazel server; idle ones exit after 15 minutes instead of 3 hours.
+    "bazelrc": ["startup --max_idle_secs=900"],
     "bashrc_hook": True,
     "tmux_status_off": True,
     "services": [
@@ -76,6 +78,7 @@ BOX_BOOT = {
         {"name": "agent-box-ts", "cmd": "mkdir -p {agent_home}/ts && tailscaled --tun=userspace-networking --statedir={agent_home}/ts "
                                         "--socket={agent_home}/ts/tailscaled.sock --port=0 2>&1 | tee -a {agent_home}/log/ts.log"},
         {"name": "agent-box-gc", "cmd": "{agent_box_dir}/bin/git-gc"},
+        {"name": "agent-box-memguard", "cmd": "{agent_box_dir}/bin/memguard"},
     ],
 }
 

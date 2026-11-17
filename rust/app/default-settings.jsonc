@@ -3364,7 +3364,7 @@
     // running), relay_app_actions, sync_transcripts ("all" | "registry": only its registry chats), stacks
     // (stack-start allowed), foreign_sessions (report super.engineering's running sessions), build_unwatched,
     // env, agent_env, claude_settings (merged into ~/.claude/settings.json), agent_bin_dirs, boot ({kill_patterns,
-    // packages, install, claude_onboarding, git_insteadof, bashrc_hook, tmux_status_off, services: [{name, cmd,
+    // packages, install, claude_onboarding, git_insteadof, git_config, bazelrc, bashrc_hook, tmux_status_off, services: [{name, cmd,
     // build}]}), repos (this host's overrides of `repos` below, per repo and key; null removes one). Entries merge
     // over the built-in box and mac; null removes one.
     "hosts": {

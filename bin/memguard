@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""memguard: keeps this container under its memory limit by stopping Bazel servers.
+
+Kubernetes OOM-kills the whole container (memory.oom.group), so one process crossing the limit restarts the box
+and every chat on it. Each worktree runs its own Bazel server (up to an 8G heap, plus its workers), and a few
+busy ones are what cross it. Past MEMGUARD_PCT of the limit this kills the largest Bazel server; the next build
+in that worktree starts a fresh one. It never touches anything else, and logs the biggest processes when no
+Bazel server is left to stop.
+"""
+import os, signal, subprocess, sys, time
+from datetime import datetime, timezone
+from pathlib import Path
+
+CGROUP = Path("/sys/fs/cgroup")
+LOG = Path.home() / ".agent-box" / "log" / "agent-box.log"
+INBOX = Path(__file__).resolve().parent / "inbox"
+
+
+def log(msg):
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    with LOG.open("a") as f:
+        f.write(f"{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')} [memguard] {msg}\n")
+
+
+def limit():
+    try:
+        raw = (CGROUP / "memory.max").read_text().strip()
+    except OSError:
+        return None
+    return None if raw == "max" else int(raw)
+
+
+def working_set():
+    """What Kubernetes compares with the limit: usage less the page cache it can drop."""
+    current = int((CGROUP / "memory.current").read_text())
+    for line in (CGROUP / "memory.stat").read_text().splitlines():
+        key, _, value = line.partition(" ")
+        if key == "inactive_file":
+            return current - int(value)
+    return current
+
+
+def processes():
+    """(pid, rss bytes, argv[0], command line) for every process."""
+    out = []
+    for d in Path("/proc").iterdir():
+        if not d.name.isdigit():
+            continue
+        try:
+            argv = (d / "cmdline").read_bytes().split(b"\0")
+            rss = next((int(l.split()[1]) * 1024 for l in (d / "status").read_text().splitlines()
+                        if l.startswith("VmRSS:")), 0)
+        except (OSError, ValueError):
+            continue
+        if argv and argv[0]:
+            out.append((int(d.name), rss, argv[0].decode(errors="replace"), b" ".join(argv).decode(errors="replace")))
+    return out
+
+
+def gb(n):
+    return f"{n / 2**30:.1f}G"
+
+
+def main():
+    pct = float(os.environ.get("MEMGUARD_PCT", "0.88"))
+    poll = float(os.environ.get("MEMGUARD_POLL_SECS", "2"))
+    cooldown = float(os.environ.get("MEMGUARD_COOLDOWN_SECS", "20"))
+    max_bytes = limit()
+    if not max_bytes:
+        log("no cgroup memory limit here; nothing to guard")
+        return
+    threshold = int(max_bytes * pct)
+    log(f"guarding {gb(max_bytes)}: stops the largest Bazel server past {gb(threshold)}")
+    warned = False
+    while True:
+        used = working_set()
+        if used < threshold:
+            warned = False
+            time.sleep(poll)
+            continue
+        procs = processes()
+        # A Bazel server's argv[0] is "bazel(<workspace>)".
+        servers = sorted((p for p in procs if p[2].startswith("bazel(")), key=lambda p: -p[1])
+        if not servers:
+            if not warned:
+                top = ", ".join(f"{p[3][:60]} {gb(p[1])}" for p in sorted(procs, key=lambda p: -p[1])[:5])
+                log(f"{gb(used)} of {gb(max_bytes)} and no Bazel server to stop; largest: {top}")
+                warned = True
+            time.sleep(poll)
+            continue
+        pid, rss, name, _ = servers[0]
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            continue
+        msg = f"{gb(used)} of {gb(max_bytes)}: stopped {name} ({gb(rss)}) so the box isn't OOM-killed"
+        log(msg)
+        subprocess.run([sys.executable, str(INBOX), "post", "Box memory: stopped a Bazel server", "--text", msg,
+                        "--source", "memguard", "--key", "memguard"], capture_output=True, timeout=60)
+        time.sleep(cooldown)
+
+
+if __name__ == "__main__":
+    main()
