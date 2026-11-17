@@ -14,16 +14,181 @@
   abx log [N]             the last N actions run (default 30), by you or anyone
   abx problems            settings problems, or "No problems."
   abx settings            print the user settings file path; abx defaults: the live defaults file
+
+Off the Mac, the sidebar works without the app: `abx state context.worktrees|sections|chats` read this
+machine's daemon, and the actions it carries out here (worktree.new/label/delete, section.new/assign/rename/
+delete, chat.new/send) run on it directly. The app picks the change up from the daemon when it next connects.
 """
-import json, os, platform, sys, time, uuid
+import json, os, platform, socket, sys, time, uuid
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import abxcfg  # noqa: E402
+
 DIR = Path(os.environ.get("AGENT_BOX_SETTINGS_DIR", Path.home() / ".agent-box/state/settings"))
+ON_MAC = platform.system() == "Darwin"
+MODEL_LISTS = ("worktrees", "sections", "chats")
+# section.new's assign step: the section the step before it made.
+NEW_SECTION = object()
 
 
-def state():
+class DaemonError(Exception):
+    pass
+
+
+class Daemon:
+    """This machine's agent-boxd over its socket: the app's protocol, newline-delimited JSON."""
+
+    def __init__(self, timeout):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(timeout)
+        try:
+            self.sock.connect(str(abxcfg.agent_home() / "boxd.sock"))
+        except OSError as e:
+            raise DaemonError(f"agent-boxd isn't running here ({e})")
+        self.io = self.sock.makefile("rwb")
+        self.last_id = 0
+        self._model = None
+
+    def call(self, method, params=None):
+        self.last_id += 1
+        request = {"id": self.last_id, "method": method}
+        if params is not None:
+            request["params"] = params
+        try:
+            self.io.write(json.dumps(request).encode() + b"\n")
+            self.io.flush()
+            while True:
+                line = self.io.readline()
+                if not line:
+                    raise DaemonError("agent-boxd closed the connection")
+                m = json.loads(line)
+                if "event" not in m and m.get("id") == self.last_id:
+                    if m.get("error"):
+                        raise DaemonError(m["error"])
+                    return m.get("result")
+        except OSError as e:
+            raise DaemonError(f"agent-boxd didn't answer ({e})")
+
+    def model(self):
+        if self._model is None:
+            self._model = self.call("model")
+        return self._model
+
+    def worktrees(self):
+        m = self.model()
+        return [w for p in m["projects"] for w in p["items"]] + [w for s in m["sections"] for w in s["items"]]
+
+    def has_path(self, path):
+        return bool(path) and (Path(path).exists() or any(w["path"] == path for w in self.worktrees()))
+
+
+def split_emoji(title):
+    """(emoji, label) as the app splits a worktree title: a leading non-ASCII symbol is its icon."""
+    if title and not title[0].isascii() and not title[0].isalnum():
+        return title[0], title[1:].lstrip("\ufe0f").lstrip()
+    return None, title
+
+
+def model_context(model):
+    """The app's context.worktrees / sections / chats, for this machine's rows only."""
+    chats = {c["id"]: c for c in model["chats"]}
+
+    def row(w, section):
+        emoji, label = split_emoji(w["title"])
+        return {**w, "emoji": emoji, "label": label, "section": section,
+                "chats": [chats[i] for i in w.get("chat_ids") or [] if i in chats]}
+
+    worktrees = [row(w, None) for p in model["projects"] for w in p["items"]]
+    sections = []
+    for s in model["sections"]:
+        items = [row(w, {"id": s["id"], "name": s["name"]}) for w in s["items"]]
+        worktrees += items
+        sections.append({"id": s["id"], "name": s["name"], "collapsed": s["collapsed"], "host": model["host"], "items": items})
+    return {"worktrees": worktrees, "sections": sections, "chats": model["chats"]}
+
+
+def local_steps(a, d):
+    """The daemon calls that carry out action `a` on this machine, as [(method, params)] (a section.new's assign
+    is filled in once its id is known); None when it is the app's (UI, another machine, or a dialog)."""
+    if not isinstance(a, dict) or a.get("then") is not None:
+        return None
+    s = lambda k: a.get(k) if isinstance(a.get(k), str) and a.get(k) else None  # noqa: E731
+    here = abxcfg.host_id()
+    do = a.get("do")
+    if do == "worktree.new":
+        if s("host") not in (None, here) or not s("branch"):
+            return None
+        return [("worktree_create_with", {"repo": s("repo") or abxcfg.default_repo(), "branch": s("branch").strip(),
+                                          "base": s("base"), "name": s("name")})]
+    if do in ("worktree.label", "worktree.delete", "section.assign"):
+        if not d.has_path(s("path")):
+            return None
+        if do == "worktree.label":
+            return [("worktree_label", {"path": s("path"), "label": s("label")})] if s("label") else None
+        if do == "worktree.delete":
+            return [("worktree_delete", {"path": s("path")})]
+        return [("section_assign", {"path": s("path"), "section": s("section")})]
+    if do in ("section.rename", "section.delete"):
+        if not any(x["id"] == s("id") for x in d.model()["sections"]):
+            return None
+        if do == "section.delete":
+            return [("section_delete", {"id": s("id")})]
+        return [("section_rename", {"id": s("id"), "name": s("name")})] if s("name") else None
+    if do == "section.new":
+        if not s("name") or s("host") not in (None, here) or (s("assign") and not d.has_path(s("assign"))):
+            return None
+        steps = [("section_create", {"name": s("name")})]
+        return steps + ([("section_assign", {"path": s("assign"), "section": NEW_SECTION})] if s("assign") else [])
+    if do == "chat.send":
+        if not s("text") or not any(c["id"] == s("chat") for c in d.model()["chats"]):
+            return None
+        return [("chat_send", {"chat_id": s("chat"), "text": s("text")})]
+    if do == "chat.new":
+        if not d.has_path(s("dir")):
+            return None
+        # The app's defaults (chat.new_kind / chat.new_kind_in_folder).
+        kind = s("kind") or ("primary" if not s("branch") else "orchestrator")
+        return [("chat_new", {"name": s("name") or "New chat", "kind": kind, "branch": s("branch"), "base": s("base"),
+                              "dir": s("dir"), "repo": s("repo"), "prompt": s("prompt"), "model": s("model"),
+                              "agent": s("agent"), "auto_name": s("name") is None})]
+    return None
+
+
+def run_here(action, timeout):
+    """Runs `action` on this machine's daemon when it carries it out here: {ok, error, value} like the app's
+    result (value: the last call's reply); None when the app has to run it."""
+    try:
+        d = Daemon(timeout)
+        steps = local_steps(action, d)
+    except DaemonError:
+        return None
+    if steps is None:
+        return None
+    value = None
+    try:
+        for method, params in steps:
+            if params.get("section") is NEW_SECTION:
+                made = (value.get("response") or {}).get("section_id") or value.get("section_id") if isinstance(value, dict) else None
+                if not made:
+                    raise DaemonError(f"the new section has no id: {value}")
+                params = {**params, "section": made}
+            value = d.call(method, params)
+    except DaemonError as e:
+        return {"ok": False, "error": str(e), "value": value}
+    return {"ok": True, "error": None, "value": value}
+
+
+def state(key=None):
+    parts = key.split(".") if key else []
+    # Off the Mac, the sidebar's lists come from this machine's daemon, so they're current with the app away.
+    if not ON_MAC and len(parts) >= 2 and parts[0] == "context" and parts[1] in MODEL_LISTS:
+        try:
+            return {"context": model_context(Daemon(10).model())}
+        except DaemonError:
+            pass
     # A fresh one when the app answers quickly (it writes inspect.json only now and then on its own).
-    if platform.system() == "Darwin":
+    if ON_MAC:
         run({"do": "inspect.refresh"}, wait=True, timeout=2.0, quiet=True, pickup=1.0)
     else:
         # Through the relay: the app sends its files only to machines asking, the new inspect.json just
@@ -46,7 +211,7 @@ def run(action, wait=False, read=None, timeout=10.0, quiet=False, pickup=5.0):
     request = {"id": rid, "action": json.loads(action) if isinstance(action, str) else action}
     if read:
         request["read"] = read
-    if platform.system() == "Darwin":
+    if ON_MAC:
         inbox = DIR / "run.d" / f"{rid}.json"
         inbox.parent.mkdir(parents=True, exist_ok=True)
         tmp = inbox.parent / f".{rid}.json"
@@ -98,7 +263,7 @@ def main(argv):
         return 0
     cmd, rest = argv[0], argv[1:]
     if cmd == "state":
-        v = state()
+        v = state(rest[0] if rest else None)
         for part in (rest[0].split(".") if rest else []):
             v = v[int(part)] if isinstance(v, list) else v.get(part)
         print(json.dumps(v, indent=2))
@@ -109,7 +274,17 @@ def main(argv):
     elif cmd == "do":
         json.loads(rest[0])
         wait = "--wait" in rest or "--read" in rest
-        r = run(rest[0], wait=wait, read=option(rest, "--read"), timeout=float(option(rest, "--timeout", 10)))
+        r = None
+        if not ON_MAC and "--read" not in rest:
+            # Worktree creation copies config and can take minutes; only an explicit --timeout cuts it short.
+            r = run_here(json.loads(rest[0]), float(option(rest, "--timeout", 900)))
+            if r is not None and not r["ok"]:
+                print(r["error"], file=sys.stderr)
+                if wait:
+                    print(json.dumps(r, indent=2))
+                return 1
+        if r is None:
+            r = run(rest[0], wait=wait, read=option(rest, "--read"), timeout=float(option(rest, "--timeout", 10)))
         if r is None:
             return 1
         if wait:

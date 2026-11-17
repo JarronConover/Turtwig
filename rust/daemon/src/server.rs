@@ -527,6 +527,17 @@ fn registry_chat(chat_id: &str) -> Option<Value> {
     None
 }
 
+/** The model as last built, else built now. */
+fn current_model(shared: &Arc<Shared>) -> Model {
+    if let Some(m) = shared.model.lock().unwrap().clone() {
+        return m;
+    }
+    let states = shared.states.lock().unwrap().clone();
+    let m = model::build(&shared.caches, &states, shared.last_seq.load(Ordering::SeqCst));
+    *shared.model.lock().unwrap() = Some(m.clone());
+    m
+}
+
 fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, call: Call) -> Result<Value, String> {
     let result = match call {
         Call::Hello { .. } => {
@@ -537,17 +548,7 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, call: Call) -> Result<Value, S
             }));
         }
         Call::Subscribe { from_seq } => {
-            let current = shared.model.lock().unwrap().clone();
-            let model = match current {
-                Some(m) => m,
-                None => {
-                    let states = shared.states.lock().unwrap().clone();
-                    let m = model::build(&shared.caches, &states, shared.last_seq.load(Ordering::SeqCst));
-                    *shared.model.lock().unwrap() = Some(m.clone());
-                    m
-                }
-            };
-            conn.event(Event::Model(model));
+            conn.event(Event::Model(current_model(shared)));
             let last = shared.last_seq.load(Ordering::SeqCst);
             if let Some(from) = from_seq {
                 if let Ok(db) = db::open() {
@@ -909,6 +910,7 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, call: Call) -> Result<Value, S
             return Ok(json!({}));
         }
         Call::Usage => return Ok(crate::usage::scan()),
+        Call::Model => return serde_json::to_value(current_model(shared)).map_err(|e| e.to_string()),
         Call::System { detail } => return Ok(crate::system::snapshot(detail)),
         Call::AppFile { name, data } => {
             if !app_files().contains(&name) {
