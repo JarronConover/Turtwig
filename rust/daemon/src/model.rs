@@ -247,7 +247,28 @@ fn sc(args: &[&str]) -> Value {
     let refs: Vec<&str> = all.iter().map(|s| s.as_str()).collect();
     let home = util::home();
     let o = util::run("python3", &refs, &[], Some(&home.to_string_lossy()), config::secs("sc_list_timeout_secs", 60));
-    serde_json::from_str(&o.stdout).unwrap_or(Value::Null)
+    serde_json::from_str(&o.stdout).unwrap_or_else(|_| {
+        let err = o.stderr.trim();
+        let tail = err.char_indices().rev().nth(400).map_or(err, |(i, _)| &err[i..]);
+        eprintln!("sc {}: {} {tail}", args.join(" "), if o.ok { "no JSON" } else { "failed" });
+        Value::Null
+    })
+}
+
+/** `sc`'s answer, or its last good one when this call fails: one failed read would otherwise send a sidebar
+with no worktrees, and every chat on this machine would vanish from the app until the next build. */
+fn sc_or_last(args: &[&str]) -> Value {
+    static LAST: Mutex<Option<HashMap<String, Value>>> = Mutex::new(None);
+    let v = sc(args);
+    let key = args.join(" ");
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let last = last.get_or_insert_with(HashMap::new);
+    if v.is_object() && v.get("kind").and_then(Value::as_str) != Some("error") {
+        last.insert(key, v.clone());
+        return v;
+    }
+    eprintln!("sc {key} failed ({}); keeping its last answer", if v.is_null() { "no JSON".to_string() } else { v.to_string() });
+    last.get(&key).cloned().unwrap_or(v)
 }
 
 /** Chat state from its latest hook: (state, waiting_on). */
@@ -703,8 +724,8 @@ fn sync_status() -> Option<SyncStatus> {
 }
 
 pub fn build(caches: &Arc<Caches>, states: &ChatStates, last_seq: i64) -> Model {
-    let ws = sc(&["workspace", "list", "--json"]);
-    let secs = sc(&["section", "list", "--json"]);
+    let ws = sc_or_last(&["workspace", "list", "--json"]);
+    let secs = sc_or_last(&["section", "list", "--json"]);
     let chats = chats(states);
     let meta: HashMap<String, &Value> = secs
         .get("sections")
