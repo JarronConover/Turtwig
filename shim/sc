@@ -44,8 +44,11 @@ def die(msg, code=1):
     sys.exit(code)
 
 
-def git(*args, cwd=None, check=False):
-    r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+def git(*args, cwd=None, check=False, timeout=None):
+    try:
+        r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        r = subprocess.CompletedProcess(["git", *args], 124, "", f"git {args[0]} timed out")
     if check and r.returncode:
         die(r.stderr.strip() or f"git {' '.join(args)} failed")
     return r
@@ -116,12 +119,17 @@ def purge_bazel(workspace, bases):
 
 
 class Store:
-    """sc.json under an exclusive lock; committed to the state branch on save."""
+    """sc.json under an exclusive lock; committed to the state branch on save. A reader (`read_only`) takes no
+    lock (each save replaces the file whole), so a save waiting on GitLab never holds up the sidebar."""
+
+    def __init__(self, read_only=False):
+        self.read_only = read_only
 
     def __enter__(self):
         STATE_DIR.mkdir(parents=True, exist_ok=True)
-        self.lock = open(HOME / ".agent-box" / "sc.lock", "w")
-        fcntl.flock(self.lock, fcntl.LOCK_EX)
+        self.lock = None if self.read_only else open(HOME / ".agent-box" / "sc.lock", "w")
+        if self.lock:
+            fcntl.flock(self.lock, fcntl.LOCK_EX)
         self.data = json.loads(STORE.read_text()) if STORE.exists() else {}
         self.data.setdefault("sections", [])
         self.data.setdefault("worktrees", {})
@@ -136,16 +144,23 @@ class Store:
         self.message = message
 
     def __exit__(self, *exc):
+        if self.dirty and self.read_only:
+            raise RuntimeError("a read-only store can't save")
         if self.dirty and not exc[0]:
-            STORE.write_text(json.dumps(self.data, indent=2) + "\n")
+            tmp = STORE.with_name(STORE.name + f".{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(self.data, indent=2) + "\n")
+            os.replace(tmp, STORE)
             branch = abxcfg.state_branch()
             git("add", STORE.name, cwd=STATE_DIR)
         # SC_NO_COMMIT: the caller (a move) commits it with its own state writes.
         if self.dirty and not exc[0] and not os.environ.get("SC_NO_COMMIT"):
             git("commit", "-q", "-m", f"sc: {self.message}", cwd=STATE_DIR)
-            git("pull", "-q", "--rebase", "--autostash", "origin", branch, cwd=STATE_DIR)
-            git("push", "-q", "origin", f"HEAD:{branch}", cwd=STATE_DIR)
-        fcntl.flock(self.lock, fcntl.LOCK_UN)
+            # A stalled GitLab gives up; the commit goes out with the next save.
+            wait = abxcfg.option("sc_git_timeout_secs", 20)
+            git("pull", "-q", "--rebase", "--autostash", "origin", branch, cwd=STATE_DIR, timeout=wait)
+            git("push", "-q", "origin", f"HEAD:{branch}", cwd=STATE_DIR, timeout=wait)
+        if self.lock:
+            fcntl.flock(self.lock, fcntl.LOCK_UN)
 
 
 def item_id(path, primary):
@@ -221,7 +236,7 @@ def flag(args, name, default=None):
 
 
 def workspace_list(args):
-    with Store() as s:
+    with Store(read_only=True) as s:
         its = items(s)
         secs = [{"id": "__projects__", "kind": "projects", "name": None,
                  "items": [i for i in its if not i["section"]]}]
@@ -233,7 +248,7 @@ def workspace_list(args):
 
 def section_cmd(args):
     sub = args[0] if args else ""
-    with Store() as s:
+    with Store(read_only=sub == "list") as s:
         secs = s.data["sections"]
         by = lambda key: next((x for x in secs if key in (x["section_id"], x["name"])), None)  # noqa: E731
         if sub == "list":
