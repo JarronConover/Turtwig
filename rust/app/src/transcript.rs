@@ -223,7 +223,7 @@ pub fn tool_display_name(name: &str) -> String {
 pub enum Item {
     User { text: String },
     /** An image you attached, or one the agent sent you (`agent`); its bytes, decoded from base64. */
-    Image { media_type: String, data: std::sync::Arc<[u8]>, agent: bool },
+    Image { media_type: String, data: std::sync::Arc<[u8]>, agent: bool, name: Option<String> },
     Assistant { text: String },
     Thinking { text: String },
     Tool { id: String, name: String, summary: String, input: Value, result: Option<String>, is_error: bool },
@@ -608,7 +608,7 @@ impl Transcript {
                                 use base64::Engine as _;
                                 if let Some(data) = b["source"]["data"].as_str().and_then(|d| base64::engine::general_purpose::STANDARD.decode(d).ok()) {
                                     let media_type = b["source"]["media_type"].as_str().unwrap_or("image/png").to_string();
-                                    self.items.push(Item::Image { media_type, data: data.into(), agent: false });
+                                    self.items.push(Item::Image { media_type, data: data.into(), agent: false, name: None });
                                 }
                             }
                             Some("tool_result") => self.tool_result(b),
@@ -665,7 +665,8 @@ impl Transcript {
                                 use base64::Engine as _;
                                 if let Some(data) = img["data"].as_str().and_then(|d| base64::engine::general_purpose::STANDARD.decode(d).ok()) {
                                     let media_type = img["media_type"].as_str().unwrap_or("image/png").to_string();
-                                    self.items.push(Item::Image { media_type, data: data.into(), agent: true });
+                                    let name = img["name"].as_str().filter(|n| !n.is_empty()).map(str::to_string);
+                                    self.items.push(Item::Image { media_type, data: data.into(), agent: true, name });
                                 }
                             }
                         }

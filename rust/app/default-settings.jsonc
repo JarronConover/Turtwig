@@ -2847,6 +2847,15 @@
     // Which tools start background shells and subagents (the background chips), which stop them, and
     // which message a teammate that went idle (its chip comes back until it's idle again).
     "background_tools": { "shell": ["Bash"], "agent": ["Agent", "Task"], "kill": ["TaskStop", "KillShell", "KillBash"], "message": ["SendMessage"] },
+    // Right-click menu on an image in a chat (`.chat`, `.index`, `.name`: the file name an agent sent it as).
+    "image_menu": [
+      { "label": "Copy image", "icon": "copy", "do": { "do": "image.copy", "chat": "{{ .chat }}", "index": "{{ .index }}" } },
+      { "label": "Save to Downloads", "icon": "download", "do": { "do": "image.save", "chat": "{{ .chat }}", "index": "{{ .index }}" } },
+      { "label": "Save as…", "icon": "arrow-down-to-line", "do": { "do": "image.save_as", "chat": "{{ .chat }}", "index": "{{ .index }}" } },
+      { "separator": true },
+      { "label": "Open in default app", "do": { "do": "image.open", "chat": "{{ .chat }}", "index": "{{ .index }}" } },
+      { "label": "View full size", "icon": "eye", "do": { "do": "image.view", "chat": "{{ .chat }}", "index": "{{ .index }}" } }
+    ],
     "last_message_chars": 280,
     "enter_sends": true,
     "placeholder": "Message the agent…",

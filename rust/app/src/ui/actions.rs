@@ -1047,9 +1047,60 @@ impl Workspace {
                     }
                 }
             }
+            "image.copy" | "image.save" | "image.save_as" | "image.open" => {
+                let index = a.get("index").and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok())).map(|i| i as usize);
+                let found = chat().zip(index).and_then(|(c, i)| match self.transcripts.get(&c)?.items.get(i)? {
+                    crate::transcript::Item::Image { media_type, data, name, .. } => Some((media_type.clone(), data.clone(), name.clone())),
+                    _ => None,
+                });
+                let Some((media_type, data, sent_name)) = found else { return };
+                let ext = match media_type.as_str() {
+                    "image/jpeg" => "jpg",
+                    "image/gif" => "gif",
+                    "image/webp" => "webp",
+                    _ => "png",
+                };
+                let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                let file_name = sent_name.unwrap_or_else(|| format!("a.box image {secs}.{ext}"));
+                let downloads = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Downloads");
+                match name {
+                    "image.copy" => {
+                        if let Some(img) = crate::workspace::image_of(&media_type, &data) {
+                            cx.write_to_clipboard(ClipboardItem::new_image(&img));
+                            let note = self.tr("image_copied", "Image copied", &[]);
+                            self.toast(note, window, cx);
+                        }
+                    }
+                    "image.save" => {
+                        let path = free_path(&downloads, &file_name);
+                        match std::fs::write(&path, &data[..]) {
+                            Ok(()) => cx.reveal_path(&path),
+                            Err(e) => self.toast(format!("Couldn't save the image: {e}"), window, cx),
+                        }
+                    }
+                    "image.open" => {
+                        let dir = std::env::temp_dir().join("a.box-images");
+                        let path = dir.join(&file_name);
+                        match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &data[..])) {
+                            Ok(()) => cx.open_with_system(&path),
+                            Err(e) => self.toast(format!("Couldn't open the image: {e}"), window, cx),
+                        }
+                    }
+                    _ => {
+                        let picked = cx.prompt_for_new_path(&downloads, Some(file_name.as_str()));
+                        cx.spawn_in(window, async move |this, cx| {
+                            let Ok(Ok(Some(path))) = picked.await else { return };
+                            if let Err(e) = std::fs::write(&path, &data[..]) {
+                                let _ = this.update_in(cx, |ws, window, cx| ws.toast(format!("Couldn't save the image: {e}"), window, cx));
+                            }
+                        })
+                        .detach();
+                    }
+                }
+            }
             "image.view" => {
                 let path = s("path");
-                let index = a.get("index").and_then(Value::as_u64);
+                let index = a.get("index").and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
                 let shown = match (&path, chat(), index) {
                     (Some(p), _, _) => {
                         // From its bytes, so closing it can let go of the full-size copy (see image.close).
@@ -1499,4 +1550,17 @@ mod tests {
         assert_eq!(super::web_url("git@git.corp:team/app.git", "https://code.corp/{path}/-/tree/main").as_deref(), Some("https://code.corp/team/app/-/tree/main"));
         assert_eq!(super::web_url("", t), None);
     }
+}
+
+/** `name` in `dir`, or `name 2`, `name 3`… when it's taken, so a save never overwrites a file. */
+fn free_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let first = dir.join(name);
+    if !first.exists() {
+        return first;
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
+        _ => (name, String::new()),
+    };
+    (2..).map(|n| dir.join(format!("{stem} {n}{ext}"))).find(|p| !p.exists()).unwrap_or(first)
 }

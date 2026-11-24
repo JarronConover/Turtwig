@@ -7,6 +7,7 @@ use super::style;
 use crate::transcript::{label, label_n, tool_look, Item};
 use crate::workspace::Workspace;
 use gpui_kit::component::text::TextView;
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{h_flex, v_flex, Icon};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -341,7 +342,7 @@ impl Workspace {
                 let row = h_flex().w_full().justify_end().child(bubble).into_any_element();
                 Some(self.with_message_actions(chat_id, i, &key, text, true, row, theme))
             }
-            Item::Image { data, agent, .. } => {
+            Item::Image { data, agent, name, .. } => {
                 let action = serde_json::json!({"do": "image.view", "chat": chat_id, "index": i});
                 // Sized up front: the image decodes after the list measures its row, which would keep a zero height.
                 let image_style = st("image");
@@ -353,9 +354,23 @@ impl Workspace {
                     Some(i) => style::apply_plain(img(i).w(px(w)).h(px(h)).object_fit(ObjectFit::Contain), &image_style, theme).into_any_element(),
                     None => style::apply_plain(div().w(px(w)).h(px(h)), &image_style, theme).into_any_element(),
                 };
+                let image = self.zoomable(format!("img:{key}"), el, action, cx);
+                let image = match self.settings.get("chat.image_menu").and_then(Value::as_array).cloned() {
+                    Some(spec) if !spec.is_empty() => {
+                        let menu_ctx = to_val(&serde_json::json!({"chat": chat_id, "index": i, "name": name}));
+                        let view = cx.entity();
+                        div().id(SharedString::from(format!("imgmenu:{key}"))).child(image).context_menu(move |menu, window, cx| {
+                            let entries = view.read(cx).menu_entries(&spec, &menu_ctx);
+                            let theme = view.read(cx).settings.theme.clone();
+                            super::render::build_menu(menu, entries, &view, &theme, window, cx)
+                        })
+                        .into_any_element()
+                    }
+                    _ => image,
+                };
                 let row = h_flex().w_full();
                 let row = if *agent { row.justify_start() } else { row.justify_end() };
-                Some(row.child(self.zoomable(format!("img:{key}"), el, action, cx)).into_any_element())
+                Some(row.child(image).into_any_element())
             }
             Item::Assistant { text } => {
                 for (n, code) in fenced_code(text).into_iter().enumerate() {
