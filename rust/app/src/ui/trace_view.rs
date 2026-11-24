@@ -35,7 +35,7 @@ pub(crate) fn blocks_of(items: &[Item], working: bool) -> Vec<Block> {
             };
             let first = at(&b).unwrap_or(0);
             // A compaction starts the session over, so it ends a fold like something you sent.
-            let yours = |i: &Item| matches!(i, Item::User { .. } | Item::Image { .. }) || matches!(i, Item::Tool { name, .. } if name == "Compaction");
+            let yours = |i: &Item| matches!(i, Item::User { .. } | Item::Image { agent: false, .. }) || matches!(i, Item::Tool { name, .. } if name == "Compaction");
             let reply = matches!(&items[first], Item::Assistant { text } if !crate::transcript::is_quiet(text))
                 && match items.get(first + 1) {
                     None => !working,
@@ -341,7 +341,7 @@ impl Workspace {
                 let row = h_flex().w_full().justify_end().child(bubble).into_any_element();
                 Some(self.with_message_actions(chat_id, i, &key, text, true, row, theme))
             }
-            Item::Image { data, .. } => {
+            Item::Image { data, agent, .. } => {
                 let action = serde_json::json!({"do": "image.view", "chat": chat_id, "index": i});
                 // Sized up front: the image decodes after the list measures its row, which would keep a zero height.
                 let image_style = st("image");
@@ -353,7 +353,9 @@ impl Workspace {
                     Some(i) => style::apply_plain(img(i).w(px(w)).h(px(h)).object_fit(ObjectFit::Contain), &image_style, theme).into_any_element(),
                     None => style::apply_plain(div().w(px(w)).h(px(h)), &image_style, theme).into_any_element(),
                 };
-                Some(h_flex().w_full().justify_end().child(self.zoomable(format!("img:{key}"), el, action, cx)).into_any_element())
+                let row = h_flex().w_full();
+                let row = if *agent { row.justify_start() } else { row.justify_end() };
+                Some(row.child(self.zoomable(format!("img:{key}"), el, action, cx)).into_any_element())
             }
             Item::Assistant { text } => {
                 for (n, code) in fenced_code(text).into_iter().enumerate() {

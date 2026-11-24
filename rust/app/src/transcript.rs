@@ -222,8 +222,8 @@ pub fn tool_display_name(name: &str) -> String {
 #[derive(Debug, Clone)]
 pub enum Item {
     User { text: String },
-    /** An image the user attached (its bytes, decoded from the base64 Claude Code stores). */
-    Image { media_type: String, data: std::sync::Arc<[u8]> },
+    /** An image you attached, or one the agent sent you (`agent`); its bytes, decoded from base64. */
+    Image { media_type: String, data: std::sync::Arc<[u8]>, agent: bool },
     Assistant { text: String },
     Thinking { text: String },
     Tool { id: String, name: String, summary: String, input: Value, result: Option<String>, is_error: bool },
@@ -343,7 +343,7 @@ impl Transcript {
     ended without a reply or with a quiet one. */
     pub fn woke_quietly(&self) -> bool {
         let at = |f: fn(&Item) -> bool| self.items.iter().rposition(f);
-        at(|i| matches!(i, Item::Wake)) > at(|i| matches!(i, Item::User { .. } | Item::Image { .. }))
+        at(|i| matches!(i, Item::Wake)) > at(|i| matches!(i, Item::User { .. } | Item::Image { agent: false, .. }))
             && !matches!(self.items.last(), Some(Item::Assistant { text }) if !is_quiet(text))
     }
 
@@ -608,7 +608,7 @@ impl Transcript {
                                 use base64::Engine as _;
                                 if let Some(data) = b["source"]["data"].as_str().and_then(|d| base64::engine::general_purpose::STANDARD.decode(d).ok()) {
                                     let media_type = b["source"]["media_type"].as_str().unwrap_or("image/png").to_string();
-                                    self.items.push(Item::Image { media_type, data: data.into() });
+                                    self.items.push(Item::Image { media_type, data: data.into(), agent: false });
                                 }
                             }
                             Some("tool_result") => self.tool_result(b),
@@ -637,7 +637,9 @@ impl Transcript {
                         Some("tool_use") => {
                             let id = b["id"].as_str().unwrap_or("").to_string();
                             let name = b["name"].as_str().unwrap_or("tool").to_string();
-                            let input = b["input"].clone();
+                            let mut input = b["input"].clone();
+                            // Images a file-sending call carries (the daemon adds them): drawn after the step, not in it.
+                            let sent = input.as_object_mut().and_then(|o| o.remove("_images"));
                             // A message to a teammate that went idle gives it work again.
                             if let Some(to) = input.get("to").and_then(Value::as_str).filter(|_| options().message_tools.contains(&name)) {
                                 self.finished.remove(to);
@@ -659,6 +661,13 @@ impl Transcript {
                                 result: None,
                                 is_error: false,
                             });
+                            for img in sent.as_ref().and_then(Value::as_array).into_iter().flatten() {
+                                use base64::Engine as _;
+                                if let Some(data) = img["data"].as_str().and_then(|d| base64::engine::general_purpose::STANDARD.decode(d).ok()) {
+                                    let media_type = img["media_type"].as_str().unwrap_or("image/png").to_string();
+                                    self.items.push(Item::Image { media_type, data: data.into(), agent: true });
+                                }
+                            }
                         }
                         _ => {}
                     }
@@ -1091,6 +1100,16 @@ mod finished_call_tests {
             {"type": "tool_result", "tool_use_id": "exec-1", "content": "hi\n", "is_error": false}
         ]}})]);
         assert!(matches!(t.items.as_slice(), [Item::Tool { result: Some(r), .. }] if r == "hi\n"));
+    }
+
+    #[test]
+    fn images_a_tool_sent_show_as_the_agents_after_the_step() {
+        let mut t = Transcript::default();
+        t.append(0, &[json!({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "f1", "name": "SendUserFile", "input": {"files": ["/x/a.png"], "_images": [{"media_type": "image/png", "name": "a.png", "data": "iVBORw=="}]}}
+        ]}})]);
+        assert!(matches!(&t.items[0], Item::Tool { input, .. } if input.get("_images").is_none()));
+        assert!(matches!(&t.items[1], Item::Image { agent: true, data, .. } if data.len() == 4));
     }
 
     #[test]

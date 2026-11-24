@@ -1059,7 +1059,7 @@ impl Workspace {
                     (None, Some(c), Some(i)) => {
                         let key = format!("{c}:{i}");
                         match self.transcripts.get(&c).and_then(|t| t.items.get(i as usize)) {
-                            Some(crate::transcript::Item::Image { media_type, data }) => crate::workspace::image_of(media_type, data).map(|img| (key, ImageSource::from(img))),
+                            Some(crate::transcript::Item::Image { media_type, data, .. }) => crate::workspace::image_of(media_type, data).map(|img| (key, ImageSource::from(img))),
                             _ => None,
                         }
                     }

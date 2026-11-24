@@ -363,6 +363,12 @@ pub(crate) fn parse_entry(line: &[u8]) -> Value {
     if let Some(o) = v.as_object_mut().filter(|_| config::flag("drop_tool_use_result", true)) {
         o.remove("toolUseResult");
     }
+    let cwd = v.get("cwd").and_then(Value::as_str).map(std::path::PathBuf::from);
+    if let Some(blocks) = v.pointer_mut("/message/content").and_then(Value::as_array_mut) {
+        for b in blocks.iter_mut().filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use")) {
+            attach_sent_images(b, cwd.as_deref());
+        }
+    }
     let drop_images = config::flag("drop_tool_images", true);
     if let Some(blocks) = v.pointer_mut("/message/content").and_then(Value::as_array_mut) {
         for b in blocks.iter_mut().filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result")) {
@@ -381,6 +387,47 @@ pub(crate) fn parse_entry(line: &[u8]) -> Value {
         }
     }
     v
+}
+
+/** A `sent_file_tools` call gets the images it sent as `input._images`, read on this machine, so the app
+can draw them anywhere; files over `sent_image_max_bytes`, missing, or not images are skipped. */
+fn attach_sent_images(b: &mut Value, cwd: Option<&std::path::Path>) {
+    use base64::Engine as _;
+    let name = b.get("name").and_then(Value::as_str).unwrap_or("");
+    let tools = config::get("sent_file_tools").unwrap_or_else(|| json!(["SendUserFile"]));
+    if !tools.as_array().is_some_and(|a| a.iter().any(|t| t.as_str() == Some(name))) {
+        return;
+    }
+    let max = config::count("sent_image_max_bytes", 8_000_000) as u64;
+    let Some(input) = b.get_mut("input").and_then(Value::as_object_mut) else { return };
+    let files: Vec<String> = input.get("files").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+    let images: Vec<Value> = files
+        .iter()
+        .filter_map(|f| {
+            let path = std::path::Path::new(f);
+            let path = match cwd {
+                Some(c) if path.is_relative() => c.join(path),
+                _ => path.to_path_buf(),
+            };
+            let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+            let media_type = match ext.as_str() {
+                "png" => "image/png",
+                "jpg" | "jpeg" => "image/jpeg",
+                "gif" => "image/gif",
+                "webp" => "image/webp",
+                _ => return None,
+            };
+            if std::fs::metadata(&path).ok()?.len() > max {
+                return None;
+            }
+            let data = std::fs::read(&path).ok()?;
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            Some(json!({ "media_type": media_type, "name": name, "data": base64::engine::general_purpose::STANDARD.encode(data) }))
+        })
+        .collect();
+    if !images.is_empty() {
+        input.insert("_images".into(), Value::Array(images));
+    }
 }
 
 /** Long tool output cut to `tool_text_max` characters (0: never), with `tool_text_cut_note` after. */
@@ -1075,4 +1122,22 @@ fn start_detached() -> anyhow::Result<()> {
     }
     cmd.spawn()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_sent_image_rides_along_with_its_call() {
+        let dir = std::env::temp_dir().join(format!("abx-sent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.png"), [1u8, 2, 3]).unwrap();
+        let line = serde_json::json!({"type": "assistant", "cwd": dir, "message": {"content": [
+            {"type": "tool_use", "id": "f1", "name": "SendUserFile", "input": {"files": ["a.png", "notes.md", "/nope/b.png"]}}
+        ]}});
+        let v = super::parse_entry(line.to_string().as_bytes());
+        let images = v.pointer("/message/content/0/input/_images").and_then(|i| i.as_array()).unwrap();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0]["data"], "AQID");
+        std::fs::remove_dir_all(dir).ok();
+    }
 }

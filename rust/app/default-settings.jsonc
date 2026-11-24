@@ -3283,6 +3283,8 @@
     "tool_text_max": 20000,              // cut tool output at this many characters (0: never)
     "tool_text_cut_note": "\n… (cut here; the full output is in the transcript file)",
     "drop_tool_images": true,            // drop image bytes from tool results
+    "sent_file_tools": ["SendUserFile"], // calls whose image files the chat shows (read on the chat's machine)
+    "sent_image_max_bytes": 8000000,     // skip sent images bigger than this
     "drop_tool_use_result": true,        // drop the toolUseResult copy from entries
     "events_poll_ms": 250, "events_batch": 500,
     "inbox_post_waiting": true,          // a chat that starts waiting on you posts an inbox item
