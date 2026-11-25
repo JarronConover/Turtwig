@@ -198,6 +198,14 @@ impl MotionStore {
     }
 }
 
+pub(crate) fn log_line(text: &str) {
+    use std::io::Write;
+    let dir = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".agent-box/log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("moves.log")) {
+        let _ = writeln!(f, "{} {text}", chrono::Local::now().format("%H:%M:%S%.3f"));
+    }
+}
+
 fn log_move(key: &str, from: (f32, f32), to: (f32, f32), at: (f32, f32), glides: bool) {
     use std::io::Write;
     let dir = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".agent-box/log");
@@ -306,7 +314,12 @@ impl Element for Track {
             let frame = store.frame;
             store.tracked.insert(self.key.clone(), frame);
             let b = [f32::from(bounds.origin.x), f32::from(bounds.origin.y), f32::from(bounds.size.width), f32::from(bounds.size.height)];
-            store.bounds.insert(self.key.clone(), b);
+            let old = store.bounds.insert(self.key.clone(), b);
+            if let Some(o) = old.filter(|o| o.iter().zip(b.iter()).any(|(a, c)| (a - c).abs() > 0.5)) {
+                if store.log_moves.iter().any(|p| self.key.starts_with(p.as_str())) {
+                    log_line(&format!("{} {:?} -> {:?} frame={}", self.key, o, b, frame));
+                }
+            }
         }
         self.child.prepaint(window, cx);
     }

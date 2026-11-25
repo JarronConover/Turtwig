@@ -426,6 +426,9 @@ impl Workspace {
         self.regions.insert(id.to_string(), (entity.clone(), fp));
         self.regions_placed.insert(id.to_string());
         let measured = entity.read(cx).size.get();
+        if self.motion.borrow().log_moves.iter().any(|p| id.starts_with(p.as_str())) {
+            super::motion::log_line(&format!("region {id} fresh={fresh} measured={measured:?} frame={}", self.motion.borrow().frame));
+        }
         let view = AnyView::from(entity);
         // Along its parent's axis a region's size is its content's; across it the parent stretches it.
         let (axis, along) = if self.in_row { ("width", 2) } else { ("height", 3) };
