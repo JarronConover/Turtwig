@@ -451,6 +451,15 @@ fn own_screen(pane: &str, agent: &str) -> Option<bool> {
     Some(!lines.windows(2).any(|w| w[0].starts_with(rule) && w[1].starts_with(prompt)))
 }
 
+/** Whether the chat shows a screen of the agent's own: a blank pane is the agent still starting (on a
+loaded box it draws nothing for over a second), not a menu, so the app keeps the chat view. */
+fn on_own_screen(pane: &str, agent: &str) -> Option<bool> {
+    if strip_ansi(pane).trim().is_empty() {
+        return Some(false);
+    }
+    own_screen(pane, agent)
+}
+
 /** Whether the agent has drawn its input box, so what's pasted now lands in it: its `input_box` when it has
 one, else a line starting with its prompt. */
 pub(crate) fn input_ready(pane: &str, agent: &str, prompt: &str) -> bool {
@@ -623,7 +632,7 @@ fn chats(states: &ChatStates) -> Vec<Chat> {
             _ if pane_waits => ("waiting".to_string(), None),
             _ => ("idle".to_string(), None),
         };
-        let screen = track_screen(&id, pane.as_deref().filter(|_| state != "stopped" && waiting_on.is_none()).and_then(|p| own_screen(p, &agent)));
+        let screen = track_screen(&id, pane.as_deref().filter(|_| state != "stopped" && waiting_on.is_none()).and_then(|p| on_own_screen(p, &agent)));
         let suggestion = if state == "idle" { pane.as_deref().and_then(suggestion) } else { None };
         let activity = track_activity(&id, pane.as_deref().filter(|_| state == "working").and_then(|p| pane_activity(p, &agent)));
         // A name nobody chose follows the agent's own title (auto_title), and the registry learns it.
@@ -791,7 +800,7 @@ pub fn build(caches: &Arc<Caches>, states: &ChatStates, last_seq: i64) -> Model 
 
 #[cfg(test)]
 mod tests {
-    use super::{combine, input_ready, own_screen, pane_activity, parse_head, parse_remote, suggestion, track_activity, typed_input, GitInfo};
+    use super::{combine, input_ready, on_own_screen, own_screen, pane_activity, parse_head, parse_remote, suggestion, track_activity, typed_input, GitInfo};
     use serde_json::json;
 
     #[test]
@@ -831,6 +840,12 @@ mod tests {
         let menu = "   Artifacts  All   Mine   Shared\n   │ ⌕ Search artifacts…  │\n   ❯ ⧉ Verify With Logs   private · 1h ago\n     ⧉ Email Bubble Options\n   Enter to attach · d to delete\n";
         assert_eq!(own_screen(menu, "claude"), Some(true));
         assert_eq!(own_screen(menu, "codex"), None);
+    }
+
+    #[test]
+    fn a_blank_pane_is_starting_not_a_screen() {
+        assert_eq!(on_own_screen("\n\n  \n", "claude"), Some(false));
+        assert!(!input_ready("\n\n  \n", "claude", "❯"));
     }
 
     #[test]
