@@ -12,8 +12,11 @@
     "offline_after_ms": 8000, "cache_seconds": 30,
     // The box sends what it reports compressed (zlib): a fifth of the bytes over a slow link.
     "compress": true,
-    // Extra ssh arguments for the box connection.
-    "ssh_options": ["-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"],
+    // Extra ssh arguments for the box connection. Its ssh connection outlives the app by ControlPersist, so
+    // a restart (an update) reaches the box in a tenth of a second, not the 4 to 5 seconds a new Coder tunnel
+    // takes. Its own ControlPath, so the connection is one started here, with these keepalives.
+    "ssh_options": ["-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+                    "-o", "ControlMaster=auto", "-o", "ControlPath=~/.ssh/abx-app-%C", "-o", "ControlPersist=300"],
     // How often skills, CLAUDE.md, memory and hooks are copied to the box (bin/env-push); 0 turns it off.
     "env_push_seconds": 60,
     // The copy's command (null: env-push in app.bin_dir; {bin} is that folder).
