@@ -1057,7 +1057,8 @@ impl Workspace {
     /** Enter animation: `animate` plays whenever the node appears; `motion.enter` plays for nodes that
     appear because of a change (a setting saved, a toggle), never on plain re-renders. */
     fn apply_enter(&mut self, obj: &Map<String, Value>, st: &mut Map<String, Value>, id: &str, window: &mut Window) {
-        if !self.motion.borrow().enabled || obj.get("motion").and_then(Value::as_bool) == Some(false) {
+        // Inside a "motion": false subtree too: a send or stop button appearing in the message box mustn't slide in.
+        if !self.motion.borrow().enabled || self.motion_off > 0 || obj.get("motion").and_then(Value::as_bool) == Some(false) {
             return;
         }
         let generation = self.render_generation;
@@ -1111,7 +1112,7 @@ impl Workspace {
     /** `transition` (and `motion.style` for common keys): numbers and colors ease from their old value
     to the new one. Dragging and first appearances snap. */
     fn apply_transitions(&mut self, obj: &Map<String, Value>, st: &mut Map<String, Value>, id: &str, extra: &[(String, u64)], window: &mut Window) {
-        let enabled = self.motion.borrow().enabled && obj.get("motion").and_then(Value::as_bool) != Some(false);
+        let enabled = self.motion.borrow().enabled && self.motion_off == 0 && obj.get("motion").and_then(Value::as_bool) != Some(false);
         let mut keys: Vec<(String, u64)> = match obj.get("transition") {
             Some(Value::Object(tr)) => tr.iter().map(|(k, ms)| (k.clone(), ms.as_u64().unwrap_or(200))).collect(),
             _ => vec![],
