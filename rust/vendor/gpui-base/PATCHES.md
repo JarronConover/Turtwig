@@ -9,5 +9,7 @@ Copied from crates.io and wired in by `[patch.crates-io]` in `rust/Cargo.toml`. 
 - `src/text/markdown_ext.rs`, `src/text/format/markdown.rs`: `MarkdownExtensions::soft_breaks_as_newlines` renders a
   soft break as a line break (GitHub's "breaks" mode) instead of a space, and maps it to the source line ending for
   selection. The chat transcript turns it on (`chat.soft_breaks_as_newlines`).
+- `src/input/base/state.rs`: `TextareaState::shown_rows` says how many rows an auto-growing textarea lays out at, so
+  the message box's region draws again when its text wraps onto a new row.
 
 To move to a newer gpui-base: copy it here and redo these, or drop the patch once upstream has both.

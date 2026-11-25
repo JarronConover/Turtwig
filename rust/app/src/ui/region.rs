@@ -297,7 +297,7 @@ impl Workspace {
 
     /** Changes when anything a region draws from does: the values at the paths it reads, its built-ins'
     news, and what all regions share (settings, window size, interactions the context doesn't hold). */
-    fn region_fingerprint(&self, deps: &Deps, ctx: &Val) -> Fingerprint {
+    fn region_fingerprint(&self, deps: &Deps, ctx: &Val, cx: &App) -> Fingerprint {
         let mut s = std::collections::hash_map::DefaultHasher::new();
         (self.settings_rev, self.window_size.0.to_bits(), self.window_size.1.to_bits()).hash(&mut s);
         if deps.everything {
@@ -315,12 +315,12 @@ impl Workspace {
         }
         for (kind, props) in &deps.builtins {
             let props = self.exprs.resolve(props, ctx);
-            self.builtin_news(kind, &props).hash(&mut s);
+            self.builtin_news(kind, &props, cx).hash(&mut s);
         }
         Fingerprint(s.finish())
     }
 
-    fn builtin_news(&self, kind: &str, props: &Value) -> u64 {
+    fn builtin_news(&self, kind: &str, props: &Value, cx: &App) -> u64 {
         let mut s = std::collections::hash_map::DefaultHasher::new();
         (kind, props.to_string()).hash(&mut s);
         match kind {
@@ -331,6 +331,9 @@ impl Workspace {
                     self.transcripts.get(id).map(|t| t.revision).hash(&mut s);
                     self.chat(id).map(|c| serde_json::to_string(c).unwrap_or_default()).hash(&mut s);
                     self.composer_texts.get(id).hash(&mut s);
+                    // The message box grows a row when its text wraps, found while laying it out: draw the region
+                    // again then, or a reused one keeps its old height and the buttons sit a row off until the next key.
+                    self.composers.get(id).map(|c| c.read(cx).shown_rows()).hash(&mut s);
                     self.attachments_json(id).to_string().hash(&mut s);
                     self.queued.get(id).hash(&mut s);
                     self.quotes.get(id).hash(&mut s);
@@ -395,7 +398,7 @@ impl Workspace {
                 d
             }
         };
-        let fp = self.region_fingerprint(&deps, ctx);
+        let fp = self.region_fingerprint(&deps, ctx, cx);
         if std::env::var("ABX_REGION_DEBUG").is_ok() {
             let mut memo = self.hash_memo.borrow_mut();
             let now: Vec<(String, u64)> = deps.paths.iter().map(|p| (p.join("."), memo.hash(&path_value(ctx, p)))).collect();

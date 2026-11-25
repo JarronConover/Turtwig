@@ -11191,6 +11191,11 @@ impl InputBaseState<crate::input::TextareaMode> {
         self.mode = LayoutMode::auto_grow(min_rows, max_rows);
         self
     }
+
+    /// How many rows tall it lays out now (auto grow: its wrapped rows, capped at `max_rows`).
+    pub fn shown_rows(&self) -> usize {
+        self.mode.max_rows().min(self.mode.rows())
+    }
 }
 
 /// Methods that only a source-code editor offers.
