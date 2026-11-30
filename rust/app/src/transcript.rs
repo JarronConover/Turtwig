@@ -268,7 +268,7 @@ pub struct Transcript {
     replaced it (Claude Code took it back unanswered), so it stops showing. */
     last_prompt: Option<(String, Option<String>, Option<usize>)>,
     /** An SDK chat's reply as it's written: where its items start, and the message so far. */
-    live: Option<(usize, Value)>,
+    pub(crate) live: Option<(usize, Value)>,
 }
 
 /** Something a chat started that's still running: a background shell or a subagent. */

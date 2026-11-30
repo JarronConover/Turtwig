@@ -309,8 +309,9 @@ impl Workspace {
             memo.hash(&path_value(ctx, p)).hash(&mut s);
         }
         drop(memo);
-        // Built-ins draw from the workspace, so any update to it is news to them.
-        if !deps.builtins.is_empty() {
+        // Built-ins draw from the workspace. The costly ones (a transcript) name what they read, so most
+        // updates of the workspace leave them be; the rest take any update of it as news.
+        if deps.builtins.iter().any(|(k, _)| !matches!(k.as_str(), "transcript" | "attachments" | "waiting")) {
             self.updates.hash(&mut s);
         }
         for (kind, props) in &deps.builtins {
@@ -328,7 +329,7 @@ impl Workspace {
                 let id = props.get("chat").and_then(Value::as_str).map(str::to_string).or_else(|| self.current_chat().map(|c| c.id.clone()));
                 id.hash(&mut s);
                 if let Some(id) = &id {
-                    self.transcripts.get(id).map(|t| t.revision).hash(&mut s);
+                    self.transcripts.get(id).map(|t| (t.revision, t.start, t.items.len(), t.live.is_some())).hash(&mut s);
                     self.chat(id).map(|c| serde_json::to_string(c).unwrap_or_default()).hash(&mut s);
                     self.composer_texts.get(id).hash(&mut s);
                     self.attachments_json(id).to_string().hash(&mut s);
@@ -336,6 +337,17 @@ impl Workspace {
                     self.quotes.get(id).hash(&mut s);
                     self.picks.get(id).hash(&mut s);
                     self.select_tip.as_ref().filter(|t| &t.chat == id).map(|t| format!("{:?}", t.at)).hash(&mut s);
+                    // What the transcript's own view reads besides: opened steps, loading older lines, a
+                    // dropped transcript's last reply, subagent chats, the selection (chip, follow), images.
+                    let mut opened: Vec<&String> = self.expanded_tools.iter().filter(|k| k.starts_with(id.as_str())).collect();
+                    opened.sort();
+                    opened.hash(&mut s);
+                    self.loading_earlier.get(id).hash(&mut s);
+                    self.dropped.get(id).hash(&mut s);
+                    self.sub_chats.iter().filter(|(p, _)| p == id).map(|(_, c)| (&c.id, &c.state, &c.name)).collect::<Vec<_>>().hash(&mut s);
+                    self.current_chat().map(|c| c.id == *id).hash(&mut s);
+                    self.thumbs.len().hash(&mut s);
+                    self.row_times.len().hash(&mut s);
                 }
             }
             "diff" => {
