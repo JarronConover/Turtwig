@@ -695,7 +695,7 @@ fn init() {
         let wasm = build(&b, &o).expect("it compiles");
         let out = s.built("hello.rs", Ok(wasm), Rc::from("{}"), 1);
         assert!(out.is_empty(), "{out:?}");
-        assert!(s.has_action("greet"));
+        assert!(s.has_action("greet"), "actions {:?}, errors {:?}", s.actions, s.errors);
         let out = s.deliver(json!({"type": "action", "name": "greet", "args": {"who": "tj"}}), Rc::from(r#"{"host":"mac"}"#), 2);
         assert_eq!(out[0]["action"], json!({"do": "state.set", "key": "greeting", "value": "hi tj from mac"}));
         let id = out[1]["id"].as_u64().unwrap();

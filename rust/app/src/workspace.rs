@@ -411,6 +411,10 @@ pub struct Workspace {
     ctx_cache: Option<(u64, std::time::Instant, std::rc::Rc<str>)>,
     /** Counts the script context texts built (see `script_context_gen`). */
     ctx_text_gen: u64,
+    /** The regions drawing each chat's transcript, so a streamed reply redraws just those. */
+    pub(crate) transcript_regions: HashMap<String, HashSet<String>>,
+    /** The chat whose opening frame already put scripts off to the next one. */
+    deferred_open: Option<String>,
     /** context_data, and what it was built for: (ctx_rev, model seq, transcript revisions, frame). */
     ctx_data: std::cell::RefCell<Option<((u64, u64, u64, u64), std::time::Instant, Val)>>,
     chat_json_memo: std::cell::RefCell<Option<HashMap<String, Value>>>,
@@ -713,6 +717,8 @@ impl Workspace {
             ctx_rev: 0,
             ctx_cache: None,
             ctx_text_gen: 0,
+            transcript_regions: HashMap::new(),
+            deferred_open: None,
             ctx_data: Default::default(),
             chat_json_memo: Default::default(),
             sidebar_order_written: Default::default(),
@@ -948,6 +954,25 @@ impl Workspace {
         }
         if std::mem::take(&mut self.window_dirty) {
             self.apply_window_settings(window, cx);
+        }
+        // A chat being opened paints first; the scripts hear about it (and anything else pending) a frame
+        // later, once, so the open isn't held up by their context parses.
+        let opening = self.perf.borrow().opening.as_ref().map(|o| o.0.clone());
+        if let Some(chat) = opening.clone().filter(|c| self.deferred_open.as_ref() != Some(c)) {
+            if !self.pending_script.is_empty() || !self.pending_events.is_empty() {
+                self.deferred_open = Some(chat);
+                let (scripts, events) = (std::mem::take(&mut self.pending_script), std::mem::take(&mut self.pending_events));
+                cx.spawn(async move |this, cx| {
+                    let _ = this.update(cx, |ws, cx| {
+                        ws.pending_script.splice(0..0, scripts);
+                        ws.pending_events.splice(0..0, events);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        } else if opening.is_none() {
+            self.deferred_open = None;
         }
         let idle = |ws: &Self| ws.pending_script.is_empty() && ws.pending_events.is_empty() && ws.pending_actions.is_empty() && ws.pending_requests.is_empty();
         if idle(self) {
@@ -1993,8 +2018,17 @@ impl Workspace {
             Incoming::Event(Event::ChatLive { chat_id, message }) => {
                 let t = self.transcripts.entry(chat_id.clone()).or_insert_with(|| crate::transcript::Transcript::for_chat(&chat_id));
                 t.set_live(message.as_ref());
-                self.ctx_rev += 1;
-                cx.notify();
+                // A reply being written redraws the regions showing that transcript, not the window: the
+                // context (last_message) catches up with the next model event.
+                let regions: Vec<String> = self.transcript_regions.get(&chat_id).into_iter().flatten().cloned().collect();
+                if regions.is_empty() {
+                    self.ctx_rev += 1;
+                    cx.notify();
+                } else {
+                    for r in regions {
+                        self.notify_owner(&r, cx);
+                    }
+                }
             }
             Incoming::Event(Event::TermOutput { term_id, data }) => {
                 if let Some(t) = self.term_by_id.get(&(host.to_string(), term_id)).cloned() {
@@ -5442,6 +5476,8 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let started = std::time::Instant::now();
+        self.perf.borrow_mut().renders += 1;
+        self.perf.borrow_mut().spans.insert("fingerprints", 0.);
         self.updates = cx.updates_of(cx.entity_id());
         crate::ui::anim::set_fps(if self.motion.borrow().enabled { self.settings.motion.get("animation_fps").and_then(Value::as_f64).unwrap_or(60.) } else { 0. });
         crate::ui::anim::clear("");

@@ -368,6 +368,7 @@ impl Workspace {
         self.thumbs.clear(id);
         self.region_views.insert(id.to_string(), me);
         self.perf.borrow_mut().regions_drawn.push(id.to_string());
+        self.perf.borrow_mut().region_renders += 1;
         self.motion.borrow_mut().drew(id);
         let m = self.begin_kept();
         push_owner(id);
@@ -407,7 +408,23 @@ impl Workspace {
                 d
             }
         };
+        let t = std::time::Instant::now();
         let fp = self.region_fingerprint(&deps, ctx);
+        // Which chats' transcripts this region draws, for `Event::ChatLive`.
+        for (kind, props) in &deps.builtins {
+            if kind == "transcript" {
+                let props = self.exprs.resolve(props, ctx);
+                let chat = props.get("chat").and_then(Value::as_str).map(str::to_string).or_else(|| self.current_chat().map(|c| c.id.clone()));
+                if let Some(chat) = chat {
+                    self.transcript_regions.entry(chat).or_default().insert(id.to_string());
+                }
+            }
+        }
+        {
+            let mut perf = self.perf.borrow_mut();
+            let spent = perf.spans.get("fingerprints").copied().unwrap_or(0.) + t.elapsed().as_secs_f32() * 1000.;
+            perf.spans.insert("fingerprints", spent);
+        }
         if std::env::var("ABX_REGION_DEBUG").is_ok() {
             let mut memo = self.hash_memo.borrow_mut();
             let now: Vec<(String, u64)> = deps.paths.iter().map(|p| (p.join("."), memo.hash(&path_value(ctx, p)))).collect();
@@ -464,6 +481,10 @@ impl Workspace {
     pub(crate) fn settle_regions(&mut self) {
         let placed = std::mem::take(&mut self.regions_placed);
         self.regions.retain(|id, _| placed.contains(id));
+        for regions in self.transcript_regions.values_mut() {
+            regions.retain(|id| placed.contains(id));
+        }
+        self.transcript_regions.retain(|_, r| !r.is_empty());
         self.kept.retain(|id, _| placed.contains(id));
         self.region_views.retain(|id, _| placed.contains(id));
         for k in self.kept.values() {
