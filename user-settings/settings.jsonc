@@ -85,6 +85,24 @@
 
     // One agent as a live mini terminal: header (drag to move, click to go full screen), its transcript,
     // a question card when it waits on you, and its own message box.
+    "JrChip": {
+      "about": "A quiet task button in Jarron Jr's row. props: icon, label, tooltip, do (action), busy (spinner while its task runs), on (highlighted while active).",
+      "type": "row",
+      "tooltip": "{{ .props.tooltip }}",
+      "style": {
+        "height": 26, "padding": [0, 9], "gap": 6, "align": "center", "radius": 7, "cursor": "pointer", "shrink": 0,
+        "background": "{{ if .props.on == true then \"@accent_deep\" else \"transparent\" end }}",
+        "color": "{{ if .props.on == true then \"@accent_bright\" else \"@text_muted\" end }}",
+        "hover": { "background": "@hover", "color": "@text" }
+      },
+      "transition": { "background": 120 },
+      "on": { "click": "{{ .props.do }}" },
+      "children": [
+        { "if": ".props.busy == true", "type": "spinner", "props": { "size": 12, "color": "@accent_bright" } },
+        { "if": ".props.busy != true", "type": "icon", "props": { "name": "{{ .props.icon }}", "size": 13 } },
+        { "type": "text", "props": { "text": "{{ .props.label }}" }, "style": { "font_size": 12.5 } }
+      ]
+    },
     "SlackTile": {
       "about": "Recent messages from the Slack channels you pick (scripts/slack_tile.rs; picks in state.slack_channels).",
       "type": "column",
@@ -370,9 +388,31 @@
               "props": { "text": "{{ .now | strftime(\"%B %-d, %Y\") }}" },
               "style": { "font_size": 12, "color": "@text_faint", "margin": [0, 0, 12, 0] }
             },
+            // Two lists that work the same: Active and Backlog. Drag a line by its grip onto a line in
+            // the other list, or onto a list's header, to move it there. Checked lines go to Completed.
             {
-              // Open items only; checked ones move to the Completed section below.
-              "for": ".props.n.id as $t | [(.state[\"notes:\" + $t] // [])[] | select(.done | not) | . + {tile: $t}]",
+              "for": ".props.n.id as $t | [{id: \"active\", title: \"Active\", icon: \"circle-dot\"}, {id: \"backlog\", title: \"Backlog\", icon: \"inbox\"}] | map(. + {tile: $t})",
+              "as": "sec", "key": ".sec.id",
+              "id": "note-section",
+              "type": "column",
+              "style": { "gap": 2, "margin": [0, 0, 14, 0] },
+              "children": [
+                {
+                  "type": "row",
+                  "style": { "position": "relative", "gap": 6, "align": "center", "padding": [4, 0, 6, 0], "border_bottom": 1, "border_color": "#ffffff14", "color": "{{ if .sec.id == \"active\" then \"#f9cf4f\" else \"@text_muted\" end }}" },
+                  "drop_key": "notesec:{{ .sec.tile }}:{{ .sec.id }}",
+                  "drop_zones": { "note-item": "inside" },
+                  "drag_over_item": { "background": "#f9cf4f1a" },
+                  "on": { "drop_item": { "accept": "note-item", "valid": ".sec.tile as $t | .dragged | startswith($t + \":\")", "do": { "do": "notes.to_section", "tile": "{{ .sec.tile }}", "dragged": "{{ .dragged }}", "section": "{{ .sec.id }}" } } },
+                  "children": [
+                    { "type": "icon", "props": { "name": "{{ .sec.icon }}", "size": 13 } },
+                    { "type": "text", "props": { "text": "{{ .sec.title }}" }, "style": { "font_size": 13, "font_weight": "semibold" } },
+                    { "type": "text", "props": { "text": "{{ .sec.id as $s | [(.state[\"notes:\" + .sec.tile] // [])[] | select((.done | not) and ((.section // \"active\") == $s))] | length }}" }, "style": { "font_size": 11.5, "padding": [1, 6], "radius": 8, "background": "@pill", "color": "@text_faint" } }
+                  ]
+                },
+            {
+              // Open items of this section; checked ones move to the Completed section below.
+              "for": ".sec.tile as $t | .sec.id as $s | [(.state[\"notes:\" + $t] // [])[] | select(.done | not) | select((.section // \"active\") == $s) | . + {tile: $t}]",
               "as": "it", "key": ".it.id",
               "id": "note-item",
               "type": "row",
@@ -453,10 +493,12 @@
             {
               "type": "row",
               "style": { "gap": 10, "align": "center", "padding": [8, 0, 8, 22], "cursor": "pointer", "color": "#f9cf4fb0", "hover": { "color": "#f9cf4f" } },
-              "on": { "click": { "do": "notes.add", "tile": "{{ .props.n.id }}" } },
+              "on": { "click": { "do": "notes.add", "tile": "{{ .sec.tile }}", "section": "{{ .sec.id }}" } },
               "children": [
                 { "type": "icon", "props": { "name": "plus", "size": 14 } },
                 { "type": "text", "props": { "text": "Add item" }, "style": { "font_size": 13.5 } }
+              ]
+            }
               ]
             },
             // Completed: checked items, newest first. Four show; the chevron drops down the rest.
@@ -803,8 +845,8 @@
           "style": {
             "height": 36, "shrink": 0, "padding": [0, 6, 0, 10], "gap": 8, "align": "center", "cursor": "grab", "border_bottom": 1, "border_color": "@line",
             "radius": { "top_left": 9, "top_right": 9, "bottom_left": 0, "bottom_right": 0 },
+            // Jarron Jr wears Iron Man metallic red with a gold edge; other agents their tile color.
             "border_color": "{{ if .props.c.id == .state.orchestrator_chat then \"#d4a73a\" else \"@line\" end }}",
-            // The Orchestrator wears Iron Man metallic red with a gold edge; other agents their tile color.
             "background": "{{ if .props.c.id == .state.orchestrator_chat then \"#9e1a1f\" else (.props.c.id as $id | .theme.tile_tints as $t | (.state[\"tile_color:\" + $id] // ([(.state.tile_slots // {}) | to_entries | sort_by(.value) | .[].key] | index($id) // 0)) as $r | $t[$r % ($t | length)]) end }}",
             "gradient": "{{ if .props.c.id == .state.orchestrator_chat then {\"angle\": 170, \"from\": \"#d4323a\", \"to\": \"#6e0c10\"} else null end }}"
           },
@@ -867,116 +909,59 @@
             { "type": "IconButton", "props": { "icon": "x", "size": 22, "icon_size": 12, "tooltip": "Close (stops the agent)", "do": { "do": "chat.close", "chat": "{{ .props.c.id }}" } } }
           ]
         },
-        // Jarron Jr (the orchestrator chat, scripts/orchestrator.rs): a slim row of task buttons and its
-        // status; then its latest report and anything it flagged. Talk to it in the normal composer below.
+        // Jarron Jr (scripts/orchestrator.rs): one quiet row of task buttons under the title bar; everything
+        // else is a normal agent (talk to it in the composer). Flags and the latest report fold into chips.
         {
           "if": ".props.c.id == .state.orchestrator_chat",
-          "type": "column",
-          "style": { "shrink": 0, "padding": [6, 10], "gap": 6, "border_bottom": 1, "border_color": "@line" },
+          "type": "row",
+          "style": { "shrink": 0, "height": 36, "padding": [0, 8], "gap": 4, "align": "center", "border_bottom": 1, "border_color": "@line" },
           "children": [
+            { "type": "JrChip", "props": { "icon": "sunrise", "label": "Morning", "tooltip": "Morning report: tiles, Developer Platform Slack, your MRs (or type \"good morning\")", "do": "orchestrator.morning", "busy": "{{ (.data.orchestrator.status // \"\") == \"morning\" }}" } },
+            { "type": "JrChip", "props": { "icon": "calendar-check", "label": "Week", "tooltip": "Week review: the 3 biggest things from the last 7 days, then the rest", "do": "orchestrator.week", "busy": "{{ (.data.orchestrator.status // \"\") == \"week\" }}" } },
+            { "type": "JrChip", "props": { "icon": "telescope", "label": "Research", "tooltip": "Deep dive into everything Jarron Jr should know and own: your work, projects, people and open threads. Saves it as Jarron Jr's long-term context.", "do": "jr.research", "busy": "{{ (.data.orchestrator.status // \"\") == \"research\" }}" } },
+            { "type": "JrChip", "props": { "icon": "scan-search", "label": "Check tiles", "tooltip": "Look at every open tile now and push stuck agents", "do": "orchestrator.sweep" } },
+            { "type": "JrChip", "props": { "icon": "{{ if .data.awake_until then \"coffee\" else \"moon\" end }}", "label": "{{ if .data.awake_until then \"Awake \" + (((.data.awake_until - .now) / 60) | ceil | if . < 1 then 1 else . end | tostring) + \"m\" else \"Awake\" end }}", "tooltip": "{{ if .data.awake_until then \"Mac kept awake (keepawake30). Click to stop.\" else \"Keep the Mac awake for 30 minutes (keepawake30)\" end }}", "do": "jr.keepawake", "on": "{{ .data.awake_until != null }}" } },
+            { "type": "spacer" },
             {
+              "if": "((.data.orchestrator.flags // []) | length) > 0",
               "type": "row",
-              "style": { "gap": 6, "align": "center" },
+              "tooltip": "Agents that need you",
+              "menu_on": "click",
+              "menu": [
+                { "for": "(.data.orchestrator.flags // [])", "as": "f", "label": "{{ .f.name }}: {{ .f.why }}", "do": [{ "do": "chat.show", "chat": "{{ .f.chat }}" }, { "do": "state.set", "key": "tile_focus", "value": true }] },
+                { "separator": true },
+                { "label": "Clear all", "icon": "x", "do": "jr.clear_flags" }
+              ],
+              "style": { "height": 24, "padding": [0, 8], "gap": 5, "align": "center", "radius": 12, "cursor": "pointer", "background": "@waiting_bg", "color": "@warning", "hover": { "opacity": 0.85 } },
               "children": [
-                {
-                  "type": "text",
-                  "props": { "text": "{{ if (.data.orchestrator.status // \"\") == \"morning\" then \"Writing the morning report…\" elif (.data.orchestrator.status // \"\") == \"week\" then \"Writing the week review…\" elif .state.orchestrator_paused then \"Paused\" elif (.data.orchestrator.status // \"idle\") == \"thinking\" then \"Working…\" elif (.data.orchestrator.status // \"\") == \"starting\" then \"Starting…\" elif (.data.orchestrator.queued // 0) > 0 then (.data.orchestrator.queued | tostring) + \" tile update(s) queued\" else (.state.orchestrator_chat as $o | \"Watching \" + ([.chats[] | select(.open and .id != $o)] | length | tostring) + \" agents\") end }}" },
-                  "style": { "font_size": 11.5, "color": "@text_faint", "grow": 1, "min_width": 0, "truncate": true }
-                },
-                {
-                  "type": "row",
-                  "tooltip": "Morning report: every tile, the Developer Platform Slack channels and your MRs, as a Claude artifact. Or type \"good morning\".",
-                  "style": { "height": 24, "padding": [0, 9], "gap": 5, "align": "center", "radius": 12, "border": 1, "border_color": "#d4a73a80", "background": "#d4a73a1a", "cursor": "pointer", "color": "#f0c75e", "hover": { "background": "#d4a73a33" } },
-                  "on": { "click": "orchestrator.morning" },
-                  "children": [
-                    { "type": "icon", "props": { "name": "sunrise", "size": 12 } },
-                    { "type": "text", "props": { "text": "Good morning" }, "style": { "font_size": 12, "font_weight": "semibold" } }
-                  ]
-                },
-                {
-                  "type": "row",
-                  "tooltip": "Week review: the 3 biggest things done in the last 7 days, then the other notable things, as a Claude artifact.",
-                  "style": { "height": 24, "padding": [0, 9], "gap": 5, "align": "center", "radius": 12, "border": 1, "border_color": "#d4a73a80", "background": "#d4a73a1a", "cursor": "pointer", "color": "#f0c75e", "hover": { "background": "#d4a73a33" } },
-                  "on": { "click": "orchestrator.week" },
-                  "children": [
-                    { "type": "icon", "props": { "name": "calendar-check", "size": 12 } },
-                    { "type": "text", "props": { "text": "Week review" }, "style": { "font_size": 12, "font_weight": "semibold" } }
-                  ]
-                },
-                {
-                  "type": "row",
-                  "tooltip": "Look at every open tile now and push the agents that are stuck",
-                  "style": { "height": 24, "padding": [0, 9], "gap": 5, "align": "center", "radius": 12, "border": 1, "border_color": "#d4a73a80", "background": "#d4a73a1a", "cursor": "pointer", "color": "#f0c75e", "hover": { "background": "#d4a73a33" } },
-                  "on": { "click": "orchestrator.sweep" },
-                  "children": [
-                    { "type": "icon", "props": { "name": "scan-search", "size": 12 } },
-                    { "type": "text", "props": { "text": "Check tiles" }, "style": { "font_size": 12, "font_weight": "semibold" } }
-                  ]
-                },
-                // Prevent sleep: runs `source ~/.zshrc && keepawake30` (30 min); click again to stop.
-                {
-                  "type": "row",
-                  "tooltip": "{{ if .data.awake_until then \"Mac kept awake. Click to stop.\" else \"Keep the Mac awake for 30 minutes (keepawake30)\" end }}",
-                  "style": {
-                    "height": 24, "padding": [0, 9], "gap": 5, "align": "center", "radius": 12, "border": 1, "cursor": "pointer",
-                    "border_color": "{{ if .data.awake_until then \"#5fb58a\" else \"#d4a73a80\" end }}",
-                    "background": "{{ if .data.awake_until then \"#5fb58a26\" else \"#d4a73a1a\" end }}",
-                    "color": "{{ if .data.awake_until then \"#7fd1a7\" else \"#f0c75e\" end }}",
-                    "hover": { "background": "{{ if .data.awake_until then \"#5fb58a40\" else \"#d4a73a33\" end }}" }
-                  },
-                  "transition": { "background": 160, "border_color": 160 },
-                  "on": { "click": "jr.keepawake" },
-                  "children": [
-                    { "type": "icon", "props": { "name": "{{ if .data.awake_until then \"coffee\" else \"moon\" end }}", "size": 12 } },
-                    { "type": "text", "props": { "text": "{{ if .data.awake_until then \"Awake \" + (((.data.awake_until - .now) / 60) | ceil | if . < 1 then 1 else . end | tostring) + \"m\" else \"Prevent sleep\" end }}" }, "style": { "font_size": 12, "font_weight": "semibold" } }
-                  ]
-                },
-                { "type": "IconButton", "props": { "icon": "{{ if .state.orchestrator_paused then \"play\" else \"pause\" end }}", "size": 22, "icon_size": 12, "tooltip": "{{ if .state.orchestrator_paused then \"Resume watching tiles\" else \"Pause watching tiles\" end }}", "do": "orchestrator.pause" } }
+                { "type": "icon", "props": { "name": "hand", "size": 12 } },
+                { "type": "text", "props": { "text": "{{ (.data.orchestrator.flags // []) | length }} need you" }, "style": { "font_size": 12, "font_weight": "semibold" } }
               ]
             },
-            // The latest report the orchestrator made (a Claude artifact): one click to open it.
-            {
-              "if": ".data.orchestrator.report.url",
-              "type": "row",
-              "style": { "gap": 8, "align": "center", "padding": [7, 10], "radius": 8, "border": 1, "border_color": "#d4a73a66", "background": "#d4a73a14", "cursor": "pointer", "hover": { "background": "#d4a73a26" } },
-              "tooltip": "Open {{ .data.orchestrator.report.url }}",
-              "on": { "click": { "do": "open", "url": "{{ .data.orchestrator.report.url }}" } },
-              "children": [
-                { "type": "icon", "props": { "name": "file-text", "size": 13, "color": "#f0c75e" } },
-                { "type": "text", "props": { "text": "{{ .data.orchestrator.report.title }}" }, "style": { "font_size": 12.5, "font_weight": "semibold", "color": "#f0c75e", "grow": 1, "min_width": 0, "truncate": true } },
-                { "type": "text", "props": { "text": "{{ (.now - (.data.orchestrator.report.at // .now)) as $s | if $s < 60 then \"just now\" elif $s < 3600 then (($s / 60) | floor | tostring) + \"m ago\" else (($s / 3600) | floor | tostring) + \"h ago\" end }}" }, "style": { "font_size": 11, "color": "@text_faint" } },
-                { "type": "icon", "props": { "name": "external-link", "size": 12, "color": "@text_faint" } }
-              ]
-            },
-            {
-              "for": "(.data.orchestrator.flags // [])",
-              "as": "f", "key": ".f.chat",
-              "type": "row",
-              "style": { "gap": 8, "align": "center", "padding": [6, 8], "radius": 7, "border": 1, "border_color": "@warning", "background": "@waiting_bg", "cursor": "pointer" },
-              "tooltip": "Needs you: open {{ .f.name }}",
-              "on": { "click": [{ "do": "chat.show", "chat": "{{ .f.chat }}" }, { "do": "state.set", "key": "tile_focus", "value": true }] },
-              "children": [
-                { "type": "icon", "props": { "name": "hand", "size": 12, "color": "@warning" } },
-                { "type": "text", "props": { "text": "{{ .f.name }}: {{ .f.why }}" }, "style": { "font_size": 12, "grow": 1, "min_width": 0, "truncate": 2 } },
-                { "type": "IconButton", "props": { "icon": "x", "size": 18, "icon_size": 10, "tooltip": "Dismiss", "do": { "do": "orchestrator.dismiss", "chat": "{{ .f.chat }}" } } }
-              ]
-            },
-            {
-              "for": "(.data.orchestrator.done // []) | .[-3:]",
-              "as": "f", "key": ".f.chat",
-              "type": "row",
-              "style": { "gap": 8, "align": "center", "padding": [2, 8] },
-              "children": [
-                { "type": "icon", "props": { "name": "circle-check", "size": 12, "color": "@success" } },
-                { "type": "text", "props": { "text": "{{ .f.name }}: {{ .f.why }}" }, "style": { "font_size": 12, "color": "@text_muted", "grow": 1, "min_width": 0, "truncate": true } },
-                { "type": "IconButton", "props": { "icon": "x", "size": 18, "icon_size": 10, "tooltip": "Dismiss", "do": { "do": "orchestrator.dismiss", "chat": "{{ .f.chat }}" } } }
-              ]
-            }
+            { "if": ".data.orchestrator.report.url", "type": "IconButton", "props": { "icon": "file-text", "size": 24, "icon_size": 13, "tooltip": "Open the latest report: {{ .data.orchestrator.report.title }}", "do": { "do": "open", "url": "{{ .data.orchestrator.report.url }}" } } },
+            { "type": "IconButton", "props": { "icon": "{{ if .state.orchestrator_paused then \"play\" else \"pause\" end }}", "size": 24, "icon_size": 12, "tooltip": "{{ if .state.orchestrator_paused then \"Resume watching tiles\" else \"Pause watching tiles\" end }}", "do": "orchestrator.pause" } }
           ]
         },
+        // Scrolled far out of view: an empty placeholder instead of the transcript (see `off` in the grid).
+        { "if": ".props.off == true", "type": "box", "style": { "grow": 1, "min_height": 0 } },
         // Its own cached region: a tile redraws only when its own chat changes, not on every other tile's update.
-        { "type": "transcript", "region": true, "props": { "chat": "{{ .props.c.id }}", "empty": "No messages yet." }, "style": { "grow": 1, "min_height": 0 } },
-        { "type": "waiting", "props": { "chat": "{{ .props.c.id }}" }, "style": { "padding": [0, 8, 6, 8] } },
+        { "if": ".props.off != true", "type": "transcript", "region": true, "props": { "chat": "{{ .props.c.id }}", "empty": "No messages yet." }, "style": { "grow": 1, "min_height": 0 } },
+        // After the last question on the card is answered: hide the card and show that the answer is on its
+        // way until Claude picks it up (scripts/answer_watch.rs). Earlier questions keep the card.
+        {
+          "if": "(.data.answering[.props.c.id] // null) == null or .props.c.state != \"waiting\" or ((.props.c.waiting_on.questions // .props.c.waiting_on.tool_input.questions // []) | length) > ((.data.answering[.props.c.id].question // 0) + 1)",
+          "type": "waiting", "props": { "chat": "{{ .props.c.id }}" }, "style": { "padding": [0, 8, 6, 8] }
+        },
+        {
+          "if": "(.data.answering[.props.c.id] // null) != null and .props.c.state == \"waiting\" and ((.props.c.waiting_on.questions // .props.c.waiting_on.tool_input.questions // []) | length) <= ((.data.answering[.props.c.id].question // 0) + 1)",
+          "type": "row",
+          "style": { "shrink": 0, "margin": [0, 8, 6, 8], "padding": [10, 12], "gap": 8, "align": "center", "radius": 8, "border": 1, "border_color": "@line", "background": "@card" },
+          "animate": { "from": { "opacity": 0 }, "duration": 150 },
+          "children": [
+            { "type": "spinner", "props": { "size": "xsmall", "color": "@accent_bright" } },
+            { "type": "text", "props": { "text": "Sending your answer…" }, "style": { "font_size": 13, "color": "@text_muted" } }
+          ]
+        },
         {
           "type": "row",
           "style": { "shrink": 0, "margin": [0, 8, 8, 8], "padding": [6, 6, 6, 10], "gap": 6, "align": "center", "radius": 8, "border": 1, "border_color": "@line", "background": "@composer" },
@@ -1316,8 +1301,8 @@
   "motion": {
     // Spinners and pulsing lines redraw at 30 / 10 fps instead of 60 / 20: with eight live tiles that
     // halves the redraw work and keeps CPU down.
-    "animation_fps": 30,
-    "pulse_fps": 10,
+    "animation_fps": 12,
+    "pulse_fps": 4,
     // A springy glide, so tiles settle into new cells with a little bounce, like iPhone icons.
     "move": { "duration": 280, "easing": "spring" },
     "enter": { "duration": 160 },
@@ -1359,6 +1344,22 @@
     // its own header, so the panel's is hidden.
     { "id": "designer", "set": { "if": "false" } },
     { "id": "designer-header", "set": { "if": "false" } },
+    // Full-screen chat: once the last question on the card is answered, a spinner replaces the card until
+    // Claude picks it up (scripts/answer_watch.rs).
+    { "id": "waiting", "set": { "if": "(.selected.chat.screen | not) and ((.data.answering[.selected.chat.id] // null) == null or .selected.chat.state != \"waiting\" or ((.selected.chat.waiting_on.questions // .selected.chat.waiting_on.tool_input.questions // []) | length) > ((.data.answering[.selected.chat.id].question // 0) + 1))" } },
+    {
+      "insert": {
+        "id": "waiting-sending",
+        "if": "(.data.answering[.selected.chat.id] // null) != null and .selected.chat.state == \"waiting\" and ((.selected.chat.waiting_on.questions // .selected.chat.waiting_on.tool_input.questions // []) | length) <= ((.data.answering[.selected.chat.id].question // 0) + 1)",
+        "type": "row",
+        "style": { "width": "full", "max_width": 916, "self": "center", "margin": [0, 28, 10, 28], "padding": [12, 14], "gap": 8, "align": "center", "radius": 10, "border": 1, "border_color": "@line", "background": "@card" },
+        "children": [
+          { "type": "spinner", "props": { "size": "xsmall", "color": "@accent_bright" } },
+          { "type": "text", "props": { "text": "Sending your answer…" }, "style": { "font_size": 13.5, "color": "@text_muted" } }
+        ]
+      },
+      "after": "waiting"
+    },
     // The brand at the top of the sidebar: a bigger icon and "turtwig" in a playful face.
     { "id": "brand", "set": { "style": { "height": 44, "padding": [6, 8, 0, 6], "gap": 10, "align": "center" } } },
     // Click the icon: it hops twice (an eased offset driven by state.brand_hop).
@@ -1527,7 +1528,9 @@
                 "drop_zones": { "tile": "inside" },
                 "on": { "drop_item": { "accept": "tile", "do": { "do": "tiles.move", "dragged": "{{ .dragged }}", "to": "{{ .cell.i }}" } } },
                 "children": [
-                  { "if": ".cell.c.kind == \"agent\" and .cell.c.id != .app.drag.value", "type": "AgentTile", "props": { "c": "{{ .cell.c.c }}" } },
+                  // `off`: the cell is scrolled more than 200 pt out of view, so its transcript isn't built
+                  // or drawn (a big per-frame cost with many tiles); it comes back as soon as it nears view.
+                  { "if": ".cell.c.kind == \"agent\" and .cell.c.id != .app.drag.value", "type": "AgentTile", "props": { "c": "{{ .cell.c.c }}", "off": "{{ ((.app.layout[\"main-area\"].w // 1200) as $w | if $w < 900 then 1 elif $w < 1400 then 2 elif $w < 2000 then 3 else 4 end) as $cols | ((([(.state.tile_slots // {})[]] | max) // -1) + 1) as $n | ((($n / $cols) | ceil) + 1) as $rows | (.app.window.height // 1000) as $wh | ([((($wh - 110) / 2) | floor), 340] | max) as $ch | ($rows * $ch + ($rows - 1) * 10 + 16) as $content | ($wh - 58) as $view | ([$content - $view, 1] | max) as $max | ([($view * $view / $content), 40] | max) as $th | ([$view - 16 - $th, 1] | max) as $track | ([[(.state.grid_thumb // 0), $track] | min, 0] | max) as $s | (if $content <= $view then 0 else ($s / $track * $max) end) as $S | (2 + ((.cell.i / $cols) | floor) * ($ch + 10)) as $top | ($top >= $S + $view + 200 or $top + $ch <= $S - 200) }}" } },
                   { "if": ".cell.c.kind == \"term\" and .cell.c.id != .app.drag.value", "type": "TermTile", "props": { "t": "{{ .cell.c.t }}" } },
                   { "if": ".cell.c.kind == \"redo\" and .cell.c.id != .app.drag.value", "type": "RedoTile", "props": { "r": "{{ .cell.c.t }}" } },
                   { "if": ".cell.c.kind == \"designer\" and .cell.c.id != .app.drag.value", "type": "DesignerTile" },

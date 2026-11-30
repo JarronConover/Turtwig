@@ -542,7 +542,7 @@ fn fast_tick() {
         *c.borrow_mut() += 1;
         *c.borrow()
     });
-    if n % 8 == 0 {
+    if n % 4 == 0 {
         tick();
     }
 }
@@ -722,6 +722,7 @@ fn init() {
         for t in redo_tiles() {
             fetch(t["id"].as_str().unwrap_or("").to_string());
         }
-        ab::every(120, || fast_tick());
+        // 4 times a second: smooth enough for streaming text, half the wake-ups of before.
+        ab::every(250, || fast_tick());
     });
 }
