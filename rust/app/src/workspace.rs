@@ -409,6 +409,8 @@ pub struct Workspace {
     script_timers: HashMap<u64, Task<()>>,
     pub(crate) ctx_rev: u64,
     ctx_cache: Option<(u64, std::time::Instant, std::rc::Rc<str>)>,
+    /** Counts the script context texts built (see `script_context_gen`). */
+    ctx_text_gen: u64,
     /** context_data, and what it was built for: (ctx_rev, model seq, transcript revisions, frame). */
     ctx_data: std::cell::RefCell<Option<((u64, u64, u64, u64), std::time::Instant, Val)>>,
     chat_json_memo: std::cell::RefCell<Option<HashMap<String, Value>>>,
@@ -710,6 +712,7 @@ impl Workspace {
             script_timers: HashMap::new(),
             ctx_rev: 0,
             ctx_cache: None,
+            ctx_text_gen: 0,
             ctx_data: Default::default(),
             chat_json_memo: Default::default(),
             sidebar_order_written: Default::default(),
@@ -1018,9 +1021,36 @@ impl Workspace {
         if let Some(Value::Object(app)) = ctx.get_mut("app") {
             app.remove("layout");
         }
+        // Chats are listed once, at `.chats`: a worktree's `chats` (under `.worktrees`, `.projects[].items`
+        // and `.selected`) hold their ids, so every script doesn't parse each chat four times over.
+        let ids = |v: &mut Value| {
+            if let Some(Value::Array(chats)) = v.get_mut("chats") {
+                *chats = chats.iter().map(|c| c.get("id").cloned().unwrap_or(Value::Null)).collect();
+            }
+        };
+        for w in ctx.get_mut("worktrees").and_then(Value::as_array_mut).into_iter().flatten() {
+            ids(w);
+        }
+        for p in ctx.get_mut("projects").and_then(Value::as_array_mut).into_iter().flatten() {
+            for w in p.get_mut("items").and_then(Value::as_array_mut).into_iter().flatten() {
+                ids(w);
+            }
+        }
+        if let Some(sel) = ctx.get_mut("selected") {
+            ids(sel);
+            if let Some(w) = sel.get_mut("worktree") {
+                ids(w);
+            }
+        }
         let text: std::rc::Rc<str> = std::rc::Rc::from(ctx.to_string());
+        self.ctx_text_gen += 1;
         self.ctx_cache = Some((self.ctx_rev, std::time::Instant::now(), text.clone()));
         text
+    }
+
+    /** Which context text scripts hold now: the same number again means `ab::context()` can keep its parse. */
+    pub(crate) fn script_context_gen(&self) -> u64 {
+        self.ctx_text_gen
     }
 
     pub(crate) fn script_deliver(&mut self, message: Value, window: &mut Window, cx: &mut Context<Self>) {
@@ -1028,8 +1058,9 @@ impl Workspace {
             return;
         }
         let ctx = self.script_context();
+        let gen = self.script_context_gen();
         let Some(scripts) = self.scripts.as_mut() else { return };
-        let outs = scripts.deliver(message, ctx);
+        let outs = scripts.deliver(message, ctx, gen);
         for m in outs {
             self.script_out(m, window, cx);
         }
@@ -2260,9 +2291,10 @@ impl Workspace {
                 let result = cx.background_spawn(async move { crate::script::build(&build, &options) }).await;
                 this.update_in(cx, |ws, window, cx| {
                     let ctx = ws.script_context();
+                    let gen = ws.script_context_gen();
                     let Some(s) = ws.scripts.as_mut().filter(|s| s.generation == generation) else { return };
-                    let mut outs = s.built(&name, result, ctx.clone());
-                    outs.extend(s.deliver_named(&name, json!({"type": "event", "name": "start", "payload": null}), ctx));
+                    let mut outs = s.built(&name, result, ctx.clone(), gen);
+                    outs.extend(s.deliver_named(&name, json!({"type": "event", "name": "start", "payload": null}), ctx, gen));
                     for m in outs {
                         ws.script_out(m, window, cx);
                     }
@@ -4825,12 +4857,22 @@ impl Workspace {
             .on_scroll_wheel({
                 // Updating the workspace on every wheel event would draw every region holding a built-in.
                 let view = cx.entity().downgrade();
-                move |_, _, cx| {
+                let list = state.clone();
+                move |e: &ScrollWheelEvent, window, cx| {
                     if view.read_with(cx, |ws, _| ws.select_tip.is_some()).unwrap_or(false) {
                         let _ = view.update(cx, |ws, cx| {
                             ws.select_tip = None;
                             cx.notify();
                         });
+                    }
+                    // A wheel the transcript can take scrolls it alone: it never reaches a `scroll` handler
+                    // around it (a tile page's), which would run an action and redraw the window per event.
+                    let dy = e.delta.pixel_delta(window.line_height()).y;
+                    let top = list.logical_scroll_top();
+                    let at_top = top.item_ix == 0 && top.offset_in_item <= px(0.);
+                    let at_end = list.is_scrolled_to_end().unwrap_or(false);
+                    if (dy > px(0.) && !at_top) || (dy < px(0.) && !at_end) {
+                        cx.stop_propagation();
                     }
                 }
             })

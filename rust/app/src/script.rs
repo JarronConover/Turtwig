@@ -44,6 +44,8 @@ struct Instance {
 struct Host {
     outbox: Vec<Value>,
     context: Rc<str>,
+    /** Which context text this is; a script keeps its parse while it stays the same. */
+    context_gen: u64,
     /** A sync call's answer, until the script `take`s it. */
     answer: Vec<u8>,
 }
@@ -149,7 +151,7 @@ impl Scripts {
             let hash = hash_of(&[&source, &sdk, &deps]);
             match std::fs::read(s.cached(&name, &hash)) {
                 Ok(wasm) => {
-                    s.start(&name, &wasm, Rc::from("{}"));
+                    s.start(&name, &wasm, Rc::from("{}"), 0);
                 }
                 Err(_) => {
                     s.building.push(name.clone());
@@ -171,10 +173,10 @@ impl Scripts {
     }
 
     /** A build finished: start the script (its `init` runs; what it sends comes back), or note why not. */
-    pub fn built(&mut self, name: &str, result: Result<Vec<u8>, String>, context: Rc<str>) -> Vec<Value> {
+    pub fn built(&mut self, name: &str, result: Result<Vec<u8>, String>, context: Rc<str>, context_gen: u64) -> Vec<Value> {
         self.building.retain(|n| n != name);
         match result {
-            Ok(wasm) => self.start(name, &wasm, context),
+            Ok(wasm) => self.start(name, &wasm, context, context_gen),
             Err(e) => {
                 self.errors.push(format!("script {name}: {e}"));
                 vec![]
@@ -182,8 +184,8 @@ impl Scripts {
         }
     }
 
-    fn start(&mut self, name: &str, wasm: &[u8], context: Rc<str>) -> Vec<Value> {
-        match self.instantiate(name, wasm, context) {
+    fn start(&mut self, name: &str, wasm: &[u8], context: Rc<str>, context_gen: u64) -> Vec<Value> {
+        match self.instantiate(name, wasm, context, context_gen) {
             Ok(mut inst) => {
                 let index = self.instances.len();
                 let out: Vec<Value> = std::mem::take(&mut inst.store.data_mut().outbox);
@@ -197,7 +199,7 @@ impl Scripts {
         }
     }
 
-    fn instantiate(&self, name: &str, wasm: &[u8], context: Rc<str>) -> Result<Instance, String> {
+    fn instantiate(&self, name: &str, wasm: &[u8], context: Rc<str>, context_gen: u64) -> Result<Instance, String> {
         use wasmtime::{Caller, Extern, Linker, Module, Store};
         let engine = engine();
         let module = Module::new(engine, wasm).map_err(|e| e.to_string())?;
@@ -228,6 +230,7 @@ impl Scripts {
                 let args: Value = serde_json::from_str(&text(&mut caller, ap, al)).unwrap_or(Value::Null);
                 let answer = match name.as_str() {
                     "context" => caller.data().context.to_string(),
+                    "context_gen" => caller.data().context_gen.to_string(),
                     "read" => std::fs::read_to_string(expand(args["path"].as_str().unwrap_or(""))).map(|t| Value::String(t).to_string()).unwrap_or_else(|_| "null".into()),
                     other => match pure_call(other, &args) {
                         Some(Ok(v)) => json!({"value": v}).to_string(),
@@ -247,7 +250,7 @@ impl Scripts {
                 }
             })
             .map_err(|e| e.to_string())?;
-        let mut store = Store::new(engine, Host { context, ..Default::default() });
+        let mut store = Store::new(engine, Host { context, context_gen, ..Default::default() });
         store.set_epoch_deadline(self.ticks());
         let instance = linker.instantiate(&mut store, &module).map_err(|e| e.to_string())?;
         let memory = instance.get_memory(&mut store, "memory").ok_or("the script exports no memory")?;
@@ -331,7 +334,7 @@ impl Scripts {
         !self.instances.is_empty()
     }
 
-    pub fn deliver(&mut self, message: Value, context: Rc<str>) -> Vec<Value> {
+    pub fn deliver(&mut self, message: Value, context: Rc<str>, context_gen: u64) -> Vec<Value> {
         let targets: Vec<(usize, Value)> = match message["type"].as_str().unwrap_or("") {
             "action" => message["name"].as_str().and_then(|n| self.action_owner.get(n)).map(|i| vec![(*i, message.clone())]).unwrap_or_default(),
             "event" => {
@@ -348,24 +351,25 @@ impl Scripts {
         };
         let mut out = vec![];
         for (i, m) in targets {
-            out.extend(self.deliver_to(i, &m, context.clone()));
+            out.extend(self.deliver_to(i, &m, context.clone(), context_gen));
         }
         out
     }
 
     /** Delivers to the script named `name` only (its `start` after a late build). */
-    pub fn deliver_named(&mut self, name: &str, message: Value, context: Rc<str>) -> Vec<Value> {
+    pub fn deliver_named(&mut self, name: &str, message: Value, context: Rc<str>, context_gen: u64) -> Vec<Value> {
         match self.instances.iter().position(|i| i.name == name) {
-            Some(i) => self.deliver_to(i, &message, context),
+            Some(i) => self.deliver_to(i, &message, context, context_gen),
             None => vec![],
         }
     }
 
-    fn deliver_to(&mut self, index: usize, message: &Value, context: Rc<str>) -> Vec<Value> {
+    fn deliver_to(&mut self, index: usize, message: &Value, context: Rc<str>, context_gen: u64) -> Vec<Value> {
         let ticks = self.ticks();
         let Some(inst) = self.instances.get_mut(index) else { return vec![] };
         let bytes = message.to_string().into_bytes();
         inst.store.data_mut().context = context;
+        inst.store.data_mut().context_gen = context_gen;
         inst.store.set_epoch_deadline(ticks);
         let result = (|| -> Result<(), wasmtime::Error> {
             let ptr = inst.alloc.call(&mut inst.store, bytes.len() as u32)?;
@@ -689,17 +693,20 @@ fn init() {
         let mut s = Scripts::load(&inline, options.clone(), 1).unwrap();
         let (b, o) = s.take_builds().pop().expect("a build");
         let wasm = build(&b, &o).expect("it compiles");
-        let out = s.built("hello.rs", Ok(wasm), Rc::from("{}"));
+        let out = s.built("hello.rs", Ok(wasm), Rc::from("{}"), 1);
         assert!(out.is_empty(), "{out:?}");
         assert!(s.has_action("greet"));
-        let out = s.deliver(json!({"type": "action", "name": "greet", "args": {"who": "tj"}}), Rc::from(r#"{"host":"mac"}"#));
+        let out = s.deliver(json!({"type": "action", "name": "greet", "args": {"who": "tj"}}), Rc::from(r#"{"host":"mac"}"#), 2);
         assert_eq!(out[0]["action"], json!({"do": "state.set", "key": "greeting", "value": "hi tj from mac"}));
         let id = out[1]["id"].as_u64().unwrap();
-        let out = s.deliver(json!({"type": "reply", "id": id, "result": {"stdout": "hi\n"}}), Rc::from("{}"));
+        let out = s.deliver(json!({"type": "reply", "id": id, "result": {"stdout": "hi\n"}}), Rc::from("{}"), 3);
         assert_eq!(out[0], json!({"type": "data", "name": "echo", "value": "hi\n"}));
-        let out = s.deliver(json!({"type": "event", "name": "start"}), Rc::from("{}"));
+        let out = s.deliver(json!({"type": "event", "name": "start"}), Rc::from("{}"), 3);
         assert_eq!(out[0]["text"], "started");
-        s.deliver(json!({"type": "action", "name": "spin"}), Rc::from("{}"));
+        // Only the events a script listens for reach it (`ab::on` tells the app which).
+        assert!(s.instances[0].listens.contains("start"));
+        assert!(s.deliver(json!({"type": "event", "name": "model"}), Rc::from("{}"), 3).is_empty());
+        s.deliver(json!({"type": "action", "name": "spin"}), Rc::from("{}"), 3);
         assert!(s.errors.last().is_some_and(|e| e.contains("ran longer than 200 ms")), "{:?}", s.errors);
         let again = Scripts::load(&inline, options, 2).unwrap();
         assert!(again.building.is_empty(), "the second load uses the cached build");

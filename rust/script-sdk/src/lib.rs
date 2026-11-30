@@ -21,6 +21,8 @@ struct Registry {
     overlay_state: serde_json::Map<String, Value>,
     overlay_data: serde_json::Map<String, Value>,
     context: Option<Value>,
+    /** Which context text `context` was parsed from (the app's `context_gen`). */
+    context_gen: String,
 }
 
 thread_local! {
@@ -119,9 +121,19 @@ pub fn run(action: Value) {
 
 /** The context settings expressions see, with this delivery's `set`s and `data`s already in it. */
 pub fn context() -> Value {
-    let mut c = REG.with(|r| r.borrow().context.clone()).unwrap_or_else(|| {
+    // The parse is kept across deliveries while the app hands out the same context text.
+    let gen = host::sync_text("context_gen", "{}");
+    let cached = REG.with(|r| {
+        let r = r.borrow();
+        (r.context_gen == gen).then(|| r.context.clone()).flatten()
+    });
+    let mut c = cached.unwrap_or_else(|| {
         let c: Value = serde_json::from_str(&host::sync_text("context", "{}")).unwrap_or(Value::Null);
-        REG.with(|r| r.borrow_mut().context = Some(c.clone()));
+        REG.with(|r| {
+            let mut r = r.borrow_mut();
+            r.context = Some(c.clone());
+            r.context_gen = gen;
+        });
         c
     });
     REG.with(|r| {
@@ -345,7 +357,6 @@ pub fn deliver(raw: &str) {
         let mut r = r.borrow_mut();
         r.overlay_state.clear();
         r.overlay_data.clear();
-        r.context = None;
     });
     match m["type"].as_str().unwrap_or("") {
         "action" => {
