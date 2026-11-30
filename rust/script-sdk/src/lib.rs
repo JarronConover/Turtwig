@@ -102,6 +102,8 @@ pub fn action(name: &str, f: impl FnMut(Value, Value) + 'static) {
 /** Handles an event (`start` on each load, `model`, the settings events, your own `emit`s): `f(payload, ctx)`. */
 pub fn on(event: &str, f: impl FnMut(Value, Value) + 'static) {
     REG.with(|r| r.borrow_mut().events.entry(event.to_string()).or_default().push(Box::new(f)));
+    // The app delivers an event only to the scripts listening for it (each delivery costs a context parse).
+    send(json!({"type": "listen", "name": event}));
 }
 
 /** Runs any action: `json!({"do": "select", ...})`, or a name like `json!("nav.back")`. */

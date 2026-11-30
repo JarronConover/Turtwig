@@ -3,7 +3,7 @@ by wasmtime, rebuilt on every change. Each reaches the app through the `ab` crat
 
 use crate::settings;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::io::{Read as _, Write as _};
 use std::rc::Rc;
@@ -36,6 +36,8 @@ struct Instance {
     memory: wasmtime::Memory,
     /** The script's own ids (timers, replies, processes) -> the ids the app sees. */
     ids: HashMap<u64, u64>,
+    /** The events it handles (`ab::on`); none known (a script built with an older SDK): every event. */
+    listens: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -254,7 +256,7 @@ impl Scripts {
         let init = instance.get_typed_func::<(), ()>(&mut store, "ab_init").map_err(|e| e.to_string())?;
         store.set_epoch_deadline(self.ticks());
         init.call(&mut store, ()).map_err(|e| self.trap_text(&e))?;
-        Ok(Instance { name: name.to_string(), store, alloc, deliver, memory, ids: HashMap::new() })
+        Ok(Instance { name: name.to_string(), store, alloc, deliver, memory, ids: HashMap::new(), listens: HashSet::new() })
     }
 
     fn ticks(&self) -> u64 {
@@ -279,6 +281,12 @@ impl Scripts {
                         self.actions.push(n.to_string());
                     }
                     self.action_owner.insert(n.to_string(), index);
+                }
+                continue;
+            }
+            if m["type"] == "listen" {
+                if let (Some(n), Some(inst)) = (m["name"].as_str(), self.instances.get_mut(index)) {
+                    inst.listens.insert(n.to_string());
                 }
                 continue;
             }
@@ -326,7 +334,10 @@ impl Scripts {
     pub fn deliver(&mut self, message: Value, context: Rc<str>) -> Vec<Value> {
         let targets: Vec<(usize, Value)> = match message["type"].as_str().unwrap_or("") {
             "action" => message["name"].as_str().and_then(|n| self.action_owner.get(n)).map(|i| vec![(*i, message.clone())]).unwrap_or_default(),
-            "event" => (0..self.instances.len()).map(|i| (i, message.clone())).collect(),
+            "event" => {
+                let name = message["name"].as_str().unwrap_or("");
+                self.instances.iter().enumerate().filter(|(_, inst)| inst.listens.is_empty() || inst.listens.contains(name)).map(|(i, _)| (i, message.clone())).collect()
+            }
             kind => {
                 let field = if kind == "proc" { "proc" } else { "id" };
                 let Some((i, local)) = message[field].as_u64().and_then(|g| self.owners.get(&g).copied()) else { return vec![] };
