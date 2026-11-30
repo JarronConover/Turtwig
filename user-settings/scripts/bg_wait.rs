@@ -52,7 +52,13 @@ fn check() {
 fn init() {
     ab::on("start", |_, _| {
         check();
-        ab::every(3000, check);
+        // Every 6 s, and only when some open agent is idle (the only case it can change).
+        ab::every(6000, || {
+            let any_idle = ab::context()["chats"].as_array().map(|a| a.iter().any(|c| c["open"].as_bool() == Some(true) && c["state"].as_str() == Some("idle"))).unwrap_or(false);
+            if any_idle {
+                check();
+            }
+        });
     });
     ab::on("chat.finished", |_, _| {
         ab::after(500, check);

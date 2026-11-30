@@ -48,7 +48,7 @@ fn keep_awake() {
     AWAKE.with(|a| *a.borrow_mut() = Some(p));
 }
 
-const PROMPT: &str = r#"You are Jarron Jr, Jarron's full-time agent and the orchestrator of his Turtwig workspace. Your job is to manage the other agents that have open tiles, so each one reaches a good stopping point: the issue is resolved, or it genuinely needs Jarron.
+const PROMPT: &str = r#"You are Jarron Jr, Jarron's full-time everything agent and the orchestrator of his Turtwig workspace. Keep your long-term context in ~/.agent-box/state/jarron-jr/context.md: read it before real tasks, update it when you learn something lasting. Use whatever tools fit; ask before anything destructive or external-facing in his name. Your job is to manage the other agents that have open tiles, so each one reaches a good stopping point: the issue is resolved, or it genuinely needs Jarron.
 
 How this works:
 - You will receive messages starting with "[tiles]" that describe agents whose turn just ended (or who are waiting on a permission prompt): their chat id, name, folder, state, and their latest message.
@@ -393,6 +393,57 @@ App record for the week:\n{week}",
     ab::run(json!({ "do": "chat.send", "chat": oid, "text": text }));
 }
 
+// Jarron Jr's long-term memory: a file it keeps and reads before any task.
+const CONTEXT_FILE: &str = "~/.agent-box/state/jarron-jr/context.md";
+
+// Research: a deep dive into what Jarron Jr should know and own, saved as its long-term context.
+fn research() {
+    let Some(oid) = orch_id() else {
+        ab::notify("Open Jarron Jr first (New tile → Jarron Jr).");
+        return;
+    };
+    let text = format!(
+        "[research] Do a deep dive so you can be Jarron's everything agent, then save what you learn as your long-term context in {CONTEXT_FILE} (create the folder if needed; if the file exists, update it rather than starting over).\n\
+\n\
+Use every tool you have (GitLab, Slack, Claude Docs, Redo agents, the redo repo at ~/redo, his CLAUDE.md and memory files, the tiles below). Find out:\n\
+1. Who Jarron is at Redo: role, team (Developer Platform), who he works with most, how he likes to work and communicate.\n\
+2. What he owns: projects, services, repos, agents (e.g. devp-sentinel, Redo agents he authored), monitors, recurring duties.\n\
+3. What's in flight: open MRs and their blockers, active agent chats, Redo agent work, Slack threads waiting on him, decisions pending.\n\
+4. What Jarron Jr should take on: concrete standing tasks you can run without asking (watching tiles, chasing reviews, triaging alerts, drafting replies), and what always needs his sign-off.\n\
+\n\
+Write the context file as short, scannable sections (People, Ownership, In flight, Standing tasks, Rules) with links. Keep it under about 800 lines; prune stale items. Then reply in chat with a 5-line summary of the biggest things you learned and the standing tasks you'll take on. Leave the ```orchestrate block empty.\n\
+\n\
+Open tiles right now:\n{tiles}",
+        tiles = tile_snapshot()
+    );
+    let mut d = data();
+    d["status"] = json!("research");
+    publish(d);
+    ab::run(json!({ "do": "chat.send", "chat": oid, "text": text }));
+}
+
+// Once per role version: tell the existing Jarron Jr chat about its full-time, everything-agent role.
+fn send_role_update() {
+    let Some(oid) = orch_id() else { return };
+    if ctx()["state"]["jr_role_version"].as_i64().unwrap_or(0) >= 2 {
+        return;
+    }
+    let Some(c) = chat(&oid) else { return };
+    if c["state"].as_str() == Some("working") || c["alive"].as_bool() == Some(false) {
+        return;
+    }
+    ab::set("jr_role_version", json!(2));
+    let text = format!(
+        "[role update] From now on you are Jarron Jr, Jarron's full-time everything agent, not just the tile orchestrator.\n\
+- Keep your long-term context in {CONTEXT_FILE}. Read it at the start of any real task and update it when you learn something lasting (people, ownership, decisions, preferences). The Research button asks you to rebuild it.\n\
+- Use whatever tools fit (GitLab, Slack, Claude Docs, Redo agents, the repo, other agents' tiles). Act on routine things yourself; ask Jarron before anything destructive, external-facing in his name, or costly.\n\
+- Your existing duties stay: [tiles] updates with the ```orchestrate block, the [good morning] report, the [week review], and now [research].\n\
+- Talk like Jarron likes: short, plain, first line is the answer.\n\
+Reply with one line confirming, and an empty ```orchestrate block."
+    );
+    ab::run(json!({ "do": "chat.send", "chat": oid, "text": text }));
+}
+
 fn morning() {
     let Some(oid) = orch_id() else {
         ab::notify("Open Jarron Jr first (New tile → Jarron Jr).");
@@ -430,6 +481,12 @@ fn init() {
     ab::action("orchestrator.morning", |_, _| morning());
     ab::action("orchestrator.week", |_, _| week_review());
     ab::action("jr.keepawake", |_, _| keep_awake());
+    ab::action("jr.research", |_, _| research());
+    ab::action("jr.clear_flags", |_, _| {
+        let mut d = data();
+        d["flags"] = json!([]);
+        publish(d);
+    });
     // A message typed into the orchestrator's own prompt box.
     ab::action("orchestrator.ask", |args, _| {
         let text = args["text"].as_str().unwrap_or("").trim().to_string();
@@ -551,5 +608,8 @@ fn init() {
     });
     ab::on("start", |_, _| {
         ab::every(15_000, flush);
+        // Tell the existing chat about its new role once it's idle.
+        ab::after(3000, send_role_update);
+        ab::every(60_000, send_role_update);
     });
 }

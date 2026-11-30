@@ -36,11 +36,17 @@ fn new_id() -> String {
     format!("i{}{}", (n * 1000.0) as i64 % 100_000_000, s)
 }
 
-// A line and its sub-items: the range [p, end) of lines after it that are indented deeper.
+// Which list a line is in: "active" (default) or "backlog".
+fn section(i: &Value) -> &str {
+    i["section"].as_str().unwrap_or("active")
+}
+
+// A line and its sub-items: the range [p, end) of lines after it in the same section, indented deeper.
 fn family(list: &[Value], p: usize) -> (usize, usize) {
     let level = list[p]["indent"].as_i64().unwrap_or(0);
+    let sec = section(&list[p]).to_string();
     let mut end = p + 1;
-    while end < list.len() && list[end]["indent"].as_i64().unwrap_or(0) > level {
+    while end < list.len() && list[end]["indent"].as_i64().unwrap_or(0) > level && section(&list[end]) == sec {
         end += 1;
     }
     (p, end)
@@ -48,7 +54,9 @@ fn family(list: &[Value], p: usize) -> (usize, usize) {
 
 // The input of one checklist line, as the app names it (node id + the tile's and item's keys).
 fn input_id(tile: &str, item: &str) -> String {
-    format!("note-input[term:{tile}][{item}]")
+    // Lines sit inside their section's list, so the section key is part of the id.
+    let sec = items(tile).iter().find(|i| i["id"].as_str() == Some(item)).map(|i| section(i).to_string()).unwrap_or_else(|| "active".into());
+    format!("note-input[term:{tile}][{sec}][{item}]")
 }
 
 fn focus(tile: &str, item: &str) {
@@ -57,12 +65,23 @@ fn focus(tile: &str, item: &str) {
 }
 
 fn add(tile: &str, after: Option<&str>) {
+    add_in(tile, after, None);
+}
+
+fn add_in(tile: &str, after: Option<&str>, sec: Option<&str>) {
     let mut list = items(tile);
     let id = new_id();
-    let at = after.and_then(|a| list.iter().position(|i| i["id"].as_str() == Some(a))).map(|p| p + 1).unwrap_or(list.len());
+    let after_pos = after.and_then(|a| list.iter().position(|i| i["id"].as_str() == Some(a)));
+    // A new line joins the section of the line it follows (or the one asked for).
+    let sec = sec.map(|s| s.to_string()).or(after_pos.map(|p| section(&list[p]).to_string())).unwrap_or_else(|| "active".into());
+    let at = match after_pos {
+        Some(p) => p + 1,
+        // "Add item" in a section: after that section's last line.
+        None => list.iter().rposition(|i| section(i) == sec).map(|p| p + 1).unwrap_or(list.len()),
+    };
     // A new line keeps the indent of the line it follows (sub-items stay sub-items).
-    let indent = if at > 0 { list[at - 1]["indent"].as_i64().unwrap_or(0) } else { 0 };
-    list.insert(at, json!({ "id": id, "done": false, "indent": indent }));
+    let indent = match after_pos { Some(p) => list[p]["indent"].as_i64().unwrap_or(0), None => 0 };
+    list.insert(at, json!({ "id": id, "done": false, "indent": indent, "section": sec }));
     save(tile, list);
     ab::set("note_focus", json!(format!("{tile}:{id}")));
 }
@@ -82,15 +101,40 @@ fn init() {
     ab::action("notes.add", |args, _| {
         let tile = args["tile"].as_str().unwrap_or("").to_string();
         let after = args["after"].as_str().map(|s| s.to_string());
-        add(&tile, after.as_deref());
+        let sec = args["section"].as_str().map(|s| s.to_string());
+        add_in(&tile, after.as_deref(), sec.as_deref());
+    });
+    // Drop a line on a section's header: it (and its sub-items) move to the end of that section.
+    ab::action("notes.to_section", |args, _| {
+        let tile = args["tile"].as_str().unwrap_or("").to_string();
+        let item = args["dragged"].as_str().unwrap_or("").rsplit(':').next().unwrap_or("").to_string();
+        let sec = args["section"].as_str().unwrap_or("active").to_string();
+        let list = items(&tile);
+        let Some(p) = list.iter().position(|i| i["id"].as_str() == Some(item.as_str())) else { return };
+        let (s, e) = family(&list, p);
+        let base = list[s]["indent"].as_i64().unwrap_or(0);
+        let moving: Vec<Value> = list[s..e].iter().cloned().map(|mut m| {
+            m["section"] = json!(sec);
+            let lvl = m["indent"].as_i64().unwrap_or(0);
+            m["indent"] = json!((lvl - base).max(0));
+            m
+        }).collect();
+        let mut rest: Vec<Value> = list[..s].iter().chain(list[e..].iter()).cloned().collect();
+        let at = rest.iter().rposition(|i| section(i) == sec && !i["done"].as_bool().unwrap_or(false)).map(|q| q + 1).unwrap_or(rest.len());
+        for (k, m) in moving.into_iter().enumerate() {
+            rest.insert(at + k, m);
+        }
+        save(&tile, rest);
     });
     // ↑ / ↓: move to the line above / below (↑ on the first line goes to the title).
     ab::action("notes.move", |args, _| {
         let tile = args["tile"].as_str().unwrap_or("").to_string();
         let item = args["item"].as_str().unwrap_or("");
         let dir = args["dir"].as_i64().unwrap_or(1);
-        // Only open lines are in the list (checked ones sit in Completed).
-        let list: Vec<Value> = items(&tile).into_iter().filter(|i| !i["done"].as_bool().unwrap_or(false)).collect();
+        // Only open lines of the same section (checked ones sit in Completed).
+        let all = items(&tile);
+        let sec = all.iter().find(|i| i["id"].as_str() == Some(item)).map(|i| section(i).to_string()).unwrap_or_else(|| "active".into());
+        let list: Vec<Value> = all.into_iter().filter(|i| !i["done"].as_bool().unwrap_or(false) && section(i) == sec).collect();
         let Some(p) = list.iter().position(|i| i["id"].as_str() == Some(item)) else { return };
         let target = p as i64 + dir;
         if target < 0 {
@@ -178,10 +222,13 @@ fn init() {
         let mut rest: Vec<Value> = list[..s].iter().chain(list[e..].iter()).cloned().collect();
         let Some(tp) = rest.iter().position(|i| i["id"].as_str() == Some(target.as_str())) else { return };
         let target_level = rest[tp]["indent"].as_i64().unwrap_or(0);
+        let target_sec = section(&rest[tp]).to_string();
         let shift = target_level - moving[0]["indent"].as_i64().unwrap_or(0);
         for m in &mut moving {
             let lvl = m["indent"].as_i64().unwrap_or(0);
             m["indent"] = json!((lvl + shift).clamp(0, 6));
+            // Dropped next to a line in the other list: it moves to that list.
+            m["section"] = json!(target_sec);
         }
         let at = if after { family(&rest, tp).1 } else { tp };
         for (k, m) in moving.into_iter().enumerate() {
