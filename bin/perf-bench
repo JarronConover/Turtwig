@@ -16,8 +16,8 @@ def abx(*args, wait=True):
     return subprocess.run(cmd, capture_output=True, text=True).stdout
 
 
-def do(action):
-    abx("do", json.dumps(action))
+def do(action, wait=True):
+    abx("do", json.dumps(action), wait=wait)
 
 
 def inspect():
@@ -59,12 +59,14 @@ def main():
         sys.exit(2)
     chat, x, y, w, h = cells[0]
     cx, cy = int(x + w / 2), int(y + h * 0.6)
-    do({"do": "ui.pointer", "x": cx - 20, "y": cy, "to_x": cx, "to_y": cy, "ms": 100})
-    time.sleep(0.3)
-    # Scroll: 2 s of wheel at 120 events/s, up then down, like a trackpad swipe.
-    for dy in (12, -12, 12, -12):
-        do({"do": "ui.pointer", "x": cx, "y": cy, "to_x": cx, "to_y": cy, "ms": 500, "wheel": dy})
-        time.sleep(0.05)
+    do({"do": "ui.pointer", "x": cx - 20, "y": cy, "to_x": cx, "to_y": cy, "ms": 100}, wait=False)
+    time.sleep(0.4)
+    # Scroll: two 1 s swipes of wheel at 120 events/s, up then down. One request each and no waiting: a
+    # waited request makes the app write inspect.json (20 ms) and redraw, which would be measured.
+    do({"do": "ui.pointer", "x": cx, "y": cy, "to_x": cx, "to_y": cy, "ms": 1000, "wheel": 10}, wait=False)
+    time.sleep(1.15)
+    do({"do": "ui.pointer", "x": cx, "y": cy, "to_x": cx, "to_y": cy, "ms": 1000, "wheel": -10}, wait=False)
+    time.sleep(1.0)
     p = perf()
     results["scroll_avg_ms"] = p["avg_frame_ms"]
     results["scroll_max_ms"] = p["max_frame_ms"]
@@ -76,10 +78,11 @@ def main():
     # Cached open: show another tile's chat, then the first again (its transcript is loaded).
     if len(cells) > 1:
         other = cells[1][0]
-        do({"do": "chat.show", "chat": other})
-        time.sleep(0.6)
-        do({"do": "chat.show", "chat": chat})
-        time.sleep(0.6)
+        # Not waited on: a waited request writes inspect.json in the opening frame and would count as open time.
+        do({"do": "chat.show", "chat": other}, wait=False)
+        time.sleep(0.8)
+        do({"do": "chat.show", "chat": chat}, wait=False)
+        time.sleep(0.8)
         opens = [o for o in perf()["opens"] if o["chat"] == chat and o["cached"]]
         results["cached_open_ms"] = opens[-1]["ms"] if opens else float("nan")
         results["cached_open_flush_ms"] = opens[-1]["spans"].get("flush", 0) if opens else float("nan")
