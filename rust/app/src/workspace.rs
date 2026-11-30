@@ -235,12 +235,12 @@ pub struct Workspace {
     pub(crate) input_submits: HashMap<String, (Value, jaq_json::Val)>,
     /** Chats whose older lines are being fetched. */
     /** Chats loading older lines; true: filling in after a quick first page, with no chip. */
-    loading_earlier: HashMap<String, bool>,
+    pub(crate) loading_earlier: HashMap<String, bool>,
     /** When each chat was last the one shown, for letting go of transcripts not looked at lately. */
     chat_seen: HashMap<String, std::time::Instant>,
     worktree_seen: HashMap<String, std::time::Instant>,
     /** What a dropped transcript still tells the sidebar: its newest reply and the model it came from. */
-    dropped: HashMap<String, (Option<String>, Option<String>)>,
+    pub(crate) dropped: HashMap<String, (Option<String>, Option<String>)>,
     /** The open completion list under a composer: (chat, trigger, entries, selected). */
     pub(crate) completion: Option<(String, String, Vec<crate::completions::Entry>, usize)>,
     /** Messages typed while a chat was working, sent one per turn as it finishes (`chat.queue`). */
@@ -951,31 +951,58 @@ impl Workspace {
             return;
         }
         let mut asked = false;
+        // Where a flush spends its time (`perf.spans_ms.flush_*`), for the frame that opens a chat.
+        let mut spent = [0f32; 4];
+        let timed = |spent: &mut f32, f: &mut dyn FnMut()| {
+            let t = std::time::Instant::now();
+            f();
+            *spent += t.elapsed().as_secs_f32() * 1000.;
+        };
         for _ in 0..8 {
             if idle(self) {
                 break;
             }
             asked |= self.pending_requests.iter().any(|(r, _)| r.action.get("do").and_then(Value::as_str) == Some("inspect.refresh"));
-            for m in std::mem::take(&mut self.pending_script) {
-                self.script_deliver(m, window, cx);
-            }
-            for (e, extra) in std::mem::take(&mut self.pending_events) {
-                let extra = extra.into_iter().map(|(k, v)| (k, to_val(&v))).collect();
-                self.fire_event(&e, extra, window, cx);
-            }
-            for (req, from) in std::mem::take(&mut self.pending_requests) {
-                self.run_request(req, from, window, cx);
-            }
-            for a in std::mem::take(&mut self.pending_actions) {
-                self.run_action(&a, window, cx);
+            let mut scripts = std::mem::take(&mut self.pending_script);
+            timed(&mut spent[0], &mut || {
+                for m in scripts.drain(..) {
+                    self.script_deliver(m, window, cx);
+                }
+            });
+            let mut events = std::mem::take(&mut self.pending_events);
+            timed(&mut spent[1], &mut || {
+                for (e, extra) in events.drain(..) {
+                    let extra = extra.into_iter().map(|(k, v)| (k, to_val(&v))).collect();
+                    self.fire_event(&e, extra, window, cx);
+                }
+            });
+            let mut requests = std::mem::take(&mut self.pending_requests);
+            timed(&mut spent[2], &mut || {
+                for (req, from) in requests.drain(..) {
+                    self.run_request(req, from, window, cx);
+                }
+            });
+            let mut actions = std::mem::take(&mut self.pending_actions);
+            timed(&mut spent[3], &mut || {
+                for a in actions.drain(..) {
+                    self.run_action(&a, window, cx);
+                }
+            });
+        }
+        {
+            let mut perf = self.perf.borrow_mut();
+            for (k, v) in ["flush_scripts", "flush_events", "flush_requests", "flush_actions"].iter().zip(spent) {
+                perf.spans.insert(k, v);
             }
         }
         // `abx state` reads inspect.json right after asking for it: written now, not on its schedule.
         if asked {
+            let t = std::time::Instant::now();
             let ctx = self.context();
             self.refresh_shown(&ctx, cx);
             self.inspect_at = None;
             self.write_inspect(&ctx, window, cx);
+            self.perf.borrow_mut().spans.insert("flush_inspect", t.elapsed().as_secs_f32() * 1000.);
         }
     }
 
