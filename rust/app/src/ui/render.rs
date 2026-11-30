@@ -603,6 +603,9 @@ impl Workspace {
             }
             if let Some(w) = get("scroll") {
                 el = el.on_scroll_wheel(cx.listener(move |ws, e: &ScrollWheelEvent, window, cx| {
+                    if super::trace_view::wheel_taken(e) {
+                        return;
+                    }
                     let d = e.delta.pixel_delta(window.line_height());
                     let a = super::drive::with_args(&w, &[("dx", Value::from(f32::from(d.x) as f64)), ("dy", Value::from(f32::from(d.y) as f64))]);
                     ws.run_action(&a, window, cx);

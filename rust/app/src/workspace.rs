@@ -4899,17 +4899,12 @@ impl Workspace {
                             cx.notify();
                         });
                     }
-                    // A wheel the transcript can take scrolls it alone: it never reaches a `scroll` handler
-                    // around it (a tile page's), which would run an action and redraw the window per event.
-                    let dy = e.delta.pixel_delta(window.line_height()).y;
-                    let top = list.logical_scroll_top();
-                    let at_top = top.item_ix == 0 && top.offset_in_item <= px(0.);
-                    let at_end = list.is_scrolled_to_end().unwrap_or(false);
-                    if (dy > px(0.) && !at_top) || (dy < px(0.) && !at_end) {
-                        cx.stop_propagation();
-                    }
+                    let _ = (e, window, &list);
                 }
             })
+            // A wheel the transcript can take scrolls it alone: the `scroll` handlers around it (a tile page's)
+            // see it as taken and let it be, instead of running an action and redrawing the window per event.
+            .child(crate::ui::trace_view::wheel_claim_layer(state.clone()))
             .when(drop_attaches, |d| d.on_drop(move |paths: &ExternalPaths, window, cx| {
                 let files = paths.paths().iter().cloned().map(Attachment::Path).collect();
                 let chat = drop_chat.clone();

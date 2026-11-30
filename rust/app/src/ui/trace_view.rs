@@ -916,6 +916,43 @@ pub fn shift_scroll_layer(handle: Option<ScrollHandle>, speed: f32) -> impl Into
     .left_0()
 }
 
+thread_local! {
+    /** The wheel event a scrolling transcript just took (where, when): a `scroll` handler around it lets it be. */
+    static WHEEL_TAKEN: std::cell::Cell<Option<(Point<Pixels>, std::time::Instant)>> = const { std::cell::Cell::new(None) };
+}
+
+/** A layer over a transcript's list: in the capture phase, before any handler around the transcript runs, a
+wheel the list can take (room to scroll its way) is marked as taken, so the page behind doesn't scroll too. */
+pub fn wheel_claim_layer(list: ListState) -> impl IntoElement {
+    canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |_, hitbox, window, _| {
+            let list = list.clone();
+            window.on_mouse_event(move |e: &ScrollWheelEvent, phase, window, _| {
+                if phase != DispatchPhase::Capture || !hitbox.is_hovered(window) {
+                    return;
+                }
+                let dy = e.delta.pixel_delta(window.line_height()).y;
+                let top = list.logical_scroll_top();
+                let at_top = top.item_ix == 0 && top.offset_in_item <= px(0.);
+                let at_end = list.is_scrolled_to_end().unwrap_or(false);
+                if (dy > px(0.) && !at_top) || (dy < px(0.) && !at_end) {
+                    WHEEL_TAKEN.with(|w| w.set(Some((e.position, std::time::Instant::now()))));
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_full()
+    .top_0()
+    .left_0()
+}
+
+/** Whether a transcript under the pointer took this wheel event (see `wheel_claim_layer`). */
+pub fn wheel_taken(e: &ScrollWheelEvent) -> bool {
+    WHEEL_TAKEN.with(|w| w.get().is_some_and(|(at, when)| at == e.position && when.elapsed().as_millis() < 50))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{blocks_of, clock, thought_line, Block};
