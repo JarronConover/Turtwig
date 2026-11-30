@@ -318,6 +318,8 @@ impl Workspace {
                     .into_iter()
                     .enumerate()
                     .map(|(n, p)| {
+                        let name = strip_stamp(&p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), digits);
+                        let menu_ctx = serde_json::json!({"chat": chat_id, "index": i, "name": name, "path": p.to_string_lossy()});
                         if self.is_image_path(&p) {
                             let (w, h) = crate::workspace::fit(&p, mw, mh);
                             let action = serde_json::json!({"do": "image.view", "path": p.to_string_lossy()});
@@ -326,14 +328,15 @@ impl Workspace {
                                 Some(i) => style::apply_plain(img(i).w(px(w)).h(px(h)).object_fit(ObjectFit::Contain), &image_style, theme).into_any_element(),
                                 None => style::apply_plain(div().w(px(w)).h(px(h)), &image_style, theme).into_any_element(),
                             };
-                            self.zoomable(format!("img:{key}:{n}"), thumb.into_any_element(), action, cx)
+                            let thumb = self.zoomable(format!("img:{key}:{n}"), thumb.into_any_element(), action, cx);
+                            self.with_attachment_menu(format!("imgmenu:{key}:{n}"), thumb, "chat.image_menu", menu_ctx, cx)
                         } else {
-                            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                             // `gap` in `chat.file` overrides this one: style::apply refines after it.
-                            style::apply(h_flex().gap(px(6.)), &st("file"), theme)
+                            let chip = style::apply(h_flex().gap(px(6.)), &st("file"), theme)
                                 .child(Icon::empty().path(format!("icons/{file_icon}.svg")).size(px(icon_size)))
-                                .child(strip_stamp(&name, digits))
-                                .into_any_element()
+                                .child(name)
+                                .into_any_element();
+                            self.with_attachment_menu(format!("filemenu:{key}:{n}"), chip, "chat.file_menu", menu_ctx, cx)
                         }
                     })
                     .collect();
@@ -355,19 +358,7 @@ impl Workspace {
                     None => style::apply_plain(div().w(px(w)).h(px(h)), &image_style, theme).into_any_element(),
                 };
                 let image = self.zoomable(format!("img:{key}"), el, action, cx);
-                let image = match self.settings.get("chat.image_menu").and_then(Value::as_array).cloned() {
-                    Some(spec) if !spec.is_empty() => {
-                        let menu_ctx = to_val(&serde_json::json!({"chat": chat_id, "index": i, "name": name}));
-                        let view = cx.entity();
-                        div().id(SharedString::from(format!("imgmenu:{key}"))).child(image).context_menu(move |menu, window, cx| {
-                            let entries = view.read(cx).menu_entries(&spec, &menu_ctx);
-                            let theme = view.read(cx).settings.theme.clone();
-                            super::render::build_menu(menu, entries, &view, &theme, window, cx)
-                        })
-                        .into_any_element()
-                    }
-                    _ => image,
-                };
+                let image = self.with_attachment_menu(format!("imgmenu:{key}"), image, "chat.image_menu", serde_json::json!({"chat": chat_id, "index": i, "name": name}), cx);
                 let row = h_flex().w_full();
                 let row = if *agent { row.justify_start() } else { row.justify_end() };
                 Some(row.child(image).into_any_element())
@@ -390,6 +381,25 @@ impl Workspace {
             _ => None,
         }
     }
+    /** `el` with the right-click menu in settings at `key` (`chat.image_menu`, `chat.file_menu`), its
+    templates run against `ctx`; `el` itself when that menu is empty. */
+    pub(crate) fn with_attachment_menu(&mut self, id: String, el: AnyElement, key: &str, ctx: Value, cx: &mut Context<Self>) -> AnyElement {
+        let Some(spec) = self.settings.get(key).and_then(Value::as_array).filter(|m| !m.is_empty()).cloned() else { return el };
+        let menu_ctx = to_val(&ctx);
+        let tip = ctx.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
+        self.menus.push((id.clone(), tip, std::rc::Rc::new(spec.clone()), menu_ctx.clone()));
+        let view = cx.entity();
+        div()
+            .id(SharedString::from(id))
+            .child(el)
+            .context_menu(move |menu, window, cx| {
+                let entries = view.read(cx).menu_entries(&spec, &menu_ctx);
+                let theme = view.read(cx).settings.theme.clone();
+                super::render::build_menu(menu, entries, &view, &theme, window, cx)
+            })
+            .into_any_element()
+    }
+
     /** An image in the transcript that opens full size (`image.view`) when clicked. */
     fn zoomable(&mut self, id: String, image: AnyElement, action: Value, cx: &mut Context<Self>) -> AnyElement {
         self.clickables.push((id.clone(), label("view_image", "View image", &[]), action.clone()));
@@ -1078,7 +1088,7 @@ pub(crate) fn dispatch(ws: &mut crate::workspace::Workspace, name: &str, a: &ser
         }
         "chat.detach" => {
             if let Some(list) = chat.and_then(|c| ws.attachments.get_mut(&c)) {
-                let index = a.get("index").and_then(Value::as_u64).map(|i| i as usize);
+                let index = a.get("index").and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok())).map(|i| i as usize);
                 match (index, s("name")) {
                     (Some(i), _) if i < list.len() => {
                         list.remove(i);

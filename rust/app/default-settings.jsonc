@@ -2850,14 +2850,26 @@
     // Which tools start background shells and subagents (the background chips), which stop them, and
     // which message a teammate that went idle (its chip comes back until it's idle again).
     "background_tools": { "shell": ["Bash"], "agent": ["Agent", "Task"], "kill": ["TaskStop", "KillShell", "KillBash"], "message": ["SendMessage"] },
-    // Right-click menu on an image in a chat (`.chat`, `.index`, `.name`: the file name an agent sent it as).
+    // Right-click menus on images and other files in a chat: ones agents send, ones in your messages, and
+    // ones waiting in the message box. `.chat`, `.index` (the message's; a waiting file's place in the
+    // box), `.name`, `.path` (a file you attached; none for an agent's image), `.pending` (still in the box).
     "image_menu": [
-      { "label": "Copy image", "icon": "copy", "do": { "do": "image.copy", "chat": "{{ .chat }}", "index": "{{ .index }}" } },
-      { "label": "Save to Downloads", "icon": "download", "do": { "do": "image.save", "chat": "{{ .chat }}", "index": "{{ .index }}" } },
-      { "label": "Save as…", "icon": "arrow-down-to-line", "do": { "do": "image.save_as", "chat": "{{ .chat }}", "index": "{{ .index }}" } },
+      { "label": "Copy image", "icon": "copy", "do": { "do": "image.copy", "chat": "{{ .chat }}", "index": "{{ .index }}", "path": "{{ .path }}", "name": "{{ .name }}" } },
+      { "label": "Save to Downloads", "icon": "download", "do": { "do": "image.save", "chat": "{{ .chat }}", "index": "{{ .index }}", "path": "{{ .path }}", "name": "{{ .name }}" } },
+      { "label": "Save as…", "icon": "arrow-down-to-line", "do": { "do": "image.save_as", "chat": "{{ .chat }}", "index": "{{ .index }}", "path": "{{ .path }}", "name": "{{ .name }}" } },
       { "separator": true },
-      { "label": "Open in default app", "do": { "do": "image.open", "chat": "{{ .chat }}", "index": "{{ .index }}" } },
-      { "label": "View full size", "icon": "eye", "do": { "do": "image.view", "chat": "{{ .chat }}", "index": "{{ .index }}" } }
+      { "label": "Open in default app", "do": { "do": "image.open", "chat": "{{ .chat }}", "index": "{{ .index }}", "path": "{{ .path }}", "name": "{{ .name }}" } },
+      { "if": ".path", "label": "Show in Finder", "do": { "do": "shell", "run": "open -R \"$P\"", "env": { "P": "{{ .path }}" } } },
+      { "label": "View full size", "icon": "eye", "do": { "do": "image.view", "chat": "{{ .chat }}", "index": "{{ .index }}", "path": "{{ .path }}" } },
+      { "if": ".pending", "separator": true },
+      { "if": ".pending", "label": "Remove", "icon": "x", "danger": true, "do": { "do": "chat.detach", "chat": "{{ .chat }}", "index": "{{ .index }}" } }
+    ],
+    "file_menu": [
+      { "label": "Open in default app", "do": { "do": "shell", "run": "open \"$P\"", "env": { "P": "{{ .path }}" } } },
+      { "label": "Show in Finder", "do": { "do": "shell", "run": "open -R \"$P\"", "env": { "P": "{{ .path }}" } } },
+      { "label": "Copy path", "icon": "copy", "do": { "do": "clipboard.copy", "text": "{{ .path }}" } },
+      { "if": ".pending", "separator": true },
+      { "if": ".pending", "label": "Remove", "icon": "x", "danger": true, "do": { "do": "chat.detach", "chat": "{{ .chat }}", "index": "{{ .index }}" } }
     ],
     "last_message_chars": 280,
     "enter_sends": true,

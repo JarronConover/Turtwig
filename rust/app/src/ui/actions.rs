@@ -117,6 +117,7 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("app.hide / app.activate / app.quit", "hide the app, bring it to the front, or quit"),
     ("image.view", "{path} or {chat, index} (a transcript image): show the image full size over the window; a click or Escape closes it"),
     ("image.close", "close the full-size image"),
+    ("image.copy / image.save / image.save_as / image.open", "{path, name?} or {chat, index} (a transcript image): copy it, save it to Downloads (as name), save it where you pick, or open it in its default app"),
 ];
 
 /** A one-shot local Claude Code run in the settings folder; it may only read and edit files there
@@ -1049,10 +1050,17 @@ impl Workspace {
             }
             "image.copy" | "image.save" | "image.save_as" | "image.open" => {
                 let index = a.get("index").and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok())).map(|i| i as usize);
-                let found = chat().zip(index).and_then(|(c, i)| match self.transcripts.get(&c)?.items.get(i)? {
-                    crate::transcript::Item::Image { media_type, data, name, .. } => Some((media_type.clone(), data.clone(), name.clone())),
-                    _ => None,
-                });
+                let found = match s("path") {
+                    // A file you attached: its own bytes, under the name it showed with.
+                    Some(p) => std::fs::read(&p).ok().map(|d| {
+                        let file = std::path::Path::new(&p).file_name().map(|n| n.to_string_lossy().into_owned());
+                        (media_type_of(&p).to_string(), std::sync::Arc::<[u8]>::from(d), s("name").or(file))
+                    }),
+                    None => chat().zip(index).and_then(|(c, i)| match self.transcripts.get(&c)?.items.get(i)? {
+                        crate::transcript::Item::Image { media_type, data, name, .. } => Some((media_type.clone(), data.clone(), name.clone())),
+                        _ => None,
+                    }),
+                };
                 let Some((media_type, data, sent_name)) = found else { return };
                 let ext = match media_type.as_str() {
                     "image/jpeg" => "jpg",
@@ -1104,8 +1112,7 @@ impl Workspace {
                 let shown = match (&path, chat(), index) {
                     (Some(p), _, _) => {
                         // From its bytes, so closing it can let go of the full-size copy (see image.close).
-                        let kind = if p.to_lowercase().ends_with(".jpg") || p.to_lowercase().ends_with(".jpeg") { "image/jpeg" } else if p.to_lowercase().ends_with(".gif") { "image/gif" } else if p.to_lowercase().ends_with(".webp") { "image/webp" } else { "image/png" };
-                        std::fs::read(p).ok().and_then(|b| crate::workspace::image_of(kind, &b)).map(|img| (p.clone(), ImageSource::from(img)))
+                        std::fs::read(p).ok().and_then(|b| crate::workspace::image_of(media_type_of(p), &b)).map(|img| (p.clone(), ImageSource::from(img)))
                     }
                     (None, Some(c), Some(i)) => {
                         let key = format!("{c}:{i}");
@@ -1549,6 +1556,16 @@ mod tests {
         assert_eq!(super::web_url("https://gitlab.com/tj15/a.box.git", t).as_deref(), Some("https://gitlab.com/tj15/a.box"));
         assert_eq!(super::web_url("git@git.corp:team/app.git", "https://code.corp/{path}/-/tree/main").as_deref(), Some("https://code.corp/team/app/-/tree/main"));
         assert_eq!(super::web_url("", t), None);
+    }
+}
+
+/** An image file's media type, from its extension (PNG when it's none of the others). */
+fn media_type_of(path: &str) -> &'static str {
+    match path.rsplit('.').next().map(str::to_lowercase).as_deref() {
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        _ => "image/png",
     }
 }
 
