@@ -21,7 +21,7 @@ fn schedule_scan() {
     });
 }
 
-const LOG: &str = "/Users/jarron.conover/.agent-box/state/settings/activity.log";
+const LOG: &str = "~/.agent-box/state/settings/activity.log";
 
 fn scan() {
     let Some(text) = ab::read(LOG) else { return };
