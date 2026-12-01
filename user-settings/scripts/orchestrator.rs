@@ -68,6 +68,60 @@ fn ctx() -> Value {
     ab::context()
 }
 
+// Whose agent this is: settings `jr.owner`, else the Mac user's first name (found on first start and kept
+// in state.jr_owner), else "Jarron". The agent is "<owner> Jr", and every instruction it gets names the owner.
+fn owner() -> String {
+    let c = ctx();
+    c["settings"]["jr"]["owner"].as_str()
+        .or(c["state"]["jr_owner"].as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Jarron".into())
+}
+
+fn agent_name() -> String {
+    format!("{} Jr", owner())
+}
+
+// The briefs are written for Jarron; swap in the owner (case-sensitive, so lowercase paths stay put).
+fn personalize(text: &str) -> String {
+    let o = owner();
+    if o == "Jarron" { text.to_string() } else { text.replace("Jarron", &o) }
+}
+
+// First start on a Mac: learn the owner's first name, then give an existing default-named agent their name.
+fn setup_owner() {
+    let c = ctx();
+    if c["settings"]["jr"]["owner"].as_str().is_none() && c["state"]["jr_owner"].is_null() {
+        ab::shell("id -F 2>/dev/null || whoami", json!({ "timeout": 5 }), |r, _| {
+            let full = r["stdout"].as_str().unwrap_or("").trim().to_string();
+            let first = full.split(|ch: char| ch.is_whitespace() || ch == '.').next().unwrap_or("").to_string();
+            let mut name: Vec<char> = first.chars().collect();
+            if let Some(f) = name.first_mut() {
+                *f = f.to_ascii_uppercase();
+            }
+            let name: String = name.into_iter().collect();
+            if !name.is_empty() {
+                ab::set("jr_owner", json!(name));
+                ab::after(500, rename_agent);
+            }
+        });
+    } else {
+        rename_agent();
+    }
+}
+
+// Keep the agent's tab named "<owner> Jr" (only renames default names, never one the user picked).
+fn rename_agent() {
+    let Some(id) = orch_id() else { return };
+    let Some(c) = chat(&id) else { return };
+    let current = c["name"].as_str().unwrap_or("").to_string();
+    let want = agent_name();
+    if current != want && (current == "Orchestrator" || current.ends_with(" Jr")) {
+        ab::run(json!({ "do": "chat.rename", "chat": id, "name": want }));
+    }
+}
+
 fn orch_id() -> Option<String> {
     ctx()["state"]["orchestrator_chat"].as_str().filter(|s| !s.is_empty()).map(|s| s.to_string())
 }
@@ -149,7 +203,7 @@ fn flush() {
     d["status"] = json!("thinking");
     d["queued"] = json!(0);
     publish(d);
-    ab::run(json!({ "do": "chat.send", "chat": oid, "text": lines.join("\n") }));
+    ab::run(json!({ "do": "chat.send", "chat": oid, "text": personalize(&lines.join("\n")) }));
 }
 
 // Carry out the directives in the orchestrator's latest reply.
@@ -246,7 +300,7 @@ fn tile_snapshot() -> String {
             "- Agent \"{}\" ({}; {}{}) last said: {}",
             c["name"].as_str().unwrap_or("agent"),
             state,
-            c["dir"].as_str().unwrap_or("").replace(&format!("{}/", home()), "~/"),
+            c["dir"].as_str().unwrap_or("").replace("/Users/jarron.conover/", "~/"),
             c["branch"].as_str().map(|b| format!(" @ {b}")).unwrap_or_default(),
             clip(last_text(&c).trim().replace('\n', " ").as_str(), 500)
         ));
@@ -338,7 +392,7 @@ fn week_snapshot() -> String {
         lines.push(format!(
             "- Agent chat \"{}\" ({}{}; {}): {}",
             c["name"].as_str().unwrap_or("agent"),
-            c["dir"].as_str().unwrap_or("").replace(&format!("{}/", home()), "~/"),
+            c["dir"].as_str().unwrap_or("").replace("/Users/jarron.conover/", "~/"),
             c["branch"].as_str().map(|b| format!(" @ {b}")).unwrap_or_default(),
             c["age_text"].as_str().unwrap_or(""),
             clip(last_text(c).trim().replace('\n', " ").as_str(), 300)
@@ -364,7 +418,7 @@ fn week_snapshot() -> String {
 
 fn week_review() {
     let Some(oid) = orch_id() else {
-        ab::notify("Open Jarron Jr first (New tile → Jarron Jr).");
+        ab::notify(format!("Open {0} first (New tile → {0}).", agent_name()));
         return;
     };
     let now = ctx()["now"].as_f64().unwrap_or(0.0);
@@ -390,7 +444,7 @@ App record for the week:\n{week}",
     let mut d = data();
     d["status"] = json!("week");
     publish(d);
-    ab::run(json!({ "do": "chat.send", "chat": oid, "text": text }));
+    ab::run(json!({ "do": "chat.send", "chat": oid, "text": personalize(&text) }));
 }
 
 // Jarron Jr's long-term memory: a file it keeps and reads before any task.
@@ -399,7 +453,7 @@ const CONTEXT_FILE: &str = "~/.agent-box/state/jarron-jr/context.md";
 // Research: a deep dive into what Jarron Jr should know and own, saved as its long-term context.
 fn research() {
     let Some(oid) = orch_id() else {
-        ab::notify("Open Jarron Jr first (New tile → Jarron Jr).");
+        ab::notify(format!("Open {0} first (New tile → {0}).", agent_name()));
         return;
     };
     let text = format!(
@@ -419,7 +473,7 @@ Open tiles right now:\n{tiles}",
     let mut d = data();
     d["status"] = json!("research");
     publish(d);
-    ab::run(json!({ "do": "chat.send", "chat": oid, "text": text }));
+    ab::run(json!({ "do": "chat.send", "chat": oid, "text": personalize(&text) }));
 }
 
 // Once per role version: tell the existing Jarron Jr chat about its full-time, everything-agent role.
@@ -441,12 +495,12 @@ fn send_role_update() {
 - Talk like Jarron likes: short, plain, first line is the answer.\n\
 Reply with one line confirming, and an empty ```orchestrate block."
     );
-    ab::run(json!({ "do": "chat.send", "chat": oid, "text": text }));
+    ab::run(json!({ "do": "chat.send", "chat": oid, "text": personalize(&text) }));
 }
 
 fn morning() {
     let Some(oid) = orch_id() else {
-        ab::notify("Open Jarron Jr first (New tile → Jarron Jr).");
+        ab::notify(format!("Open {0} first (New tile → {0}).", agent_name()));
         return;
     };
     let channels: Vec<String> = ctx()["settings"]["morning"]["slack_channels"]
@@ -474,16 +528,7 @@ Open tiles right now:\n{tiles}",
     let mut d = data();
     d["status"] = json!("morning");
     publish(d);
-    ab::run(json!({ "do": "chat.send", "chat": oid, "text": text }));
-}
-
-/** The home folder (`$HOME`), or `~` for the app to expand. */
-fn home() -> String {
-    ab::call_sync("env", json!({"name": "HOME"}))
-        .ok()
-        .and_then(|v| v.as_str().or(v.get("value").and_then(|x| x.as_str())).map(|s| s.to_string()))
-        .filter(|h| !h.is_empty())
-        .unwrap_or_else(|| "~".to_string())
+    ab::run(json!({ "do": "chat.send", "chat": oid, "text": personalize(&text) }));
 }
 
 fn init() {
@@ -510,7 +555,7 @@ fn init() {
         d["status"] = json!("thinking");
         d["asked"] = json!(text);
         publish(d);
-        ab::run(json!({ "do": "chat.send", "chat": oid, "text": text }));
+        ab::run(json!({ "do": "chat.send", "chat": oid, "text": personalize(&text) }));
     });
     ab::action("orchestrator.open", |_, _| {
         if let Some(id) = orch_id() {
@@ -520,13 +565,13 @@ fn init() {
             }
         }
         PENDING_OPEN.with(|p| *p.borrow_mut() = true);
-        ab::run(json!({ "do": "tiles.pending", "label": "Starting Jarron Jr…" }));
+        ab::run(json!({ "do": "tiles.pending", "label": format!("Starting {}…", agent_name()) }));
         let dir = ctx()["worktrees"]
             .as_array()
             .and_then(|w| w.iter().find(|w| w["repo"].as_str() == Some("redo") && w["is_primary"].as_bool() == Some(true)))
             .and_then(|w| w["path"].as_str().map(|s| s.to_string()))
-            .unwrap_or_else(|| format!("{}/redo", home()));
-        ab::run(json!({ "do": "chat.new", "dir": dir, "name": "Jarron Jr", "model": "claude-opus-5-5", "prompt": PROMPT, "select": false }));
+            .unwrap_or("/Users/jarron.conover/redo".into());
+        ab::run(json!({ "do": "chat.new", "dir": dir, "name": agent_name(), "model": "claude-opus-5-5", "prompt": personalize(PROMPT), "select": false }));
     });
     ab::action("orchestrator.pause", |_, _| {
         let p = ctx()["state"]["orchestrator_paused"].as_bool().unwrap_or(false);
@@ -555,7 +600,7 @@ fn init() {
     });
     ab::on("chat.added", |p, _| {
         let c = &p["chat"];
-        if PENDING_OPEN.with(|x| *x.borrow()) && c["name"].as_str() == Some("Jarron Jr") {
+        if PENDING_OPEN.with(|x| *x.borrow()) && c["name"].as_str() == Some(agent_name().as_str()) {
             PENDING_OPEN.with(|x| *x.borrow_mut() = false);
             ab::set("orchestrator_chat", json!(c["id"]));
             publish(json!({ "status": "starting", "flags": [], "done": [], "rounds": {} }));
@@ -618,6 +663,7 @@ fn init() {
     ab::on("start", |_, _| {
         ab::every(15_000, flush);
         // Tell the existing chat about its new role once it's idle.
+        setup_owner();
         ab::after(3000, send_role_update);
         ab::every(60_000, send_role_update);
     });

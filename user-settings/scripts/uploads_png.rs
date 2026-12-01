@@ -10,7 +10,7 @@ fn home() -> String {
             return h;
         }
     }
-    "~".to_string()
+    "/Users/jarron.conover".to_string()
 }
 
 fn expand(p: &str) -> String {
