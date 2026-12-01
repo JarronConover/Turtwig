@@ -8,7 +8,7 @@
   "collapsed:proj:redo": true,
   "collapsed:projects": true,
   "sidebar_open": true,
-  "sidebar_history_open": false,
+  "sidebar_history_open": true,
   "terms:/Users/jarron.conover/redotech-internal-tools": [
     {
       "id": "1",
@@ -76,9 +76,7 @@
       "b988f727-4792-420f-aea7-4e555fb40eef",
       "e6047a82-57f5-4c6e-81b8-bb91e2ff6e46",
       "a1fb9d2c-29b0-4a4e-a0bf-68fca0ac30fb",
-      "b1e7e8f8-44b9-4e42-8cef-a37d7f9fad5d",
       "267c0c8f-6dd0-4617-8013-22993d3ffd2a",
-      "2647fac0-3036-4abe-8f1a-769cc4a1b77d",
       "9984ee10-0c65-41f6-99ef-01c4b7fd9113",
       "e9e98b36-1e69-4da5-abec-d72a3a440089",
       "67d1e3d1-dc5e-4d44-b857-3b1b9364cf69",
@@ -90,9 +88,7 @@
       "6f26c8f3-d81f-4dfb-bbc9-436d7ad5d39b",
       "6df0fa8d-a4df-4c5c-88d7-4545a77cbf01",
       "ed1022fa-f381-47f5-afba-8fbab39f1740",
-      "feb7bdd9-e30f-45ef-9cfe-96f7634aa86c",
       "197ecd19-12fa-4f1e-bac9-41ca43f6b233",
-      "fafbe5b4-dc72-47b4-9f24-7e33c235d88f",
       "785bb335-3d15-4791-a79a-3b01f091778f",
       "a2a80ffb-ef91-441b-ae50-4391a1f08a40",
       "0030b4c1-7ef4-4bd1-b5fc-fe8649ab12f0",
@@ -101,13 +97,30 @@
       "5469a57f-87e0-48e0-8812-9a07203440da",
       "12fe5145-cd78-4298-a444-14783a80ab60",
       "d760fa35-690b-44f1-9827-f9859811e8e3",
+      "c25b9337-3f20-4851-a98e-089036e09fe0",
       "7b0e8da8-19a5-497d-a9dc-635fbf38ce0f",
-      "c25b9337-3f20-4851-a98e-089036e09fe0"
+      "9273000d-37a3-4f97-9011-cd9456b6fb5c",
+      "ae7ba650-29b6-4e41-acaf-2add9a84569d",
+      "4fe8eef4-ead1-46c8-99ac-1d74e1c555a1",
+      "e3a95d58-d1ad-4d25-bfa6-01ddf79ff04a",
+      "32f88ae7-2abc-4ee4-9af8-07d14d41b35a",
+      "8dc801cc-f007-4d3e-951b-360259604a4c",
+      "35b2e859-f60f-43d0-a498-220f225cc4b0",
+      "a122201d-fbab-4cf0-83ab-c3646d0d147f",
+      "9de1d833-e402-4868-98a9-47e04a7b64ec",
+      "5de7830d-26f5-40fd-b7a7-84b4e1f02303",
+      "a3218d1e-9371-4225-b7b7-5bf7e453f226",
+      "c641bc9b-81ee-47c8-b13d-dea46a8b85a9",
+      "b1e7e8f8-44b9-4e42-8cef-a37d7f9fad5d",
+      "fafbe5b4-dc72-47b4-9f24-7e33c235d88f",
+      "feb7bdd9-e30f-45ef-9cfe-96f7634aa86c",
+      "b4fcb2af-2b0b-40d1-a660-789572d43005",
+      "2647fac0-3036-4abe-8f1a-769cc4a1b77d"
     ]
   },
   "active_tabs": {
     "/Users/jarron.conover/redotech-internal-tools": "959f7e29-414d-4fa4-91a7-2c309a514a11",
-    "/Users/jarron.conover/redo": "c25b9337-3f20-4851-a98e-089036e09fe0"
+    "/Users/jarron.conover/redo": "2647fac0-3036-4abe-8f1a-769cc4a1b77d"
   },
   "tab_edit_name": "",
   "term_active:/Users/jarron.conover/redo": "1",
@@ -142,19 +155,13 @@
   "sidebar_width": 220.0,
   "tile_focus": false,
   "tile_slots": {
-    "12fe5145-cd78-4298-a444-14783a80ab60": 5,
     "2647fac0-3036-4abe-8f1a-769cc4a1b77d": 2,
-    "5469a57f-87e0-48e0-8812-9a07203440da": 12,
-    "6f26c8f3-d81f-4dfb-bbc9-436d7ad5d39b": 10,
-    "7b0e8da8-19a5-497d-a9dc-635fbf38ce0f": 13,
-    "9984ee10-0c65-41f6-99ef-01c4b7fd9113": 7,
-    "a2a80ffb-ef91-441b-ae50-4391a1f08a40": 6,
-    "b1e7e8f8-44b9-4e42-8cef-a37d7f9fad5d": 1,
-    "c25b9337-3f20-4851-a98e-089036e09fe0": 14,
-    "faf7fd85-e43a-4f2f-adb2-d447b1effa3f": 4,
-    "fafbe5b4-dc72-47b4-9f24-7e33c235d88f": 11,
-    "feb7bdd9-e30f-45ef-9cfe-96f7634aa86c": 3,
-    "term:designer": 8,
+    "5de7830d-26f5-40fd-b7a7-84b4e1f02303": 1,
+    "b1e7e8f8-44b9-4e42-8cef-a37d7f9fad5d": 3,
+    "b4fcb2af-2b0b-40d1-a660-789572d43005": 6,
+    "fafbe5b4-dc72-47b4-9f24-7e33c235d88f": 4,
+    "feb7bdd9-e30f-45ef-9cfe-96f7634aa86c": 7,
+    "term:designer": 5,
     "term:n437971108": 0
   },
   "sidebar_rail": false,
@@ -173,29 +180,48 @@
   "notes:n437971108": [
     {
       "done": true,
-      "done_at": 1794875221.290314,
-      "id": "i175649802",
-      "indent": 0
+      "done_at": 1796091912.737105,
+      "id": "i285091681",
+      "indent": 0,
+      "section": "active"
     },
     {
       "done": true,
-      "done_at": 1795034273.824523,
-      "id": "i379711081"
+      "done_at": 1796091913.43655,
+      "id": "i558587036",
+      "indent": 0,
+      "section": "active"
+    },
+    {
+      "done": true,
+      "done_at": 1796091913.936442,
+      "id": "i556643454",
+      "indent": 0,
+      "section": "active"
+    },
+    {
+      "done": true,
+      "done_at": 1796091914.581093,
+      "id": "i566474637",
+      "indent": 0,
+      "section": "active"
     },
     {
       "done": false,
-      "id": "i919395592",
+      "id": "i539440052",
       "indent": 0
     },
     {
       "done": false,
       "id": "i383934041",
-      "indent": 0
+      "indent": 0,
+      "section": "active"
     },
     {
       "done": false,
-      "id": "i526093343",
-      "indent": 0
+      "id": "i384053802",
+      "indent": 0,
+      "section": "active"
     },
     {
       "done": false,
@@ -203,77 +229,77 @@
       "indent": 0
     },
     {
-      "done": false,
-      "id": "i63326312",
-      "indent": 0
+      "done": true,
+      "done_at": 1796091915.903109,
+      "id": "i556730295",
+      "indent": 0,
+      "section": "active"
     },
     {
       "done": false,
-      "id": "i384053802",
-      "indent": 0
+      "id": "i556118253",
+      "indent": 0,
+      "section": "backlog"
     },
     {
       "done": false,
       "id": "i430036764",
-      "indent": 0
+      "indent": 0,
+      "section": "backlog"
     },
     {
       "done": false,
-      "id": "i417048621",
-      "indent": 0
-    },
-    {
-      "done": true,
-      "done_at": 1794875217.965079,
-      "id": "i417132842",
-      "indent": 0
+      "id": "i63326312",
+      "indent": 0,
+      "section": "backlog"
     },
     {
       "done": false,
       "id": "i199720542",
-      "indent": 0
+      "indent": 0,
+      "section": "backlog"
+    },
+    {
+      "done": false,
+      "id": "i394930618",
+      "indent": 0,
+      "section": "backlog"
     },
     {
       "done": false,
       "id": "i931633741",
-      "indent": 0
-    },
-    {
-      "done": false,
-      "id": "i542710726",
-      "indent": 0
+      "indent": 0,
+      "section": "backlog"
     },
     {
       "done": false,
       "id": "i653629737",
-      "indent": 0
-    },
-    {
-      "done": false,
-      "id": "i501553871",
-      "indent": 0
-    },
-    {
-      "done": false,
-      "id": "i336359972",
-      "indent": 0
+      "indent": 0,
+      "section": "backlog"
     },
     {
       "done": false,
       "id": "i342746593",
-      "indent": 0
+      "indent": 0,
+      "section": "backlog"
+    },
+    {
+      "done": false,
+      "id": "i539374441",
+      "indent": 0,
+      "section": "backlog"
     }
   ],
-  "note_focus": "n437971108:i919395592",
+  "note_focus": "n437971108:i539374441",
   "ni:n437971108:i383934041": "Integrations on Public API",
-  "ni:n437971108:i379711081": "Public API Conventions",
-  "grid_thumb": 231.62136840820312,
+  "tile_color:term:slack": 1,
+  "grid_thumb": 0.0,
   "ni:n437971108:i384053802": "Prevent API Drift",
-  "ni:n437971108:i384205324": "MCP Skills",
-  "ni:n437971108:i175649802": "Merge all MRS",
-  "tile_color:faf7fd85-e43a-4f2f-adb2-d447b1effa3f": 0,
-  "tile_color:2647fac0-3036-4abe-8f1a-769cc4a1b77d": 1,
-  "tile_color:b1e7e8f8-44b9-4e42-8cef-a37d7f9fad5d": 7,
+  "ni:n437971108:i384205324": "MCP Skills and plugins",
+  "tile_color:9de1d833-e402-4868-98a9-47e04a7b64ec": 1,
+  "tile_color:faf7fd85-e43a-4f2f-adb2-d447b1effa3f": 7,
+  "tile_color:2647fac0-3036-4abe-8f1a-769cc4a1b77d": 4,
+  "tile_color:b1e7e8f8-44b9-4e42-8cef-a37d7f9fad5d": 1,
   "tile_color:term:n437971108": 3,
   "tile_color:term:r438345536": 4,
   "tile_color:term:designer": 5,
@@ -281,25 +307,25 @@
   "redo_draft:r438345536": "",
   "scroll_lock": false,
   "tile_color:e9e98b36-1e69-4da5-abec-d72a3a440089": 0,
-  "tile_edit_name": "Roadmap",
+  "tile_edit_name": "MRs",
   "tile_color:08ccf4d0-f426-456c-b433-f26ba77a0f46": 0,
   "tile_color:4ebf115b-7045-4e4d-a071-5999e78de561": 1,
   "tile_color:term:r440825236": 2,
   "redo_draft:r440825236": "",
-  "ni:n437971108:i417048621": "Returns Public api",
-  "ni:n437971108:i417132842": "Update headless fridge app",
-  "ni:n437971108:i526093343": "Public API Outreach",
+  "ni:n437971108:i394930618": "Update Agents (cost effective)",
+  "ni:n437971108:i556118253": "Grok sign-in for merchant Tour Strike",
+  "tile_color:9273000d-37a3-4f97-9011-cd9456b6fb5c": 2,
   "orchestrator_chat": "fafbe5b4-dc72-47b4-9f24-7e33c235d88f",
   "tile_color:c156f559-dad2-4c70-81f4-7a073f6da4e1": 4,
   "tile_color:ea57f8c2-fcdc-4a32-aaad-78d52e1e9b5d": 4,
   "tile_color:6f26c8f3-d81f-4dfb-bbc9-436d7ad5d39b": 2,
   "tile_color:term:r503706135": 2,
-  "ni:n437971108:i542710726": "Reliability Report",
+  "ni:n437971108:i566474637": "Respond to GMs",
   "tile_color:term:t52064523": 2,
   "ni:n437971108:i63326312": "Monitors",
   "ni:n437971108:i199720542": "Get Local Agents Prepped for Nights",
   "tile_color:ed1022fa-f381-47f5-afba-8fbab39f1740": 2,
-  "tile_color:feb7bdd9-e30f-45ef-9cfe-96f7634aa86c": 3,
+  "tile_color:feb7bdd9-e30f-45ef-9cfe-96f7634aa86c": 0,
   "notes_done_open:n437971108": false,
   "notes_done_closed:n437971108": false,
   "tile_color:197ecd19-12fa-4f1e-bac9-41ca43f6b233": 1,
@@ -313,14 +339,31 @@
   "tile_color:2b1a4eec-ec4d-44d4-9f0a-8dce6c0ec9b1": 1,
   "tile_color:587d2729-10d0-45df-90fb-07e229cac8d9": 5,
   "ni:n437971108:i653629737": "servers set to scale for papi v3",
-  "ni:n437971108:i501553871": "Fortify API, MCP, Functions, Webhooks for BF/CM",
+  "ni:n437971108:i556730295": "GraphQL v3 is slow",
   "tile_color:5469a57f-87e0-48e0-8812-9a07203440da": 5,
-  "ni:n437971108:i336359972": "Negotiation",
+  "ni:n437971108:i558587036": "Devp-137 Bug",
   "tile_color:12fe5145-cd78-4298-a444-14783a80ab60": 5,
   "ni:n437971108:i342746593": "Public API Adoption (conventions)",
   "tile_color:d760fa35-690b-44f1-9827-f9859811e8e3": 0,
   "ni:n437971108:i430036764": "Microsfot Office MCP",
-  "ni:n437971108:i919395592": "Plan and Roadmap",
+  "tile_color:b4fcb2af-2b0b-40d1-a660-789572d43005": 6,
   "tile_color:7b0e8da8-19a5-497d-a9dc-635fbf38ce0f": 0,
-  "tile_color:c25b9337-3f20-4851-a98e-089036e09fe0": 1
+  "tile_color:c25b9337-3f20-4851-a98e-089036e09fe0": 1,
+  "ni:n437971108:i539374441": "Revenue through API metric",
+  "ni:n437971108:i539440052": "Dashboard for Merchants Using API (Also add latency)",
+  "tile_color:35b2e859-f60f-43d0-a498-220f225cc4b0": 0,
+  "tile_color:a122201d-fbab-4cf0-83ab-c3646d0d147f": 7,
+  "ni:n437971108:i556643454": "Stuck Task Losing Dev Logs",
+  "tile_color:ae7ba650-29b6-4e41-acaf-2add9a84569d": 5,
+  "tile_color:4fe8eef4-ead1-46c8-99ac-1d74e1c555a1": 6,
+  "tile_color:e3a95d58-d1ad-4d25-bfa6-01ddf79ff04a": 3,
+  "jr_role_version": 2,
+  "tile_color:32f88ae7-2abc-4ee4-9af8-07d14d41b35a": 0,
+  "ni:n437971108:i285091681": "auth.getredo.com Bugs",
+  "tile_color:8dc801cc-f007-4d3e-951b-360259604a4c": 6,
+  "tile_color:term:t54635007": 0,
+  "tile_color:term:t54883468": 0,
+  "tile_color:5de7830d-26f5-40fd-b7a7-84b4e1f02303": 2,
+  "tile_color:a3218d1e-9371-4225-b7b7-5bf7e453f226": 0,
+  "tile_color:c641bc9b-81ee-47c8-b13d-dea46a8b85a9": 0
 }
