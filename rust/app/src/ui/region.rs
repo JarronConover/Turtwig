@@ -309,8 +309,9 @@ impl Workspace {
             memo.hash(&path_value(ctx, p)).hash(&mut s);
         }
         drop(memo);
-        // Built-ins draw from the workspace, so any update to it is news to them.
-        if !deps.builtins.is_empty() {
+        // Built-ins draw from the workspace. The costly ones (a transcript) name what they read, so most
+        // updates of the workspace leave them be; the rest take any update of it as news.
+        if deps.builtins.iter().any(|(k, _)| !matches!(k.as_str(), "transcript" | "attachments" | "waiting")) {
             self.updates.hash(&mut s);
         }
         for (kind, props) in &deps.builtins {
@@ -328,7 +329,7 @@ impl Workspace {
                 let id = props.get("chat").and_then(Value::as_str).map(str::to_string).or_else(|| self.current_chat().map(|c| c.id.clone()));
                 id.hash(&mut s);
                 if let Some(id) = &id {
-                    self.transcripts.get(id).map(|t| t.revision).hash(&mut s);
+                    self.transcripts.get(id).map(|t| (t.revision, t.start, t.items.len(), t.live.is_some())).hash(&mut s);
                     self.chat(id).map(|c| serde_json::to_string(c).unwrap_or_default()).hash(&mut s);
                     self.composer_texts.get(id).hash(&mut s);
                     self.attachments_json(id).to_string().hash(&mut s);
@@ -336,6 +337,17 @@ impl Workspace {
                     self.quotes.get(id).hash(&mut s);
                     self.picks.get(id).hash(&mut s);
                     self.select_tip.as_ref().filter(|t| &t.chat == id).map(|t| format!("{:?}", t.at)).hash(&mut s);
+                    // What the transcript's own view reads besides: opened steps, loading older lines, a
+                    // dropped transcript's last reply, subagent chats, the selection (chip, follow), images.
+                    let mut opened: Vec<&String> = self.expanded_tools.iter().filter(|k| k.starts_with(id.as_str())).collect();
+                    opened.sort();
+                    opened.hash(&mut s);
+                    self.loading_earlier.get(id).hash(&mut s);
+                    self.dropped.get(id).hash(&mut s);
+                    self.sub_chats.iter().filter(|(p, _)| p == id).map(|(_, c)| (&c.id, &c.state, &c.name)).collect::<Vec<_>>().hash(&mut s);
+                    self.current_chat().map(|c| c.id == *id).hash(&mut s);
+                    self.thumbs.len().hash(&mut s);
+                    self.row_times.len().hash(&mut s);
                 }
             }
             "diff" => {
@@ -356,6 +368,7 @@ impl Workspace {
         self.thumbs.clear(id);
         self.region_views.insert(id.to_string(), me);
         self.perf.borrow_mut().regions_drawn.push(id.to_string());
+        self.perf.borrow_mut().region_renders += 1;
         self.motion.borrow_mut().drew(id);
         let m = self.begin_kept();
         push_owner(id);
@@ -395,7 +408,23 @@ impl Workspace {
                 d
             }
         };
+        let t = std::time::Instant::now();
         let fp = self.region_fingerprint(&deps, ctx);
+        // Which chats' transcripts this region draws, for `Event::ChatLive`.
+        for (kind, props) in &deps.builtins {
+            if kind == "transcript" {
+                let props = self.exprs.resolve(props, ctx);
+                let chat = props.get("chat").and_then(Value::as_str).map(str::to_string).or_else(|| self.current_chat().map(|c| c.id.clone()));
+                if let Some(chat) = chat {
+                    self.transcript_regions.entry(chat).or_default().insert(id.to_string());
+                }
+            }
+        }
+        {
+            let mut perf = self.perf.borrow_mut();
+            let spent = perf.spans.get("fingerprints").copied().unwrap_or(0.) + t.elapsed().as_secs_f32() * 1000.;
+            perf.spans.insert("fingerprints", spent);
+        }
         if std::env::var("ABX_REGION_DEBUG").is_ok() {
             let mut memo = self.hash_memo.borrow_mut();
             let now: Vec<(String, u64)> = deps.paths.iter().map(|p| (p.join("."), memo.hash(&path_value(ctx, p)))).collect();
@@ -452,6 +481,10 @@ impl Workspace {
     pub(crate) fn settle_regions(&mut self) {
         let placed = std::mem::take(&mut self.regions_placed);
         self.regions.retain(|id, _| placed.contains(id));
+        for regions in self.transcript_regions.values_mut() {
+            regions.retain(|id| placed.contains(id));
+        }
+        self.transcript_regions.retain(|_, r| !r.is_empty());
         self.kept.retain(|id, _| placed.contains(id));
         self.region_views.retain(|id, _| placed.contains(id));
         for k in self.kept.values() {

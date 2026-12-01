@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""perf-bench: measure the running Turtwig app's drawing (bin/abx must work): idle frames with nothing
+moving, frame times while wheel-scrolling a transcript tile, how often cached regions were redrawn, and the
+time to open a cached chat. Exits 1 when a target is missed. Targets: idle <= 1 frame/s, scroll avg < 8 ms
+and max < 16 ms, regions redrawn fresh in < 30% of their draws, cached open < 16 ms."""
+import json, os, re, subprocess, sys, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ABX = os.path.join(HERE, "abx")
+INSPECT = os.path.join(os.environ.get("AGENT_BOX_SETTINGS_DIR", os.path.expanduser("~/.agent-box/state/settings")), "inspect.json")
+UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def abx(*args, wait=True):
+    cmd = [ABX, *args] + (["--wait", "--timeout", "10"] if wait and args[0] == "do" else [])
+    return subprocess.run(cmd, capture_output=True, text=True).stdout
+
+
+def do(action, wait=True):
+    abx("do", json.dumps(action), wait=wait)
+
+
+def inspect():
+    abx("state", "perf.frames_total")
+    with open(INSPECT) as f:
+        return json.load(f)
+
+
+def perf():
+    return inspect()["perf"]
+
+
+def tiles():
+    out = abx("layout")
+    found = []
+    for line in out.splitlines():
+        m = re.match(r"(\S+)\s+x=([-\d.]+) y=([-\d.]+) w=([\d.]+) h=([\d.]+)", line)
+        if m and m.group(1).startswith("tile-cell[") and UUID.search(m.group(1)):
+            x, y, w, h = map(float, m.groups()[1:])
+            if y >= 0 and h > 200:
+                found.append((UUID.search(m.group(1)).group(0), x, y, w, h))
+    return found
+
+
+def main():
+    results = {}
+    before = perf()
+    print(f"before: avg_frame_ms={before['avg_frame_ms']:.1f} max={before['max_frame_ms']:.1f} fps={before['frames_per_sec']:.1f}")
+
+    # Idle: how many frames the app draws on its own in 3 s.
+    f0 = perf()["frames_total"]
+    time.sleep(3)
+    idle = (perf()["frames_total"] - f0 - 2) / 3.0  # the two inspect refreshes draw a frame each
+    results["idle_fps"] = max(0.0, idle)
+
+    cells = tiles()
+    if not cells:
+        print("no agent tiles on screen; open the tile grid with chats first")
+        sys.exit(2)
+    chat, x, y, w, h = cells[0]
+    cx, cy = int(x + w / 2), int(y + h * 0.6)
+    do({"do": "ui.pointer", "x": cx - 20, "y": cy, "to_x": cx, "to_y": cy, "ms": 100}, wait=False)
+    time.sleep(0.4)
+    # Scroll: two 1 s swipes of wheel at 120 events/s, up then down. One request each and no waiting: a
+    # waited request makes the app write inspect.json (20 ms) and redraw, which would be measured.
+    do({"do": "ui.pointer", "x": cx, "y": cy, "to_x": cx, "to_y": cy, "ms": 1000, "wheel": 10}, wait=False)
+    time.sleep(1.15)
+    do({"do": "ui.pointer", "x": cx, "y": cy, "to_x": cx, "to_y": cy, "ms": 1000, "wheel": -10}, wait=False)
+    time.sleep(1.0)
+    p = perf()
+    results["scroll_avg_ms"] = p["avg_frame_ms"]
+    results["scroll_max_ms"] = p["max_frame_ms"]
+    results["scroll_fps"] = p["frames_per_sec"]
+    fresh = sum(v for k, v in p["regions_fresh"].items() if k.startswith("main/") or "transcript" in k)
+    drawn = sum(v for k, v in p["regions_drawn"].items() if k.startswith("main/") or "transcript" in k)
+    results["regions_fresh_ratio"] = (fresh / drawn) if drawn else 0.0
+
+    # Cached open: show another tile's chat, then the first again (its transcript is loaded).
+    if len(cells) > 1:
+        other = cells[1][0]
+        # Not waited on: a waited request writes inspect.json in the opening frame and would count as open time.
+        do({"do": "chat.show", "chat": other}, wait=False)
+        time.sleep(0.8)
+        do({"do": "chat.show", "chat": chat}, wait=False)
+        time.sleep(0.8)
+        opens = [o for o in perf()["opens"] if o["chat"] == chat and o["cached"]]
+        results["cached_open_ms"] = opens[-1]["ms"] if opens else float("nan")
+        results["cached_open_flush_ms"] = opens[-1]["spans"].get("flush", 0) if opens else float("nan")
+
+    targets = {"idle_fps": (1.0, "<="), "scroll_avg_ms": (8.0, "<"), "scroll_max_ms": (16.0, "<"), "regions_fresh_ratio": (0.3, "<"), "cached_open_ms": (16.0, "<")}
+    ok = True
+    print(f"{'metric':<24}{'value':>10}  target")
+    for k, v in results.items():
+        t = targets.get(k)
+        mark = ""
+        if t:
+            passed = v <= t[0] if t[1] == "<=" else v < t[0]
+            ok &= passed
+            mark = f"{t[1]} {t[0]:g}  {'ok' if passed else 'MISS'}"
+        print(f"{k:<24}{v:>10.2f}  {mark}")
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()

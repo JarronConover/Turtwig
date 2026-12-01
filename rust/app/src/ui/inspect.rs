@@ -18,6 +18,9 @@ pub struct Perf {
     /** Regions placed fresh (their fingerprint moved) and drawn, since the last summary. */
     pub regions_fresh: Vec<String>,
     pub regions_drawn: Vec<String>,
+    /** Workspace (whole window) and region draws since the last summary. */
+    pub renders: u32,
+    pub region_renders: u32,
     /** A chat being opened (selected, its transcript not drawn yet), and when that began. */
     pub opening: Option<(String, std::time::Instant, bool)>,
     /** Frames drawn since launch. */
@@ -43,6 +46,8 @@ impl Perf {
     pub fn reset_regions(&mut self) {
         self.regions_fresh.clear();
         self.regions_drawn.clear();
+        self.renders = 0;
+        self.region_renders = 0;
     }
 
     pub fn fetched(&mut self, chat: &str, wait: std::time::Duration, apply: std::time::Duration, entries: usize) {
@@ -90,6 +95,8 @@ impl Perf {
             "spans_ms": self.spans,
             "regions_fresh": counts(&self.regions_fresh),
             "regions_drawn": counts(&self.regions_drawn),
+            "renders": self.renders,
+            "region_renders": self.region_renders,
             "opens": self.opens.iter().map(|(c, ms, cached, frame, render, spans)| json!({"chat": c, "ms": ms, "cached": cached, "frame_ms": frame, "render_ms": render, "spans": spans})).collect::<Vec<_>>(),
             "fetches": self.fetches.iter().map(|(c, wait, apply, n)| json!({"chat": c, "wait_ms": wait, "apply_ms": apply, "entries": n})).collect::<Vec<_>>(),
             "animation_frames": crate::ui::region::ASKED.with(|a| json!(std::mem::take(&mut *a.borrow_mut()))),

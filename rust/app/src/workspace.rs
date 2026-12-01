@@ -235,12 +235,12 @@ pub struct Workspace {
     pub(crate) input_submits: HashMap<String, (Value, jaq_json::Val)>,
     /** Chats whose older lines are being fetched. */
     /** Chats loading older lines; true: filling in after a quick first page, with no chip. */
-    loading_earlier: HashMap<String, bool>,
+    pub(crate) loading_earlier: HashMap<String, bool>,
     /** When each chat was last the one shown, for letting go of transcripts not looked at lately. */
     chat_seen: HashMap<String, std::time::Instant>,
     worktree_seen: HashMap<String, std::time::Instant>,
     /** What a dropped transcript still tells the sidebar: its newest reply and the model it came from. */
-    dropped: HashMap<String, (Option<String>, Option<String>)>,
+    pub(crate) dropped: HashMap<String, (Option<String>, Option<String>)>,
     /** The open completion list under a composer: (chat, trigger, entries, selected). */
     pub(crate) completion: Option<(String, String, Vec<crate::completions::Entry>, usize)>,
     /** Messages typed while a chat was working, sent one per turn as it finishes (`chat.queue`). */
@@ -409,6 +409,12 @@ pub struct Workspace {
     script_timers: HashMap<u64, Task<()>>,
     pub(crate) ctx_rev: u64,
     ctx_cache: Option<(u64, std::time::Instant, std::rc::Rc<str>)>,
+    /** Counts the script context texts built (see `script_context_gen`). */
+    ctx_text_gen: u64,
+    /** The regions drawing each chat's transcript, so a streamed reply redraws just those. */
+    pub(crate) transcript_regions: HashMap<String, HashSet<String>>,
+    /** The chat whose opening frame already put scripts off to the next one. */
+    deferred_open: Option<String>,
     /** context_data, and what it was built for: (ctx_rev, model seq, transcript revisions, frame). */
     ctx_data: std::cell::RefCell<Option<((u64, u64, u64, u64), std::time::Instant, Val)>>,
     chat_json_memo: std::cell::RefCell<Option<HashMap<String, Value>>>,
@@ -710,6 +716,9 @@ impl Workspace {
             script_timers: HashMap::new(),
             ctx_rev: 0,
             ctx_cache: None,
+            ctx_text_gen: 0,
+            transcript_regions: HashMap::new(),
+            deferred_open: None,
             ctx_data: Default::default(),
             chat_json_memo: Default::default(),
             sidebar_order_written: Default::default(),
@@ -946,36 +955,82 @@ impl Workspace {
         if std::mem::take(&mut self.window_dirty) {
             self.apply_window_settings(window, cx);
         }
+        // A chat being opened paints first; the scripts hear about it (and anything else pending) a frame
+        // later, once, so the open isn't held up by their context parses.
+        let opening = self.perf.borrow().opening.as_ref().map(|o| o.0.clone());
+        if let Some(chat) = opening.clone().filter(|c| self.deferred_open.as_ref() != Some(c)) {
+            if !self.pending_script.is_empty() || !self.pending_events.is_empty() {
+                self.deferred_open = Some(chat);
+                let (scripts, events) = (std::mem::take(&mut self.pending_script), std::mem::take(&mut self.pending_events));
+                cx.spawn(async move |this, cx| {
+                    let _ = this.update(cx, |ws, cx| {
+                        ws.pending_script.splice(0..0, scripts);
+                        ws.pending_events.splice(0..0, events);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        } else if opening.is_none() {
+            self.deferred_open = None;
+        }
         let idle = |ws: &Self| ws.pending_script.is_empty() && ws.pending_events.is_empty() && ws.pending_actions.is_empty() && ws.pending_requests.is_empty();
         if idle(self) {
             return;
         }
         let mut asked = false;
+        // Where a flush spends its time (`perf.spans_ms.flush_*`), for the frame that opens a chat.
+        let mut spent = [0f32; 4];
+        let timed = |spent: &mut f32, f: &mut dyn FnMut()| {
+            let t = std::time::Instant::now();
+            f();
+            *spent += t.elapsed().as_secs_f32() * 1000.;
+        };
         for _ in 0..8 {
             if idle(self) {
                 break;
             }
             asked |= self.pending_requests.iter().any(|(r, _)| r.action.get("do").and_then(Value::as_str) == Some("inspect.refresh"));
-            for m in std::mem::take(&mut self.pending_script) {
-                self.script_deliver(m, window, cx);
-            }
-            for (e, extra) in std::mem::take(&mut self.pending_events) {
-                let extra = extra.into_iter().map(|(k, v)| (k, to_val(&v))).collect();
-                self.fire_event(&e, extra, window, cx);
-            }
-            for (req, from) in std::mem::take(&mut self.pending_requests) {
-                self.run_request(req, from, window, cx);
-            }
-            for a in std::mem::take(&mut self.pending_actions) {
-                self.run_action(&a, window, cx);
+            let mut scripts = std::mem::take(&mut self.pending_script);
+            timed(&mut spent[0], &mut || {
+                for m in scripts.drain(..) {
+                    self.script_deliver(m, window, cx);
+                }
+            });
+            let mut events = std::mem::take(&mut self.pending_events);
+            timed(&mut spent[1], &mut || {
+                for (e, extra) in events.drain(..) {
+                    let extra = extra.into_iter().map(|(k, v)| (k, to_val(&v))).collect();
+                    self.fire_event(&e, extra, window, cx);
+                }
+            });
+            let mut requests = std::mem::take(&mut self.pending_requests);
+            timed(&mut spent[2], &mut || {
+                for (req, from) in requests.drain(..) {
+                    self.run_request(req, from, window, cx);
+                }
+            });
+            let mut actions = std::mem::take(&mut self.pending_actions);
+            timed(&mut spent[3], &mut || {
+                for a in actions.drain(..) {
+                    self.run_action(&a, window, cx);
+                }
+            });
+        }
+        {
+            let mut perf = self.perf.borrow_mut();
+            for (k, v) in ["flush_scripts", "flush_events", "flush_requests", "flush_actions"].iter().zip(spent) {
+                perf.spans.insert(k, v);
             }
         }
         // `abx state` reads inspect.json right after asking for it: written now, not on its schedule.
         if asked {
+            let t = std::time::Instant::now();
             let ctx = self.context();
             self.refresh_shown(&ctx, cx);
             self.inspect_at = None;
             self.write_inspect(&ctx, window, cx);
+            self.perf.borrow_mut().spans.insert("flush_inspect", t.elapsed().as_secs_f32() * 1000.);
         }
     }
 
@@ -991,9 +1046,36 @@ impl Workspace {
         if let Some(Value::Object(app)) = ctx.get_mut("app") {
             app.remove("layout");
         }
+        // Chats are listed once, at `.chats`: a worktree's `chats` (under `.worktrees`, `.projects[].items`
+        // and `.selected`) hold their ids, so every script doesn't parse each chat four times over.
+        let ids = |v: &mut Value| {
+            if let Some(Value::Array(chats)) = v.get_mut("chats") {
+                *chats = chats.iter().map(|c| c.get("id").cloned().unwrap_or(Value::Null)).collect();
+            }
+        };
+        for w in ctx.get_mut("worktrees").and_then(Value::as_array_mut).into_iter().flatten() {
+            ids(w);
+        }
+        for p in ctx.get_mut("projects").and_then(Value::as_array_mut).into_iter().flatten() {
+            for w in p.get_mut("items").and_then(Value::as_array_mut).into_iter().flatten() {
+                ids(w);
+            }
+        }
+        if let Some(sel) = ctx.get_mut("selected") {
+            ids(sel);
+            if let Some(w) = sel.get_mut("worktree") {
+                ids(w);
+            }
+        }
         let text: std::rc::Rc<str> = std::rc::Rc::from(ctx.to_string());
+        self.ctx_text_gen += 1;
         self.ctx_cache = Some((self.ctx_rev, std::time::Instant::now(), text.clone()));
         text
+    }
+
+    /** Which context text scripts hold now: the same number again means `ab::context()` can keep its parse. */
+    pub(crate) fn script_context_gen(&self) -> u64 {
+        self.ctx_text_gen
     }
 
     pub(crate) fn script_deliver(&mut self, message: Value, window: &mut Window, cx: &mut Context<Self>) {
@@ -1001,8 +1083,9 @@ impl Workspace {
             return;
         }
         let ctx = self.script_context();
+        let gen = self.script_context_gen();
         let Some(scripts) = self.scripts.as_mut() else { return };
-        let outs = scripts.deliver(message, ctx);
+        let outs = scripts.deliver(message, ctx, gen);
         for m in outs {
             self.script_out(m, window, cx);
         }
@@ -1935,8 +2018,17 @@ impl Workspace {
             Incoming::Event(Event::ChatLive { chat_id, message }) => {
                 let t = self.transcripts.entry(chat_id.clone()).or_insert_with(|| crate::transcript::Transcript::for_chat(&chat_id));
                 t.set_live(message.as_ref());
-                self.ctx_rev += 1;
-                cx.notify();
+                // A reply being written redraws the regions showing that transcript, not the window: the
+                // context (last_message) catches up with the next model event.
+                let regions: Vec<String> = self.transcript_regions.get(&chat_id).into_iter().flatten().cloned().collect();
+                if regions.is_empty() {
+                    self.ctx_rev += 1;
+                    cx.notify();
+                } else {
+                    for r in regions {
+                        self.notify_owner(&r, cx);
+                    }
+                }
             }
             Incoming::Event(Event::TermOutput { term_id, data }) => {
                 if let Some(t) = self.term_by_id.get(&(host.to_string(), term_id)).cloned() {
@@ -2233,9 +2325,10 @@ impl Workspace {
                 let result = cx.background_spawn(async move { crate::script::build(&build, &options) }).await;
                 this.update_in(cx, |ws, window, cx| {
                     let ctx = ws.script_context();
+                    let gen = ws.script_context_gen();
                     let Some(s) = ws.scripts.as_mut().filter(|s| s.generation == generation) else { return };
-                    let mut outs = s.built(&name, result, ctx.clone());
-                    outs.extend(s.deliver_named(&name, json!({"type": "event", "name": "start", "payload": null}), ctx));
+                    let mut outs = s.built(&name, result, ctx.clone(), gen);
+                    outs.extend(s.deliver_named(&name, json!({"type": "event", "name": "start", "payload": null}), ctx, gen));
                     for m in outs {
                         ws.script_out(m, window, cx);
                     }
@@ -4798,15 +4891,20 @@ impl Workspace {
             .on_scroll_wheel({
                 // Updating the workspace on every wheel event would draw every region holding a built-in.
                 let view = cx.entity().downgrade();
-                move |_, _, cx| {
+                let list = state.clone();
+                move |e: &ScrollWheelEvent, window, cx| {
                     if view.read_with(cx, |ws, _| ws.select_tip.is_some()).unwrap_or(false) {
                         let _ = view.update(cx, |ws, cx| {
                             ws.select_tip = None;
                             cx.notify();
                         });
                     }
+                    let _ = (e, window, &list);
                 }
             })
+            // A wheel the transcript can take scrolls it alone: the `scroll` handlers around it (a tile page's)
+            // see it as taken and let it be, instead of running an action and redrawing the window per event.
+            .child(crate::ui::trace_view::wheel_claim_layer(state.clone()))
             .when(drop_attaches, |d| d.on_drop(move |paths: &ExternalPaths, window, cx| {
                 let files = paths.paths().iter().cloned().map(Attachment::Path).collect();
                 let chat = drop_chat.clone();
@@ -5373,6 +5471,8 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let started = std::time::Instant::now();
+        self.perf.borrow_mut().renders += 1;
+        self.perf.borrow_mut().spans.insert("fingerprints", 0.);
         self.updates = cx.updates_of(cx.entity_id());
         crate::ui::anim::set_fps(if self.motion.borrow().enabled { self.settings.motion.get("animation_fps").and_then(Value::as_f64).unwrap_or(60.) } else { 0. });
         crate::ui::anim::clear("");
