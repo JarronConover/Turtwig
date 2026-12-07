@@ -869,6 +869,10 @@ impl Workspace {
                         let order = self.model.sections.iter().map(|x| Value::String(x.id.clone())).collect();
                         self.set_state("section_order".into(), Value::Array(order));
                     }
+                    let order = self.model.sections.iter().map(|x| x.id.clone()).collect();
+                    if let Some(host) = host {
+                        self.pending_section_move = Some(crate::workspace::PendingSectionMove { id: id.clone(), host, index, order, at: std::time::Instant::now() });
+                    }
                     self.call(Call::SectionMove { id, index }, cx);
                 }
             }

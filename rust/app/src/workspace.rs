@@ -8,7 +8,7 @@ use crate::transcript::{Item, Transcript};
 use crate::ui::expr::{to_val, Exprs};
 use crate::ui::render::{value_text, Transition};
 use crate::ui::style;
-use agent_box_protocol::{Call, Chat, Event, Model, Worktree};
+use agent_box_protocol::{Call, Chat, Event, Model, Section, Worktree};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -386,6 +386,8 @@ pub struct Workspace {
     pub(crate) mirror_at: Option<std::time::Instant>,
     /** Worktree moves not yet in their machine's model (keep_pending_moves). */
     pub(crate) pending_moves: Vec<PendingMove>,
+    /** A section reorder not yet in its machine's model (keep_pending_section_move). */
+    pub(crate) pending_section_move: Option<PendingSectionMove>,
     /** When each other machine last relayed an action here: the app's files go only to those using it. */
     pub(crate) relayed_at: HashMap<String, std::time::Instant>,
     /** A chat being moved and where to: selected there once it shows up. */
@@ -719,6 +721,7 @@ impl Workspace {
             inspect_at: None,
             mirror_at: None,
             pending_moves: vec![],
+            pending_section_move: None,
             relayed_at: HashMap::new(),
             pending_move: None,
             moves: vec![],
@@ -2147,6 +2150,7 @@ impl Workspace {
                 switch_rows(list, to, &branches, &arrived);
             }
         }
+        self.keep_pending_section_move(&mut merged.sections, &section_hosts);
         self.model = merged;
         self.chat_index.borrow_mut().clear();
         self.worktree_index.borrow_mut().clear();
@@ -2178,6 +2182,19 @@ impl Workspace {
                 self.pending_moves.push(mv);
             }
         }
+    }
+
+    /** A section dragged into place stays there until its machine's model shows it there (or
+    `sidebar.move_hold_secs` pass), like a worktree (keep_pending_moves). */
+    fn keep_pending_section_move(&mut self, sections: &mut Vec<Section>, hosts: &HashMap<String, String>) {
+        let Some(mv) = &self.pending_section_move else { return };
+        let shown = self.models.get(&mv.host).is_some_and(|m| m.sections.iter().position(|s| s.id == mv.id) == Some(mv.index));
+        if shown || mv.at.elapsed().as_secs_f64() >= self.settings.num("sidebar.move_hold_secs", 15.) {
+            self.pending_section_move = None;
+            return;
+        }
+        let order: Vec<&str> = mv.order.iter().map(String::as_str).collect();
+        apply_order(sections, &order, |s| (s.id.clone(), hosts.get(&s.id).cloned().unwrap_or_default()));
     }
 
     /** Asks every connected host (or those in `hosts`) for its past chats; `.history` holds them newest first. */
@@ -6337,6 +6354,17 @@ pub(crate) struct ChatMove {
 
 fn move_key(w: &Worktree) -> String {
     w.branch.as_ref().map_or_else(|| w.path.clone(), |b| format!("{}\0{b}", w.repo))
+}
+
+/** A section reorder the sidebar shows before its machine confirms it. */
+pub(crate) struct PendingSectionMove {
+    pub id: String,
+    pub host: String,
+    /** Its place among its machine's own sections. */
+    pub index: usize,
+    /** The sidebar's order of sections. */
+    pub order: Vec<String>,
+    pub at: std::time::Instant,
 }
 
 /** A worktree move the sidebar shows before its machine confirms it: `before` is where it went in the sidebar,
