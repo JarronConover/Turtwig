@@ -128,7 +128,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("t.jsonl");
         std::fs::write(&p, "{\"type\":\"user\",\"message\":{}}\n{\"type\":\"ai-title\",\"aiTitle\":\"First idea\"}\n").unwrap();
-        crate::config::set(json!({"agents": {"claude": {"title": {"records": [{"type": "custom-title", "field": "customTitle"}, {"type": "ai-title", "field": "aiTitle"}]}}}}));
+        crate::config::set_for_test(json!({"agents": {"claude": {"title": {"records": [{"type": "custom-title", "field": "customTitle"}, {"type": "ai-title", "field": "aiTitle"}]}}}}));
         let chat = json!({"id": "x"});
         assert_eq!(super::title(&chat, "claude", Some(&p)).as_deref(), Some("First idea"));
         let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
