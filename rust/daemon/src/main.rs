@@ -2,6 +2,7 @@
 `run` serves the app's protocol on a unix socket, `connect` relays stdio to it, `hook` logs Claude Code hooks, `inbox` posts to and reads this host's inbox, `web` serves the phone app. */
 
 mod agents;
+mod antigravity;
 mod codex;
 mod config;
 mod db;

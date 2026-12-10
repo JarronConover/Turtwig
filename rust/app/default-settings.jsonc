@@ -3240,7 +3240,14 @@
     "providers": {
       "anthropic": { "name": "Claude Code", "icon": "asterisk", "color": "@claude", "rates": ["anthropic"], "plan": "claude_oauth", "plan_file": "~/.claude/oauth-usage-cache.json", "plan_command": null, "plan_max_age_secs": 300 },
       "openai": { "name": "Codex", "icon": "aperture", "color": "@text", "rates": ["openai"], "plan": "codex_rollouts" },
-      "google": { "name": "Antigravity", "icon": "orbit", "color": "#4c8df6", "rates": ["google"] }
+      "google": {
+        "name": "Antigravity", "icon": "orbit", "color": "#4c8df6", "rates": ["google"],
+        "plan": {
+          "source": "file", "path": "~/.agent-box/cache/agy-usage.json", "max_age_secs": 300,
+          "command": "mkdir -p ~/.agent-box/cache && tmp=$(mktemp ~/.agent-box/cache/agy-usage.XXXXXX) && agy usage --json > \"$tmp\" && mv \"$tmp\" ~/.agent-box/cache/agy-usage.json || rm -f \"$tmp\"",
+          "jq": "[(.command.data.groups // [])[] | .name as $g | (.buckets // [])[] | {name: ((if .window == \"5h\" then \"Session\" elif .window == \"weekly\" then \"Weekly\" else .name end) + (if $g == \"Gemini Models\" then \"\" else \" · Claude/GPT\" end)), kind: .id, window_minutes: (if .window == \"5h\" then 300 elif .window == \"weekly\" then 10080 else 0 end), used: ((1 - (.remaining_fraction // 1)) * 100), resets_at: .reset_time}] | sort_by((if (.kind | startswith(\"gemini\")) then 0 else 100000 end) + .window_minutes)"
+        }
+      }
     },
     // What the toolbar gauge reports: smart (the window closest to running out), session (the
     // shortest window) or weekly (the longest). The popover's picker saves its choice in state
@@ -3513,7 +3520,7 @@
     // the icon on its tabs). Templates are argv: {bin} {id} (chat) {session} (the agent's) {from} (a fork's
     // source session) {name} {model} {prompt} {dir} {realdir}; a nested list drops when one of its values is
     // empty. session: "assigned" (the chat id) or "discovered" (found under sessions_dir after launch).
-    // transcripts: "claude" | "codex" | "jsonl" (jsonl_fields {type, role, text, timestamp: JSON pointers}, roles,
+    // transcripts: "claude" | "codex" | "antigravity" | "jsonl" (jsonl_fields {type, role, text, timestamp: JSON pointers}, roles,
     // transcript_path {id} {session} {dir} {dir_slug}). turn_events: rollout events that set working/idle. trust:
     // "claude" or {file, path, value}. rc_url_pattern, process_names + process_session_pattern (group 1: the
     // session), transcripts_root + backup_dir (backed up by sync-worker; backup: false skips), hooks_file +
@@ -3565,8 +3572,8 @@
       // resumes with --conversation and has no fork: switching to it carries a conversation over instead.
       "agy": {
         "name": "Antigravity", "icon": "orbit", "color": "#4c8df6", "tab_icon": true,
-        "bin": "agy", "session": "discovered", "discover": "hooks", "transcripts": "jsonl",
-        "transcript_path": "~/.gemini/antigravity-cli/brain/{session}/.system_generated/logs/transcript.jsonl",
+        "bin": "agy", "session": "discovered", "discover": "hooks", "transcripts": "antigravity",
+        "transcript_path": "~/.gemini/antigravity-cli/brain/{session}/.system_generated/logs/transcript_full.jsonl",
         "new": ["{bin}", ["--model", "{model}"], ["-i", "{prompt}"]],
         "resume": ["{bin}", "--conversation", "{session}", ["--model", "{model}"]],
         "trust": { "file": "~/.gemini/antigravity-cli/settings.json", "path": ["trustedWorkspaces"], "value": "{realdir}", "append": true },

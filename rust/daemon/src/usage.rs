@@ -157,6 +157,29 @@ fn read_new(path: &Path, f: &mut FileUsage, seen: &mut HashSet<String>) {
     }
 }
 
+/** An Antigravity transcript (`brain/<id>/.system_generated/logs/transcript_full.jsonl`): each
+PLANNER_RESPONSE step records `model`, fresh `input_tokens`, `output_tokens` and `cache_read_tokens`. */
+fn read_antigravity(path: &Path, f: &mut FileUsage) {
+    let Some(buf) = new_lines(path, f) else { return };
+    for line in buf.split(|b| *b == b'\n') {
+        if find(line, b"\"PLANNER_RESPONSE\"").is_none() {
+            continue;
+        }
+        let Ok(e) = serde_json::from_slice::<Value>(line) else { continue };
+        if e.get("type").and_then(Value::as_str) != Some("PLANNER_RESPONSE") {
+            continue;
+        }
+        let n = |k: &str| e.get(k).and_then(Value::as_u64).unwrap_or(0);
+        let (input, output, cached) = (n("input_tokens"), n("output_tokens"), n("cache_read_tokens"));
+        if input + output + cached == 0 {
+            continue;
+        }
+        let model = e.get("model").and_then(Value::as_str).unwrap_or("unknown").to_string();
+        let ts = e.get("created_at").and_then(Value::as_str).unwrap_or("");
+        add(f, model, ts, input + cached, [input, output, 0, 0, cached]);
+    }
+}
+
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
@@ -211,18 +234,60 @@ fn claude_paths(root: &Path) -> Vec<(String, PathBuf)> {
     paths
 }
 
+/** Antigravity conversation transcripts: `<root>/<conversation>/.system_generated/logs/transcript_full.jsonl`. */
+fn antigravity_paths(root: &Path) -> Vec<(String, PathBuf)> {
+    let mut paths = vec![];
+    for e in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let p = e.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let t = p.join(".system_generated").join("logs").join("transcript_full.jsonl");
+        if t.is_file() {
+            let id = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if !id.is_empty() {
+                paths.push((id, t));
+            }
+        }
+    }
+    paths
+}
+
+/** A session's working directory from its SessionStart hook (Antigravity transcripts don't record cwd). */
+fn hook_dir(db: Option<&rusqlite::Connection>, session_id: &str) -> Option<String> {
+    let payload: String = db?.query_row(
+        "SELECT payload FROM events WHERE session_id = ?1 AND event = 'SessionStart' ORDER BY seq LIMIT 1",
+        [session_id],
+        |r| r.get(0),
+    ).ok()?;
+    let v: Value = serde_json::from_str(&payload).ok()?;
+    v.get("cwd").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
+}
+
 pub fn scan() -> Value {
     use crate::agents;
-    let (mut claude, mut codex): (Vec<(String, String, PathBuf)>, Vec<(String, String, Vec<PathBuf>, String)>) = (vec![], vec![]);
+    let (mut claude, mut codex, mut agy): (
+        Vec<(String, String, PathBuf)>,
+        Vec<(String, String, Vec<PathBuf>, String)>,
+        Vec<(String, String, PathBuf)>,
+    ) = (vec![], vec![], vec![]);
     let mut seen_roots = HashSet::new();
     for a in agents::names() {
         let format = agents::format(&a);
-        let default_root = if format == "codex" { "~/.codex/sessions" } else { "~/.claude/projects" };
+        let default_root = match format.as_str() {
+            "codex" => "~/.codex/sessions",
+            "antigravity" => "~/.gemini/antigravity-cli/brain",
+            _ => "~/.claude/projects",
+        };
         let root = agents::expand(&agents::text(&a, "transcripts_root", &agents::text(&a, "sessions_dir", default_root)));
         if !seen_roots.insert(root.clone()) {
             continue;
         }
-        let provider = agents::text(&a, "provider", if format == "codex" { "openai" } else { "anthropic" });
+        let provider = agents::text(&a, "provider", match format.as_str() {
+            "codex" => "openai",
+            "antigravity" => "google",
+            _ => "anthropic",
+        });
         match format.as_str() {
             "codex" => {
                 let mut roots = vec![root];
@@ -232,6 +297,7 @@ pub fn scan() -> Value {
                 codex.push((a.clone(), provider, roots, agents::text(&a, "limits_field", "rate_limits")));
             }
             "claude" => claude.push((a.clone(), provider, root)),
+            "antigravity" => agy.push((a.clone(), provider, root)),
             _ => {}
         }
     }
@@ -287,6 +353,29 @@ pub fn scan() -> Value {
             s.2.push(json!([model, day, size, t[0], t[1], t[2], t[3], t[4]]));
         }
     }
+    if !agy.is_empty() {
+        let db = crate::db::open().ok();
+        for (agent, provider, root) in agy {
+            for (id, p) in antigravity_paths(&root) {
+                let f = files.entry(p.clone()).or_default();
+                read_antigravity(&p, f);
+                if f.dir.is_none() {
+                    f.dir = hook_dir(db.as_ref(), &id);
+                }
+                let s = sessions.entry(id).or_default();
+                (s.3, s.4) = (agent.clone(), provider.clone());
+                if s.0.is_none() {
+                    s.0 = f.dir.clone();
+                }
+                if f.last > s.1 {
+                    s.1 = f.last.clone();
+                }
+                for ((model, day, size), t) in &f.totals {
+                    s.2.push(json!([model, day, size, t[0], t[1], t[2], t[3], t[4]]));
+                }
+            }
+        }
+    }
     json!({
         "host": crate::hosts::here(),
         "sessions": sessions
@@ -327,6 +416,26 @@ mod tests {
         let t = f.totals.get(&("gpt-6-sol".to_string(), "2026-10-09".to_string(), 0)).copied().unwrap();
         assert_eq!(t, [1200, 100, 0, 0, 800]);
         assert_eq!(f.limits.as_ref().map(|l| l.0.as_str()), Some("2026-10-09T16:03:04Z"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn antigravity_counts_planner_response_tokens() {
+        let dir = std::env::temp_dir().join(format!("abx-agy-usage-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("transcript_full.jsonl");
+        let lines = [
+            r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-10T22:11:52Z","content":"hi"}"#,
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-10T22:11:52Z","model":"gemini-4-neon-high","input_tokens":29000,"cache_read_tokens":0,"output_tokens":120}"#,
+            r#"{"step_index":2,"type":"GENERIC","created_at":"2026-12-10T22:11:55Z","content":"ok"}"#,
+            r#"{"step_index":3,"type":"PLANNER_RESPONSE","created_at":"2026-12-10T22:11:56Z","model":"gemini-4-neon-high","input_tokens":3000,"cache_read_tokens":29000,"output_tokens":400}"#,
+        ];
+        std::fs::write(&p, lines.join("\n") + "\n").unwrap();
+        let mut f = FileUsage::default();
+        read_antigravity(&p, &mut f);
+        let t = f.totals.get(&("gemini-4-neon-high".to_string(), "2026-12-10".to_string(), 0)).copied().unwrap();
+        assert_eq!(t, [32000, 520, 0, 0, 29000]);
+        assert_eq!(f.last.as_deref(), Some("2026-12-10T22:11:56Z"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

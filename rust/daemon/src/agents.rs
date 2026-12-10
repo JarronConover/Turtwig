@@ -40,6 +40,15 @@ fn builtin(agent: &str) -> Value {
             "process_session_pattern": r"--(?:resume|session-id)[ =]([0-9a-f]{8}-[0-9a-f-]{27})",
             "title": { "records": [{ "type": "custom-title", "field": "customTitle" }, { "type": "ai-title", "field": "aiTitle" }] },
         }),
+        "agy" => json!({
+            "transcripts": "antigravity",
+            "session": "discovered",
+            "discover": "hooks",
+            "transcript_path": "~/.gemini/antigravity-cli/brain/{session}/.system_generated/logs/transcript_full.jsonl",
+            "transcripts_root": "~/.gemini/antigravity-cli/brain",
+            "provider": "google",
+            "prompt_char": ">",
+        }),
         _ => json!({ "transcripts": "claude" }),
     }
 }
@@ -56,11 +65,13 @@ pub fn names() -> Vec<String> {
 /** How a transcript line becomes an entry. */
 pub type Parser = Arc<dyn Fn(&[u8]) -> Value + Send + Sync>;
 
-/** The agent's line parser: "claude" (Claude Code's own entries), "codex" (rollouts), or "jsonl": one JSON
+/** The agent's line parser: "claude" (Claude Code's own entries), "codex" (rollouts), "antigravity" (agy's
+steps), or "jsonl": one JSON
 object a line, read through `jsonl_fields` ({type, role, text: JSON pointers}, `roles` mapping role names). */
 pub fn parser(agent: &str) -> Parser {
     match format(agent).as_str() {
         "codex" => Arc::new(crate::codex::entry),
+        "antigravity" => Arc::new(crate::antigravity::entry),
         "jsonl" => {
             let fields = get(agent, "jsonl_fields").unwrap_or_else(|| json!({}));
             Arc::new(move |line: &[u8]| jsonl_entry(line, &fields))
@@ -146,14 +157,20 @@ pub fn transcript_path(chat: &Value) -> Option<PathBuf> {
             }
             crate::codex::find_rollout(&sessions_dir(&agent), s("session_id")?)
         }
-        "jsonl" => {
+        "jsonl" | "antigravity" => {
             if let Some(p) = s("transcript").map(PathBuf::from).filter(|p| p.exists()) {
                 return Some(p);
             }
-            // `transcript_path`: {id} {session} {dir} {dir_slug}, ~ for home.
+            // `transcript_path`: {id} {session} {dir} {dir_slug}, ~ for home. A discovered-session
+            // agent (Antigravity) has no transcript path until its session_id is known.
             let template = text(&agent, "transcript_path", "");
+            let session = if text(&agent, "session", "") == "discovered" && template.contains("{session}") {
+                s("session_id")?
+            } else {
+                s("session_id").or(s("id"))?
+            };
             let dir = s("dir").unwrap_or_default();
-            let filled = template.replace("{id}", s("id")?).replace("{session}", s("session_id").or(s("id"))?)
+            let filled = template.replace("{id}", s("id")?).replace("{session}", session)
                 .replace("{dir_slug}", &util::slug(&util::realpath(dir))).replace("{dir}", dir);
             (!template.is_empty()).then(|| expand(&filled))
         }

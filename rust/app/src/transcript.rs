@@ -676,7 +676,8 @@ impl Transcript {
             }
             "system" => {
                 if let Some(t) = e.get("content").and_then(Value::as_str) {
-                    if opts.errors && e.get("level").and_then(Value::as_str) == Some("error") {
+                    let handoff = e.get("subtype").and_then(Value::as_str) == Some("handoff");
+                    if handoff || (opts.errors && e.get("level").and_then(Value::as_str) == Some("error")) {
                         self.items.push(Item::Notice { text: t.to_string() });
                     }
                 }
@@ -687,6 +688,18 @@ impl Transcript {
 
     fn user_text(&mut self, text: &str) {
         let t = text.trim();
+        // Cross-agent handoff prompt (bin/chat handoff): a collapsed step, not something you typed.
+        if t.starts_with("This conversation started in ") && t.contains("/handoffs/") {
+            self.items.push(Item::Tool {
+                id: format!("handoff:{}", self.lines),
+                name: "Handoff".into(),
+                summary: String::new(),
+                input: serde_json::json!({}),
+                result: Some(t.to_string()),
+                is_error: false,
+            });
+            return;
+        }
         // A slash command shows as what was typed ("/loop /ship-feature X"), not its markup.
         if let Some(name) = between(t, "<command-name>", "</command-name>") {
             let args = between(t, "<command-args>", "</command-args>").unwrap_or("");
@@ -893,6 +906,19 @@ mod compaction_tests {
             other => panic!("expected a step, got {other:?}"),
         }
         assert!(matches!(&t.items[1], Item::User { text } if text == "next question"));
+    }
+
+    #[test]
+    fn handoff_divider_is_a_notice_and_prompt_is_a_step() {
+        let mut t = Transcript::default();
+        t.append(0, &[
+            json!({"type": "system", "subtype": "handoff", "content": "Switched from Claude to Antigravity · Gemini 4 Neon"}),
+            json!({"type": "user", "message": {"content": [{"type": "text", "text": "This conversation started in Claude, and you're taking it over. The transcript so far is in /Users/tj/.agent-box/handoffs/abc.md."}]}}),
+            json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Caught up."}]}}),
+        ]);
+        assert!(matches!(&t.items[0], Item::Notice { text } if text.contains("Gemini 4 Neon")));
+        assert!(matches!(&t.items[1], Item::Tool { name, .. } if name == "Handoff"));
+        assert!(matches!(&t.items[2], Item::Assistant { text } if text == "Caught up."));
     }
 }
 

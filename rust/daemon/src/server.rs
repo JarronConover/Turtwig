@@ -308,6 +308,96 @@ fn warm_line_starts() {
     }
 }
 
+/** A frozen ancestor segment stitched before a handed-off chat's own transcript. */
+enum PrefixSeg {
+    File { path: PathBuf, parse: agents::Parser, len: usize },
+    Entry(Value),
+}
+
+fn handoff_notice(from: &Value, to: &Value) -> String {
+    let from_agent = agents::of(from);
+    let from_name = agents::text(&from_agent, "name", &from_agent);
+    let to_agent = agents::of(to);
+    let to_name = agents::text(&to_agent, "name", &to_agent);
+    let model = to.get("model").and_then(Value::as_str).filter(|m| !m.is_empty());
+    let shown = model.map(|m| {
+        agents::get(&to_agent, "models")
+            .and_then(|v| v.as_array().cloned())
+            .and_then(|ms| ms.into_iter().find(|x| x.get("id").and_then(Value::as_str) == Some(m)))
+            .and_then(|x| x.get("label").and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_else(|| m.to_string())
+    });
+    match shown {
+        Some(m) => format!("Switched from {from_name} to {to_name} · {m}"),
+        None => format!("Switched from {from_name} to {to_name}"),
+    }
+}
+
+/** Ancestor transcripts in a `handed_off_from` chain, oldest first, with a divider at each switch. */
+fn handoff_prefix(chat: &Value) -> Vec<PrefixSeg> {
+    let mut chain: Vec<(Value, Value)> = vec![];
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Some(id) = chat.get("id").and_then(Value::as_str) {
+        seen.insert(id.to_string());
+    }
+    let mut cur = chat.clone();
+    while chain.len() < 20 {
+        let Some(prev_id) = cur.get("handed_off_from").and_then(Value::as_str).filter(|s| !s.is_empty()) else { break };
+        if !seen.insert(prev_id.to_string()) {
+            break;
+        }
+        let Some(prev) = registry_chat(prev_id) else { break };
+        chain.push((prev.clone(), cur));
+        cur = prev;
+    }
+    chain.reverse();
+    let mut segs = vec![];
+    let mut had_entries = false;
+    for (prev, next) in chain {
+        if let Some(path) = agents::transcript_path(&prev).filter(|p| p.exists()) {
+            let len = line_starts(&path).len().saturating_sub(1);
+            if len > 0 {
+                let parse = agents::parser(&agents::of(&prev));
+                segs.push(PrefixSeg::File { path, parse, len });
+                had_entries = true;
+            }
+        }
+        if had_entries {
+            segs.push(PrefixSeg::Entry(json!({
+                "type": "system",
+                "subtype": "handoff",
+                "content": handoff_notice(&prev, &next),
+            })));
+        }
+    }
+    segs
+}
+
+fn prefix_len(segs: &[PrefixSeg]) -> usize {
+    segs.iter().map(|s| match s { PrefixSeg::File { len, .. } => *len, PrefixSeg::Entry(_) => 1 }).sum()
+}
+
+fn read_prefix_range(segs: &[PrefixSeg], from: usize, to: usize) -> Vec<Value> {
+    let mut out = vec![];
+    let mut pos = 0usize;
+    for s in segs {
+        let n = match s { PrefixSeg::File { len, .. } => *len, PrefixSeg::Entry(_) => 1 };
+        if from < pos + n && to > pos {
+            let lo = from.saturating_sub(pos);
+            let hi = (to - pos).min(n);
+            match s {
+                PrefixSeg::Entry(v) => out.push(v.clone()),
+                PrefixSeg::File { path, parse, .. } => {
+                    let starts = line_starts(path);
+                    out.extend(read_range(path, &starts, lo, hi, parse));
+                }
+            }
+        }
+        pos += n;
+    }
+    out
+}
+
 /** Entries `from..to` (line numbers), parsed. */
 fn read_range(path: &PathBuf, starts: &[u64], from: usize, to: usize, parse: &agents::Parser) -> Vec<Value> {
     let lines = starts.len().saturating_sub(1);
@@ -322,27 +412,6 @@ fn read_range(path: &PathBuf, starts: &[u64], from: usize, to: usize, parse: &ag
     }
     buf.pop();
     buf.split(|b| *b == b'\n').map(|l| parse(l)).collect()
-}
-
-/** The last `n` entries of a transcript and the line they start at; leaves `w` at the end of the file. */
-fn read_tail(w: &mut Watch, n: usize) -> (usize, Vec<Value>) {
-    let starts = line_starts(&w.path);
-    let total = starts.len() - 1;
-    let skip = total.saturating_sub(n);
-    let entries = read_range(&w.path, &starts, skip, total, &w.parse);
-    w.offset = starts[total];
-    w.next_line = total;
-    (skip, entries)
-}
-
-/** Entries from line `from` on; leaves `w` at the end of the file. */
-fn read_from(w: &mut Watch, from: usize) -> Vec<Value> {
-    let starts = line_starts(&w.path);
-    let total = starts.len() - 1;
-    let entries = read_range(&w.path, &starts, from, total, &w.parse);
-    w.offset = starts[total];
-    w.next_line = total;
-    entries
 }
 
 /** A transcript line as the app needs it: without what it never shows (request blobs, image bytes in
@@ -641,20 +710,35 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, call: Call) -> Result<Value, S
             if found.is_none() && agent.is_none() {
                 w.resolve = Some(reg_id);
             }
+            let prefix = if agent.is_none() { handoff_prefix(&chat) } else { vec![] };
+            let plen = prefix_len(&prefix);
             // An older page: lines before `before`, leaving the watch alone.
             if let Some(b) = before {
                 let n = tail.unwrap_or(config::count("transcript_page", 600));
-                let starts = line_starts(&path);
                 let start = b.saturating_sub(n);
-                return Ok(json!({ "entries": read_range(&path, &starts, start, b, &w.parse), "from": start }));
+                let mut entries = read_prefix_range(&prefix, start, b);
+                if b > plen && !path.as_os_str().is_empty() {
+                    let starts = line_starts(&path);
+                    entries.extend(read_range(&path, &starts, start.saturating_sub(plen), b - plen, &w.parse));
+                }
+                return Ok(json!({ "entries": entries, "from": start }));
             }
-            let (from, entries) = match tail.filter(|_| from == 0) {
-                Some(n) => read_tail(&mut w, n),
-                None => (from, read_from(&mut w, from)),
+            let starts = if path.as_os_str().is_empty() { vec![0] } else { line_starts(&path) };
+            let cur_total = starts.len().saturating_sub(1);
+            let total = plen + cur_total;
+            let start = match tail.filter(|_| from == 0) {
+                Some(n) => total.saturating_sub(n),
+                None => from,
             };
+            let mut entries = read_prefix_range(&prefix, start, total);
+            if total > plen && !path.as_os_str().is_empty() {
+                entries.extend(read_range(&path, &starts, start.saturating_sub(plen), cur_total, &w.parse));
+            }
+            w.offset = starts[cur_total];
+            w.next_line = total;
             let next = w.next_line;
             conn.watches.lock().unwrap().insert(id, w);
-            return Ok(json!({ "entries": entries, "from": from, "next": next, "path": path }));
+            return Ok(json!({ "entries": entries, "from": start, "next": next, "path": path }));
         }
         Call::TranscriptUnwatch { chat_id } => {
             conn.watches.lock().unwrap().retain(|k, _| !k.starts_with(&chat_id));
@@ -772,8 +856,8 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, call: Call) -> Result<Value, S
                     break;
                 }
             }
-            // A new Codex chat's session (and rollout) starts with its first message: record it now.
-            if chat.as_ref().is_some_and(|c| agents::format(&kind) == "codex" && c.get("session_id").is_none()) {
+            // A new Codex or Antigravity chat's session starts with its first message: record it now.
+            if chat.as_ref().is_some_and(|c| (agents::format(&kind) == "codex" || agents::text(&kind, "session", "") == "discovered") && c.get("session_id").is_none()) {
                 let _ = chat_tool(&["_session", &chat_id, "--background"], "chat_session_timeout_secs", 10);
             }
             Ok(json!({}))
@@ -1146,6 +1230,24 @@ mod tests {
         let images = v.pointer("/message/content/0/input/_images").and_then(|i| i.as_array()).unwrap();
         assert_eq!(images.len(), 1);
         assert_eq!(images[0]["data"], "AQID");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn prefix_range_reads_across_ancestor_files_and_handoff_dividers() {
+        let dir = std::env::temp_dir().join(format!("abx-prefix-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("prev.jsonl");
+        std::fs::write(&f, "{\"type\":\"user\",\"message\":{\"content\":\"one\"}}\n{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"two\"}]}}\n").unwrap();
+        let segs = vec![
+            super::PrefixSeg::File { path: f, parse: std::sync::Arc::new(super::parse_entry), len: 2 },
+            super::PrefixSeg::Entry(serde_json::json!({"type": "system", "subtype": "handoff", "content": "Switched from Claude to Antigravity · Gemini 4 Neon"})),
+        ];
+        assert_eq!(super::prefix_len(&segs), 3);
+        let slice = super::read_prefix_range(&segs, 1, 3);
+        assert_eq!(slice.len(), 2);
+        assert_eq!(slice[0]["type"], "assistant");
+        assert_eq!(slice[1]["subtype"], "handoff");
         std::fs::remove_dir_all(dir).ok();
     }
 }
