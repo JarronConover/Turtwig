@@ -312,7 +312,8 @@ pub fn state_for_event(event: &str) -> Option<String> {
         }
     }
     match event {
-        "UserPromptSubmit" | "PreToolUse" | "PostToolUse" => Some("working"),
+        // PreInvocation: Antigravity's, before each model call (it has no prompt-submit event).
+        "UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "PreInvocation" => Some("working"),
         "Stop" => Some("idle"),
         "Notification" | "PermissionRequest" => Some("waiting"),
         "SessionEnd" => Some("stopped"),

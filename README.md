@@ -87,8 +87,9 @@ Agents on the box and the Mac app drive everything through three layers,
 all over the same state:
 
 - `bin/chat`: `new NAME [--kind primary|feature|orchestrator] [--branch B
-  [--base B]] [--dir D] [--repo R] [--prompt TEXT] [--agent claude|codex]`,
-  `list`, `start|stop|archive|send ID`, `move ID --to mac|box`,
+  [--base B]] [--dir D] [--repo R] [--prompt TEXT] [--agent claude|codex|agy]`,
+  `list`, `start|stop|archive|send ID`, `model ID MODEL`, `handoff ID --agent A [--model M]`,
+  `move ID --to mac|box`,
   `test-local [ID | --branch B]`. An orchestrator without a branch gets its
   own worktree (`sc-<name>`). Agents are data (settings `daemon.agents`):
   launch/resume/fork templates, where transcripts live, how state shows. A

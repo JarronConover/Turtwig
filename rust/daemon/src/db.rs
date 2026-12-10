@@ -178,8 +178,10 @@ pub fn hook() {
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
     let payload: serde_json::Value = serde_json::from_str(&input).unwrap_or(serde_json::Value::Null);
-    let event = payload.get("hook_event_name").and_then(|v| v.as_str()).unwrap_or("Unknown").to_string();
-    let session = payload.get("session_id").and_then(|v| v.as_str()).map(|s| s.to_string());
+    // Claude Code and Codex send snake_case; Antigravity (agy) sends hookEventName and conversationId.
+    let field = |keys: &[&str]| keys.iter().find_map(|k| payload.get(*k).and_then(|v| v.as_str())).map(str::to_string);
+    let event = field(&["hook_event_name", "hookEventName"]).unwrap_or_else(|| "Unknown".into());
+    let session = field(&["session_id", "conversationId"]);
     if let Ok(conn) = open() {
         let _ = conn.execute(
             "INSERT INTO events (at, event, session_id, payload) VALUES (?1, ?2, ?3, ?4)",

@@ -339,14 +339,23 @@ def trust_folder(agent, path):
     file = Path(abxcfg.expand(spec["file"]))
     keys = [abxcfg.subst(k, {"dir": str(path)}) for k in spec["path"]]
     value = spec.get("value", True)
+    if isinstance(value, str):
+        value = abxcfg.subst(value, {"dir": str(path), "realdir": os.path.realpath(str(path))})
     with StateLock():
         cfg = json.loads(file.read_text()) if file.exists() else {}
         node = cfg
         for k in keys[:-1]:
             node = node.setdefault(k, {})
-        if node.get(keys[-1]) == value:
+        if spec.get("append"):
+            # `append`: the key holds a list (Antigravity's trustedWorkspaces) that value joins.
+            have = node.get(keys[-1]) if isinstance(node.get(keys[-1]), list) else []
+            if value in have:
+                return
+            node[keys[-1]] = have + [value]
+        elif node.get(keys[-1]) == value:
             return
-        node[keys[-1]] = value
+        else:
+            node[keys[-1]] = value
         file.parent.mkdir(parents=True, exist_ok=True)
         tmp = file.with_suffix(file.suffix + ".agent-box")
         tmp.write_text(json.dumps(cfg, indent=2))
@@ -698,6 +707,34 @@ def find_session(chat):
     return best[1:] if best else None
 
 
+def find_session_by_hooks(chat):
+    """An agent that names its session only in its hooks (`discover`: "hooks", Antigravity): the first
+    session agent-boxd's hook log saw since the chat's launch, in its folder, that's no other chat's.
+    (session id, transcript path or None) or None."""
+    import sqlite3
+    since = chat.get("launched_at") or stamp(chat.get("created_at"))
+    want = os.path.realpath(chat["dir"]) if chat.get("dir") else None
+    claimed = {c.get("session_id") for c in all_chats() if c["id"] != chat["id"]}
+    try:
+        db = sqlite3.connect(f"file:{AGENT_HOME / 'boxd.db'}?mode=ro", uri=True, timeout=3)
+        rows = db.execute("SELECT session_id, payload FROM events WHERE at >= ? AND session_id IS NOT NULL ORDER BY seq",
+                          (since - 5,)).fetchall()
+    except sqlite3.Error:
+        return None
+    for sid, payload in rows:
+        if sid in claimed:
+            continue
+        try:
+            p = json.loads(payload)
+        except ValueError:
+            continue
+        dirs = [p.get("cwd")] + list(p.get("workspacePaths") or [])
+        if want and want not in {os.path.realpath(d.removeprefix("file://")) for d in dirs if isinstance(d, str) and d}:
+            continue
+        return sid, p.get("transcriptPath")
+    return None
+
+
 def record_session(chat_id, wait=0):
     """Find and save a Codex chat's session, polling up to `wait` seconds; True once it's known."""
     deadline = time.time() + wait
@@ -705,9 +742,11 @@ def record_session(chat_id, wait=0):
         chat = load(chat_id)
         if not chat or chat.get("session_id") or agent_def(chat).get("session") != "discovered":
             return bool(chat and chat.get("session_id"))
-        found = find_session(chat)
+        found = find_session_by_hooks(chat) if agent_def(chat).get("discover") == "hooks" else find_session(chat)
         if found:
             chat["session_id"], chat["transcript"] = found
+            if not chat["transcript"]:
+                chat.pop("transcript")
             save(chat, f"chat session: {chat['name']}")
             return True
         if time.time() >= deadline:
@@ -820,9 +859,90 @@ def cmd_fork(args):
     chat["kind"] = (option("fork_kinds", {"orchestrator": "feature"}) or {}).get(chat["kind"], chat["kind"])
     if not session_of(src):
         sys.exit(f"{src['name']} has no conversation to fork yet")
+    if not agent_def(src).get("fork"):
+        sys.exit(f"{agent_def(src).get('name') or src.get('agent')} can't fork a conversation; switch the chat to another agent instead")
     launch(chat, resume=False, wait_rc=False, fork_from=session_of(src))
     save(chat, f"chat fork: {chat['name']}")
     after_launch(chat)
+    print(f"{chat_id}  {chat['name']}  {chat['dir']}")
+
+
+def has_conversation(chat):
+    """Whether anything was said in the chat yet: an agent that picks its own session id has one once
+    the first message makes it; Claude Code's session file has a user entry."""
+    if agent_def(chat).get("session") == "discovered" and not session_of(chat):
+        return False
+    path = transcript(chat)
+    if not path or not path.exists() or path.stat().st_size == 0:
+        return False
+    if agent_def(chat).get("session") == "discovered":
+        return True
+    with open(path, "rb") as f:
+        return any(b'"type":"user"' in line.replace(b'": "', b'":"') for line in f)
+
+
+def cmd_model(args):
+    """Run the chat on another model of its agent: saved, and a running chat restarts on it, resumed."""
+    chat = find(args.chat)
+    if chat["host"] != HOST:
+        sys.exit(f"{chat['name']} lives on {chat['host']}; change it there")
+    chat["model"] = args.model or None
+    running = tmux_alive(tmux_name(chat))
+    if running:
+        run(["tmux", "kill-session", "-t", tmux_name(chat)], check=False)
+        # A chat with no session yet (Codex's before its first message) starts new; launch knows.
+        launch(chat, resume=True, wait_rc=False)
+    save(chat, f"chat model: {chat['name']} -> {args.model or 'default'}")
+    if running:
+        after_launch(chat)
+    print(f"{chat['id']}  {chat['name']}  {chat.get('dir')}")
+
+
+HANDOFF_PROMPT = ("This conversation started in {from_agent}{from_model}, and you're taking it over. The "
+                  "transcript so far (my messages and its replies, without its tool calls) is in {path}. Read all "
+                  "of it, then carry on from where it left off: if my last message there has no answer yet, answer "
+                  "it; otherwise reply in one line that you're caught up, and wait for me.")
+
+
+def cmd_handoff(args):
+    """Switch a chat to another agent: a new chat in its folder that carries the conversation over (an
+    empty chat is just replaced, keeping its name), then the old one stops. Prints the new chat's id."""
+    src = find(args.chat)
+    if src["host"] != HOST:
+        sys.exit(f"{src['name']} lives on {src['host']}; switch it there")
+    every = agents()
+    if args.agent not in every:
+        sys.exit(f"unknown agent {args.agent!r} (known: {', '.join(every)})")
+    chat_id = str(uuid.uuid4())
+    chat = {k: src.get(k) for k in ("kind", "parent", "feature", "repo", "branch", "base", "dir")}
+    chat.update({"id": chat_id, "agent": args.agent, "model": args.model or None, "host": HOST, "status": "running",
+                 "created_at": now(), "handed_off_from": src["id"]})
+    talked = has_conversation(src)
+    if talked:
+        md = run([str(Path(__file__).resolve().parent.parent / "rust" / "target" / "release" / "agent-boxd"), "export", src["id"]],
+                 check=False, capture_output=True)
+        if md.returncode != 0:
+            sys.exit(f"couldn't read {src['name']}'s conversation: {md.stderr.strip()}")
+        path = AGENT_HOME / "handoffs" / f"{chat_id}.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(md.stdout)
+        old = agent_def(src)
+        chat["prompt"] = abxcfg.subst(option("handoff_prompt", HANDOFF_PROMPT), {
+            "from_agent": old.get("name") or src.get("agent") or "claude",
+            "from_model": f" ({src['model']})" if src.get("model") else "", "path": str(path)})
+        target = every[args.agent]
+        shown = next((m.get("label") for m in target.get("models") or [] if m.get("id") == args.model and m.get("label")), args.model)
+        chat["name"] = f"{src['name']} → {shown or target.get('name') or args.agent}"
+        chat["name_source"] = "creator"
+    else:
+        chat["name"], chat["name_source"] = src["name"], src.get("name_source") or "auto"
+    launch(chat, resume=False, wait_rc=False)
+    chat.pop("prompt", None)
+    save(chat, f"chat handoff: {src['name']} -> {chat['name']} ({args.agent})")
+    after_launch(chat)
+    src["handed_off_to"] = chat_id
+    # An empty chat has nothing to come back to; one with a conversation stays under the clock.
+    set_status(src, "stopped" if talked else "archived")
     print(f"{chat_id}  {chat['name']}  {chat['dir']}")
 
 
@@ -2080,6 +2200,17 @@ def main():
     fk.add_argument("chat")
     fk.add_argument("--name")
     fk.set_defaults(fn=cmd_fork)
+
+    md = sub.add_parser("model", help="run a chat on another model of its agent (restarts it if running)")
+    md.add_argument("chat")
+    md.add_argument("model", help="empty: the agent's default")
+    md.set_defaults(fn=cmd_model)
+
+    ho = sub.add_parser("handoff", help="switch a chat to another agent, carrying the conversation over")
+    ho.add_argument("chat")
+    ho.add_argument("--agent", required=True)
+    ho.add_argument("--model")
+    ho.set_defaults(fn=cmd_handoff)
 
     ls = sub.add_parser("list")
     ls.add_argument("--json", action="store_true")

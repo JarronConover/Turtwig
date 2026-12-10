@@ -563,7 +563,7 @@ fn subagent_path(parent: &std::path::Path, agent: &str) -> Option<PathBuf> {
     None
 }
 
-fn registry_chat(chat_id: &str) -> Option<Value> {
+pub(crate) fn registry_chat(chat_id: &str) -> Option<Value> {
     let dir = util::agent_home().join("state").join("registry").join("chats");
     for e in std::fs::read_dir(dir).ok()?.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
@@ -684,6 +684,14 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, call: Call) -> Result<Value, S
             return Ok(history(limit, host.as_deref()));
         }
         Call::ChatFork { chat_id } => chat_tool(&["fork", &chat_id], "chat_timeout_secs", 120),
+        Call::ChatModel { chat_id, model } => chat_tool(&["model", &chat_id, &model], "chat_start_timeout_secs", 300),
+        Call::ChatHandoff { chat_id, agent, model } => {
+            let mut args = vec!["handoff", chat_id.as_str(), "--agent", agent.as_str()];
+            if let Some(m) = model.as_deref().filter(|m| !m.is_empty()) {
+                args.extend(["--model", m]);
+            }
+            chat_tool(&args, "chat_new_timeout_secs", 900)
+        }
         Call::ChatStart { chat_id } => chat_tool(&["start", &chat_id], "chat_start_timeout_secs", 300),
         Call::ChatStop { chat_id } => chat_tool(&["stop", &chat_id], "chat_timeout_secs", 120),
         Call::ChatArchive { chat_id } => chat_tool(&["archive", &chat_id], "chat_timeout_secs", 120),

@@ -28,6 +28,7 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("clipboard.copy", "{text, quiet?}: put text on the clipboard (quiet: no \"Copied\" notice)"),
     ("clipboard.read", "{then}: `then` runs with the clipboard's text as `.input`"),
     ("chat.fork", "{chat}: a new tab in the same worktree that starts from a copy of this chat's conversation"),
+    ("chat.switch_model", "{chat, agent?, model?}: run the chat on another model (empty: the agent's default). Same agent: it restarts on the model, resumed. Another agent (a key of `daemon.agents`): a new chat takes its tab and carries the conversation over (`daemon.handoff_prompt`), renamed \"NAME → MODEL\"; a chat with nothing said yet is just replaced, keeping its name. The old chat stops"),
     ("completion.accept", "{index?}: take an entry from the composer's completion list (`.app.completion`)"),
     ("inbox.post", "{title, text?, chat?, source?, key?, force?}: add an item to the inbox (on the `daemon.inbox_host` machine, default the box; this one while it's down). Same `key` = one item, made unread again when its title or text changes (or with force)"),
     ("inbox.read", "{uid? | uids?: [..], chat?, all?}: mark inbox items read (an item's `uid`, every item of a chat, or all); read items leave `.inbox`"),
@@ -488,6 +489,19 @@ impl Workspace {
                     let c = with(&self.context(), vec![("input".into(), to_val(&Value::String(text)))]);
                     let next = self.exprs.resolve_action(then, &c);
                     self.run_action(&next, window, cx);
+                }
+            }
+            "chat.switch_model" => {
+                let Some(c) = chat().and_then(|id| self.chat(&id).cloned()) else { return };
+                let agent = s("agent").filter(|a| !a.is_empty()).unwrap_or_else(|| c.agent.clone());
+                let model = s("model").unwrap_or_default();
+                if agent == c.agent {
+                    self.call(Call::ChatModel { chat_id: c.id, model }, cx);
+                } else {
+                    self.starting = self.all_worktrees().into_iter().find(|w| w.chat_ids.contains(&c.id)).map(|w| w.path.clone());
+                    self.pending_replace = Some(c.id.clone());
+                    let model = Some(model).filter(|m| !m.is_empty());
+                    self.start_chat(Call::ChatHandoff { chat_id: c.id, agent, model }, true, cx);
                 }
             }
             "chat.fork" => {

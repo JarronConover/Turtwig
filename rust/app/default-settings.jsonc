@@ -1096,11 +1096,42 @@
                   "if": ".selected.chat.kind != \"subagent\"",
                   "id": "composer-model",
                   "type": "row",
-                  "tooltip": "{{ (.agents[.selected.chat.agent].name // .selected.chat.agent) + \": the model its newest reply came from\" }}",
-                  "style": { "padding": [6, 6, 0, 6], "gap": 5, "align": "center", "font_size": 12, "color": "@text_muted" },
+                  "tooltip": "{{ (.agents[.selected.chat.agent].name // .selected.chat.agent) + \": the model it runs on. Click to switch model or agent\" }}",
+                  "style": { "padding": [6, 6, 0, 6], "gap": 5, "align": "center", "font_size": 12, "color": "@text_muted", "cursor": "pointer", "hover": { "color": "@text" } },
+                  // The model picker (chat.switch_model): this agent's models switch in place; another agent's
+                  // start a chat there that takes this tab, carrying the conversation over once there is one.
+                  "menu_on": "click",
+                  "menu": [
+                    {
+                      "for": ".selected.chat as $c | (.agents[$c.agent].models // [])", "as": "m",
+                      "label": "{{ .m.label // .m.id }}", "checked": "(.selected.chat.model // \"\") == .m.id",
+                      "do": { "do": "chat.switch_model", "chat": "{{ .selected.chat.id }}", "model": "{{ .m.id }}" }
+                    },
+                    {
+                      "label": "Default model", "checked": "(.selected.chat.model // \"\") == \"\"",
+                      "do": { "do": "chat.switch_model", "chat": "{{ .selected.chat.id }}", "model": "" }
+                    },
+                    { "separator": true },
+                    {
+                      "for": ".selected.chat as $c | .agents | to_entries | map(select(.key != $c.agent and (.value.models // [] | length) > 0))", "as": "a",
+                      "label": "{{ if .selected.chat.last_message != null then \"Continue in \" + (.a.value.name // .a.key) + \" ⇄\" else \"Switch to \" + (.a.value.name // .a.key) end }}",
+                      "icon": "{{ .a.value.icon // \"bot\" }}",
+                      "items": [
+                        {
+                          "for": ".a.value.models", "as": "m", "label": "{{ .m.label // .m.id }}",
+                          "do": {
+                            "do": "if", "cond": "{{ .selected.chat.state == \"working\" or .selected.chat.state == \"waiting\" }}",
+                            "then": { "do": "confirm", "title": "Switch “{{ .selected.chat.name }}” to {{ .a.value.name // .a.key }}?", "text": "It's still working. Switching stops it and continues the conversation in a new {{ .a.value.name // .a.key }} chat.", "confirm": "Stop and switch", "cancel": "Keep it running", "then": { "do": "chat.switch_model", "chat": "{{ .selected.chat.id }}", "agent": "{{ .a.key }}", "model": "{{ .m.id }}" } },
+                            "else": { "do": "chat.switch_model", "chat": "{{ .selected.chat.id }}", "agent": "{{ .a.key }}", "model": "{{ .m.id }}" }
+                          }
+                        }
+                      ]
+                    }
+                  ],
                   "children": [
                     { "type": "icon", "props": { "name": "{{ .agents[.selected.chat.agent].icon // \"bot\" }}", "size": 12 } },
-                    { "type": "text", "props": { "text": "{{ .agents[.selected.chat.agent] as $a | ({\"anthropic\": \"Anthropic\", \"openai\": \"OpenAI\"}[$a.provider // \"\"] // $a.name // .selected.chat.agent) + \" · \" + (.selected.chat.model_used // $a.model // \"default model\") }}" } }
+                    { "type": "text", "props": { "text": "{{ .agents[.selected.chat.agent] as $a | ({\"anthropic\": \"Anthropic\", \"openai\": \"OpenAI\", \"google\": \"Google\"}[$a.provider // \"\"] // $a.name // .selected.chat.agent) + \" · \" + ((.selected.chat.model // \"\") as $m | ($a.models // [] | map(select(.id == $m)) | first | .label) // (if $m != \"\" then $m else null end) // .selected.chat.model_used // $a.model // \"default model\") }}" } },
+                    { "type": "icon", "props": { "name": "chevron-down", "size": 11 } }
                   ]
                 },
                 {
@@ -1152,7 +1183,7 @@
           "style": { "direction": "row", "align": "stretch", "basis": "auto", "shrink": 1, "min_width": 0 },
           "children": [
             {
-              "for": ".app.drag as $d | .selected.chats | map(select(.open and (($d.kind == \"chat\" and $d.value == .id) | not)))", "as": "c", "key": ".c.id", "id": "chat-tab", "region": true,
+              "for": ".app.drag as $d | .selected.chats | map(select(.open and (($d.kind == \"chat\" and $d.value == .id) | not)))", "as": "c", "key": "(.state.tab_key_alias // {})[.c.id] // .c.id", "id": "chat-tab", "region": true,
               "type": "row",
               "style": {
                 "position": "relative", "gap": 6, "padding": [0, 4, 0, 10], "align": "center", "font_size": 13, "cursor": "pointer", "shrink": 0,
@@ -1224,7 +1255,8 @@
               "on": { "click": { "do": "chat.new", "dir": "{{ .selected.worktree.path }}" } },
               "menu": [
                 { "label": "New Claude chat", "do": { "do": "chat.new", "dir": "{{ .selected.worktree.path }}", "agent": "claude" } },
-                { "label": "New Codex chat", "do": { "do": "chat.new", "dir": "{{ .selected.worktree.path }}", "agent": "codex" } }
+                { "label": "New Codex chat", "do": { "do": "chat.new", "dir": "{{ .selected.worktree.path }}", "agent": "codex" } },
+                { "label": "New Antigravity chat", "do": { "do": "chat.new", "dir": "{{ .selected.worktree.path }}", "agent": "agy" } }
               ],
               "children": [{ "type": "icon", "props": { "name": "plus", "size": 13 } }]
             }
@@ -2647,6 +2679,7 @@
     { "label": "Undo the last design change", "do": "settings.undo" },
     { "label": "New chat here", "if": ".selected.worktree", "do": { "do": "chat.new", "dir": "{{ .selected.worktree.path }}" } },
     { "label": "New Codex chat here", "if": ".selected.worktree", "do": { "do": "chat.new", "dir": "{{ .selected.worktree.path }}", "agent": "codex" } },
+    { "label": "New Antigravity chat here", "if": ".selected.worktree", "do": { "do": "chat.new", "dir": "{{ .selected.worktree.path }}", "agent": "agy" } },
     { "label": "New orchestrator chat in redo", "do": { "do": "chat.new", "repo": "redo", "kind": "orchestrator" } },
     { "label": "New feature chat in redo…", "do": { "do": "prompt", "title": "Branch name", "then": { "do": "chat.new", "repo": "redo", "kind": "feature", "branch": "{{ .input }}" } } },
     { "label": "New section…", "do": "section.new" },
@@ -3165,6 +3198,7 @@
     "tools": [
       { "key": "claude", "name": "Claude Code", "about": "Runs your chats.", "required": true, "install": "curl -fsSL https://claude.ai/install.sh | bash", "sign_in": "claude" },
       { "key": "codex", "name": "Codex", "about": "OpenAI's agent, for Codex chats.", "install": "brew install codex", "sign_in": "codex login" },
+      { "key": "agy", "name": "Antigravity", "about": "Google's agent, for Gemini chats.", "install": "curl -fsSL https://antigravity.google/cli/install.sh | bash", "sign_in": "agy login" },
       { "key": "glab", "name": "GitLab CLI", "about": "Makes your private backup repo for you.", "install": "brew install glab", "sign_in": "glab auth login" },
       { "key": "coder", "name": "Coder CLI", "about": "Finds your Coder workspaces for the cloud box.", "install": "brew install coder", "sign_in": "coder login && coder config-ssh" }
     ],
@@ -3205,7 +3239,8 @@
     // reads any file, its jq giving [{name?, kind, window_minutes, used (percent), resets_at}].
     "providers": {
       "anthropic": { "name": "Claude Code", "icon": "asterisk", "color": "@claude", "rates": ["anthropic"], "plan": "claude_oauth", "plan_file": "~/.claude/oauth-usage-cache.json", "plan_command": null, "plan_max_age_secs": 300 },
-      "openai": { "name": "Codex", "icon": "aperture", "color": "@text", "rates": ["openai"], "plan": "codex_rollouts" }
+      "openai": { "name": "Codex", "icon": "aperture", "color": "@text", "rates": ["openai"], "plan": "codex_rollouts" },
+      "google": { "name": "Antigravity", "icon": "orbit", "color": "#4c8df6", "rates": ["google"] }
     },
     // What the toolbar gauge reports: smart (the window closest to running out), session (the
     // shortest window) or weekly (the longest). The popover's picker saves its choice in state
@@ -3498,7 +3533,12 @@
         "transcripts_root": "~/.claude/projects", "backup_dir": "projects", "hooks_file": "~/.claude/settings.json",
         "process_names": ["claude"], "process_session_pattern": "--(?:resume|session-id)[ =]([0-9a-f]{8}-[0-9a-f-]{27})",
         // Its own name for the chat (auto_title): the latest of the first record kind the transcript has.
-        "title": { "records": [{ "type": "custom-title", "field": "customTitle" }, { "type": "ai-title", "field": "aiTitle" }] }
+        "title": { "records": [{ "type": "custom-title", "field": "customTitle" }, { "type": "ai-title", "field": "aiTitle" }] },
+        // The models the composer's model picker offers (chat.switch_model); id goes to {model}.
+        "models": [
+          { "id": "claude-opus-5-5", "label": "Opus 5.5" }, { "id": "claude-sonnet-5-5", "label": "Sonnet 5.5" },
+          { "id": "claude-fable-5-2", "label": "Fable 5.2" }, { "id": "claude-haiku-5-5", "label": "Haiku 5.5" }
+        ]
       },
       "codex": {
         "name": "Codex", "icon": "aperture", "color": "@text", "tab_icon": true,
@@ -3512,7 +3552,34 @@
         "provider": "openai", "transcripts_root": "~/.codex/sessions", "backup_dir": "codex-sessions",
         // Codex names threads in its session index.
         "title": { "index": "~/.codex/session_index.jsonl", "id": "id", "field": "thread_name" },
-        "hooks_file": "~/.codex/hooks.json", "hooks_home_env": "CODEX_HOME"
+        "hooks_file": "~/.codex/hooks.json", "hooks_home_env": "CODEX_HOME",
+        "models": [
+          { "id": "gpt-6.1-sol", "label": "GPT-6.1 Sol" }, { "id": "gpt-6-sol", "label": "GPT-6 Sol" },
+          { "id": "gpt-6-astra", "label": "GPT-6 Astra" }, { "id": "gpt-6-luna", "label": "GPT-6 Luna" },
+          { "id": "gpt-5.6-sol", "label": "GPT-5.6 Sol" }
+        ]
+      },
+      // Google's Antigravity CLI (Gemini; `curl -fsSL https://antigravity.google/cli/install.sh | bash`, then
+      // `agy login`). It names its conversation itself, and only its hooks say which (discover: "hooks";
+      // bin/antigravity-hooks installs them), so a.box finds it after the first message, like Codex's. It
+      // resumes with --conversation and has no fork: switching to it carries a conversation over instead.
+      "agy": {
+        "name": "Antigravity", "icon": "orbit", "color": "#4c8df6", "tab_icon": true,
+        "bin": "agy", "session": "discovered", "discover": "hooks", "transcripts": "jsonl",
+        "transcript_path": "~/.gemini/antigravity-cli/brain/{session}/.system_generated/logs/transcript.jsonl",
+        "new": ["{bin}", ["--model", "{model}"], ["-i", "{prompt}"]],
+        "resume": ["{bin}", "--conversation", "{session}", ["--model", "{model}"]],
+        "trust": { "file": "~/.gemini/antigravity-cli/settings.json", "path": ["trustedWorkspaces"], "value": "{realdir}", "append": true },
+        "prompt_char": ">", "interrupt_keys": ["Escape"],
+        "provider": "google", "transcripts_root": "~/.gemini/antigravity-cli/brain", "backup": false,
+        "hooks_file": "~/.gemini/config/hooks.json", "hooks_installer": "antigravity-hooks",
+        "hook_events": ["SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop"],
+        "process_names": ["agy"], "process_session_pattern": "--conversation[ =]([0-9a-f]{8}-[0-9a-f-]{27})",
+        "models": [
+          { "id": "gemini-4-neon-high", "label": "Gemini 4 Neon" }, { "id": "gemini-4-neon-xhigh", "label": "Gemini 4 Neon (extra high)" },
+          { "id": "gemini-pro-orchestrator-neon", "label": "Orchestrator (Neon)" },
+          { "id": "gemini-4-carbon-high", "label": "Gemini 4 Carbon" }, { "id": "gemini-4-hydrogen-high", "label": "Gemini 4 Hydrogen" }
+        ]
       }
     }
   }

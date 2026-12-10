@@ -7,6 +7,7 @@ mod config;
 mod db;
 mod diff;
 mod elsewhere;
+mod handoff;
 mod hosts;
 mod model;
 mod server;
@@ -27,8 +28,9 @@ fn main() -> anyhow::Result<()> {
         }
         Some("web") => web::run(),
         Some("inbox") => std::process::exit(db::inbox_cli(&std::env::args().skip(2).collect::<Vec<_>>())),
+        Some("export") => std::process::exit(handoff::cli(&std::env::args().skip(2).collect::<Vec<_>>())),
         _ => {
-            eprintln!("usage: agent-boxd run | connect | hook | inbox | web");
+            eprintln!("usage: agent-boxd run | connect | hook | inbox | export | web");
             std::process::exit(2);
         }
     }

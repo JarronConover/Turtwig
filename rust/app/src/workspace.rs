@@ -344,6 +344,8 @@ pub struct Workspace {
     pub(crate) drag: Option<Drag>,
     pub(crate) pending_actions: Vec<Value>,
     pub(crate) pending_select: Option<String>,
+    /** A chat being switched to another agent (`chat.switch_model`): the chat that replaces it takes its tab. */
+    pub(crate) pending_replace: Option<String>,
     /** Chats opened as tabs this session (their process may still be starting). */
     pub(crate) opened: HashSet<String>,
     /** Chats closed this session: no tab even while their process winds down. */
@@ -696,6 +698,7 @@ impl Workspace {
             drag: None,
             pending_actions: vec![],
             pending_select: None,
+            pending_replace: None,
             opened: HashSet::new(),
             closed: HashSet::new(),
             confirm: None,
@@ -1946,7 +1949,10 @@ impl Workspace {
                 if let Some(id) = self.pending_select.clone() {
                     if let Some(path) = self.all_worktrees().iter().find(|w| w.chat_ids.contains(&id)).map(|w| w.path.clone()) {
                         self.opened.insert(id.clone());
-                        self.tab_to_end(&id);
+                        match self.pending_replace.take() {
+                            Some(old) => self.replace_tab(&path, &old, &id),
+                            None => self.tab_to_end(&id),
+                        }
                         self.active_chat.insert(path.clone(), id);
                         self.selected = Some(path);
                         self.pending_select = None;
@@ -2340,7 +2346,7 @@ impl Workspace {
     /** The daemon a call belongs to, from the chat, worktree, or section it names. */
     pub(crate) fn route(&self, call: &Call) -> Remote {
         let host = match call {
-            Call::ChatFork { chat_id } => self.host_of_chat(chat_id),
+            Call::ChatFork { chat_id } | Call::ChatModel { chat_id, .. } | Call::ChatHandoff { chat_id, .. } => self.host_of_chat(chat_id),
             Call::TranscriptRead { chat_id, .. }
             | Call::TranscriptUnwatch { chat_id }
             | Call::ChatStart { chat_id }
@@ -2516,6 +2522,26 @@ impl Workspace {
         let mut order = self.state.get("tab_order").and_then(Value::as_object).cloned().unwrap_or_default();
         order.insert(path, json!(ids));
         self.set_state("tab_order".into(), Value::Object(order));
+    }
+
+    /** The chat `new` takes `old`'s tab: its place in the tab bar, and its key (`state.tab_key_alias`), so
+    the tab stays put instead of animating out and back in; `old` closes. */
+    pub(crate) fn replace_tab(&mut self, path: &str, old: &str, new: &str) {
+        let mut ids = self.chats_of_path(path);
+        ids.retain(|x| x != new);
+        match ids.iter().position(|x| x == old) {
+            Some(i) => ids[i] = new.to_string(),
+            None => ids.push(new.to_string()),
+        }
+        let mut order = self.state.get("tab_order").and_then(Value::as_object).cloned().unwrap_or_default();
+        order.insert(path.to_string(), json!(ids));
+        self.set_state("tab_order".into(), Value::Object(order));
+        let mut alias = self.state.get("tab_key_alias").and_then(Value::as_object).cloned().unwrap_or_default();
+        let key = alias.remove(old).and_then(|k| k.as_str().map(str::to_string)).unwrap_or_else(|| old.to_string());
+        alias.insert(new.to_string(), json!(key));
+        self.set_state("tab_key_alias".into(), Value::Object(alias));
+        self.closed.insert(old.to_string());
+        self.opened.remove(old);
     }
 
     pub(crate) fn chats_of_path(&self, path: &str) -> Vec<String> {
@@ -4438,6 +4464,7 @@ impl Workspace {
                     Err(e) => {
                         ws.status = ws.tr("start_failed", "Couldn't start the chat: {error}", &[("error", &e.to_string())]);
                         ws.starting = None;
+                        ws.pending_replace = None;
                     }
                 }
                 cx.notify();

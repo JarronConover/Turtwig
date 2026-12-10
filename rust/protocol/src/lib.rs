@@ -50,6 +50,12 @@ pub enum Call {
     ChatStart { chat_id: String },
     /** A new chat in the same folder that starts with a copy of this one's conversation; replies like ChatNew. */
     ChatFork { chat_id: String },
+    /** Run the chat on another model of its agent: saved, and a running chat restarts on it (resumed). */
+    ChatModel { chat_id: String, model: String },
+    /** Switch the chat to another agent: a new chat in its folder that carries the conversation over (an
+    empty one is just replaced), on `model` (None: the agent's default); replies like ChatNew, with the
+    source chat stopped. */
+    ChatHandoff { chat_id: String, agent: String, #[serde(default)] model: Option<String> },
     ChatStop { chat_id: String },
     ChatArchive { chat_id: String },
     /** Type text into the chat and submit it. */
