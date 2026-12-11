@@ -52,6 +52,8 @@ pub enum Call {
     ChatFork { chat_id: String },
     /** Run the chat on another model of its agent: saved, and a running chat restarts on it (resumed). */
     ChatModel { chat_id: String, model: String },
+    /** Toggle whether the chat skips tool permission prompts: saved, and a running chat restarts on it (resumed). */
+    ChatPermissions { chat_id: String, skip: bool },
     /** Switch the chat to another agent: a new chat in its folder that carries the conversation over (an
     empty one is just replaced), on `model` (None: the agent's default); replies like ChatNew, with the
     source chat stopped. */
@@ -455,6 +457,9 @@ pub struct Chat {
     /** Stopped for sitting idle (`idle_stop_secs`), not by you: its tab stays, and using it resumes it. */
     #[serde(default)]
     pub paused: bool,
+    /** Whether the chat skips tool permission prompts (turbo / bypass mode). */
+    #[serde(default)]
+    pub skip_permissions: bool,
 }
 
 /** A working agent's status line, like Claude Code's "✻ Concocting… (4m 17s · ↓ 6.5k tokens)". */

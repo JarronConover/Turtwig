@@ -2346,7 +2346,10 @@ impl Workspace {
     /** The daemon a call belongs to, from the chat, worktree, or section it names. */
     pub(crate) fn route(&self, call: &Call) -> Remote {
         let host = match call {
-            Call::ChatFork { chat_id } | Call::ChatModel { chat_id, .. } | Call::ChatHandoff { chat_id, .. } => self.host_of_chat(chat_id),
+            Call::ChatFork { chat_id }
+            | Call::ChatModel { chat_id, .. }
+            | Call::ChatPermissions { chat_id, .. }
+            | Call::ChatHandoff { chat_id, .. } => self.host_of_chat(chat_id),
             Call::TranscriptRead { chat_id, .. }
             | Call::TranscriptUnwatch { chat_id }
             | Call::ChatStart { chat_id }

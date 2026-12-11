@@ -68,6 +68,17 @@ class Templates(unittest.TestCase):
         self.assertEqual(chat.session_of({"id": "c1"}), "c1")
         self.assertIsNone(chat.session_of({"id": "c2", "agent": "codex"}))
 
+    def test_permission_args_and_box_defaults(self):
+        agy = {"skip_permissions_args": ["--dangerously-skip-permissions"]}
+        self.assertEqual(chat.permission_args(agy, {"skip_permissions": True}), ["--dangerously-skip-permissions"])
+        self.assertEqual(chat.permission_args(agy, {"skip_permissions": False}), [])
+        self.assertEqual(chat.permission_args(agy, {}), [])
+        self.assertEqual(chat.permission_args(chat.AGENTS["claude"], {"skip_permissions": False}),
+                         ["--permission-mode", "manual"])
+        self.assertTrue(chat.default_skip_permissions("claude", host="box"))
+        self.assertTrue(chat.default_skip_permissions("codex", host="box"))
+        self.assertFalse(chat.default_skip_permissions("claude", host="mac"))
+
 
 class Discovery(unittest.TestCase):
     def setUp(self):

@@ -73,6 +73,8 @@ CLAUDE_SETTINGS = '{"showThinkingSummaries":true}'
 AGENTS = {
     "claude": {
         "bin": "claude", "session": "assigned", "trust": "claude", "remote_control": True, "stop_elsewhere": True,
+        "skip_permissions_args": ["--permission-mode", "bypassPermissions"],
+        "ask_permissions_args": ["--permission-mode", "manual"],
         "rc_url_pattern": r"https://claude\.ai/code/session_[A-Za-z0-9]+",
         "transcripts_root": "~/.claude/projects", "backup_dir": "projects",
         "process_names": ["claude"], "process_session_pattern": r"--(?:resume|session-id)[ =]([0-9a-f]{8}-[0-9a-f-]{27})",
@@ -92,6 +94,7 @@ AGENTS = {
     },
     "codex": {
         "bin": "codex", "session": "discovered", "sessions_dir": "~/.codex/sessions",
+        "skip_permissions_args": ["--dangerously-bypass-approvals-and-sandbox"],
         "transcripts_root": "~/.codex/sessions", "backup_dir": "codex-sessions",
         "hooks_file": "~/.codex/hooks.json", "hooks_home_env": "CODEX_HOME", "provider": "openai",
         "hook_events": ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PermissionRequest", "Stop",
@@ -115,6 +118,22 @@ def agents():
 
 def agent_def(chat):
     return agents().get(chat.get("agent") or "claude", {})
+
+
+def default_skip_permissions(agent_name, host=None):
+    a = agents().get(agent_name, {})
+    if "skip_permissions_default" in a:
+        return bool(a["skip_permissions_default"])
+    return (HOST if host is None else host) == "box" and bool(a.get("skip_permissions_args"))
+
+
+def permission_args(agent, chat):
+    skip = chat.get("skip_permissions")
+    if skip is True:
+        return list(agent.get("skip_permissions_args") or [])
+    if skip is False:
+        return list(agent.get("ask_permissions_args") or [])
+    return []
 
 
 def session_of(chat):
@@ -604,6 +623,9 @@ def launch(chat, resume, restore_from=None, wait_rc=True, fork_from=None):
                           "session": session, "from": fork_from, "name": chat["name"], "model": chat.get("model"),
                           "prompt": None if resume else chat.get("prompt"), "dir": str(directory),
                           "realdir": os.path.realpath(str(directory))})
+    perm = permission_args(agent, chat)
+    if perm and cmd:
+        cmd = [cmd[0], *perm, *cmd[1:]]
     cmd = [str(Path(__file__).parent / "agent-env")] + cmd
     run(["tmux", "new-session", "-d", "-s", name, "-x", str(option("chat_tmux_cols", 220)), "-y", str(option("chat_tmux_rows", 60)), "-c", str(directory),
          shlex.join(cmd)])
@@ -838,6 +860,10 @@ def cmd_new(args):
     }
     if chat["agent"] not in agents():
         sys.exit(f"unknown agent {chat['agent']!r} (known: {', '.join(agents())})")
+    chat["skip_permissions"] = (
+        args.skip_permissions if getattr(args, "skip_permissions", None) is not None
+        else default_skip_permissions(chat["agent"])
+    )
     launch(chat, resume=False, wait_rc=False)
     chat.pop("prompt", None)
     save(chat, f"chat new: {args.name}")
@@ -860,7 +886,7 @@ def cmd_fork(args):
     if src["host"] != HOST:
         sys.exit(f"{src['name']} lives on {src['host']}; fork it there")
     chat_id = str(uuid.uuid4())
-    chat = {k: src.get(k) for k in ("kind", "parent", "feature", "repo", "branch", "base", "dir", "model", "agent")}
+    chat = {k: src.get(k) for k in ("kind", "parent", "feature", "repo", "branch", "base", "dir", "model", "agent", "skip_permissions")}
     chat.update({"id": chat_id, "name": args.name or f"{src['name']} (fork)", "host": HOST, "status": "running",
                  "name_source": "creator" if args.name else "auto", "created_at": now(), "forked_from": src["id"]})
     chat["kind"] = (option("fork_kinds", {"orchestrator": "feature"}) or {}).get(chat["kind"], chat["kind"])
@@ -905,6 +931,22 @@ def cmd_model(args):
     print(f"{chat['id']}  {chat['name']}  {chat.get('dir')}")
 
 
+def cmd_permissions(args):
+    """Set whether the chat skips tool permission prompts: saved, and a running chat restarts on it, resumed."""
+    chat = find(args.chat)
+    if chat["host"] != HOST:
+        sys.exit(f"{chat['name']} lives on {chat['host']}; change it there")
+    chat["skip_permissions"] = args.mode == "skip"
+    running = tmux_alive(tmux_name(chat))
+    if running:
+        run(["tmux", "kill-session", "-t", tmux_name(chat)], check=False)
+        launch(chat, resume=True, wait_rc=False)
+    save(chat, f"chat permissions: {chat['name']} -> {args.mode}")
+    if running:
+        after_launch(chat)
+    print(f"{chat['id']}  {chat['name']}  {chat.get('dir')}")
+
+
 HANDOFF_PROMPT = ("This conversation started in {from_agent}{from_model}, and you're taking it over. The "
                   "transcript so far (my messages and its replies, without its tool calls) is in {path}. Read all "
                   "of it, then carry on from where it left off: if my last message there has no answer yet, answer "
@@ -923,7 +965,8 @@ def cmd_handoff(args):
     chat_id = str(uuid.uuid4())
     chat = {k: src.get(k) for k in ("kind", "parent", "feature", "repo", "branch", "base", "dir")}
     chat.update({"id": chat_id, "agent": args.agent, "model": args.model or None, "host": HOST, "status": "running",
-                 "created_at": now(), "handed_off_from": src["id"]})
+                 "created_at": now(), "handed_off_from": src["id"],
+                 "skip_permissions": src["skip_permissions"] if "skip_permissions" in src else default_skip_permissions(args.agent)})
     talked = has_conversation(src)
     if talked:
         md = run([str(Path(__file__).resolve().parent.parent / "rust" / "target" / "release" / "agent-boxd"), "export", src["id"]],
@@ -2201,6 +2244,8 @@ def main():
     n.add_argument("--model")
     n.add_argument("--agent", help="agent CLI: claude (default: option default_agent), codex, or one in `agents`")
     n.add_argument("--prompt", help="first message")
+    n.add_argument("--skip-permissions", action="store_true", default=None, help="skip tool permission prompts")
+    n.add_argument("--ask-permissions", dest="skip_permissions", action="store_false", help="prompt for tool permissions")
     n.set_defaults(fn=cmd_new)
 
     fk = sub.add_parser("fork", help="start a new chat from a copy of this one's conversation")
@@ -2212,6 +2257,11 @@ def main():
     md.add_argument("chat")
     md.add_argument("model", help="empty: the agent's default")
     md.set_defaults(fn=cmd_model)
+
+    pm = sub.add_parser("permissions", help="set whether a chat skips permission prompts (restarts it if running)")
+    pm.add_argument("chat")
+    pm.add_argument("mode", choices=["skip", "ask"])
+    pm.set_defaults(fn=cmd_permissions)
 
     ho = sub.add_parser("handoff", help="switch a chat to another agent, carrying the conversation over")
     ho.add_argument("chat")

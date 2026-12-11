@@ -29,6 +29,7 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("clipboard.read", "{then}: `then` runs with the clipboard's text as `.input`"),
     ("chat.fork", "{chat}: a new tab in the same worktree that starts from a copy of this chat's conversation"),
     ("chat.switch_model", "{chat, agent?, model?}: run the chat on another model (empty: the agent's default). Same agent: it restarts on the model, resumed. Another agent (a key of `daemon.agents`): a new chat takes its tab and carries the conversation over (`daemon.handoff_prompt`), renamed \"NAME → MODEL\"; a chat with nothing said yet is just replaced, keeping its name. The old chat stops"),
+    ("chat.skip_permissions", "{chat, skip?}: toggle (or set) whether the chat skips tool permission prompts; a running chat restarts on it, resumed"),
     ("completion.accept", "{index?}: take an entry from the composer's completion list (`.app.completion`)"),
     ("inbox.post", "{title, text?, chat?, source?, key?, force?}: add an item to the inbox (on the `daemon.inbox_host` machine, default the box; this one while it's down). Same `key` = one item, made unread again when its title or text changes (or with force)"),
     ("inbox.read", "{uid? | uids?: [..], chat?, all?}: mark inbox items read (an item's `uid`, every item of a chat, or all); read items leave `.inbox`"),
@@ -503,6 +504,16 @@ impl Workspace {
                     let model = Some(model).filter(|m| !m.is_empty());
                     self.start_chat(Call::ChatHandoff { chat_id: c.id, agent, model }, true, cx);
                 }
+            }
+            "chat.skip_permissions" => {
+                let Some(c) = chat().and_then(|id| self.chat(&id).cloned()) else { return };
+                let skip = match a.get("skip") {
+                    Some(Value::Bool(b)) => *b,
+                    Some(Value::String(v)) if v == "true" => true,
+                    Some(Value::String(v)) if v == "false" => false,
+                    _ => !c.skip_permissions,
+                };
+                self.call(Call::ChatPermissions { chat_id: c.id, skip }, cx);
             }
             "chat.fork" => {
                 if let Some(id) = chat() {

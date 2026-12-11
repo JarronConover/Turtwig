@@ -644,6 +644,10 @@ fn chats(states: &ChatStates) -> Vec<Chat> {
                 name = t;
             }
         }
+        let skip_permissions = v
+            .get("skip_permissions")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| host == "box" && agent == "claude");
         out.push(Chat {
             id,
             name,
@@ -673,6 +677,7 @@ fn chats(states: &ChatStates) -> Vec<Chat> {
             status_line: activity,
             screen,
             paused: !is_alive && v.get("paused").and_then(Value::as_bool).unwrap_or(false),
+            skip_permissions,
         });
     }
     out

@@ -769,6 +769,9 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, call: Call) -> Result<Value, S
         }
         Call::ChatFork { chat_id } => chat_tool(&["fork", &chat_id], "chat_timeout_secs", 120),
         Call::ChatModel { chat_id, model } => chat_tool(&["model", &chat_id, &model], "chat_start_timeout_secs", 300),
+        Call::ChatPermissions { chat_id, skip } => {
+            chat_tool(&["permissions", &chat_id, if skip { "skip" } else { "ask" }], "chat_start_timeout_secs", 300)
+        }
         Call::ChatHandoff { chat_id, agent, model } => {
             let mut args = vec!["handoff", chat_id.as_str(), "--agent", agent.as_str()];
             if let Some(m) = model.as_deref().filter(|m| !m.is_empty()) {
