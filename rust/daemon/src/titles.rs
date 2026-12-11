@@ -16,6 +16,48 @@ struct Scan {
 }
 
 static SCANS: Mutex<Option<HashMap<PathBuf, Scan>>> = Mutex::new(None);
+static SQLITE_CACHE: Mutex<Option<HashMap<PathBuf, (u128, HashMap<String, String>)>>> = Mutex::new(None);
+
+fn db_stamp(path: &Path) -> u128 {
+    let part = |p: &Path| {
+        std::fs::metadata(p).ok().map_or(0u128, |m| {
+            let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+            t ^ (m.len() as u128).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        })
+    };
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    part(path).wrapping_add(part(Path::new(&wal)))
+}
+
+fn safe_ident(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/** Reads `(id -> title)` from a SQLite table read-only, cached until the db or its `-wal` changes. */
+fn read_sqlite(path: &Path, table: &str, id_col: &str, field: &str) -> HashMap<String, String> {
+    if !safe_ident(table) || !safe_ident(id_col) || !safe_ident(field) || !path.exists() {
+        return HashMap::new();
+    }
+    let stamp = db_stamp(path);
+    if let Some(hit) = SQLITE_CACHE.lock().unwrap().as_ref().and_then(|m| m.get(path)).filter(|(s, _)| *s == stamp) {
+        return hit.1.clone();
+    }
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let Ok(conn) = rusqlite::Connection::open_with_flags(path, flags) else { return HashMap::new() };
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(200));
+    let sql = format!("SELECT {id_col}, {field} FROM {table} WHERE {field} IS NOT NULL AND {field} != ''");
+    let mut out = HashMap::new();
+    if let Ok(mut stmt) = conn.prepare(&sql) {
+        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+            for (k, v) in rows.flatten() {
+                out.insert(k, v);
+            }
+        }
+    }
+    SQLITE_CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(path.to_path_buf(), (stamp, out.clone()));
+    out
+}
 
 /** Reads `path` past what was read before; `keyed` turns one line into (key, value). */
 fn scan(path: &Path, keyed: &dyn Fn(&Value) -> Option<(String, String)>, needle: &[&str]) -> HashMap<String, String> {
@@ -48,8 +90,8 @@ fn scan(path: &Path, keyed: &dyn Fn(&Value) -> Option<(String, String)>, needle:
 }
 
 /** The chat's title by its agent's `title` spec: `{records: [{type, field}]}` (the first record kind that
-has one wins; each kind's latest) read from the transcript, or `{index, id, field}` (a JSON-lines file
-naming sessions). */
+has one wins; each kind's latest) read from the transcript, `{sqlite, table, id, field}` (a SQLite table
+like Antigravity's `conversation_summaries.db`), or `{index, id, field}` (a JSON-lines file naming sessions). */
 pub fn title(chat: &Value, agent: &str, transcript: Option<&Path>) -> Option<String> {
     let spec = crate::agents::get(agent, "title")?;
     let clean = |t: &str| Some(t.trim().to_string()).filter(|t| !t.is_empty());
@@ -67,6 +109,15 @@ pub fn title(chat: &Value, agent: &str, transcript: Option<&Path>) -> Option<Str
             Some((t.to_string(), v.get(field)?.as_str()?.to_string()))
         }, &refs);
         return kinds.iter().find_map(|(t, _)| latest.get(t).and_then(|v| clean(v)));
+    }
+    if let Some(db) = spec.get("sqlite").and_then(Value::as_str) {
+        let path = crate::agents::expand(db);
+        let table = spec.get("table").and_then(Value::as_str)?;
+        let id_col = spec.get("id").and_then(Value::as_str).unwrap_or("id");
+        let field = spec.get("field").and_then(Value::as_str).unwrap_or("title");
+        let session = crate::agents::session_key(chat)?;
+        let rows = read_sqlite(&path, table, id_col, field);
+        return rows.get(&session).and_then(|v| clean(v));
     }
     let index = crate::agents::expand(spec.get("index")?.as_str()?);
     let id_key = spec.get("id").and_then(Value::as_str).unwrap_or("id").to_string();
@@ -151,5 +202,21 @@ mod tests {
         assert!(!super::auto_named(&json!({"name": "legacy leg"})));
         assert!(!super::auto_named(&json!({"name": "New chat", "kind": "orchestrator", "name_source": "auto"})));
         assert!(!super::auto_named(&json!({"name": "Ship Feature AIOPSUP-1", "imported_from": "super.engineering", "kind": "feature"})));
+    }
+
+    #[test]
+    fn sqlite_titles_read_and_refresh_on_update() {
+        let dir = std::env::temp_dir().join(format!("abx-titles-sql-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("summaries.db");
+        let conn = rusqlite::Connection::open(&p).unwrap();
+        conn.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '')", []).unwrap();
+        conn.execute("INSERT INTO conversation_summaries VALUES ('s1', 'Box Chat Stalling Issue'), ('s2', '')", []).unwrap();
+        crate::config::set_for_test(json!({"agents": {"agy": {"title": {
+            "sqlite": p.to_string_lossy(), "table": "conversation_summaries", "id": "conversation_id", "field": "title"
+        }}}}));
+        assert_eq!(super::title(&json!({"id": "c1", "session_id": "s1"}), "agy", None).as_deref(), Some("Box Chat Stalling Issue"));
+        assert_eq!(super::title(&json!({"id": "c2", "session_id": "s2"}), "agy", None), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

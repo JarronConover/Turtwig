@@ -16,15 +16,20 @@ pub fn open(term_id: u64, session: &str, cols: u16, rows: u16, tx: Sender<String
     if session.starts_with("sh-") {
         crate::util::shell_options(session);
     }
-    // A chat's own screen shows in the app without tmux's status line.
-    if session.starts_with("chat-") {
-        crate::util::run("tmux", &["set-option", "-t", &format!("={session}"), "status", "off"], &[], None, crate::util::tmux_wait());
-    }
-    // tmux's default ("external") drops a program's own OSC 52 copy (Claude Code's "c to copy").
-    crate::util::run("tmux", &["set-option", "-s", "set-clipboard", "on"], &[], None, crate::util::tmux_wait());
+    // tmux's default ("external") drops a program's own OSC 52 copy (Claude Code's "c to copy"): set once.
+    static CLIPBOARD: std::sync::Once = std::sync::Once::new();
+    CLIPBOARD.call_once(|| {
+        crate::util::run("tmux", &["set-option", "-s", "set-clipboard", "on"], &[], None, crate::util::tmux_wait());
+    });
     let pair = native_pty_system().openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })?;
     let mut cmd = CommandBuilder::new("tmux");
-    cmd.args(["attach", "-t", &format!("={session}")]);
+    let target = format!("={session}");
+    // A chat's own screen shows in the app without tmux's status line; chain it with attach to avoid an extra spawn.
+    if session.starts_with("chat-") {
+        cmd.args(["set-option", "-t", &format!("{target}:"), "status", "off", ";", "attach", "-t", &target]);
+    } else {
+        cmd.args(["attach", "-t", &target]);
+    }
     cmd.env("TERM", "xterm-256color");
     cmd.env_remove("TMUX");
     let child = pair.slave.spawn_command(cmd)?;
@@ -50,6 +55,10 @@ pub fn open(term_id: u64, session: &str, cols: u16, rows: u16, tx: Sender<String
 }
 
 impl Term {
+    pub fn is_chat(&self) -> bool {
+        self.session.starts_with("chat-")
+    }
+
     pub fn input(&mut self, data: &str) -> std::io::Result<()> {
         self.writer.write_all(data.as_bytes())?;
         self.writer.flush()

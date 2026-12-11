@@ -106,11 +106,21 @@ impl Remote {
     }
 
     pub async fn call(&self, call: Call) -> Result<Value> {
+        let (_, rx) = self.start_call(call);
+        rx.recv_async().await.map_err(|_| anyhow!("disconnected"))?
+    }
+
+    /** Sends `call` immediately and returns its wire request ID plus a receiver for the response. */
+    pub fn start_call(&self, call: Call) -> (u64, flume::Receiver<Result<Value>>) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = flume::bounded(1);
         self.pending.lock().unwrap().insert(id, tx);
-        self.out.send(encode(&Request { id, call })).map_err(|_| anyhow!("connection closed"))?;
-        rx.recv_async().await.map_err(|_| anyhow!("disconnected"))?
+        if self.out.send(encode(&Request { id, call })).is_err() {
+            if let Some(tx) = self.pending.lock().unwrap().remove(&id) {
+                let _ = tx.send(Err(anyhow!("connection closed")));
+            }
+        }
+        (id, rx)
     }
 
     /** Fire and forget, for input that doesn't need an answer (terminal keystrokes). */

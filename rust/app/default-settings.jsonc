@@ -1073,6 +1073,24 @@
                       ]
                     },
                     {
+                      "if": ".selected.chat.state == \"working\" and .agents[.selected.chat.agent].steer == true and ((.composers[.selected.chat.id] // \"\" | length) > 0 or (.selected.chat.attachments | length) > 0)",
+                      "id": "composer-queue",
+                      "type": "box",
+                      "tooltip": "Queue for after this turn",
+                      "style": { "width": 28, "height": 28, "shrink": 0, "radius": 14, "align": "center", "justify": "center", "cursor": "pointer", "color": "@text_muted", "hover": { "background": "@hover", "color": "@text" } },
+                      "on": { "click": { "do": "composer.queue", "chat": "{{ .selected.chat.id }}" } },
+                      "children": [{ "type": "icon", "props": { "name": "clock", "size": 14 } }]
+                    },
+                    {
+                      "if": ".selected.chat.state == \"working\" and .agents[.selected.chat.agent].steer == true and ((.composers[.selected.chat.id] // \"\" | length) > 0 or (.selected.chat.attachments | length) > 0)",
+                      "id": "composer-steer",
+                      "type": "box",
+                      "tooltip": "Steer  ↩   (joins current turn after this step)",
+                      "style": { "width": 28, "height": 28, "shrink": 0, "radius": 14, "align": "center", "justify": "center", "background": "@accent", "cursor": "pointer", "hover": { "opacity": 0.85 } },
+                      "on": { "click": { "do": "composer.send", "chat": "{{ .selected.chat.id }}" } },
+                      "children": [{ "type": "icon", "props": { "name": "arrow-up", "size": 15, "color": "#ffffff" } }]
+                    },
+                    {
                       "if": ".selected.chat.state == \"working\"",
                       "id": "composer-stop",
                       "type": "box",
@@ -1255,17 +1273,69 @@
             { "type": "DropLineX", "props": { "key": "tabs-end" } },
             {
               "if": ".selected.worktree",
-              "id": "chat-tab-new",
+              "id": "chat-tab-new-group",
               "type": "row",
-              "style": { "padding": [0, 10], "gap": 4, "align": "center", "shrink": 0, "color": "@text_muted", "cursor": "pointer", "hover": { "color": "@text" } },
-              "tooltip": "New chat here  ⌘N (right-click: pick the agent)",
-              "on": { "click": { "do": "chat.new", "dir": "{{ .selected.worktree.path }}" } },
-              "menu": [
-                { "label": "New Claude chat", "do": { "do": "chat.new", "dir": "{{ .selected.worktree.path }}", "agent": "claude" } },
-                { "label": "New Codex chat", "do": { "do": "chat.new", "dir": "{{ .selected.worktree.path }}", "agent": "codex" } },
-                { "label": "New Antigravity chat", "do": { "do": "chat.new", "dir": "{{ .selected.worktree.path }}", "agent": "agy" } }
-              ],
-              "children": [{ "type": "icon", "props": { "name": "plus", "size": 13 } }]
+              "style": { "align": "center", "shrink": 0, "padding": [0, 4] },
+              "children": [
+                {
+                  "id": "chat-tab-new",
+                  "type": "row",
+                  "style": { "height": 22, "padding": [0, 6], "align": "center", "shrink": 0, "radius": 5, "color": "@text_muted", "cursor": "pointer", "hover": { "color": "@text", "background": "@hover" } },
+                  "tooltip": "{{ if .state.last_chat_agent then \"New \" + (.agents[.state.last_chat_agent].name // .state.last_chat_agent) + (if (.state.last_chat_model // \"\") != \"\" then \" · \" + ((.agents[.state.last_chat_agent].models // [] | map(select(.id == .state.last_chat_model)) | first | .label) // .state.last_chat_model) else \"\" end) + \" chat  ⌘N\" else \"New chat here  ⌘N\" end }}",
+                  "on": { "click": { "do": "chat.new", "dir": "{{ .selected.worktree.path }}" } },
+                  "menu": [
+                    {
+                      "for": ".agents | to_entries | map(select((.value.models // [] | length) > 0))", "as": "a",
+                      "label": "{{ .a.value.name // .a.key }}",
+                      "icon": "{{ .a.value.icon // \"bot\" }}",
+                      "items": [
+                        {
+                          "for": ".a.value.models", "as": "m",
+                          "label": "{{ .m.label // .m.id }}",
+                          "checked": "(.state.last_chat_agent // \"\") == .a.key and (.state.last_chat_model // \"\") == .m.id",
+                          "do": { "do": "chat.new", "dir": "{{ .selected.worktree.path }}", "agent": "{{ .a.key }}", "model": "{{ .m.id }}" }
+                        },
+                        { "separator": true },
+                        {
+                          "label": "Default model",
+                          "checked": "(.state.last_chat_agent // \"\") == .a.key and (.state.last_chat_model // \"\") == \"\"",
+                          "do": { "do": "chat.new", "dir": "{{ .selected.worktree.path }}", "agent": "{{ .a.key }}" }
+                        }
+                      ]
+                    }
+                  ],
+                  "children": [{ "type": "icon", "props": { "name": "plus", "size": 13 } }]
+                },
+                {
+                  "id": "chat-tab-new-menu",
+                  "type": "row",
+                  "style": { "height": 22, "padding": [0, 4], "align": "center", "shrink": 0, "radius": 5, "color": "@text_muted", "cursor": "pointer", "hover": { "color": "@text", "background": "@hover" } },
+                  "tooltip": "New chat with provider / model…",
+                  "menu_on": "click",
+                  "menu": [
+                    {
+                      "for": ".agents | to_entries | map(select((.value.models // [] | length) > 0))", "as": "a",
+                      "label": "{{ .a.value.name // .a.key }}",
+                      "icon": "{{ .a.value.icon // \"bot\" }}",
+                      "items": [
+                        {
+                          "for": ".a.value.models", "as": "m",
+                          "label": "{{ .m.label // .m.id }}",
+                          "checked": "(.state.last_chat_agent // \"\") == .a.key and (.state.last_chat_model // \"\") == .m.id",
+                          "do": { "do": "chat.new", "dir": "{{ .selected.worktree.path }}", "agent": "{{ .a.key }}", "model": "{{ .m.id }}" }
+                        },
+                        { "separator": true },
+                        {
+                          "label": "Default model",
+                          "checked": "(.state.last_chat_agent // \"\") == .a.key and (.state.last_chat_model // \"\") == \"\"",
+                          "do": { "do": "chat.new", "dir": "{{ .selected.worktree.path }}", "agent": "{{ .a.key }}" }
+                        }
+                      ]
+                    }
+                  ],
+                  "children": [{ "type": "icon", "props": { "name": "chevron-down", "size": 11 } }]
+                }
+              ]
             }
           ]
         },
@@ -1441,7 +1511,7 @@
               "on": { "click": { "do": "queue.edit", "chat": "{{ .props.c.id }}", "index": "{{ .q.key }}" } }
             },
             { "type": "IconButton", "props": { "icon": "pencil", "size": 22, "tooltip": "Edit", "do": { "do": "queue.edit", "chat": "{{ .props.c.id }}", "index": "{{ .q.key }}" } } },
-            { "type": "IconButton", "props": { "icon": "send", "size": 22, "tooltip": "Send now", "do": { "do": "queue.send_now", "chat": "{{ .props.c.id }}", "index": "{{ .q.key }}" } } },
+            { "type": "IconButton", "props": { "icon": "send", "size": 22, "tooltip": "{{ if .agents[.props.c.agent].steer then \"Steer now (joins current turn)\" else \"Send now\" end }}", "do": { "do": "queue.send_now", "chat": "{{ .props.c.id }}", "index": "{{ .q.key }}" } } },
             { "type": "IconButton", "props": { "icon": "x", "size": 22, "tooltip": "Remove", "do": { "do": "queue.remove", "chat": "{{ .props.c.id }}", "index": "{{ .q.key }}" } } }
           ]
         }
@@ -2987,6 +3057,13 @@
     // What "/" offers: these commands, then the skills and commands in skill_dirs ({worktree}: the chat's
     // worktree; box worktrees read this Mac's checkout of the same repo).
     "slash_commands": [
+      { "name": "mcp", "description": "Manage and authenticate MCP servers" },
+      { "name": "plugin", "description": "Manage plugins" },
+      { "name": "config", "description": "Edit agent settings" },
+      { "name": "agents", "description": "Manage agents and subagents" },
+      { "name": "tasks", "description": "View background tasks" },
+      { "name": "usage", "description": "Show account quota usage" },
+      { "name": "help", "description": "Show commands and shortcuts" },
       { "name": "clear", "description": "Start a fresh conversation" },
       { "name": "compact", "description": "Summarize the conversation to free up context" },
       { "name": "model", "description": "Switch the model" },
@@ -3583,12 +3660,12 @@
       // bin/antigravity-hooks installs them), so a.box finds it after the first message, like Codex's. It
       // resumes with --conversation and has no fork: switching to it carries a conversation over instead.
       "agy": {
-        "name": "Antigravity", "icon": "orbit", "color": "#4c8df6", "tab_icon": true,
+        "name": "Antigravity", "icon": "orbit", "color": "#4c8df6", "tab_icon": true, "steer": true,
         "bin": "agy", "session": "discovered", "discover": "hooks", "transcripts": "antigravity",
         "skip_permissions_args": ["--dangerously-skip-permissions"],
         "transcript_path": "~/.gemini/antigravity-cli/brain/{session}/.system_generated/logs/transcript_full.jsonl",
-        "new": ["{bin}", ["--model", "{model}"], ["-i", "{prompt}"]],
-        "resume": ["{bin}", "--conversation", "{session}", ["--model", "{model}"]],
+        "new": ["{bin}", "--settings", "{\"queuedMessages\":\"send-immediately\"}", ["--model", "{model}"], ["-i", "{prompt}"]],
+        "resume": ["{bin}", "--settings", "{\"queuedMessages\":\"send-immediately\"}", "--conversation", "{session}", ["--model", "{model}"]],
         "trust": { "file": "~/.gemini/antigravity-cli/settings.json", "path": ["trustedWorkspaces"], "value": "{realdir}", "append": true },
         "prompt_char": ">", "interrupt_keys": ["Escape"],
         "provider": "google", "transcripts_root": "~/.gemini/antigravity-cli/brain", "backup": false,
@@ -3596,9 +3673,9 @@
         "hook_events": ["SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop"],
         "process_names": ["agy"], "process_session_pattern": "--conversation[ =]([0-9a-f]{8}-[0-9a-f-]{27})",
         "models": [
-          { "id": "gemini-4-neon-high", "label": "Gemini 4 Neon" }, { "id": "gemini-4-neon-xhigh", "label": "Gemini 4 Neon (extra high)" },
+          { "id": "gemini-4-neon-high", "label": "Gemini 4 Neon (High)" }, { "id": "gemini-4-neon-xhigh", "label": "Gemini 4 Neon (XHigh)" },
           { "id": "gemini-pro-orchestrator-neon", "label": "Orchestrator (Neon)" },
-          { "id": "gemini-4-carbon-high", "label": "Gemini 4 Carbon" }, { "id": "gemini-4-hydrogen-high", "label": "Gemini 4 Hydrogen" }
+          { "id": "gemini-4-carbon-high", "label": "Gemini 4 Carbon (High)" }, { "id": "gemini-4-hydrogen-high", "label": "Gemini 4 Hydrogen (High)" }
         ]
       }
     }

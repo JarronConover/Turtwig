@@ -464,13 +464,31 @@ impl Workspace {
         } else if kind == "scroll" {
             let axis = props.get("axis").and_then(Value::as_str).unwrap_or("y");
             el = match axis {
-                "x" => el.overflow_x_scroll(),
+                "x" => el.overflow_x_scroll().restrict_scroll_to_axis(),
                 "both" => el.overflow_scroll(),
-                _ => el.overflow_y_scroll(),
+                _ => el.overflow_y_scroll().restrict_scroll_to_axis(),
             };
             let name = props.get("handle").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| id.clone());
             let h = self.scroll_handles.entry(name).or_default().clone();
             el = el.track_scroll(&h);
+            if axis == "x" {
+                let h_wheel = h.clone();
+                el = el.on_scroll_wheel(move |e: &ScrollWheelEvent, window, cx| {
+                    let d = e.delta.pixel_delta(window.line_height());
+                    let max_x = h_wheel.max_offset().x;
+                    if max_x > px(0.) {
+                        if d.y.abs() > d.x.abs() {
+                            let mut o = h_wheel.offset();
+                            o.x = (o.x + d.y).clamp(-max_x, px(0.));
+                            h_wheel.set_offset(o);
+                            window.refresh();
+                        }
+                        cx.stop_propagation();
+                    } else if d.x.abs() > d.y.abs() {
+                        cx.stop_propagation();
+                    }
+                });
+            }
             if let Some(mode) = scrollbar_mode(props.get("scrollbar")) {
                 if !st.contains_key("position") {
                     el = el.relative();
@@ -498,6 +516,7 @@ impl Workspace {
                     let start_size = ws.state.get(&key).and_then(Value::as_f64).unwrap_or(start_default) as f32;
                     let start = if vertical { f32::from(e.position.y) } else { f32::from(e.position.x) };
                     ws.drag = Some(crate::workspace::Drag { key: key.clone(), vertical, invert, start, start_size, min, max });
+                    cx.notify();
                     cx.stop_propagation();
                 }));
         }

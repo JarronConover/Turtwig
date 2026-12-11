@@ -291,7 +291,7 @@ pub struct Workspace {
     drafts_loaded: HashMap<String, String>,
     drafts_saved: String,
     /** Chats sent a message in the last few seconds whose hook hasn't said they're working yet. */
-    just_sent: HashMap<String, std::time::Instant>,
+    pub(crate) just_sent: HashMap<String, std::time::Instant>,
     /** Where you've been, browser-style: (worktree, chat) visits and the one showing now. */
     nav: Vec<(String, Option<String>)>,
     /** Recent notices of every kind (in-window, banners, sounds): {at, kind, text, title?}. */
@@ -355,7 +355,8 @@ pub struct Workspace {
     /** Worktree a `chat.new` is starting in, for a placeholder tab until the chat shows up. */
     pub(crate) starting: Option<String>,
     pub(crate) transcripts: HashMap<String, Transcript>,
-    watching: HashSet<String>,
+    /** Watched chat IDs mapped to the host daemon watching them (so one host reconnecting never unwatches others). */
+    watching: HashMap<String, String>,
     pub(crate) composers: HashMap<String, Entity<TextareaState>>,
     /** Each composer's formatting turned back into plain text, and where its last typing ended (live_markdown). */
     live_md: HashMap<String, (HashSet<usize>, Option<usize>, Vec<(std::ops::Range<usize>, String)>)>,
@@ -463,6 +464,9 @@ pub struct Workspace {
     pending_inbox_reads: HashMap<String, Vec<Call>>,
     /** Agents' requests (run.json, run.d, relayed): run in order, each with its result written. */
     pending_requests: Vec<(crate::behavior::Request, Option<String>)>,
+    /** Optimistic mutations overlaid onto `self.model` until confirmed by the daemon or rolled back on error. */
+    pub(crate) pending_mutations: Vec<crate::optimistic::PendingMutation>,
+    mutation_serial: u64,
     pub(crate) pending_script: Vec<Value>,
     /** Which load of the scripts is current (a build for an older one is dropped). */
     pub(crate) script_generation: u64,
@@ -476,6 +480,7 @@ pub struct Workspace {
     pub(crate) window_size: (f32, f32),
     /** Each composer's text as of the last change, for `.composers`. */
     pub(crate) composer_texts: HashMap<String, String>,
+    drafts_dirty: bool,
     /** Dictation into a chat's message box: recording, or turning the recording into text. */
     dictation: Option<Dictation>,
     /** Where `composer.recall` is in each chat's sent messages (0: the newest). */
@@ -636,7 +641,7 @@ impl Workspace {
             cache_saved: HashMap::new(),
             project_hosts: vec![],
             section_hosts: HashMap::new(),
-            history: vec![],
+            history: crate::persist::load_history(),
             history_loading: false,
             inputs: HashMap::new(),
             input_submits: HashMap::new(),
@@ -704,7 +709,7 @@ impl Workspace {
             confirm: None,
             starting: None,
             transcripts,
-            watching: HashSet::new(),
+            watching: HashMap::new(),
             composers: HashMap::new(),
             terminals: HashMap::new(),
             term_by_id: HashMap::new(),
@@ -772,6 +777,8 @@ impl Workspace {
             pending_events: vec![("app.start".into(), Map::new())],
             pending_inbox_reads: HashMap::new(),
             pending_requests: vec![],
+            pending_mutations: vec![],
+            mutation_serial: 0,
             pending_script: vec![],
             script_generation: 0,
             notify_actions: HashMap::new(),
@@ -781,6 +788,7 @@ impl Workspace {
             fs_watchers: HashMap::new(),
             window_size: (0., 0.),
             composer_texts: HashMap::new(),
+            drafts_dirty: false,
             dictation: None,
             recall: HashMap::new(),
             palette_view: None,
@@ -1678,6 +1686,9 @@ impl Workspace {
         let fmt = self.age_format();
         for (host, m) in &self.models {
             for i in &m.inbox {
+                if crate::optimistic::inbox_item_hidden(&self.pending_mutations, host, i) {
+                    continue;
+                }
                 items.push((i.updated_at, inbox_item_json(i, host, &fmt), i.key.clone()));
             }
         }
@@ -1697,18 +1708,26 @@ impl Workspace {
             if ids.is_empty() && chat.is_none() && !all {
                 continue;
             }
-            // Shown read at once; the host's next model confirms it.
+            // Shown read at once; overlaid via pending_mutations so an in-flight Event::Model cannot resurrect it.
+            let kind = crate::optimistic::Mutation::InboxRead { ids: ids.clone(), chat: chat.clone(), all };
             if let Some(m) = self.models.get_mut(&host) {
-                m.inbox.retain(|i| !(all || ids.contains(&i.id) || (chat.is_some() && i.chat == chat)));
+                m.inbox.retain(|i| !kind.hides_inbox_item(i));
             }
             let call = Call::InboxRead { ids, chat: chat.clone(), all };
             if self.host_up.get(&host).copied().unwrap_or(false) {
                 let remote = self.remote_for_host(&host);
-                cx.spawn(async move |_, _| {
-                    let _ = remote.call(call).await;
+                let (req_id, rx) = remote.start_call(call);
+                let serial = self.push_optimistic(host.clone(), Some(req_id), kind, true, 15.0);
+                cx.spawn(async move |this, cx| {
+                    let res = rx.recv_async().await;
+                    let _ = this.update(cx, |ws, cx| match res {
+                        Ok(Ok(_)) => ws.confirm_optimistic(serial),
+                        _ => ws.rollback_optimistic(serial, cx),
+                    });
                 })
                 .detach();
             } else {
+                self.push_optimistic(host.clone(), None, kind, true, 600.0);
                 self.pending_inbox_reads.entry(host).or_default().push(call);
             }
         }
@@ -1862,7 +1881,9 @@ impl Workspace {
     }
 
     fn save_state(&self) {
-        let _ = std::fs::write(settings::dir().join("ui-state.json"), serde_json::to_string_pretty(&self.user_state).unwrap_or_default());
+        if let Ok(text) = serde_json::to_string_pretty(&self.user_state) {
+            crate::persist::write_async(settings::dir().join("ui-state.json"), text);
+        }
     }
 
     fn on_incoming(&mut self, host: &str, msg: Incoming, window: &mut Window, cx: &mut Context<Self>) {
@@ -1877,7 +1898,7 @@ impl Workspace {
                 self.down_since.remove(host);
                 self.connected = self.host_up.values().any(|u| *u);
                 self.status = self.tr("connected", "Connected", &[]);
-                self.watching.clear();
+                self.watching.retain(|_, h| h != host);
                 self.configure_host(host);
                 self.pending_events.push(("host.connected".into(), [("host".to_string(), json!(host))].into_iter().collect()));
                 let remote = self.remote_for_host(host);
@@ -1909,6 +1930,7 @@ impl Workspace {
                 let before: HashMap<String, String> = self.model.chats.iter().map(|c| (c.id.clone(), c.state.clone())).collect();
                 let unbacked = no_backup(&m).map(str::to_string);
                 let was_unbacked = self.models.get(host).and_then(no_backup).is_some();
+                crate::optimistic::reconcile(&mut self.pending_mutations, host, &m);
                 let old = self.models.insert(host.to_string(), m);
                 self.last_seen.insert(host.to_string(), now_secs());
                 self.cache_model(host, false);
@@ -1950,7 +1972,7 @@ impl Workspace {
                     if let Some(path) = self.all_worktrees().iter().find(|w| w.chat_ids.contains(&id)).map(|w| w.path.clone()) {
                         self.opened.insert(id.clone());
                         match self.pending_replace.take() {
-                            Some(old) => self.replace_tab(&path, &old, &id),
+                            Some(old) => self.replace_tab(&path, &old, &id, window, cx),
                             None => self.tab_to_end(&id),
                         }
                         self.active_chat.insert(path.clone(), id);
@@ -1975,6 +1997,9 @@ impl Workspace {
                 let t = self.transcripts.entry(chat_id.clone()).or_insert_with(|| crate::transcript::Transcript::for_chat(&chat_id));
                 let had = t.items.len();
                 t.append(from, &entries);
+                if let Some((rs, re)) = t.raw_tail() {
+                    crate::persist::save_transcript(&chat_id, rs, re);
+                }
                 // New messages as they arrive (not loads of older ones): `.chat`, `.message {kind, text}`.
                 let new: Vec<Value> = t.items.iter().skip(had).filter_map(|i| match i {
                     Item::Assistant { text } => Some(json!({"kind": "assistant", "text": text})),
@@ -2158,12 +2183,13 @@ impl Workspace {
         }
         self.keep_pending_section_move(&mut merged.sections, &section_hosts);
         self.model = merged;
-        self.chat_index.borrow_mut().clear();
-        self.worktree_index.borrow_mut().clear();
         self.apply_just_sent();
         self.project_hosts = project_hosts;
         self.section_hosts = section_hosts;
         self.keep_pending_moves();
+        crate::optimistic::apply_all(&mut self.model, &self.pending_mutations);
+        self.chat_index.borrow_mut().clear();
+        self.worktree_index.borrow_mut().clear();
     }
 
     /** Worktrees dragged into place stay there until their machine's model shows them there (or
@@ -2203,7 +2229,7 @@ impl Workspace {
         apply_order(sections, &order, |s| (s.id.clone(), hosts.get(&s.id).cloned().unwrap_or_default()));
     }
 
-    /** Asks every connected host (or those in `hosts`) for its past chats; `.history` holds them newest first. */
+    /** Asks every connected host (or those in `hosts`) in parallel for its past chats; `.history` holds them newest first. */
     pub(crate) fn load_history(&mut self, hosts: Option<Vec<String>>, limit: Option<usize>, cx: &mut Context<Self>) {
         self.history_loading = true;
         let remotes: Vec<(String, Remote)> = self
@@ -2214,23 +2240,37 @@ impl Workspace {
             .collect();
         let limit = limit.unwrap_or(self.settings.num("history.limit", 300.) as usize);
         let age_fmt = self.age_format();
+        let total_hosts = remotes.len();
         cx.spawn(async move |this, cx| {
-            let mut all: Vec<Value> = vec![];
+            let (tx, rx) = flume::bounded::<Vec<Value>>(total_hosts.max(1));
             for (host, r) in remotes {
-                if let Ok(v) = r.call(Call::History { limit: Some(limit) }).await {
-                    for mut c in v["chats"].as_array().cloned().unwrap_or_default() {
-                        if let Value::Object(o) = &mut c {
-                            o.entry("host").or_insert(Value::String(host.clone()));
-                            let age = o.get("last_activity").and_then(Value::as_f64);
-                            o.insert("age_text".into(), Value::String(age_text(age, &age_fmt)));
-                            let folder = o.get("dir").and_then(Value::as_str).and_then(|d| d.rsplit('/').next()).unwrap_or("").to_string();
-                            o.insert("folder".into(), Value::String(folder));
+                let tx = tx.clone();
+                let age_fmt = age_fmt.clone();
+                cx.background_spawn(async move {
+                    let mut out = vec![];
+                    if let Ok(v) = r.call(Call::History { limit: Some(limit) }).await {
+                        for mut c in v["chats"].as_array().cloned().unwrap_or_default() {
+                            if let Value::Object(o) = &mut c {
+                                o.entry("host").or_insert(Value::String(host.clone()));
+                                let age = o.get("last_activity").and_then(Value::as_f64);
+                                o.insert("age_text".into(), Value::String(age_text(age, &age_fmt)));
+                                let folder = o.get("dir").and_then(Value::as_str).and_then(|d| d.rsplit('/').next()).unwrap_or("").to_string();
+                                o.insert("folder".into(), Value::String(folder));
+                            }
+                            out.push(c);
                         }
-                        all.push(c);
                     }
-                }
+                    let _ = tx.send(out);
+                })
+                .detach();
+            }
+            drop(tx);
+            let mut all: Vec<Value> = vec![];
+            while let Ok(chunk) = rx.recv_async().await {
+                all.extend(chunk);
             }
             all.sort_by(|a, b| b["last_activity"].as_f64().unwrap_or(0.).total_cmp(&a["last_activity"].as_f64().unwrap_or(0.)));
+            crate::persist::save_history(&all);
             this.update(cx, |ws, cx| {
                 ws.history = all;
                 ws.history_loading = false;
@@ -2343,9 +2383,9 @@ impl Workspace {
         self.chat(id).map(|c| c.host.clone()).filter(|h| self.remotes.contains_key(h)).unwrap_or_else(|| self.default_host())
     }
 
-    /** The daemon a call belongs to, from the chat, worktree, or section it names. */
-    pub(crate) fn route(&self, call: &Call) -> Remote {
-        let host = match call {
+    /** The host name a call belongs to, from the chat, worktree, or section it names. */
+    pub(crate) fn route_host(&self, call: &Call) -> String {
+        match call {
             Call::ChatFork { chat_id }
             | Call::ChatModel { chat_id, .. }
             | Call::ChatPermissions { chat_id, .. }
@@ -2367,7 +2407,12 @@ impl Workspace {
             }
             Call::TermOpen { cwd: Some(c), .. } => self.host_of_path(c),
             _ => self.default_host(),
-        };
+        }
+    }
+
+    /** The daemon a call belongs to, from the chat, worktree, or section it names. */
+    pub(crate) fn route(&self, call: &Call) -> Remote {
+        let host = self.route_host(call);
         self.remote_for_host(&host)
     }
 
@@ -2494,10 +2539,8 @@ impl Workspace {
             return;
         }
         let path = std::path::PathBuf::from(crate::script::expand("~/.agent-box/sidebar-order.json"));
-        let tmp = path.with_extension("tmp");
-        if std::fs::write(&tmp, &text).and_then(|_| std::fs::rename(&tmp, &path)).is_ok() {
-            *self.sidebar_order_written.borrow_mut() = text;
-        }
+        *self.sidebar_order_written.borrow_mut() = text.clone();
+        crate::persist::write_async(path, text);
     }
 
     /** A worktree's chats in tab order (`state.tab_order[path]`, set by dragging tabs), the rest after. */
@@ -2527,9 +2570,9 @@ impl Workspace {
         self.set_state("tab_order".into(), Value::Object(order));
     }
 
-    /** The chat `new` takes `old`'s tab: its place in the tab bar, and its key (`state.tab_key_alias`), so
-    the tab stays put instead of animating out and back in; `old` closes. */
-    pub(crate) fn replace_tab(&mut self, path: &str, old: &str, new: &str) {
+    /** The chat `new` takes `old`'s tab: its place in the tab bar, its key (`state.tab_key_alias`), and
+    any unsent draft/attachments/quotes/queued messages in its input box; `old` closes. */
+    pub(crate) fn replace_tab(&mut self, path: &str, old: &str, new: &str, window: &mut Window, cx: &mut Context<Self>) {
         let mut ids = self.chats_of_path(path);
         ids.retain(|x| x != new);
         match ids.iter().position(|x| x == old) {
@@ -2545,6 +2588,49 @@ impl Workspace {
         self.set_state("tab_key_alias".into(), Value::Object(alias));
         self.closed.insert(old.to_string());
         self.opened.remove(old);
+        // Carry unsent input (draft, formatting, attachments, quotes, queued messages, and focus) over to `new`.
+        let had_focus = self.composers.get(old).is_some_and(|c| c.read(cx).focus_handle(cx).is_focused(window));
+        let draft = self
+            .composers
+            .get(old)
+            .map(|c| c.read(cx).value().to_string())
+            .or_else(|| self.drafts_loaded.remove(old))
+            .unwrap_or_default();
+        if let Some(c) = self.composers.get(old).cloned() {
+            if !draft.is_empty() {
+                c.update(cx, |s, cx| s.set_value("", window, cx));
+            }
+        }
+        self.drafts_loaded.remove(old);
+        self.composer_texts.remove(old);
+        if let Some(a) = self.attachments.remove(old) {
+            self.attachments.entry(new.to_string()).or_default().extend(a);
+        }
+        if let Some(q) = self.quotes.remove(old) {
+            self.quotes.entry(new.to_string()).or_default().extend(q);
+        }
+        if let Some(q) = self.queued.remove(old) {
+            self.queued.entry(new.to_string()).or_default().extend(q);
+        }
+        if let Some(md) = self.live_md.remove(old) {
+            self.live_md.insert(new.to_string(), md);
+        }
+        if !draft.is_empty() {
+            if let Some(c) = self.composers.get(new).cloned() {
+                c.update(cx, |s, cx| s.set_value(draft, window, cx));
+                self.sync_markdown(new, window, cx);
+            } else {
+                self.drafts_loaded.insert(new.to_string(), draft);
+                self.ensure_composer(new, window, cx);
+            }
+        }
+        if had_focus {
+            self.ensure_composer(new, window, cx);
+            if let Some(c) = self.composers.get(new).cloned() {
+                c.read(cx).focus_handle(cx).focus(window, cx);
+                window.dispatch_action(Box::new(gpui_kit::component::input::MoveToEnd), cx);
+            }
+        }
     }
 
     pub(crate) fn chats_of_path(&self, path: &str) -> Vec<String> {
@@ -2613,7 +2699,7 @@ impl Workspace {
         let key = (self.ctx_rev, self.model.last_seq as u64, transcripts, self.render_generation);
         let max_age = self.settings.num("perf.context_max_age_ms", 500.);
         let fresh = |k: &(u64, u64, u64, u64), at: &std::time::Instant| {
-            (k.0, k.1, k.2) == (key.0, key.1, key.2) && (at.elapsed().as_secs_f64() * 1000.) < max_age
+            (k.0, k.1, k.2) == (key.0, key.1, key.2) && (self.drag.is_some() || (at.elapsed().as_secs_f64() * 1000.) < max_age)
         };
         let data = match self.ctx_data.borrow().as_ref() {
             // The same frame asks more than once (render, flush): reuse it then too.
@@ -2632,7 +2718,21 @@ impl Workspace {
         match &data {
             Val::Obj(_) => {
                 let app = crate::ui::expr::with(&crate::ui::expr::first_field(&data, "app"), vec![("layout".into(), layout)]);
-                crate::ui::expr::with(&data, vec![("app".into(), app)])
+                let composers = Val::obj(
+                    self.composer_texts
+                        .iter()
+                        .map(|(k, v)| (Val::from(k.clone()), Val::from(v.clone())))
+                        .collect(),
+                );
+                let mut fields = vec![("app".into(), app), ("composers".into(), composers)];
+                // Overlay the live resize_handle value without rebuilding all of context_data() every drag pixel.
+                if let Some(d) = &self.drag {
+                    if let Some(v) = self.state.get(&d.key) {
+                        let st = crate::ui::expr::with(&crate::ui::expr::first_field(&data, "state"), vec![(d.key.clone(), to_val(v))]);
+                        fields.push(("state".into(), st));
+                    }
+                }
+                crate::ui::expr::with(&data, fields)
             }
             _ => data,
         }
@@ -3097,6 +3197,85 @@ impl Workspace {
         cx.notify();
     }
 
+    /** Hydrates a chat's transcript from local disk cache immediately (frame 0), then fetches any
+    newer lines from its host daemon and subscribes for live updates. */
+    pub(crate) fn watch_chat(&mut self, chat_id: &str, cx: &mut Context<Self>) {
+        if chat_id.is_empty() || chat_id == crate::designer::CHAT_ID {
+            return;
+        }
+        // Frame-0 hydration from local disk cache so switching to any previously viewed chat is instant.
+        if !self.transcripts.contains_key(chat_id) {
+            if let Some((start, entries)) = crate::persist::load_transcript(chat_id) {
+                let mut t = crate::transcript::Transcript::for_chat(chat_id);
+                t.append(start, &entries);
+                self.transcripts.insert(chat_id.to_string(), t);
+            }
+        }
+        if self.watching.contains_key(chat_id) {
+            return;
+        }
+        let host = self.host_of_chat(chat_id);
+        self.watching.insert(chat_id.to_string(), host.clone());
+        let from = self.transcripts.get(chat_id).map(|t| t.lines).unwrap_or(0);
+        let remote = self.remote_for_host(&host);
+        let id = chat_id.to_string();
+        // Only the newest `chat.transcript_tail` entries on first load (dispatcher transcripts run to 80MB),
+        // the last `transcript_first` of them first, to show sooner; the rest come right after.
+        let n = |k: &str| self.settings.chat.get(k).and_then(Value::as_u64).map(|n| n as usize);
+        let (all, first) = (n("transcript_tail"), n("transcript_first"));
+        let tail = first.zip(all).map(|(f, a)| f.min(a)).or(all).filter(|_| from == 0);
+        let rest = all.zip(tail).map(|(a, t)| a - t).filter(|r| *r > 0);
+        let remote_host = !self.is_local_host(&host);
+        cx.spawn(async move |this, cx| {
+            let asked = std::time::Instant::now();
+            if let Ok(v) = remote.call(Call::TranscriptRead { chat_id: id.clone(), from, tail, before: None }).await {
+                let fetched = asked.elapsed();
+                let entries = v["entries"].as_array().cloned().unwrap_or_default();
+                let start = v["from"].as_u64().unwrap_or(from as u64) as usize;
+                let next_line = v["next"].as_u64().map(|n| n as usize);
+                this.update(cx, |ws, cx| {
+                    // If the remote transcript shrank since our local disk cache was written, discard cache and reload fresh.
+                    if from > 0 && next_line.is_some_and(|next| next < from) {
+                        crate::persist::remove_transcript(&id);
+                        ws.transcripts.remove(&id);
+                        ws.watching.remove(&id);
+                        ws.watch_chat(&id, cx);
+                        return;
+                    }
+                    let t = std::time::Instant::now();
+                    let tr = ws.transcripts.entry(id.clone()).or_insert_with(|| crate::transcript::Transcript::for_chat(&id));
+                    tr.append(start, &entries);
+                    if let Some((rs, re)) = tr.raw_tail() {
+                        crate::persist::save_transcript(&id, rs, re);
+                    }
+                    ws.perf.borrow_mut().fetched(&id, fetched, t.elapsed(), entries.len());
+                    if let Some(page) = rest.filter(|_| start > 0) {
+                        // Over a slow link the rest waits a moment, and only if the chat's still shown,
+                        // so switching through chats doesn't queue big pages ahead of the next one's first.
+                        let wait = if remote_host { ws.settings.num("chat.transcript_rest_delay_ms", 1500.) } else { 0. };
+                        if wait <= 0. {
+                            ws.load_earlier(&id, Some(page), cx);
+                        } else {
+                            let id = id.clone();
+                            cx.spawn(async move |this, cx| {
+                                cx.background_executor().timer(Duration::from_millis(wait as u64)).await;
+                                let _ = this.update(cx, |ws, cx| {
+                                    if ws.current_chat().is_some_and(|c| c.id == id) {
+                                        ws.load_earlier(&id, Some(page), cx);
+                                    }
+                                });
+                            })
+                            .detach();
+                        }
+                    }
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
     pub(crate) fn sync_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(w) = self.current_worktree().cloned() else { return };
         if let Some(chat) = self.current_chat().cloned() {
@@ -3106,54 +3285,7 @@ impl Workspace {
                 seen.retain(|c| c != &chat.id);
                 seen.push(chat.id.clone());
             }
-            if !self.watching.contains(&chat.id) {
-                self.watching.insert(chat.id.clone());
-                let from = self.transcripts.get(&chat.id).map(|t| t.lines).unwrap_or(0);
-                let remote = self.route(&Call::TranscriptUnwatch { chat_id: chat.id.clone() });
-                let id = chat.id.clone();
-                // Only the newest `chat.transcript_tail` entries on first load (dispatcher transcripts run to 80MB),
-                // the last `transcript_first` of them first, to show sooner; the rest come right after.
-                let n = |k: &str| self.settings.chat.get(k).and_then(Value::as_u64).map(|n| n as usize);
-                let (all, first) = (n("transcript_tail"), n("transcript_first"));
-                let tail = first.zip(all).map(|(f, a)| f.min(a)).or(all).filter(|_| from == 0);
-                let rest = all.zip(tail).map(|(a, t)| a - t).filter(|r| *r > 0);
-                let remote_host = !self.is_local_host(&chat.host);
-                cx.spawn(async move |this, cx| {
-                    let asked = std::time::Instant::now();
-                    if let Ok(v) = remote.call(Call::TranscriptRead { chat_id: id.clone(), from, tail, before: None }).await {
-                        let fetched = asked.elapsed();
-                        let entries = v["entries"].as_array().cloned().unwrap_or_default();
-                        let start = v["from"].as_u64().unwrap_or(from as u64) as usize;
-                        this.update(cx, |ws, cx| {
-                            let t = std::time::Instant::now();
-                            ws.transcripts.entry(id.clone()).or_insert_with(|| crate::transcript::Transcript::for_chat(&id)).append(start, &entries);
-                            ws.perf.borrow_mut().fetched(&id, fetched, t.elapsed(), entries.len());
-                            if let Some(page) = rest.filter(|_| start > 0) {
-                                // Over a slow link the rest waits a moment, and only if the chat's still shown,
-                                // so switching through chats doesn't queue big pages ahead of the next one's first.
-                                let wait = if remote_host { ws.settings.num("chat.transcript_rest_delay_ms", 1500.) } else { 0. };
-                                if wait <= 0. {
-                                    ws.load_earlier(&id, Some(page), cx);
-                                } else {
-                                    let id = id.clone();
-                                    cx.spawn(async move |this, cx| {
-                                        cx.background_executor().timer(Duration::from_millis(wait as u64)).await;
-                                        let _ = this.update(cx, |ws, cx| {
-                                            if ws.current_chat().is_some_and(|c| c.id == id) {
-                                                ws.load_earlier(&id, Some(page), cx);
-                                            }
-                                        });
-                                    })
-                                    .detach();
-                                }
-                            }
-                            cx.notify();
-                        })
-                        .ok();
-                    }
-                })
-                .detach();
-            }
+            self.watch_chat(&chat.id, cx);
             self.ensure_composer(&chat.id, window, cx);
         }
         // `terminal.open_on_select`: false leaves the terminal until it's shown (a `terminal` node draws it).
@@ -4363,6 +4495,10 @@ impl Workspace {
     /** Queued messages survive a restart: kept in `queued.json` in the settings folder. */
     /** Unsent text in each message box survives a restart: `drafts.json` in the settings folder. */
     fn save_drafts(&mut self, cx: &mut Context<Self>) {
+        if !self.drafts_dirty {
+            return;
+        }
+        self.drafts_dirty = false;
         let mut drafts: std::collections::BTreeMap<String, String> = self.drafts_loaded.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         for (id, c) in &self.composers {
             let v = c.read(cx).value().to_string();
@@ -4374,21 +4510,40 @@ impl Workspace {
         }
         let text = serde_json::to_string_pretty(&drafts).unwrap_or_default();
         if text != self.drafts_saved {
-            let _ = std::fs::write(settings::dir().join("drafts.json"), &text);
-            self.drafts_saved = text;
+            self.drafts_saved = text.clone();
+            crate::persist::write_async(settings::dir().join("drafts.json"), text);
         }
     }
 
     fn save_queue(&mut self) {
         self.queued.retain(|_, q| !q.is_empty());
+        if self.queued.is_empty() && (self.queue_saved.is_empty() || self.queue_saved == "{}") {
+            return;
+        }
         let text = serde_json::to_string_pretty(&self.queued).unwrap_or_default();
         if text != self.queue_saved {
-            let _ = std::fs::write(settings::dir().join("queued.json"), &text);
-            self.queue_saved = text;
+            self.queue_saved = text.clone();
+            crate::persist::write_async(settings::dir().join("queued.json"), text);
         }
     }
 
+    /** Whether `id`'s agent supports live steering (messages sent while working join the current turn). */
+    fn agent_steers(&self, id: &str) -> bool {
+        self.chat(id)
+            .and_then(|c| self.settings.get(&format!("daemon.agents.{}.steer", c.agent)))
+            .and_then(Value::as_bool)
+            == Some(true)
+    }
+
     pub(crate) fn send_composer(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.send_composer_mode(id, false, window, cx);
+    }
+
+    pub(crate) fn queue_composer(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.send_composer_mode(id, true, window, cx);
+    }
+
+    fn send_composer_mode(&mut self, id: &str, force_queue: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(state) = self.composers.get(id).cloned() else { return };
         let typed = state.read(cx).value().trim().to_string();
         let Some(paths) = self.take_attachments(id) else {
@@ -4411,11 +4566,14 @@ impl Workspace {
             state.update(cx, |s, cx| s.set_value("", window, cx));
             return;
         }
-        let busy = self.chat(id).is_some_and(|c| c.state == "working" || c.state == "waiting") || self.queued.get(id).is_some_and(|q| !q.is_empty());
+        let chat_state = self.chat(id).map(|c| c.state.as_str());
+        let has_queued = self.queued.get(id).is_some_and(|q| !q.is_empty());
+        let can_steer = !force_queue && chat_state == Some("working") && !has_queued && self.agent_steers(id);
+        let busy = matches!(chat_state, Some("working" | "waiting")) || has_queued;
         let queue = self.settings.chat.get("queue").and_then(Value::as_bool) != Some(false);
         if id == crate::designer::CHAT_ID {
             self.designer_send(text, cx);
-        } else if busy && queue {
+        } else if force_queue || (busy && queue && !can_steer) {
             self.queued.entry(id.to_string()).or_default().push(text);
             self.ctx_rev += 1;
         } else {
@@ -4434,6 +4592,96 @@ impl Workspace {
                 self.term_by_id.entry((t_ref.host.clone(), id)).or_insert_with(|| t.clone());
             }
         }
+    }
+
+    pub(crate) fn push_optimistic(
+        &mut self,
+        host: String,
+        req_id: Option<u64>,
+        kind: crate::optimistic::Mutation,
+        retire_on_ack: bool,
+        ttl_secs: f64,
+    ) -> u64 {
+        self.mutation_serial += 1;
+        let serial = self.mutation_serial;
+        self.pending_mutations.push(crate::optimistic::PendingMutation {
+            serial,
+            host,
+            req_id,
+            confirmed: false,
+            retire_on_ack,
+            at: std::time::Instant::now(),
+            ttl_secs,
+            kind,
+        });
+        self.merge_models();
+        self.ctx_rev += 1;
+        serial
+    }
+
+    pub(crate) fn confirm_optimistic(&mut self, serial: u64) {
+        if let Some(pm) = self.pending_mutations.iter_mut().find(|p| p.serial == serial) {
+            pm.confirmed = true;
+        }
+    }
+
+    pub(crate) fn rollback_optimistic(&mut self, serial: u64, cx: &mut Context<Self>) {
+        let before = self.pending_mutations.len();
+        self.pending_mutations.retain(|p| p.serial != serial);
+        if self.pending_mutations.len() != before {
+            self.merge_models();
+            self.ctx_rev += 1;
+            cx.notify();
+        }
+    }
+
+    /** Applies `kind` to the local model immediately, sends `call` to its daemon, and rolls back with a toast on failure. */
+    pub(crate) fn mutate(
+        &mut self,
+        call: Call,
+        kind: crate::optimistic::Mutation,
+        retire_on_ack: bool,
+        ttl_secs: f64,
+        cx: &mut Context<Self>,
+    ) {
+        let host = self.route_host(&call);
+        let remote = self.remote_for_host(&host);
+        let (req_id, rx) = remote.start_call(call);
+        let serial = self.push_optimistic(host, Some(req_id), kind, retire_on_ack, ttl_secs);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = rx.recv_async().await;
+            let _ = this.update(cx, |ws, cx| match res {
+                Ok(Ok(_)) => ws.confirm_optimistic(serial),
+                Ok(Err(e)) => {
+                    ws.rollback_optimistic(serial, cx);
+                    ws.pending_actions.push(json!({"do": "notify", "text": ws.tr("action_failed", "That didn't work: {error}", &[("error", &e.to_string())])}));
+                    cx.notify();
+                }
+                Err(_) => {
+                    ws.rollback_optimistic(serial, cx);
+                    ws.pending_actions.push(json!({"do": "notify", "text": ws.tr("action_failed", "That didn't work: {error}", &[("error", "disconnected")])}));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /** Dismisses a waiting card optimistically (state -> working) while sending the answer keys. */
+    pub(crate) fn answer_waiting(&mut self, chat_id: &str, keys: Vec<String>, cx: &mut Context<Self>) {
+        self.mutate(
+            Call::ChatKeys { chat_id: chat_id.to_string(), keys },
+            crate::optimistic::Mutation::ChatState {
+                chat_id: chat_id.to_string(),
+                state: "working".into(),
+                clear_waiting: true,
+                alive: None,
+            },
+            false,
+            8.0,
+            cx,
+        );
     }
 
     pub(crate) fn call(&self, call: Call, cx: &mut Context<Self>) {
@@ -5414,7 +5662,7 @@ impl Workspace {
             row = row.child(
                 style::apply(div().id(SharedString::from(format!("opt:{}:{i}", chat.id))).cursor_pointer(), &st("waiting_option"), theme)
                     .child(label.clone())
-                    .on_click(cx.listener(move |ws, _, _, cx| ws.call(Call::ChatKeys { chat_id: id.clone(), keys: keys.clone() }, cx))),
+                    .on_click(cx.listener(move |ws, _, _, cx| ws.answer_waiting(&id, keys.clone(), cx))),
             );
         }
         style::apply(v_flex().gap(px(10.)), &st("waiting"), theme)
@@ -5552,7 +5800,6 @@ impl Render for Workspace {
         self.flush(window, cx);
         self.track_nav();
         self.save_queue();
-        self.save_drafts(cx);
         self.refresh_sub_chats();
         self.perf.borrow_mut().spans.insert("flush", t.elapsed().as_secs_f32() * 1000.);
         self.render_generation += 1;
@@ -5641,9 +5888,10 @@ impl Render for Workspace {
         for (k, v) in texts {
             if self.composer_texts.get(&k) != Some(&v) {
                 self.composer_texts.insert(k, v);
-                self.ctx_rev += 1;
+                self.drafts_dirty = true;
             }
         }
+        self.save_drafts(cx);
         let t = std::time::Instant::now();
         let ctx = self.context();
         self.perf.borrow_mut().spans.insert("context", t.elapsed().as_secs_f32() * 1000.);
@@ -5689,7 +5937,14 @@ impl Render for Workspace {
             // A click's handlers can change what a built-in shows (a collapsed file, an expanded step)
             // without anything a region's fingerprint reads: the frame after one draws every region.
             .capture_any_mouse_down(cx.listener(|ws, _, _, _| ws.refresh_regions = true))
-            .capture_any_mouse_up(cx.listener(|ws, _, _, _| ws.refresh_regions = true))
+            .capture_any_mouse_up(cx.listener(|ws, e: &MouseUpEvent, _, cx| {
+                ws.refresh_regions = true;
+                if e.button == MouseButton::Left && ws.drag.take().is_some() {
+                    ws.ctx_rev += 1;
+                    ws.save_state();
+                    cx.notify();
+                }
+            }))
             .on_key_down(cx.listener(Self::type_to_focus))
             .on_action(cx.listener(|ws, _: &OpenSettings, w, cx| ws.open_settings(w, cx)))
             .on_action(cx.listener(|ws, _: &Palette, w, cx| ws.open_palette(w, cx)))
@@ -5715,15 +5970,56 @@ impl Render for Workspace {
             .on_mouse_down(MouseButton::Navigate(NavigationDirection::Back), cx.listener(|ws, _, window, cx| ws.mouse_button("back", window, cx)))
             .on_mouse_down(MouseButton::Navigate(NavigationDirection::Forward), cx.listener(|ws, _, window, cx| ws.mouse_button("forward", window, cx)))
             .on_mouse_down(MouseButton::Middle, cx.listener(|ws, _, window, cx| ws.mouse_button("middle", window, cx)))
-            .on_mouse_up(MouseButton::Left, cx.listener(|ws, _, _, _| {
+            .on_mouse_up(MouseButton::Left, cx.listener(|ws, _, _, cx| {
                 if ws.drag.take().is_some() {
+                    ws.ctx_rev += 1;
                     ws.save_state();
+                    cx.notify();
                 }
             }))
             .relative()
             .children(self.background_layer())
             .child(body)
             .children(overlays)
+            .children(self.drag.as_ref().map(|d| {
+                div()
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .cursor(if d.vertical { CursorStyle::ResizeUpDown } else { CursorStyle::ResizeLeftRight })
+                    .on_mouse_move(cx.listener(|ws, e: &MouseMoveEvent, _, cx| {
+                        if e.pressed_button != Some(MouseButton::Left) {
+                            if ws.drag.take().is_some() {
+                                ws.ctx_rev += 1;
+                                ws.save_state();
+                                cx.notify();
+                            }
+                            return;
+                        }
+                        if let Some(d) = &ws.drag {
+                            let pos = if d.vertical { f32::from(e.position.y) } else { f32::from(e.position.x) };
+                            let delta = if d.invert { d.start - pos } else { pos - d.start };
+                            let v = (d.start_size + delta).clamp(d.min, d.max);
+                            ws.state.insert(d.key.clone(), Value::from(v as f64));
+                            ws.user_state.insert(d.key.clone(), Value::from(v as f64));
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_up(MouseButton::Left, cx.listener(|ws, _, _, cx| {
+                        if ws.drag.take().is_some() {
+                            ws.ctx_rev += 1;
+                            ws.save_state();
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(|ws, _, _, cx| {
+                        if ws.drag.take().is_some() {
+                            ws.ctx_rev += 1;
+                            ws.save_state();
+                            cx.notify();
+                        }
+                    }))
+            }))
     }
 }
 
@@ -5778,9 +6074,9 @@ impl Workspace {
             }
             self.lists.remove(&id);
             self.loading_earlier.remove(&id);
-            if self.watching.remove(&id) {
+            if let Some(host) = self.watching.remove(&id) {
                 let call = Call::TranscriptUnwatch { chat_id: id.clone() };
-                let remote = self.route(&call);
+                let remote = self.remote_for_host(&host);
                 cx.background_spawn(async move {
                     let _ = remote.call(call).await;
                 })

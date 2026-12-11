@@ -48,6 +48,17 @@ fn builtin(agent: &str) -> Value {
             "transcripts_root": "~/.gemini/antigravity-cli/brain",
             "provider": "google",
             "prompt_char": ">",
+            "waiting_pattern": AGY_WAITING_PATTERN,
+            "pane_waiting_overrides_hook": true,
+            // Its input box: `>` between two rules at the bottom of the pane. Past user messages in
+            // scrollback also sit under a single rule, so `bottom_rule` checks the bottom input box only.
+            "input_box": { "rule": "──", "prompt": ">", "bottom_rule": true },
+            "title": {
+                "sqlite": "~/.gemini/antigravity-cli/conversation_summaries.db",
+                "table": "conversation_summaries",
+                "id": "conversation_id",
+                "field": "title",
+            },
         }),
         _ => json!({ "transcripts": "claude" }),
     }
@@ -100,6 +111,11 @@ fn jsonl_entry(line: &[u8], fields: &Value) -> Value {
 pub const CODEX_WAITING_PATTERN: &str =
     r"(?i)Would you like to|Trust this folder|Hooks need review|enter to (confirm|continue|select)|esc to (cancel|skip|quit)|Allow .* to run";
 
+/** Antigravity's footer says "esc to cancel" during normal working turns, and its slash menus say
+"Keyboard: ↑/↓ Navigate ... esc Exit", so match actual permission/question prompts only. */
+pub const AGY_WAITING_PATTERN: &str =
+    r"(?im)Requesting permission for:|Run this command\?|^>\s*1\.\s*Yes|↑/↓ Navigate ·|Enter to select|Do you want to proceed";
+
 /** `agents.AGENT.KEY`, else (claude only) the top-level option, else the built-in default. */
 pub fn get(agent: &str, key: &str) -> Option<Value> {
     let set = config::get("agents").and_then(|a| a.get(agent)?.get(key).cloned()).filter(|v| !v.is_null());
@@ -127,6 +143,10 @@ pub fn merged(agent: &str) -> Value {
 
 pub fn text(agent: &str, key: &str, default: &str) -> String {
     get(agent, key).and_then(|v| v.as_str().map(str::to_string)).unwrap_or_else(|| default.to_string())
+}
+
+pub fn flag(agent: &str, key: &str, default: bool) -> bool {
+    get(agent, key).and_then(|v| v.as_bool()).unwrap_or(default)
 }
 
 /** How the agent's transcripts read (`transcripts`): "claude", "codex" or "jsonl". */

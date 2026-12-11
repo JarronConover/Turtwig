@@ -298,6 +298,9 @@ pub struct Model {
     /** The unread items of this host's inbox, newest first. */
     #[serde(default)]
     pub inbox: Vec<InboxItem>,
+    /** Request IDs of mutations already reflected in this snapshot (per-connection). Older daemons omit this. */
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub applied_req_ids: Vec<u64>,
 }
 
 /** Something waiting for the user: posted by an agent, a script, or a chat that needs them. `rev` grows on every

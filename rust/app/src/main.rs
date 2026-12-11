@@ -9,6 +9,8 @@ mod dictation;
 mod jsonc_edit;
 mod live_markdown;
 mod logo;
+mod optimistic;
+mod persist;
 #[cfg(target_os = "macos")]
 #[allow(deprecated)]
 mod macos;

@@ -746,6 +746,7 @@ def find_session_by_hooks(chat):
                           (since - 5,)).fetchall()
     except sqlite3.Error:
         return None
+    fallback = None
     for sid, payload in rows:
         if sid in claimed:
             continue
@@ -753,15 +754,26 @@ def find_session_by_hooks(chat):
             p = json.loads(payload)
         except ValueError:
             continue
+        # Subagent sessions report a different rootConversationId; never steal one for a top-level chat.
+        if p.get("rootConversationId") and p["rootConversationId"] != sid:
+            continue
         if want_root:
             tpath = p.get("transcriptPath") or p.get("transcript_path") or p.get("artifactDirectoryPath")
             if not (isinstance(tpath, str) and tpath and os.path.realpath(tpath).startswith(want_root + os.sep)):
                 continue
+        # A handoff prompt names this chat's own id in handoffs/<id>.md: exact match even if cwd is empty.
+        last_in = p.get("lastUserInput") or ""
+        if isinstance(last_in, str) and chat["id"] in last_in:
+            return sid, p.get("transcriptPath")
         dirs = [p.get("cwd")] + list(p.get("workspacePaths") or [])
-        if want and want not in {os.path.realpath(d.removeprefix("file://")) for d in dirs if isinstance(d, str) and d}:
+        resolved = {os.path.realpath(d.removeprefix("file://")) for d in dirs if isinstance(d, str) and d}
+        if want and resolved and want not in resolved:
+            continue
+        if want and not resolved:
+            fallback = fallback or (sid, p.get("transcriptPath"))
             continue
         return sid, p.get("transcriptPath")
-    return None
+    return fallback
 
 
 def record_session(chat_id, wait=0):

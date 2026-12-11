@@ -443,13 +443,34 @@ fn track_activity(id: &str, read: Option<(String, Option<f64>, Option<String>, V
 }
 
 /** Whether the pane shows a screen of the agent's own instead of its input box (the agent's `input_box`:
-a line starting with `prompt` right under a `rule` line). None: the agent has no `input_box`. */
+a line starting with `prompt` right under a `rule` line; with `bottom_rule: true`, a closing `rule` must also
+sit at the bottom of the pane so past user messages in scrollback don't match). None: the agent has no `input_box`. */
 fn own_screen(pane: &str, agent: &str) -> Option<bool> {
     let shape = crate::agents::get(agent, "input_box")?;
     let (rule, prompt) = (shape.get("rule")?.as_str()?, shape.get("prompt")?.as_str()?);
+    let bottom_rule = shape.get("bottom_rule").and_then(Value::as_bool).unwrap_or(false);
     let text = strip_ansi(pane);
     let lines: Vec<&str> = text.lines().map(str::trim_start).collect();
-    Some(!lines.windows(2).any(|w| w[0].starts_with(rule) && w[1].starts_with(prompt)))
+    let has_box = if bottom_rule {
+        let non_empty: Vec<&str> = lines.into_iter().filter(|l| !l.is_empty()).collect();
+        let floor = non_empty.len().saturating_sub(2);
+        // The input box ends with a closing rule right above the single-line footer; when background
+        // tasks are running, their tray sits under the input box with one more closing rule below it.
+        non_empty[floor..].iter().rposition(|l| l.starts_with(rule)).is_some_and(|off| {
+            let mut close = floor + off;
+            for _ in 0..2 {
+                let Some(open) = non_empty[..close].iter().rposition(|l| l.starts_with(rule)) else { return false };
+                if open + 1 < close && non_empty[open + 1].starts_with(prompt) {
+                    return true;
+                }
+                close = open;
+            }
+            false
+        })
+    } else {
+        lines.windows(2).any(|w| w[0].starts_with(rule) && w[1].starts_with(prompt))
+    };
+    Some(!has_box)
 }
 
 /** Whether the chat shows a screen of the agent's own: a blank pane is the agent still starting (on a
@@ -470,18 +491,35 @@ pub(crate) fn input_ready(pane: &str, agent: &str, prompt: &str) -> bool {
     }
 }
 
-/** Whether a chat is on its own screen: once it has been for `screen_after_ms`, so a redraw or the agent
-starting up doesn't flash it. */
+static EXPECTED_SCREEN: Mutex<Option<HashMap<String, f64>>> = Mutex::new(None);
+
+/** A slash command was just sent to `id` (e.g. `/mcp`, `/model`): show its own screen immediately on
+the first check instead of waiting for `screen_after_ms`. */
+pub(crate) fn expect_screen(id: &str) {
+    EXPECTED_SCREEN.lock().unwrap().get_or_insert_with(HashMap::new).insert(id.to_string(), util::now() + 3.0);
+}
+
+/** Whether a chat is on its own screen: once it has been for `screen_after_ms` (or immediately when a
+slash command just opened it), so a redraw or the agent starting up doesn't flash it. */
 fn track_screen(id: &str, now_on: Option<bool>) -> bool {
     static SINCE: Mutex<Option<HashMap<String, f64>>> = Mutex::new(None);
     let mut since = SINCE.lock().unwrap();
     let since = since.get_or_insert_with(HashMap::new);
     if now_on != Some(true) {
-        since.remove(id);
+        if since.remove(id).is_some() {
+            if let Some(m) = EXPECTED_SCREEN.lock().unwrap().as_mut() {
+                m.remove(id);
+            }
+        }
         return false;
     }
-    let first = *since.entry(id.to_string()).or_insert_with(util::now);
-    (util::now() - first) * 1000. >= crate::config::count("screen_after_ms", 1500) as f64
+    let now = util::now();
+    if EXPECTED_SCREEN.lock().unwrap().as_mut().and_then(|m| m.get(id).copied()).is_some_and(|until| now < until) {
+        since.entry(id.to_string()).or_insert(0.0);
+        return true;
+    }
+    let first = *since.entry(id.to_string()).or_insert(now);
+    (now - first) * 1000. >= crate::config::count("screen_after_ms", 250) as f64
 }
 
 /** What's typed after the last line starting with `prompt` (the input box), without dim or grey text
@@ -626,10 +664,11 @@ fn chats(states: &ChatStates) -> Vec<Chat> {
         let turn = turns.as_ref().zip(transcript.as_deref()).and_then(|(t, p)| crate::codex::turn_state(p, t));
         let hook = combine(turn, hook);
         let pane = if is_alive && (turns.is_some() || hook.as_ref().is_none_or(|(st, _)| st == "idle" || st == "working")) { capture(&tmux) } else { None };
-        let pane_waits = pane.as_deref().is_some_and(|p| pane_waiting(p, &agent));
+        let pane_waits = pane.as_deref().is_some_and(|p| pane_waiting(p, &agent) && own_screen(p, &agent) != Some(false));
+        let pane_overrides = turns.is_some() || crate::agents::flag(&agent, "pane_waiting_overrides_hook", false);
         let (state, waiting_on) = match hook {
             _ if !is_alive => ("stopped".to_string(), None),
-            Some((st, w)) if !(turns.is_some() && pane_waits && st != "waiting") => (st, w),
+            Some((st, w)) if !(pane_overrides && pane_waits && st != "waiting") => (st, w),
             _ if pane_waits => ("waiting".to_string(), None),
             _ => ("idle".to_string(), None),
         };
@@ -801,12 +840,13 @@ pub fn build(caches: &Arc<Caches>, states: &ChatStates, last_seq: i64) -> Model 
         last_seq,
         sync: sync_status(),
         inbox: vec![],
+        applied_req_ids: vec![],
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{combine, input_ready, on_own_screen, own_screen, pane_activity, parse_head, parse_remote, suggestion, track_activity, typed_input, GitInfo};
+    use super::{combine, input_ready, on_own_screen, own_screen, pane_activity, pane_waiting, parse_head, parse_remote, suggestion, track_activity, typed_input, GitInfo};
     use serde_json::json;
 
     #[test]
@@ -846,6 +886,32 @@ mod tests {
         let menu = "   Artifacts  All   Mine   Shared\n   │ ⌕ Search artifacts…  │\n   ❯ ⧉ Verify With Logs   private · 1h ago\n     ⧉ Email Bubble Options\n   Enter to attach · d to delete\n";
         assert_eq!(own_screen(menu, "claude"), Some(true));
         assert_eq!(own_screen(menu, "codex"), None);
+    }
+
+    #[test]
+    fn agy_permission_prompt_is_waiting_and_own_screen_even_with_scrollback() {
+        let working = "────────────\n> old user prompt\n⣟ Running command...\n────────────\n>\n────────────\nesc to cancel   auto · Gemini 4 Neon · high\n";
+        assert_eq!(own_screen(working, "agy"), Some(false));
+        assert!(!pane_waiting(working, "agy"));
+
+        let working_bg = "────────────\n>\n────────────\n  ● [02:01:24] python3 -c 'print(1)'\n────────────\nesc to cancel   auto · Gemini 4 Neon · high\n";
+        assert_eq!(own_screen(working_bg, "agy"), Some(false));
+        assert!(!pane_waiting(working_bg, "agy"));
+
+        let idle = "────────────\n> old user prompt\n  Done.\n────────────\n>\n────────────\n? for shortcuts   auto · Gemini 4 Neon · high\n";
+        assert_eq!(own_screen(idle, "agy"), Some(false));
+        assert!(!pane_waiting(idle, "agy"));
+
+        let perm = "────────────\n> i want you to pick up\n▸ Thought for 6s\nCommand\n────────────\nReason: mutates state\nRequesting permission for:\n   python3 ship.py\nRun this command?\n> 1. Yes, run command\n  2. No, cancel\n  ↑/↓ Navigate · tab Amend\nesc to cancel   auto · Gemini 4 Neon · high\n";
+        assert_eq!(own_screen(perm, "agy"), Some(true));
+        assert!(pane_waiting(perm, "agy"));
+
+        let mcp = "────────────\n> Auto mode\n────────────\nMCP Servers\n>  ✗ datadog-mcp  Unauthorized [Auth Needed]\nKeyboard: ↑/↓ Navigate  enter Actions  esc Exit\nauto · Gemini 4 Neon · high\n";
+        assert_eq!(own_screen(mcp, "agy"), Some(true));
+        assert!(!pane_waiting(mcp, "agy"));
+
+        let short_menu = "────────────\n>\n────────────\nMCP Servers\nesc Exit\n";
+        assert_eq!(own_screen(short_menu, "agy"), Some(true));
     }
 
     #[test]

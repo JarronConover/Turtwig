@@ -1,6 +1,6 @@
 use agent_box_protocol::{encode, Call, Event, Model, Request, Response, ServerMessage, PROTOCOL_VERSION};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -32,11 +32,33 @@ struct Conn {
     cursor: AtomicI64,
     watches: Mutex<HashMap<String, Watch>>,
     terms: Mutex<HashMap<u64, term::Term>>,
+    /** Request IDs of completed mutations for this connection, newest last (capped at 64). */
+    applied_req_ids: Mutex<VecDeque<u64>>,
+    /** True when new `applied_req_ids` were added since the last `Event::Model` sent to this connection. */
+    dirty_acks: AtomicBool,
 }
 
 impl Conn {
     fn event(&self, e: Event) {
         let _ = self.tx.send(encode(&ServerMessage::Event(e)));
+    }
+
+    fn mark_applied(&self, id: u64) {
+        if id == 0 {
+            return;
+        }
+        let mut q = self.applied_req_ids.lock().unwrap();
+        if q.len() >= 64 {
+            q.pop_front();
+        }
+        q.push_back(id);
+        self.dirty_acks.store(true, Ordering::SeqCst);
+    }
+
+    fn snapshot_acks(&self) -> (Vec<u64>, bool) {
+        let ids: Vec<u64> = self.applied_req_ids.lock().unwrap().iter().copied().collect();
+        let dirty = self.dirty_acks.swap(false, Ordering::SeqCst);
+        (ids, dirty)
     }
 }
 
@@ -45,7 +67,7 @@ struct Shared {
     model: Mutex<Option<Model>>,
     states: Mutex<model::ChatStates>,
     last_seq: AtomicI64,
-    wake: (Mutex<bool>, Condvar),
+    wake: (Mutex<(bool, bool)>, Condvar),
     caches: Arc<model::Caches>,
     next_term: AtomicU64,
 }
@@ -53,7 +75,15 @@ struct Shared {
 impl Shared {
     fn poke(&self) {
         let (m, c) = &self.wake;
-        *m.lock().unwrap() = true;
+        m.lock().unwrap().0 = true;
+        c.notify_all();
+    }
+
+    /** Wake `model_loop` right away, skipping `model_debounce_ms` (e.g. interactive menu open/close). */
+    fn poke_now(&self) {
+        let (m, c) = &self.wake;
+        let mut w = m.lock().unwrap();
+        *w = (true, true);
         c.notify_all();
     }
 
@@ -80,7 +110,7 @@ pub fn run() -> anyhow::Result<()> {
         model: Mutex::new(None),
         states: Mutex::new(HashMap::new()),
         last_seq: AtomicI64::new(db::max_seq(&conn)),
-        wake: (Mutex::new(true), Condvar::new()),
+        wake: (Mutex::new((true, false)), Condvar::new()),
         caches: Arc::new(model::Caches::default()),
         next_term: AtomicU64::new(1),
     });
@@ -188,15 +218,19 @@ fn event_loop(shared: &Arc<Shared>) {
 
 /** Rebuild the model when poked (debounced) or every 2 s, and push it when it changed. */
 fn model_loop(shared: &Arc<Shared>) {
-    {
+    let urgent = {
         let (m, c) = &shared.wake;
         let mut woke = m.lock().unwrap();
-        if !*woke {
+        if !woke.0 {
             woke = c.wait_timeout(woke, config::ms("model_poll_ms", 2000)).unwrap().0;
         }
-        *woke = false;
+        let urgent = woke.1;
+        *woke = (false, false);
+        urgent
+    };
+    if !urgent {
+        std::thread::sleep(config::ms("model_debounce_ms", 250));
     }
-    std::thread::sleep(config::ms("model_debounce_ms", 250));
     // Where `build_unwatched` is off (the Mac, where every build polls super.engineering), build only while
     // someone is watching.
     if !hosts::flag("build_unwatched", !cfg!(target_os = "macos"))
@@ -204,6 +238,18 @@ fn model_loop(shared: &Arc<Shared>) {
         *shared.model.lock().unwrap() = None;
         return;
     }
+    // Snapshot completed mutation IDs BEFORE `model::build()` so concurrent mutations aren't prematurely acked.
+    let sub_acks: Vec<(Arc<Conn>, Vec<u64>, bool)> = shared
+        .conns
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c.subscribed.load(Ordering::SeqCst))
+        .map(|c| {
+            let (ids, dirty) = c.snapshot_acks();
+            (c.clone(), ids, dirty)
+        })
+        .collect();
     let states = shared.states.lock().unwrap().clone();
     let mut next = model::build(&shared.caches, &states, shared.last_seq.load(Ordering::SeqCst));
     if let Ok(db) = db::open() {
@@ -216,8 +262,12 @@ fn model_loop(shared: &Arc<Shared>) {
     let changed = shared.model.lock().unwrap().as_ref() != Some(&next);
     if changed {
         *shared.model.lock().unwrap() = Some(next.clone());
-        for c in shared.conns.lock().unwrap().iter().filter(|c| c.subscribed.load(Ordering::SeqCst)) {
-            c.event(Event::Model(next.clone()));
+    }
+    for (c, acks, dirty) in sub_acks {
+        if changed || dirty {
+            let mut m = next.clone();
+            m.applied_req_ids = acks;
+            c.event(Event::Model(m));
         }
     }
 }
@@ -548,6 +598,8 @@ fn serve(shared: Arc<Shared>, stream: UnixStream) {
         cursor: AtomicI64::new(0),
         watches: Mutex::new(HashMap::new()),
         terms: Mutex::new(HashMap::new()),
+        applied_req_ids: Mutex::new(VecDeque::new()),
+        dirty_acks: AtomicBool::new(false),
     });
     shared.conns.lock().unwrap().push(conn.clone());
     for line in BufReader::new(stream).lines() {
@@ -570,7 +622,7 @@ fn serve(shared: Arc<Shared>, stream: UnixStream) {
         let (shared, conn) = (shared.clone(), conn.clone());
         std::thread::spawn(move || {
             let id = req.id;
-            let res = handle(&shared, &conn, req.call);
+            let res = handle(&shared, &conn, id, req.call);
             let (result, error) = match res {
                 Ok(v) => (Some(v), None),
                 Err(e) => (None, Some(e)),
@@ -654,7 +706,7 @@ fn current_model(shared: &Arc<Shared>) -> Model {
     m
 }
 
-fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, call: Call) -> Result<Value, String> {
+fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, req_id: u64, call: Call) -> Result<Value, String> {
     let result = match call {
         Call::Hello { .. } => {
             let here = hosts::here();
@@ -835,19 +887,27 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, call: Call) -> Result<Value, S
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }
             }
+            let slash = text.trim_start().starts_with('/');
+            if slash {
+                model::expect_screen(&chat_id);
+            }
             let buf = format!("abx-{}", &chat_id[..chat_id.len().min(8)]);
             if !(ok(&["set-buffer", "-b", &buf, "--", &text]) && ok(&["paste-buffer", "-p", "-d", "-b", &buf, "-t", &target])) {
                 return Err("couldn't type into the chat".into());
             }
             // Claude Code can drop an Enter that lands while it's still taking the paste in: press it, then
             // again (a few times at most) while the prompt line still holds the text. Not for a slash command:
-            // it can open a menu (/artifacts, /model), slow to show, where another Enter picks the first entry.
-            std::thread::sleep(config::ms("send_paste_wait_ms", 150));
-            let tries = if text.starts_with('/') { 1 } else { config::count("send_enter_tries", 4).max(1) };
+            // it can open a menu (/artifacts, /model, /mcp), where another Enter picks its first entry.
+            let paste_wait = if slash && text.len() <= 32 { Duration::from_millis(40) } else { config::ms("send_paste_wait_ms", 150) };
+            std::thread::sleep(paste_wait);
+            let tries = if slash { 1 } else { config::count("send_enter_tries", 4).max(1) };
             let head: String = text.trim().lines().next().unwrap_or("").chars().take(20).collect();
-            for _ in 0..tries {
+            for attempt in 0..tries {
                 if !ok(&["send-keys", "-t", &target, "C-m"]) {
                     return Err("couldn't submit the message".into());
+                }
+                if attempt + 1 == tries {
+                    break;
                 }
                 std::thread::sleep(config::ms("send_enter_wait_ms", 350));
                 if prompt.is_empty() {
@@ -858,6 +918,17 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, call: Call) -> Result<Value, S
                 if model::typed_input(&pane, &prompt).is_none_or(|t| t.is_empty() || !t.starts_with(&head)) {
                     break;
                 }
+            }
+            // A slash command may open an interactive menu (/mcp, /model, /artifacts): wake `model_loop`
+            // urgently so the live screen opens as soon as the agent draws it.
+            if slash {
+                let shared = shared.clone();
+                std::thread::spawn(move || {
+                    for ms in [50, 120, 250] {
+                        std::thread::sleep(Duration::from_millis(ms));
+                        shared.poke_now();
+                    }
+                });
             }
             // A new Codex or Antigravity chat's session starts with its first message: record it now.
             if chat.as_ref().is_some_and(|c| (agents::format(&kind) == "codex" || agents::text(&kind, "session", "") == "discovered") && c.get("session_id").is_none()) {
@@ -1091,9 +1162,23 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, call: Call) -> Result<Value, S
             return Ok(json!({ "term_id": term_id, "session": session }));
         }
         Call::TermInput { term_id, data } => {
-            let mut terms = conn.terms.lock().unwrap();
-            let t = terms.get_mut(&term_id).ok_or("no such terminal")?;
-            t.input(&data).map_err(|e| e.to_string())?;
+            let is_chat = {
+                let mut terms = conn.terms.lock().unwrap();
+                let t = terms.get_mut(&term_id).ok_or("no such terminal")?;
+                t.input(&data).map_err(|e| e.to_string())?;
+                t.is_chat()
+            };
+            // Esc / Enter / Ctrl-C in a chat's live screen can close the menu or finish a prompt: wake
+            // `model_loop` right away so the app returns to the chat view without waiting on the 2s poll.
+            if is_chat && (data == "\x1b" || data.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0x03))) {
+                let shared = shared.clone();
+                std::thread::spawn(move || {
+                    for ms in [50, 150] {
+                        std::thread::sleep(Duration::from_millis(ms));
+                        shared.poke_now();
+                    }
+                });
+            }
             return Ok(json!({}));
         }
         Call::TermResize { term_id, cols, rows } => {
@@ -1109,7 +1194,10 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, call: Call) -> Result<Value, S
             return Ok(json!({}));
         }
     };
-    shared.poke();
+    if result.is_ok() {
+        conn.mark_applied(req_id);
+        shared.poke_now();
+    }
     result
 }
 

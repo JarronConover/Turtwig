@@ -74,26 +74,46 @@ impl Workspace {
         cx.notify();
         let Some(all) = entry.1.iter().copied().collect::<Option<Vec<usize>>>() else { return Ok(()) };
         self.picks.remove(id);
+        let host = self.host_of_chat(id);
+        let serial = self.push_optimistic(
+            host,
+            None,
+            crate::optimistic::Mutation::ChatState {
+                chat_id: id.to_string(),
+                state: "working".into(),
+                clear_waiting: true,
+                alive: None,
+            },
+            false,
+            10.0,
+        );
+        cx.notify();
         let agents = self.settings.get("daemon.agents").cloned().unwrap_or(Value::Null);
         let keys = all.iter().map(|p| self.answer_key(&chat.agent, p + 1)).chain(crate::behavior::submit_keys(&agents, &chat.agent)).collect();
-        self.press_in_turn(id, keys, cx);
+        self.press_in_turn(id, keys, Some(serial), cx);
         Ok(())
     }
 
     /** Presses `keys` in a chat one at a time, `chat.waiting_key_gap_ms` apart: keys sent together reach
     the agent as one paste, which its question menu ignores. */
-    pub(crate) fn press_in_turn(&self, id: &str, keys: Vec<String>, cx: &mut Context<Self>) {
+    pub(crate) fn press_in_turn(&self, id: &str, keys: Vec<String>, optimistic_serial: Option<u64>, cx: &mut Context<Self>) {
         let gap = self.settings.num("chat.waiting_key_gap_ms", 300.) as u64;
         let remote = self.route(&Call::ChatKeys { chat_id: id.to_string(), keys: vec![] });
         let id = id.to_string();
-        cx.spawn(async move |_, cx| {
+        cx.spawn(async move |this, cx| {
             for (n, key) in keys.into_iter().enumerate() {
                 if n > 0 {
                     cx.background_executor().timer(std::time::Duration::from_millis(gap)).await;
                 }
                 if remote.call(Call::ChatKeys { chat_id: id.clone(), keys: vec![key] }).await.is_err() {
+                    if let Some(serial) = optimistic_serial {
+                        let _ = this.update(cx, |ws, cx| ws.rollback_optimistic(serial, cx));
+                    }
                     return;
                 }
+            }
+            if let Some(serial) = optimistic_serial {
+                let _ = this.update(cx, |ws, _| ws.confirm_optimistic(serial));
             }
         })
         .detach();

@@ -267,6 +267,9 @@ pub struct Transcript {
     /** The newest prompt: its uuid, its parent's, and where it shows. A next prompt with the same parent
     replaced it (Claude Code took it back unanswered), so it stops showing. */
     last_prompt: Option<(String, Option<String>, Option<usize>)>,
+    /** Bounded tail of raw JSONL entries for local disk caching (start line + entries). */
+    raw_start: usize,
+    raw_entries: std::collections::VecDeque<Value>,
 }
 
 /** Something a chat started that's still running: a background shell or a subagent. */
@@ -305,11 +308,29 @@ impl Transcript {
             }
             self.lines = from;
         }
+        const MAX_CACHED_RAW: usize = 250;
+        if self.raw_entries.is_empty() {
+            self.raw_start = self.lines;
+        }
         for e in entries {
             self.lines += 1;
             self.push_timed(e);
+            self.raw_entries.push_back(e.clone());
+            if self.raw_entries.len() > MAX_CACHED_RAW {
+                self.raw_entries.pop_front();
+                self.raw_start += 1;
+            }
         }
         self.revision += 1;
+    }
+
+    /** Returns a copy of the bounded raw tail `(start_line, entries)` for local disk caching. */
+    pub fn raw_tail(&self) -> Option<(usize, Vec<Value>)> {
+        if self.raw_entries.is_empty() {
+            None
+        } else {
+            Some((self.raw_start, self.raw_entries.iter().cloned().collect()))
+        }
     }
 
     /** Adds a line's items, each message stamped with the line's `timestamp`. */
