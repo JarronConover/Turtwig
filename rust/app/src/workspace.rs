@@ -966,7 +966,17 @@ impl Workspace {
             self.apply_overlay();
         }
         self.script_generation += 1;
-        self.scripts = crate::script::Scripts::load(&self.settings.scripts, self.script_options(), self.script_generation);
+        let mut scripts_map = self.settings.scripts.clone();
+        let has_custom_quest = scripts_map.contains_key("quest_rail.rs")
+            || scripts_map.contains_key("quest_rail")
+            || crate::script::scripts_dir().join("quest_rail.rs").exists();
+        if !has_custom_quest && self.settings.get("factory.quest_rail").and_then(Value::as_bool) != Some(false) {
+            scripts_map.insert(
+                "quest_rail.rs".into(),
+                Value::String(include_str!("../../../scripts/quest_rail.rs").into()),
+            );
+        }
+        self.scripts = crate::script::Scripts::load(&scripts_map, self.script_options(), self.script_generation);
         self.pending_script.push(json!({"type": "event", "name": "start", "payload": null}));
     }
 
@@ -1676,6 +1686,19 @@ impl Workspace {
         for i in new.inbox.iter().filter(|i| !old.inbox.iter().any(|o| o.id == i.id && o.rev == i.rev)) {
             events.push(("inbox.added", ext(vec![("item", inbox_item_json(i, host, &self.age_format()))])));
         }
+        // Factory state changes and newly opened Needs-you items.
+        if let Some(nf) = &new.factory {
+            let old_rev = old.factory.as_ref().map(|f| f.rev).unwrap_or(-1);
+            if nf.rev != old_rev {
+                events.push(("factory.changed", ext(vec![("rev", json!(nf.rev)), ("host", json!(host))])));
+            }
+            for n in &nf.needs {
+                let existed = old.factory.as_ref().is_some_and(|of| of.needs.iter().any(|o| o.id == n.id));
+                if !existed {
+                    events.push(("factory.need.added", ext(vec![("need", serde_json::to_value(n).unwrap_or_default()), ("host", json!(host))])));
+                }
+            }
+        }
         self.pending_events.extend(events.into_iter().map(|(e, x)| (e.to_string(), x)));
     }
 
@@ -2156,6 +2179,18 @@ impl Workspace {
             }
             merged.chats.extend(m.chats.iter().cloned());
         }
+        // Pick the authoritative factory snapshot: configured factory_host (default box), else newest rev.
+        let factory_owner = self.factory_host();
+        if let Some(f) = self.models.get(&factory_owner).and_then(|m| m.factory.clone()) {
+            merged.factory = Some(f);
+        } else {
+            merged.factory = self
+                .models
+                .values()
+                .filter_map(|m| m.factory.as_ref())
+                .max_by_key(|f| f.rev)
+                .cloned();
+        }
         for (p, hosts) in merged.projects.iter_mut().zip(&project_hosts) {
             if let Some(saved) = self.state.get(&format!("worktree_order:{}", p.repo)).and_then(Value::as_array).filter(|_| hosts.len() > 1) {
                 let saved: Vec<&str> = saved.iter().filter_map(Value::as_str).collect();
@@ -2383,13 +2418,42 @@ impl Workspace {
         self.chat(id).map(|c| c.host.clone()).filter(|h| self.remotes.contains_key(h)).unwrap_or_else(|| self.default_host())
     }
 
+    /** Authoritative host for factory state (`daemon.factory_host`, else `daemon.inbox_host`, else `"box"`). */
+    pub(crate) fn factory_host(&self) -> String {
+        let owner = self
+            .settings
+            .raw
+            .pointer("/daemon/factory_host")
+            .or_else(|| self.settings.raw.pointer("/daemon/inbox_host"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("box")
+            .to_string();
+        if self.host_up.get(&owner).copied().unwrap_or(false) || self.models.contains_key(&owner) {
+            owner
+        } else {
+            self.local_host()
+        }
+    }
+
     /** The host name a call belongs to, from the chat, worktree, or section it names. */
     pub(crate) fn route_host(&self, call: &Call) -> String {
         match call {
             Call::ChatFork { chat_id }
             | Call::ChatModel { chat_id, .. }
             | Call::ChatPermissions { chat_id, .. }
+            | Call::ChatSetScope { chat_id, .. }
             | Call::ChatHandoff { chat_id, .. } => self.host_of_chat(chat_id),
+            Call::FactorySnapshot
+            | Call::FactoryUpsertFeature { .. }
+            | Call::FactoryUpsertLeg { .. }
+            | Call::FactoryDeleteLeg { .. }
+            | Call::FactoryNeedPost { .. }
+            | Call::FactoryNeedResolve { .. }
+            | Call::FactoryNeedMarkRaised { .. }
+            | Call::FactoryClaimLeg { .. }
+            | Call::FactoryReleaseLeg { .. }
+            | Call::FactorySetReload { .. }
+            | Call::FactoryRefresh { .. } => self.factory_host(),
             Call::TranscriptRead { chat_id, .. }
             | Call::TranscriptUnwatch { chat_id }
             | Call::ChatStart { chat_id }
@@ -2863,6 +2927,7 @@ impl Workspace {
         ];
         let ctx = to_val(&json!({
             "inbox": self.inbox_json(),
+            "factory": serde_json::to_value(self.model.factory.as_ref().cloned().unwrap_or_default()).unwrap_or(Value::Null),
             "composers": self.composer_texts,
             "state": self.state,
             "theme": self.settings.theme,

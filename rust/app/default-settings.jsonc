@@ -135,7 +135,8 @@
     "sidebar_order": "manual",
     // Where the worktree's changes show: "bottom" (a tab beside the terminals) or "right" (a panel).
     "changes_place": "bottom",
-    "changes_width": 560
+    "changes_width": 560,
+    "quest_rail_hidden": false
   },
 
   "views": {
@@ -145,6 +146,7 @@
       "children": [
         { "type": "Sidebar", "id": "sidebar", "if": ".state.sidebar_open" },
         { "type": "MainArea", "id": "main-area", "style": { "grow": 1 } },
+        { "type": "FactoryOrchDrawer", "id": "factory-orch-drawer" },
         { "type": "ChangesPanel", "id": "changes-panel", "if": ".state.changes_place == \"right\" and .selected.worktree", "region": true },
         { "type": "DesignerPanel", "id": "designer", "if": ".state.designer_open", "region": true },
         { "type": "Confirm", "id": "confirm" },
@@ -737,12 +739,20 @@
     },
 
     "MainArea": {
-      "about": "The right side: toolbar, chat card, branch bar, terminal card.",
+      "about": "The right side: toolbar, upper row (chat beside Tactical Quest Rail), then full-width branch bar and terminal card underneath.",
       "type": "column",
       "style": { "height": "full", "min_width": 0, "padding": [0, 14, 14, 0] },
       "children": [
         { "type": "Toolbar", "id": "toolbar", "region": true },
-        { "type": "ChatCard", "id": "chat-card", "style": { "grow": 1, "min_height": 160 } },
+        {
+          "id": "upper-stage",
+          "type": "row",
+          "style": { "grow": 1, "min_height": 160, "width": "full", "gap": 10 },
+          "children": [
+            { "type": "ChatCard", "id": "chat-card", "style": { "grow": 1, "min_height": 160, "min_width": 0 } },
+            { "type": "FactoryQuestRail", "id": "factory-quest-rail" }
+          ]
+        },
         { "type": "BranchBar", "id": "branch-bar", "region": true },
         { "if": ".state.terminal_open", "type": "TerminalCard", "id": "terminal-card", "region": true }
       ]
@@ -2578,6 +2588,614 @@
       "tooltip": "{{ .props.tooltip // \"\" }}",
       "on": { "click": { "do": "state.set", "key": "{{ .props.key }}", "value": "{{ .props.value }}" } },
       "children": [{ "type": "text", "props": { "text": "{{ .props.text }}" } }]
+    },
+
+    "KineticBars": {
+      "about": "Live 3-bar kinetic pulse for active workers.",
+      "if": ".props.active == true",
+      "type": "row",
+      "style": { "gap": 2, "align": "end", "height": 12, "shrink": 0 },
+      "children": [
+        { "type": "box", "style": { "width": 2, "radius": 1, "background": "{{ .props.color }}", "height": "{{ .props.eq1 }}" } },
+        { "type": "box", "style": { "width": 2, "radius": 1, "background": "{{ .props.color }}", "height": "{{ .props.eq2 }}" } },
+        { "type": "box", "style": { "width": 2, "radius": 1, "background": "{{ .props.color }}", "height": "{{ .props.eq3 }}" } }
+      ]
+    },
+
+    "ScenarioSlots": {
+      "about": "Visual verification scenario slots ([check] [check] [spinner]).",
+      "if": ".props.show == true",
+      "type": "row",
+      "style": { "gap": 4, "align": "center" },
+      "children": [
+        {
+          "for": ".props.scenarios // []",
+          "as": "sc",
+          "type": "row",
+          "style": {
+            "height": 18, "padding": [0, 6], "gap": 4, "align": "center", "radius": 4, "border": 1,
+            "border_color": "{{ if .sc.state == \"done\" then \"#5ec28b50\" elif .sc.state == \"running\" then \"#6b9eff70\" else \"@line\" end }}",
+            "background": "{{ if .sc.state == \"done\" then \"#5ec28b1a\" elif .sc.state == \"running\" then \"#6b9eff1a\" else \"transparent\" end }}"
+          },
+          "children": [
+            { "if": ".sc.state == \"done\"", "type": "icon", "props": { "name": "check", "size": 10, "color": "@success" } },
+            { "if": ".sc.state == \"running\"", "type": "spinner", "props": { "size": "xsmall", "color": "@accent" } },
+            { "if": ".sc.state == \"pending\"", "type": "box", "style": { "width": 5, "height": 5, "radius": 3, "border": 1, "border_color": "@text_faint" } },
+            { "type": "text", "props": { "text": "S{{ .sc.i }}" }, "style": { "font_size": 10, "color": "{{ if .sc.state == \"done\" then \"@success\" elif .sc.state == \"running\" then \"@accent\" else \"@text_faint\" end }}" } }
+          ]
+        }
+      ]
+    },
+
+    "StageEmblem": {
+      "about": "Iconic stage badge so pipeline phases read by symbol and shape, not just color.",
+      "type": "box",
+      "style": {
+        "width": "{{ .props.size // 26 }}",
+        "height": "{{ .props.size // 26 }}",
+        "radius": 7, "align": "center", "justify": "center", "shrink": 0,
+        "background": "{{ if .props.flash then \"#ffffff\" else .props.tint end }}",
+        "border": 1,
+        "border_color": "{{ if .props.flash then \"#ffffff\" else .props.color end }}"
+      },
+      "children": [
+        {
+          "type": "icon",
+          "props": {
+            "name": "{{ .props.icon }}",
+            "size": "{{ .props.icon_size // 13 }}",
+            "color": "{{ if .props.flash then \"#111214\" else .props.color end }}"
+          }
+        }
+      ]
+    },
+
+    "FeatureNodeChain": {
+      "about": "Visual chain of a feature section's open legs.",
+      "type": "row",
+      "style": { "align": "center", "gap": 4, "width": "full" },
+      "children": [
+        {
+          "for": ".props.nodes // []",
+          "as": "n",
+          "key": ".n.id",
+          "type": "row",
+          "style": {
+            "grow": 1, "height": 26, "radius": 6, "align": "center", "justify": "center", "gap": 4,
+            "background": "{{ .n.tint }}", "border": 1, "border_color": "{{ .n.color }}",
+            "cursor": "pointer", "hover": { "opacity": 0.9 }
+          },
+          "tooltip": "{{ .n.title }} · {{ .n.phase }} ({{ .n.elapsed }})",
+          "on": { "click": { "do": "quest.go_leg", "id": "{{ .n.id }}" } },
+          "children": [
+            { "type": "icon", "props": { "name": "{{ .n.icon }}", "size": 12, "color": "{{ .n.color }}" } }
+          ]
+        }
+      ]
+    },
+
+    "FactoryRefreshBtn": {
+      "about": "Manual refresh / load self-healed changes button.",
+      "type": "row",
+      "style": {
+        "height": 22, "padding": [0, 6], "gap": 4, "align": "center", "radius": 6,
+        "cursor": "pointer", "shrink": 0,
+        "background": "{{ if .data.quest.impact_global_flash then \"#ffffff\" elif .data.quest.pending_reload then \"#6b9eff1a\" else \"transparent\" end }}",
+        "color": "{{ if .data.quest.impact_global_flash then \"#111214\" elif .data.quest.pending_reload then \"@accent\" else \"@text_faint\" end }}",
+        "hover": { "background": "@hover", "color": "@text" }
+      },
+      "tooltip": "{{ if .data.quest.pending_reload then .data.quest.pending_reload_note + \" — click to load\" else \"Refresh status\" end }}",
+      "on": { "click": "quest.refresh" },
+      "children": [
+        { "if": ".data.quest.refreshing", "type": "spinner", "props": { "size": "xsmall", "color": "@accent" } },
+        { "if": ".data.quest.refreshing | not", "type": "icon", "props": { "name": "refresh-cw", "size": 11.5 } },
+        {
+          "if": ".data.quest.pending_reload and (.data.quest.refreshing | not)",
+          "type": "box",
+          "style": { "width": 5, "height": 5, "radius": 3, "background": "@accent" }
+        }
+      ]
+    },
+
+    "FactoryOrchBtn": {
+      "about": "Open the feature orchestrator drawer (inspect pass log or attach as a live interactive chat).",
+      "type": "row",
+      "style": {
+        "height": 22, "padding": [0, 6], "gap": 4, "align": "center", "radius": 6,
+        "cursor": "pointer", "shrink": 0,
+        "color": "{{ if .data.quest.orch.live then \"@success\" else \"@text_faint\" end }}",
+        "hover": { "background": "@hover", "color": "@text" }
+      },
+      "tooltip": "Orchestrator (dormant by default; click to inspect or attach live)",
+      "on": { "click": "quest.toggle_orch" },
+      "children": [
+        { "type": "icon", "props": { "name": "square-terminal", "size": 12 } },
+        { "if": ".data.quest.orch.live", "type": "box", "style": { "width": 5, "height": 5, "radius": 3, "background": "@success" } }
+      ]
+    },
+
+    "FactoryBreadcrumb": {
+      "about": "3-level navigation breadcrumb: All > Feature > Leg.",
+      "type": "row",
+      "style": { "align": "center", "gap": 4, "min_width": 0, "grow": 1 },
+      "children": [
+        {
+          "type": "box",
+          "style": { "padding": [2, 5], "radius": 4, "cursor": "pointer", "hover": { "background": "@hover" } },
+          "on": { "click": "quest.go_overall" },
+          "children": [
+            {
+              "type": "text",
+              "props": { "text": "All" },
+              "style": {
+                "font_size": 11,
+                "font_weight": "{{ if .data.quest.is_overall then \"semibold\" else \"normal\" end }}",
+                "color": "{{ if .data.quest.is_overall then \"@text\" else \"@text_faint\" end }}"
+              }
+            }
+          ]
+        },
+        { "if": ".data.quest.is_overall | not", "type": "icon", "props": { "name": "chevron-right", "size": 10, "color": "@text_faint" } },
+        {
+          "if": ".data.quest.is_overall | not",
+          "type": "box",
+          "style": { "padding": [2, 5], "radius": 4, "cursor": "pointer", "min_width": 0, "shrink": 1, "hover": { "background": "@hover" } },
+          "on": { "click": "quest.go_feature" },
+          "children": [
+            {
+              "type": "text",
+              "props": { "text": "{{ .data.quest.feature.name }}" },
+              "style": {
+                "font_size": 11, "truncate": true,
+                "font_weight": "{{ if .data.quest.is_feature then \"semibold\" else \"normal\" end }}",
+                "color": "{{ if .data.quest.is_feature then \"@text\" else \"@text_muted\" end }}"
+              }
+            }
+          ]
+        },
+        { "if": ".data.quest.is_leg", "type": "icon", "props": { "name": "chevron-right", "size": 10, "color": "@text_faint" } },
+        {
+          "if": ".data.quest.is_leg",
+          "type": "text",
+          "props": { "text": "{{ .data.quest.leg.title }}" },
+          "style": { "font_size": 11, "font_weight": "semibold", "color": "@text", "truncate": true, "min_width": 0, "shrink": 1 }
+        }
+      ]
+    },
+
+    "CollapsedIconSpine": {
+      "about": "54px right-edge collapsed spine with distinct stage-icon tiles and mini journey bars.",
+      "if": ".data.quest.open | not",
+      "type": "column",
+      "style": {
+        "width": 54, "height": "full", "shrink": 0, "background": "@card",
+        "radius": 8, "border": 1, "border_color": "@line",
+        "padding": [6, 4, 6, 4], "gap": 10, "align": "center"
+      },
+      "children": [
+        {
+          "type": "column",
+          "style": { "gap": 2, "align": "center", "padding": [4, 5], "radius": 7, "cursor": "pointer", "hover": { "background": "@hover" } },
+          "tooltip": "All sections",
+          "on": { "click": "quest.go_overall" },
+          "children": [
+            { "type": "icon", "props": { "name": "layers", "size": 13, "color": "@text_muted" } },
+            { "type": "text", "props": { "text": "{{ .data.quest.feature.fraction }}" }, "style": { "font_size": 9, "color": "@text_faint" } }
+          ]
+        },
+        { "type": "box", "style": { "width": 24, "height": 1, "background": "@line" } },
+        {
+          "for": ".data.quest.feature_legs // []",
+          "as": "l",
+          "key": ".l.id",
+          "type": "column",
+          "style": {
+            "width": 42, "padding": [5, 3], "gap": 3, "align": "center", "radius": 8,
+            "background": "{{ if .l.impact_flash then \"#ffffff\" elif .l.focused then \"@selection\" else .l.tint end }}",
+            "border": 1,
+            "border_color": "{{ if .l.impact_flash then \"#ffffff\" elif .l.tone == \"needs\" then \"@warning\" elif .l.focused then .l.color else \"transparent\" end }}",
+            "cursor": "pointer", "hover": { "background": "@hover" }
+          },
+          "tooltip": "{{ .l.title }} · {{ .l.phase }} ({{ .l.elapsed }})",
+          "on": { "click": { "do": "quest.go_leg", "id": "{{ .l.id }}" } },
+          "children": [
+            { "type": "icon", "props": { "name": "{{ .l.icon }}", "size": 13, "color": "{{ if .l.impact_flash then \"#111214\" else .l.color end }}" } },
+            { "type": "text", "props": { "text": "{{ .l.elapsed }}" }, "style": { "font_size": 9, "color": "{{ if .l.impact_flash then \"#111214\" elif .l.tone == \"needs\" then \"@warning\" else \"@text_muted\" end }}" } },
+            {
+              "type": "row",
+              "style": { "width": 28, "height": 2, "gap": 1 },
+              "children": [
+                {
+                  "for": ".l.steps",
+                  "as": "st",
+                  "type": "box",
+                  "style": { "grow": 1, "height": 2, "background": "{{ if .st.state == \"done\" then \"@success\" elif .st.state == \"current\" then .l.color else \"#ffffff18\" end }}" }
+                }
+              ]
+            }
+          ]
+        },
+        { "type": "spacer" },
+        { "type": "FactoryRefreshBtn" },
+        { "type": "FactoryOrchBtn" }
+      ]
+    },
+
+    "FactoryQuestRail": {
+      "about": "Tactical Quest Rail (upper-stage right sidebar beside Chat/Tiles, hidden when no factory features exist).",
+      "if": ".data.quest.has_data and (.state.quest_rail_hidden | not)",
+      "type": "row",
+      "style": { "height": "full", "shrink": 0 },
+      "children": [
+        { "type": "CollapsedIconSpine" },
+        {
+          "if": ".data.quest.open",
+          "type": "column",
+          "style": {
+            "width": 292, "height": "full", "shrink": 0, "background": "@window",
+            "radius": 8, "border": 1, "border_color": "@line",
+            "padding": [8, 10, 10, 10], "gap": 10
+          },
+          "animate": { "from": { "opacity": 0, "x": 12 }, "duration": 150 },
+          "children": [
+            {
+              "type": "row",
+              "style": { "align": "center", "gap": 4 },
+              "children": [
+                { "type": "FactoryBreadcrumb" },
+                { "type": "FactoryRefreshBtn" },
+                { "type": "IconButton", "props": { "icon": "chevron-right", "size": 20, "icon_size": 11, "tooltip": "Collapse to icon spine", "do": "quest.toggle_open" } }
+              ]
+            },
+            {
+              "if": ".data.quest.impact_global_any",
+              "type": "row",
+              "style": {
+                "padding": [6, 10], "radius": 7, "align": "center", "justify": "center", "gap": 6,
+                "background": "{{ if .data.quest.impact_global_flash then \"#ffffff\" else \"#5ec28b22\" end }}",
+                "border": 1, "border_color": "{{ if .data.quest.impact_global_flash then \"#ffffff\" else \"@success\" end }}"
+              },
+              "animate": { "from": { "opacity": 0, "y": -6 }, "duration": 100 },
+              "children": [
+                { "type": "icon", "props": { "name": "circle-check", "size": 12, "color": "{{ if .data.quest.impact_global_flash then \"#111214\" else \"@success\" end }}" } },
+                { "type": "text", "props": { "text": "{{ .data.quest.impact_global_label }}" }, "style": { "font_size": 11, "font_weight": "semibold", "color": "{{ if .data.quest.impact_global_flash then \"#111214\" else \"@success\" end }}" } }
+              ]
+            },
+            {
+              "if": ".data.quest.is_overall",
+              "type": "scroll",
+              "style": { "grow": 1, "min_height": 0, "gap": 10 },
+              "children": [
+                {
+                  "for": ".data.quest.features // []",
+                  "as": "f",
+                  "key": ".f.id",
+                  "type": "column",
+                  "style": {
+                    "padding": [10, 10], "gap": 8, "radius": 10, "background": "@card", "border": 1,
+                    "border_color": "{{ if .f.needs > 0 then \"#e5a94e45\" else \"@line\" end }}",
+                    "cursor": "pointer", "hover": { "border_color": "@selection_border" }
+                  },
+                  "on": { "click": { "do": "quest.go_feature", "id": "{{ .f.id }}" } },
+                  "children": [
+                    {
+                      "type": "row",
+                      "style": { "align": "center", "gap": 8 },
+                      "children": [
+                        { "type": "StageEmblem", "props": { "icon": "{{ .f.icon }}", "color": "{{ .f.color }}", "tint": "{{ .f.tint }}", "size": 28, "icon_size": 14, "flash": false } },
+                        {
+                          "type": "column",
+                          "style": { "grow": 1, "min_width": 0, "gap": 1 },
+                          "children": [
+                            { "type": "text", "props": { "text": "{{ .f.name }}" }, "style": { "font_size": 12.5, "font_weight": "semibold", "color": "@text", "truncate": true } },
+                            { "type": "text", "props": { "text": "{{ .f.feature_status }}" }, "style": { "font_size": 11, "color": "{{ .f.color }}" } }
+                          ]
+                        },
+                        {
+                          "type": "column",
+                          "style": { "align": "end", "shrink": 0 },
+                          "children": [
+                            { "type": "text", "props": { "text": "{{ .f.fraction }}" }, "style": { "font_size": 14, "font_weight": "semibold", "color": "@text" } },
+                            { "type": "text", "props": { "text": "{{ .f.elapsed }}" }, "style": { "font_size": 10, "color": "@text_faint" } }
+                          ]
+                        }
+                      ]
+                    },
+                    { "type": "FeatureNodeChain", "props": { "nodes": "{{ .f.leg_nodes }}" } }
+                  ]
+                }
+              ]
+            },
+            {
+              "if": ".data.quest.is_feature",
+              "type": "scroll",
+              "style": { "grow": 1, "min_height": 0, "gap": 10 },
+              "children": [
+                {
+                  "type": "column",
+                  "style": { "padding": [8, 10], "gap": 8, "radius": 10, "background": "@card", "border": 1, "border_color": "@line" },
+                  "children": [
+                    {
+                      "type": "row",
+                      "style": { "align": "center", "gap": 8 },
+                      "children": [
+                        { "type": "text", "props": { "text": "{{ .data.quest.feature.fraction }}" }, "style": { "font_size": 20, "font_weight": "semibold", "color": "@text" } },
+                        {
+                          "type": "column",
+                          "style": { "grow": 1, "gap": 1 },
+                          "children": [
+                            { "type": "text", "props": { "text": "{{ .data.quest.feature.feature_status }}" }, "style": { "font_size": 12, "font_weight": "semibold", "color": "{{ .data.quest.feature.color }}" } },
+                            { "type": "text", "props": { "text": "ready to ship · {{ .data.quest.feature.elapsed }}" }, "style": { "font_size": 10.5, "color": "@text_faint" } }
+                          ]
+                        }
+                      ]
+                    },
+                    { "type": "FeatureNodeChain", "props": { "nodes": "{{ .data.quest.feature.leg_nodes }}" } }
+                  ]
+                },
+                {
+                  "for": ".data.quest.feature_legs // []",
+                  "as": "l",
+                  "key": ".l.id",
+                  "type": "column",
+                  "style": {
+                    "padding": [9, 10], "gap": 7, "radius": 10,
+                    "background": "{{ if .l.impact_flash then \"#ffffff\" elif .l.impact_settle then .l.tint elif .l.tone == \"needs\" then \"@waiting_bg\" else \"@card\" end }}",
+                    "border": 1,
+                    "border_color": "{{ if .l.impact_any then \"#ffffff\" elif .l.tone == \"needs\" then \"@warning\" else \"@line\" end }}",
+                    "cursor": "pointer", "hover": { "border_color": "@selection_border" }
+                  },
+                  "on": { "click": { "do": "quest.go_leg", "id": "{{ .l.id }}" } },
+                  "children": [
+                    {
+                      "type": "row",
+                      "style": { "align": "center", "gap": 8 },
+                      "children": [
+                        { "type": "StageEmblem", "props": { "icon": "{{ .l.icon }}", "color": "{{ .l.color }}", "tint": "{{ .l.tint }}", "size": 26, "icon_size": 13, "flash": "{{ .l.impact_flash }}" } },
+                        {
+                          "type": "column",
+                          "style": { "grow": 1, "min_width": 0, "gap": 1 },
+                          "children": [
+                            { "type": "text", "props": { "text": "{{ .l.title }}" }, "style": { "font_size": 12, "font_weight": "semibold", "color": "{{ if .l.impact_flash then \"#111214\" else \"@text\" end }}", "truncate": true } },
+                            {
+                              "type": "row",
+                              "style": { "gap": 5, "align": "center" },
+                              "children": [
+                                { "type": "text", "props": { "text": "{{ if .l.impact_any then .l.impact_label else .l.phase end }}" }, "style": { "font_size": 10.5, "font_weight": "semibold", "color": "{{ if .l.impact_flash then \"#111214\" else .l.color end }}" } },
+                                { "type": "KineticBars", "props": { "active": "{{ .l.is_working }}", "color": "{{ .l.color }}", "eq1": "{{ .l.eq1 }}", "eq2": "{{ .l.eq2 }}", "eq3": "{{ .l.eq3 }}" } }
+                              ]
+                            }
+                          ]
+                        },
+                        {
+                          "type": "column",
+                          "style": { "align": "end", "shrink": 0 },
+                          "tooltip": "{{ .l.meta }}",
+                          "children": [
+                            { "type": "text", "props": { "text": "{{ .l.elapsed }}" }, "style": { "font_size": 12, "font_weight": "semibold", "color": "{{ if .l.impact_flash then \"#111214\" elif .l.tone == \"needs\" then \"@warning\" else \"@text\" end }}" } },
+                            { "type": "text", "props": { "text": "{{ .l.mr }}" }, "style": { "font_size": 10, "color": "{{ if .l.impact_flash then \"#111214\" else \"@text_faint\" end }}" } }
+                          ]
+                        }
+                      ]
+                    },
+                    { "type": "ScenarioSlots", "props": { "show": "{{ .l.show_scenarios }}", "scenarios": "{{ .l.scenarios }}" } },
+                    {
+                      "type": "row",
+                      "style": { "gap": 3, "width": "full" },
+                      "children": [
+                        {
+                          "for": ".l.steps",
+                          "as": "st",
+                          "type": "box",
+                          "style": {
+                            "grow": 1, "height": "{{ if .st.state == \"current\" then 4 else 2 end }}", "radius": 2,
+                            "background": "{{ if .st.state == \"done\" then \"@success\" elif .st.state == \"current\" then .l.color else \"#ffffff15\" end }}"
+                          }
+                        }
+                      ]
+                    },
+                    {
+                      "if": ".l.has_need",
+                      "type": "column",
+                      "style": { "gap": 5, "padding": [2, 0, 0, 0] },
+                      "children": [
+                        { "type": "text", "props": { "text": "{{ .l.needs_title }}" }, "style": { "font_size": 11.5, "color": "@text" } },
+                        {
+                          "type": "row",
+                          "style": { "gap": 5 },
+                          "children": [
+                            {
+                              "type": "box",
+                              "style": { "grow": 1, "padding": [5, 8], "radius": 6, "align": "center", "background": "#e5a94e2c", "border": 1, "border_color": "#e5a94e60", "cursor": "pointer", "hover": { "background": "#e5a94e42" } },
+                              "on": { "click": { "do": "quest.resolve_need", "need_id": "{{ .l.need_id }}", "leg_id": "{{ .l.id }}", "choice": "{{ .l.needs_a_key }}" } },
+                              "children": [{ "type": "text", "props": { "text": "{{ .l.needs_a }}" }, "style": { "font_size": 10.5, "font_weight": "semibold", "color": "@warning" } }]
+                            },
+                            {
+                              "if": ".l.has_needs_b",
+                              "type": "box",
+                              "style": { "padding": [5, 8], "radius": 6, "align": "center", "background": "@pill", "border": 1, "border_color": "@line", "cursor": "pointer", "hover": { "background": "@pill_hover" } },
+                              "on": { "click": { "do": "quest.resolve_need", "need_id": "{{ .l.need_id }}", "leg_id": "{{ .l.id }}", "choice": "{{ .l.needs_b_key }}" } },
+                              "children": [{ "type": "text", "props": { "text": "{{ .l.needs_b }}" }, "style": { "font_size": 10.5, "color": "@text_muted" } }]
+                            },
+                            {
+                              "type": "IconButton",
+                              "props": { "icon": "message-square", "size": 24, "icon_size": 11, "tooltip": "Discuss in Main Session", "do": { "do": "quest.discuss_need", "leg_title": "{{ .l.title }}", "title": "{{ .l.needs_title }}" } }
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "if": ".data.quest.is_leg",
+              "type": "scroll",
+              "style": { "grow": 1, "min_height": 0, "gap": 10 },
+              "children": [
+                {
+                  "type": "column",
+                  "style": {
+                    "padding": [12, 12], "gap": 10, "radius": 12,
+                    "background": "{{ if .data.quest.leg.impact_flash then \"#ffffff\" elif .data.quest.leg.impact_settle then .data.quest.leg.tint else \"@card\" end }}",
+                    "border": 1,
+                    "border_color": "{{ if .data.quest.leg.impact_any then \"#ffffff\" else .data.quest.leg.color end }}"
+                  },
+                  "children": [
+                    {
+                      "type": "row",
+                      "style": { "align": "center", "gap": 10 },
+                      "children": [
+                        { "type": "StageEmblem", "props": { "icon": "{{ .data.quest.leg.icon }}", "color": "{{ .data.quest.leg.color }}", "tint": "{{ .data.quest.leg.tint }}", "size": 36, "icon_size": 18, "flash": "{{ .data.quest.leg.impact_flash }}" } },
+                        {
+                          "type": "column",
+                          "style": { "grow": 1, "gap": 2 },
+                          "children": [
+                            { "type": "text", "props": { "text": "{{ if .data.quest.leg.impact_any then .data.quest.leg.impact_label else .data.quest.leg.phase end }}" }, "style": { "font_size": 14, "font_weight": "semibold", "color": "{{ if .data.quest.leg.impact_flash then \"#111214\" else .data.quest.leg.color end }}" } },
+                            {
+                              "type": "row",
+                              "style": { "gap": 6, "align": "center" },
+                              "tooltip": "{{ .data.quest.leg.meta }}",
+                              "children": [
+                                { "type": "text", "props": { "text": "{{ .data.quest.leg.elapsed }}" }, "style": { "font_size": 16, "font_weight": "semibold", "color": "{{ if .data.quest.leg.impact_flash then \"#111214\" else \"@text\" end }}" } },
+                                { "type": "KineticBars", "props": { "active": "{{ .data.quest.leg.is_working }}", "color": "{{ .data.quest.leg.color }}", "eq1": "{{ .data.quest.leg.eq1 }}", "eq2": "{{ .data.quest.leg.eq2 }}", "eq3": "{{ .data.quest.leg.eq3 }}" } }
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    { "type": "ScenarioSlots", "props": { "show": "{{ .data.quest.leg.show_scenarios }}", "scenarios": "{{ .data.quest.leg.scenarios }}" } },
+                    {
+                      "type": "row",
+                      "style": { "gap": 3, "width": "full" },
+                      "children": [
+                        {
+                          "for": ".data.quest.leg.steps // []",
+                          "as": "st",
+                          "type": "box",
+                          "tooltip": "{{ .st.name }} ({{ .st.state }})",
+                          "style": {
+                            "grow": 1, "height": 26, "radius": 6, "align": "center", "justify": "center",
+                            "background": "{{ if .st.state == \"done\" then \"#5ec28b20\" elif .st.state == \"current\" then .data.quest.leg.tint else \"#ffffff06\" end }}",
+                            "border": 1,
+                            "border_color": "{{ if .st.state == \"done\" then \"#5ec28b50\" elif .st.state == \"current\" then .data.quest.leg.color else \"transparent\" end }}"
+                          },
+                          "children": [
+                            { "type": "icon", "props": { "name": "{{ if .st.state == \"done\" then \"check\" else .st.icon end }}", "size": 11, "color": "{{ if .st.state == \"done\" then \"@success\" elif .st.state == \"current\" then .data.quest.leg.color else \"@text_faint\" end }}" } }
+                          ]
+                        }
+                      ]
+                    },
+                    { "type": "text", "props": { "text": "{{ .data.quest.leg.detail }} · {{ .data.quest.leg.mr }} · {{ .data.quest.leg.ci }}" }, "style": { "font_size": 11, "color": "{{ if .data.quest.leg.impact_flash then \"#111214\" else \"@text_muted\" end }}" } },
+                    {
+                      "if": ".data.quest.leg.has_need",
+                      "type": "column",
+                      "style": { "gap": 6 },
+                      "children": [
+                        { "type": "text", "props": { "text": "{{ .data.quest.leg.needs_title }}" }, "style": { "font_size": 11.5, "color": "@text" } },
+                        {
+                          "type": "row",
+                          "style": { "gap": 5 },
+                          "children": [
+                            {
+                              "type": "box",
+                              "style": { "grow": 1, "padding": [6, 8], "radius": 7, "align": "center", "background": "#e5a94e2c", "border": 1, "border_color": "#e5a94e70", "cursor": "pointer", "hover": { "background": "#e5a94e44" } },
+                              "on": { "click": { "do": "quest.resolve_need", "need_id": "{{ .data.quest.leg.need_id }}", "leg_id": "{{ .data.quest.leg.id }}", "choice": "{{ .data.quest.leg.needs_a_key }}" } },
+                              "children": [{ "type": "text", "props": { "text": "{{ .data.quest.leg.needs_a }}" }, "style": { "font_size": 11, "font_weight": "semibold", "color": "@warning" } }]
+                            },
+                            {
+                              "if": ".data.quest.leg.has_needs_b",
+                              "type": "box",
+                              "style": { "padding": [6, 8], "radius": 7, "align": "center", "background": "@pill", "border": 1, "border_color": "@line", "cursor": "pointer", "hover": { "background": "@pill_hover" } },
+                              "on": { "click": { "do": "quest.resolve_need", "need_id": "{{ .data.quest.leg.need_id }}", "leg_id": "{{ .data.quest.leg.id }}", "choice": "{{ .data.quest.leg.needs_b_key }}" } },
+                              "children": [{ "type": "text", "props": { "text": "{{ .data.quest.leg.needs_b }}" }, "style": { "font_size": 11, "color": "@text_muted" } }]
+                            },
+                            {
+                              "type": "IconButton",
+                              "props": { "icon": "message-square", "size": 26, "icon_size": 12, "tooltip": "Discuss in Main Session", "do": { "do": "quest.discuss_need", "leg_title": "{{ .data.quest.leg.title }}", "title": "{{ .data.quest.leg.needs_title }}" } }
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "type": "row",
+                  "style": { "gap": 5, "align": "center", "padding": [4, 4], "radius": 6, "cursor": "pointer", "hover": { "background": "@hover" } },
+                  "on": { "click": "quest.go_feature" },
+                  "children": [
+                    { "type": "icon", "props": { "name": "chevron-left", "size": 11, "color": "@text_faint" } },
+                    { "type": "text", "props": { "text": "Back to {{ .data.quest.feature.name }}" }, "style": { "font_size": 11, "color": "@text_muted" } }
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "row",
+              "style": { "align": "center", "gap": 6, "padding": [6, 0, 0, 0], "border_top": 1, "border_color": "@line" },
+              "children": [
+                { "type": "FactoryOrchBtn" },
+                { "type": "text", "props": { "text": "{{ if .data.quest.orch.live then \"orchestrator live\" else \"orchestrator dormant\" end }}" }, "style": { "font_size": 10.5, "color": "@text_faint" } },
+                { "type": "spacer" },
+                { "type": "text", "props": { "text": "synced {{ .data.quest.last_sync }}" }, "style": { "font_size": 10, "color": "@text_faint" } }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+
+    "FactoryOrchDrawer": {
+      "about": "Inspect the feature orchestrator's pass log and attach/sleep its live interactive chat.",
+      "if": ".data.quest.orch.open",
+      "type": "column",
+      "style": {
+        "width": 300, "height": "full", "shrink": 0, "background": "@window",
+        "border_left": 1, "border_color": "@line", "padding": [12, 12], "gap": 10
+      },
+      "children": [
+        {
+          "type": "row",
+          "style": { "align": "center", "gap": 6 },
+          "children": [
+            { "type": "box", "style": { "width": 6, "height": 6, "radius": 3, "background": "{{ if .data.quest.orch.live then \"@success\" else \"@text_faint\" end }}" } },
+            { "type": "text", "props": { "text": "Orchestrator" }, "style": { "font_size": 12.5, "font_weight": "semibold", "color": "@text" } },
+            { "type": "text", "props": { "text": "{{ if .data.quest.orch.live then \"live\" else \"dormant\" end }}" }, "style": { "font_size": 11, "color": "@text_faint" } },
+            { "type": "spacer" },
+            { "type": "IconButton", "props": { "icon": "x", "size": 20, "icon_size": 11, "tooltip": "Close drawer", "do": "quest.toggle_orch" } }
+          ]
+        },
+        {
+          "type": "scroll",
+          "style": { "grow": 1, "min_height": 0, "gap": 6 },
+          "children": [
+            { "for": ".data.quest.orch.log // []", "as": "line", "type": "text", "props": { "text": "{{ .line }}" }, "style": { "font_size": 11.5, "color": "@text_muted" } }
+          ]
+        },
+        {
+          "type": "row",
+          "style": { "gap": 6 },
+          "children": [
+            {
+              "if": ".data.quest.orch.live | not",
+              "type": "box",
+              "style": { "grow": 1, "padding": [7, 10], "radius": 7, "align": "center", "background": "@pill", "border": 1, "border_color": "@line", "cursor": "pointer", "hover": { "background": "@pill_hover" } },
+              "on": { "click": "quest.attach_orch" },
+              "children": [{ "type": "text", "props": { "text": "Attach live chat" }, "style": { "font_size": 11.5, "font_weight": "semibold", "color": "@text" } }]
+            },
+            {
+              "if": ".data.quest.orch.live",
+              "type": "box",
+              "style": { "grow": 1, "padding": [7, 10], "radius": 7, "align": "center", "background": "@pill", "border": 1, "border_color": "@line", "cursor": "pointer", "hover": { "background": "@pill_hover" } },
+              "on": { "click": "quest.sleep_orch" },
+              "children": [{ "type": "text", "props": { "text": "Return to dormant" }, "style": { "font_size": 11.5, "color": "@text_muted" } }]
+            }
+          ]
+        }
+      ]
     }
   },
 
@@ -2767,6 +3385,11 @@
     { "label": "Sidebar: worktrees only", "if": ".state.sidebar_rows == \"chats\"", "do": { "do": "state.set", "key": "sidebar_rows", "value": "worktrees" } },
     { "label": "Toggle sidebar", "do": { "do": "state.toggle", "key": "sidebar_open" } },
     { "label": "Toggle terminal", "do": { "do": "state.toggle", "key": "terminal_open" } },
+    { "label": "Factory: toggle Tactical Quest Rail", "do": { "do": "state.toggle", "key": "quest_rail_hidden" } },
+    { "label": "Factory: collapse/expand Quest Rail spine", "if": ".data.quest.has_data", "do": "quest.toggle_open" },
+    { "label": "Factory: refresh status / load changes", "do": "quest.refresh" },
+    { "label": "Factory: show all features", "if": ".data.quest.has_data", "do": "quest.go_overall" },
+    { "label": "Factory: open orchestrator drawer", "if": ".data.quest.has_data", "do": "quest.toggle_orch" },
     { "label": "Open in Cursor", "if": ".selected.worktree", "do": { "do": "open", "url": "{{ if .selected.worktree.host == \"mac\" then \"cursor://file\" + .selected.worktree.path else \"cursor://vscode-remote/ssh-remote+\" + .app.ssh_host + .selected.worktree.path end }}" } },
     { "label": "Open in VS Code", "if": ".selected.worktree", "do": { "do": "open", "url": "vscode://vscode-remote/ssh-remote+{{ .app.ssh_host }}{{ .selected.worktree.path }}" } },
     { "label": "Open merge request", "if": ".selected.worktree.mr", "do": { "do": "open", "url": "{{ .selected.worktree.mr.url }}" } },
@@ -3587,7 +4210,8 @@
     // Logs log_tail may read.
     "logs": { "boxd": "~/.agent-box/boxd.log", "agent-box": "~/.agent-box/log/agent-box.log", "supervisor": "~/.agent-box/log/supervisor.log",
               "boxd-build": "~/.agent-box/log/boxd-build.log", "dashboard": "~/.agent-box/log/dashboard.log", "ttyd": "~/.agent-box/log/ttyd.log",
-              "phone": "~/.agent-box/log/phone.log", "ts": "~/.agent-box/log/ts.log" },
+              "phone": "~/.agent-box/log/phone.log", "ts": "~/.agent-box/log/ts.log",
+              "factory-ingest": "~/.agent-box/log/factory-ingest.log" },
     "log_tail_lines": 200, "hook_events_limit": 1000, "subscribe_replay_max": 1000,
     "app_files": ["inspect.json", "activity.log", "problems.txt", "snapshot.png"],
     "exec_allowed": true,                // the exec call (any shell command on this host)

@@ -1,0 +1,645 @@
+/* Tactical Quest Rail script for a.box (locked Mockup K-v2).
+Consumes live `.factory` state pushed by `agent-boxd` (zero UI polling):
+- 3-level drill-down (`All > Feature > Leg`) with live `select` focus-following
+- Distinct Section/Feature aggregate status vs Worktree/Leg pipeline status
+- Live 1s elapsed phase clocks computed locally from `phase_since` and `.now`
+- Kinetic 3-bar active-worker pulse and 2-stage impact frames on phase transitions, resolutions, and loads
+*/
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+struct UiState {
+    level: String, // "overall" | "feature" | "leg"
+    active_feature: String,
+    active_leg: String,
+    open: bool,
+    orch_open: bool,
+    last_selected_wt: String,
+    last_selected_chat: String,
+    // Track previous phases to automatically fire 2-stage impact frames on live transitions!
+    prev_phases: HashMap<String, (String, u64)>, // leg_id -> (phase, scenarios_done)
+    beat: u8,
+    tick_offset: f64, // seconds elapsed since last ctx.now snapshot
+    last_ctx_now: f64,
+    impact_leg: Option<String>,
+    impact_stage: u8, // 0 none, 1 flash, 2 settle
+    impact_label: String,
+    impact_global: u8,
+    impact_global_label: String,
+    refreshing: bool,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            level: "feature".into(),
+            active_feature: String::new(),
+            active_leg: String::new(),
+            open: true,
+            orch_open: false,
+            last_selected_wt: String::new(),
+            last_selected_chat: String::new(),
+            prev_phases: HashMap::new(),
+            beat: 0,
+            tick_offset: 0.0,
+            last_ctx_now: 0.0,
+            impact_leg: None,
+            impact_stage: 0,
+            impact_label: String::new(),
+            impact_global: 0,
+            impact_global_label: String::new(),
+            refreshing: false,
+        }
+    }
+}
+
+thread_local! {
+    static UI: RefCell<UiState> = RefCell::new(UiState::default());
+}
+
+fn fmt_clock(secs: f64) -> String {
+    let s = secs.max(0.0) as u64;
+    if s < 3600 {
+        format!("{}:{:02}", s / 60, s % 60)
+    } else {
+        format!("{}h{:02}m", s / 3600, (s % 3600) / 60)
+    }
+}
+
+fn tone_color(tone: &str) -> &'static str {
+    match tone {
+        "needs" => "@warning",
+        "working" => "@accent",
+        "done" => "@success",
+        "error" => "@danger",
+        _ => "@text_muted",
+    }
+}
+
+fn tone_tint(tone: &str) -> &'static str {
+    match tone {
+        "needs" => "#e5a94e1c",
+        "working" => "#6b9eff16",
+        "done" => "#5ec28b18",
+        "error" => "#e06c6c1c",
+        _ => "#ffffff08",
+    }
+}
+
+fn trigger_leg_impact(leg_id: String, label: String) {
+    UI.with(|c| {
+        let mut st = c.borrow_mut();
+        st.impact_leg = Some(leg_id.clone());
+        st.impact_stage = 1;
+        st.impact_label = label;
+    });
+    publish(&ab::context());
+    let l2 = leg_id.clone();
+    ab::after(140, move || {
+        UI.with(|c| {
+            let mut st = c.borrow_mut();
+            if st.impact_leg.as_deref() == Some(l2.as_str()) {
+                st.impact_stage = 2;
+            }
+        });
+        publish(&ab::context());
+    });
+    ab::after(780, move || {
+        UI.with(|c| {
+            let mut st = c.borrow_mut();
+            if st.impact_leg.as_deref() == Some(leg_id.as_str()) {
+                st.impact_leg = None;
+                st.impact_stage = 0;
+                st.impact_label.clear();
+            }
+        });
+        publish(&ab::context());
+    });
+}
+
+fn trigger_global_impact(label: String) {
+    UI.with(|c| {
+        let mut st = c.borrow_mut();
+        st.impact_global = 1;
+        st.impact_global_label = label;
+    });
+    publish(&ab::context());
+    ab::after(160, || {
+        UI.with(|c| c.borrow_mut().impact_global = 2);
+        publish(&ab::context());
+    });
+    ab::after(900, || {
+        UI.with(|c| {
+            let mut st = c.borrow_mut();
+            st.impact_global = 0;
+            st.impact_global_label.clear();
+        });
+        publish(&ab::context());
+    });
+}
+
+fn detect_transitions(ctx: &Value) {
+    let legs = match ctx["factory"]["legs"].as_array() {
+        Some(a) => a,
+        None => return,
+    };
+    let mut impacts: Vec<(String, String)> = vec![];
+    UI.with(|c| {
+        let mut st = c.borrow_mut();
+        let initial = st.prev_phases.is_empty();
+        for l in legs {
+            let id = l["id"].as_str().unwrap_or("").to_string();
+            let phase = l["phase"].as_str().unwrap_or("").to_string();
+            let label = l["phase_label"].as_str().unwrap_or(&phase).to_string();
+            let sc_done = l["scenarios_done"].as_u64().unwrap_or(0);
+            let sc_tot = l["scenarios_total"].as_u64().unwrap_or(0);
+            if id.is_empty() {
+                continue;
+            }
+            if let Some((old_phase, old_sc)) = st.prev_phases.get(&id) {
+                if *old_phase != phase && !initial {
+                    let stamp = match phase.as_str() {
+                        "ready_to_merge" => "READY TO SHIP".into(),
+                        "done" => "SHIPPED".into(),
+                        _ => format!("-> {}", label.to_uppercase()),
+                    };
+                    impacts.push((id.clone(), stamp));
+                } else if sc_done > *old_sc && sc_tot > 0 && !initial {
+                    impacts.push((id.clone(), format!("SCENARIO {sc_done}/{sc_tot}")));
+                }
+            }
+            st.prev_phases.insert(id, (phase, sc_done));
+        }
+    });
+    if let Some((leg_id, stamp)) = impacts.into_iter().last() {
+        trigger_leg_impact(leg_id, stamp);
+    }
+}
+
+fn follow_selection(ctx: &Value) {
+    let wt_path = ctx["selected"]["worktree"]["path"].as_str().unwrap_or("").to_string();
+    let wt_branch = ctx["selected"]["worktree"]["branch"].as_str().unwrap_or("").to_string();
+    let wt_sec_id = ctx["selected"]["worktree"]["section"]["id"].as_str().unwrap_or("").to_string();
+    let chat_id = ctx["selected"]["chat"]["id"].as_str().unwrap_or("").to_string();
+    let chat_scope = ctx["selected"]["chat"]["scope"].as_str().unwrap_or("").to_string();
+
+    let features = ctx["factory"]["features"].as_array();
+    let legs = ctx["factory"]["legs"].as_array();
+
+    UI.with(|c| {
+        let mut st = c.borrow_mut();
+        if st.last_selected_wt == wt_path && st.last_selected_chat == chat_id {
+            return;
+        }
+        st.last_selected_wt = wt_path.clone();
+        st.last_selected_chat = chat_id.clone();
+
+        // 1. Explicit chat scope (`*`, `feature:<id>`, `leg:<id>`) wins first.
+        if chat_scope == "*" {
+            st.level = "overall".into();
+            return;
+        }
+        if let Some(fid) = chat_scope.strip_prefix("feature:") {
+            st.active_feature = fid.to_string();
+            st.level = "feature".into();
+            return;
+        }
+        if let Some(lid) = chat_scope.strip_prefix("leg:") {
+            if let Some(l) = legs.and_then(|arr| arr.iter().find(|x| x["id"].as_str() == Some(lid))) {
+                st.active_feature = l["feature_id"].as_str().unwrap_or("").to_string();
+                st.active_leg = lid.to_string();
+                st.level = "leg".into();
+                return;
+            }
+        }
+
+        // 2. Match selected worktree path or branch to a tracked leg -> Level 2.
+        if let Some(arr) = legs {
+            if let Some(l) = arr.iter().find(|x| {
+                (!wt_path.is_empty() && x["worktree_path"].as_str() == Some(wt_path.as_str()))
+                    || (!wt_branch.is_empty() && x["branch"].as_str() == Some(wt_branch.as_str()))
+            }) {
+                st.active_feature = l["feature_id"].as_str().unwrap_or("").to_string();
+                st.active_leg = l["id"].as_str().unwrap_or("").to_string();
+                st.level = "leg".into();
+                return;
+            }
+        }
+
+        // 3. Match selected worktree's section to a tracked feature -> Level 1.
+        if !wt_sec_id.is_empty() {
+            if let Some(farr) = features {
+                if let Some(f) = farr.iter().find(|x| x["section_id"].as_str() == Some(wt_sec_id.as_str())) {
+                    st.active_feature = f["id"].as_str().unwrap_or("").to_string();
+                    st.level = "feature".into();
+                }
+            }
+        }
+    });
+}
+
+fn publish(ctx: &Value) {
+    let factory = &ctx["factory"];
+    let ctx_now = ctx["now"].as_f64().unwrap_or(0.0);
+    let empty_vec: Vec<Value> = vec![];
+    let raw_features = factory["features"].as_array().unwrap_or(&empty_vec);
+    let raw_legs = factory["legs"].as_array().unwrap_or(&empty_vec);
+    let raw_needs = factory["needs"].as_array().unwrap_or(&empty_vec);
+
+    let pending_reload = factory["pending_reload"].as_bool().unwrap_or(false);
+    let pending_reload_note = factory["pending_reload_note"]
+        .as_str()
+        .unwrap_or("Self-healed changes ready to load")
+        .to_string();
+    let last_sync_at = factory["last_sync_at"].as_f64().unwrap_or(0.0);
+
+    UI.with(|c| {
+        let mut st = c.borrow_mut();
+        if ctx_now > 0.0 && (ctx_now - st.last_ctx_now).abs() > 0.5 {
+            st.last_ctx_now = ctx_now;
+            st.tick_offset = 0.0;
+        }
+        let now = if st.last_ctx_now > 0.0 {
+            st.last_ctx_now + st.tick_offset
+        } else {
+            ctx_now
+        };
+
+        // Ensure active_feature and active_leg point to real entries when present.
+        if !raw_features.is_empty()
+            && !raw_features.iter().any(|f| f["id"].as_str() == Some(st.active_feature.as_str()))
+        {
+            st.active_feature = raw_features[0]["id"].as_str().unwrap_or("").to_string();
+        }
+        if !raw_legs.is_empty() && !raw_legs.iter().any(|l| l["id"].as_str() == Some(st.active_leg.as_str())) {
+            st.active_leg = raw_legs
+                .iter()
+                .find(|l| l["feature_id"].as_str() == Some(st.active_feature.as_str()))
+                .or_else(|| raw_legs.first())
+                .and_then(|l| l["id"].as_str())
+                .unwrap_or("")
+                .to_string();
+        }
+
+        let stage_defs = [
+            (1u64, "Build", "code"),
+            (2, "Verify", "orbit"),
+            (3, "Review", "eye"),
+            (4, "CI", "gitlab"),
+            (5, "Decision", "bell"),
+            (6, "Ready", "circle-check"),
+            (7, "Shipped", "arrow-up"),
+        ];
+
+        let mut features_out = Vec::new();
+        for f in raw_features {
+            let fid = f["id"].as_str().unwrap_or("");
+            let tone = f["tone"].as_str().unwrap_or("working");
+            let ready = f["ready_count"].as_u64().unwrap_or(0);
+            let total = f["total_count"].as_u64().unwrap_or(0);
+            let since = f["status_since"].as_f64().unwrap_or(now);
+            let nodes: Vec<Value> = f["leg_nodes"]
+                .as_array()
+                .unwrap_or(&empty_vec)
+                .iter()
+                .map(|n| {
+                    let nt = n["tone"].as_str().unwrap_or("working");
+                    let ns = n["phase_since"].as_f64().unwrap_or(now);
+                    json!({
+                        "id": n["id"],
+                        "title": n["title"],
+                        "phase": n["phase_label"],
+                        "icon": n["icon"],
+                        "color": tone_color(nt),
+                        "tint": tone_tint(nt),
+                        "step": n["step"],
+                        "elapsed": fmt_clock(now - ns),
+                    })
+                })
+                .collect();
+            features_out.push(json!({
+                "id": fid,
+                "name": f["name"],
+                "needs": f["needs_count"],
+                "active": f["active_count"],
+                "ready": ready,
+                "total": total,
+                "fraction": format!("{ready}/{total}"),
+                "feature_status": f["status"],
+                "icon": f["icon"],
+                "tone": tone,
+                "color": tone_color(tone),
+                "tint": tone_tint(tone),
+                "elapsed": fmt_clock(now - since),
+                "leg_nodes": nodes,
+                "orch_chat_id": f["orch_chat_id"],
+                "orch_state": f["orch_state"],
+                "orch_passes": f["orch_passes"],
+                "orch_log": f["orch_log"],
+                "selected": fid == st.active_feature,
+            }));
+        }
+
+        let b = st.beat;
+        let build_leg = |l: &Value, focused: bool| -> Value {
+            let id = l["id"].as_str().unwrap_or("");
+            let tone = l["tone"].as_str().unwrap_or("working");
+            let step = l["step"].as_u64().unwrap_or(1);
+            let since = l["phase_since"].as_f64().unwrap_or(now);
+            let created = l["created_at"].as_f64().unwrap_or(since);
+            let sc_done = l["scenarios_done"].as_u64().unwrap_or(0);
+            let sc_total = l["scenarios_total"].as_u64().unwrap_or(0);
+            let is_working = tone == "working";
+            let (eq1, eq2, eq3) = if is_working {
+                match b % 4 {
+                    0 => (4, 11, 6),
+                    1 => (10, 6, 12),
+                    2 => (6, 12, 5),
+                    _ => (12, 5, 9),
+                }
+            } else {
+                (3, 3, 3)
+            };
+            let steps: Vec<Value> = stage_defs
+                .iter()
+                .map(|(idx, name, ico)| {
+                    let s = if *idx < step { "done" } else if *idx == step { "current" } else { "pending" };
+                    json!({ "idx": idx, "name": name, "icon": ico, "state": s })
+                })
+                .collect();
+            let scenarios: Vec<Value> = (0..sc_total)
+                .map(|i| {
+                    let s = if i < sc_done { "done" } else if i == sc_done && step == 2 { "running" } else { "pending" };
+                    json!({ "i": i + 1, "state": s })
+                })
+                .collect();
+
+            let open_need = raw_needs.iter().find(|n| n["leg_id"].as_str() == Some(id));
+            let (need_id, needs_title, needs_a_key, needs_a, needs_b_key, needs_b, has_needs_b) = match open_need {
+                Some(n) => {
+                    let opts = n["options"].as_array().unwrap_or(&empty_vec);
+                    let a_k = opts.first().and_then(|o| o["key"].as_str()).unwrap_or("a").to_string();
+                    let a_l = opts.first().and_then(|o| o["label"].as_str()).unwrap_or("Proceed").to_string();
+                    let b_k = opts.get(1).and_then(|o| o["key"].as_str()).unwrap_or("b").to_string();
+                    let b_l = opts.get(1).and_then(|o| o["label"].as_str()).unwrap_or("Hold").to_string();
+                    let has_b = opts.len() > 1;
+                    (
+                        n["id"].as_str().map(str::to_string),
+                        n["title"].as_str().map(str::to_string),
+                        Some(a_k),
+                        Some(a_l),
+                        Some(b_k),
+                        if has_b { Some(b_l) } else { None },
+                        has_b,
+                    )
+                }
+                None => (None, None, None, None, None, None, false),
+            };
+
+            let is_impact = st.impact_leg.as_deref() == Some(id);
+            let impact_stage = if is_impact { st.impact_stage } else { 0 };
+            let mr_text = l["mr_number"].as_u64().map(|n| format!("!{n}")).unwrap_or_else(|| "—".into());
+            let total_mins = ((now - created).max(0.0) / 60.0) as u64;
+            let round = l["round"].as_u64().unwrap_or(1);
+
+            json!({
+                "id": id,
+                "feature_id": l["feature_id"],
+                "title": l["title"],
+                "phase": l["phase_label"],
+                "phase_key": l["phase"],
+                "icon": l["icon"],
+                "tone": tone,
+                "is_working": is_working,
+                "color": tone_color(tone),
+                "tint": tone_tint(tone),
+                "step": step,
+                "steps": steps,
+                "scenarios": scenarios,
+                "show_scenarios": step == 2 && sc_total > 0,
+                "eq1": eq1,
+                "eq2": eq2,
+                "eq3": eq3,
+                "elapsed": fmt_clock(now - since),
+                "meta": format!("r{round} · {total_mins}m"),
+                "mr": mr_text,
+                "mr_url": l["mr_url"],
+                "ci": l["ci"].as_str().unwrap_or(""),
+                "worker": l["worker"].as_str().unwrap_or(""),
+                "detail": l["detail"].as_str().unwrap_or(""),
+                "focused": focused,
+                "has_need": open_need.is_some(),
+                "need_id": need_id,
+                "needs_title": needs_title,
+                "needs_a_key": needs_a_key,
+                "needs_a": needs_a,
+                "needs_b_key": needs_b_key,
+                "needs_b": needs_b,
+                "has_needs_b": has_needs_b,
+                "impact_flash": impact_stage == 1,
+                "impact_settle": impact_stage == 2,
+                "impact_any": impact_stage > 0,
+                "impact_label": if is_impact { st.impact_label.clone() } else { String::new() },
+            })
+        };
+
+        let feature_legs: Vec<Value> = raw_legs
+            .iter()
+            .filter(|l| l["feature_id"].as_str() == Some(st.active_feature.as_str()) && l["phase"].as_str() != Some("done"))
+            .map(|l| build_leg(l, l["id"].as_str() == Some(st.active_leg.as_str()) && st.level == "leg"))
+            .collect();
+
+        let focused_leg = raw_legs
+            .iter()
+            .find(|l| l["id"].as_str() == Some(st.active_leg.as_str()))
+            .or_else(|| raw_legs.iter().find(|l| l["feature_id"].as_str() == Some(st.active_feature.as_str())))
+            .or_else(|| raw_legs.first())
+            .map(|l| build_leg(l, true))
+            .unwrap_or(Value::Null);
+
+        let current_feature = features_out
+            .iter()
+            .find(|f| f["id"].as_str() == Some(st.active_feature.as_str()))
+            .cloned()
+            .or_else(|| features_out.first().cloned())
+            .unwrap_or(Value::Null);
+
+        let orch_live = current_feature["orch_state"].as_str() == Some("live");
+
+        ab::data(
+            "quest",
+            json!({
+                "has_data": !features_out.is_empty(),
+                "level": st.level,
+                "is_overall": st.level == "overall",
+                "is_feature": st.level == "feature",
+                "is_leg": st.level == "leg",
+                "open": st.open,
+                "features": features_out,
+                "feature": current_feature,
+                "feature_legs": feature_legs,
+                "leg": focused_leg,
+                "refreshing": st.refreshing,
+                "pending_reload": pending_reload,
+                "pending_reload_note": pending_reload_note,
+                "last_sync": if last_sync_at > 0.0 { fmt_clock(now - last_sync_at) } else { "—".into() },
+                "impact_global_flash": st.impact_global == 1,
+                "impact_global_any": st.impact_global > 0,
+                "impact_global_label": st.impact_global_label,
+                "orch": {
+                    "open": st.orch_open,
+                    "live": orch_live,
+                    "chat_id": current_feature["orch_chat_id"],
+                    "log": current_feature["orch_log"],
+                },
+            }),
+        );
+    });
+}
+
+fn init() {
+    ab::on("start", |_, ctx| {
+        follow_selection(&ctx);
+        detect_transitions(&ctx);
+        publish(&ctx);
+
+        ab::every(450, || {
+            let ctx = ab::context();
+            let any_working = ctx["factory"]["legs"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|l| l["tone"].as_str() == Some("working")));
+            if any_working {
+                UI.with(|c| {
+                    let mut st = c.borrow_mut();
+                    st.beat = st.beat.wrapping_add(1);
+                });
+                publish(&ctx);
+            }
+        });
+
+        ab::every(1000, || {
+            let ctx = ab::context();
+            if ctx["factory"]["features"].as_array().is_some_and(|a| !a.is_empty()) {
+                UI.with(|c| {
+                    c.borrow_mut().tick_offset += 1.0;
+                });
+                publish(&ctx);
+            }
+        });
+    });
+
+    ab::on("model", |_, ctx| {
+        detect_transitions(&ctx);
+        publish(&ctx);
+    });
+
+    ab::on("select", |_, ctx| {
+        follow_selection(&ctx);
+        publish(&ctx);
+    });
+
+    ab::action("quest.toggle_open", |_, ctx| {
+        UI.with(|c| {
+            let mut st = c.borrow_mut();
+            st.open = !st.open;
+        });
+        publish(&ctx);
+    });
+
+    ab::action("quest.go_overall", |_, ctx| {
+        UI.with(|c| {
+            let mut st = c.borrow_mut();
+            st.level = "overall".into();
+            st.open = true;
+        });
+        publish(&ctx);
+    });
+
+    ab::action("quest.go_feature", |args, ctx| {
+        let fid = args["id"].as_str().map(str::to_string);
+        UI.with(|c| {
+            let mut st = c.borrow_mut();
+            if let Some(id) = fid.filter(|s| !s.is_empty()) {
+                st.active_feature = id;
+            }
+            st.level = "feature".into();
+            st.open = true;
+        });
+        publish(&ctx);
+    });
+
+    ab::action("quest.go_leg", |args, ctx| {
+        let lid = args["id"].as_str().unwrap_or("").to_string();
+        UI.with(|c| {
+            let mut st = c.borrow_mut();
+            if let Some(l) = ctx["factory"]["legs"].as_array().and_then(|a| a.iter().find(|x| x["id"].as_str() == Some(lid.as_str()))) {
+                st.active_feature = l["feature_id"].as_str().unwrap_or("").to_string();
+                st.active_leg = lid;
+                st.level = "leg".into();
+                st.open = true;
+            }
+        });
+        publish(&ctx);
+    });
+
+    ab::action("quest.resolve_need", |args, _| {
+        let need_id = args["need_id"].as_str().unwrap_or("").to_string();
+        let leg_id = args["leg_id"].as_str().unwrap_or("").to_string();
+        let choice = args["choice"].as_str().unwrap_or("a").to_string();
+        let next_phase = args["next_phase"].as_str().map(str::to_string);
+        if !need_id.is_empty() {
+            ab::run(json!({
+                "do": "factory.resolve_need",
+                "id": need_id,
+                "resolution": choice,
+                "next_phase": next_phase,
+            }));
+            trigger_leg_impact(leg_id, "LOCKED IN".into());
+        }
+    });
+
+    ab::action("quest.refresh", |_, ctx| {
+        let had_reload = ctx["factory"]["pending_reload"].as_bool().unwrap_or(false);
+        UI.with(|c| c.borrow_mut().refreshing = true);
+        publish(&ctx);
+        ab::run(json!({ "do": "factory.refresh", "clear_reload": had_reload }));
+        ab::after(450, move || {
+            UI.with(|c| c.borrow_mut().refreshing = false);
+            trigger_global_impact(if had_reload { "CHANGES LOADED".into() } else { "SYNCED".into() });
+        });
+    });
+
+    ab::action("quest.discuss_need", |args, _| {
+        let leg = args["leg_title"].as_str().unwrap_or("this leg");
+        let title = args["title"].as_str().unwrap_or("the open decision");
+        let text = format!("Let's discuss the decision on {leg}: {title}");
+        ab::run(json!({ "do": "composer.set", "text": text }));
+    });
+
+    ab::action("quest.toggle_orch", |_, ctx| {
+        UI.with(|c| {
+            let mut st = c.borrow_mut();
+            st.orch_open = !st.orch_open;
+        });
+        publish(&ctx);
+    });
+
+    ab::action("quest.attach_orch", |_, ctx| {
+        let fid = UI.with(|c| c.borrow().active_feature.clone());
+        if !fid.is_empty() {
+            ab::run(json!({ "do": "factory.open_orch", "feature": fid }));
+        }
+        publish(&ctx);
+    });
+
+    ab::action("quest.sleep_orch", |_, ctx| {
+        let fid = UI.with(|c| {
+            let mut st = c.borrow_mut();
+            st.orch_open = false;
+            st.active_feature.clone()
+        });
+        ab::run(json!({ "do": "factory.sleep_orch", "feature": fid }));
+        publish(&ctx);
+    });
+}

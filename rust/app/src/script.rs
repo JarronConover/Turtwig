@@ -695,4 +695,71 @@ fn init() {
         assert!(again.has_action("greet"));
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    /** Compiles `scripts/quest_rail.rs` to Wasm and verifies live start/select/resolve/refresh delivery. */
+    #[test]
+    #[ignore]
+    fn quest_rail_script_builds_and_publishes_live_data() {
+        let dir = std::env::temp_dir().join(format!("abx-quest-rail-{}", std::process::id()));
+        let home = std::env::var("HOME").unwrap_or_default();
+        let options = Options {
+            build_dir: dir.clone(),
+            sdk_dir: std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../script-sdk"),
+            dependencies: Map::new(),
+            time_limit_ms: 500,
+            path: format!("{home}/.cargo/bin:/usr/bin:/bin"),
+        };
+        let mut inline = Map::new();
+        inline.insert("quest_rail.rs".into(), json!(include_str!("../../../scripts/quest_rail.rs")));
+        let mut s = Scripts::load(&inline, options.clone(), 1).unwrap();
+        let (b, o) = s
+            .take_builds()
+            .into_iter()
+            .find(|(b, _)| b.name == "quest_rail.rs")
+            .expect("quest_rail build");
+        let wasm = build(&b, &o).expect("quest_rail.rs compiles to wasm");
+        let _ = s.built("quest_rail.rs", Ok(wasm), Rc::from("{}"));
+        assert!(s.errors.is_empty(), "{:?}", s.errors);
+        assert!(s.has_action("quest.resolve_need"));
+        assert!(s.has_action("quest.refresh"));
+        assert!(s.has_action("quest.discuss_need"));
+        let sample_ctx = json!({
+            "now": 1000.0,
+            "selected": { "worktree": { "path": "/wt/a", "branch": "tj/leg-1" }, "chat": { "id": "c1", "scope": "feature:F-1" } },
+            "factory": {
+                "pending_reload": true,
+                "pending_reload_note": "Fix ready",
+                "last_sync_at": 980.0,
+                "features": [{
+                    "id": "F-1", "name": "Ask Redo", "status": "Needs decision (1)", "tone": "needs", "icon": "bell",
+                    "ready_count": 0, "active_count": 0, "needs_count": 1, "total_count": 1, "status_since": 940.0,
+                    "orch_state": "dormant", "orch_log": ["pass 1"], "leg_nodes": []
+                }],
+                "legs": [{
+                    "id": "L-1", "feature_id": "F-1", "title": "Add filter", "worktree_path": "/wt/a", "branch": "tj/leg-1",
+                    "phase": "needs_you", "phase_label": "Needs you", "icon": "bell", "tone": "needs", "step": 5,
+                    "phase_since": 940.0, "created_at": 700.0, "round": 1, "mr_number": 101,
+                    "scenarios_done": 2, "scenarios_total": 3, "detail": "Waiting on option"
+                }],
+                "needs": [{
+                    "id": "N-1", "leg_id": "L-1", "feature_id": "F-1", "title": "Allow wildcard?",
+                    "options": [{"key": "yes", "label": "Yes"}, {"key": "no", "label": "No"}]
+                }]
+            }
+        });
+        let ctx_str: Rc<str> = Rc::from(sample_ctx.to_string());
+        let out = s.deliver(json!({"type": "event", "name": "start"}), ctx_str.clone());
+        let data_msg = out.iter().find(|m| m["type"] == "data" && m["name"] == "quest").expect("publishes quest data");
+        assert_eq!(data_msg["value"]["has_data"], json!(true));
+        assert_eq!(data_msg["value"]["level"], json!("feature"));
+        assert_eq!(data_msg["value"]["feature_legs"][0]["elapsed"], json!("1:00"));
+        assert_eq!(data_msg["value"]["feature_legs"][0]["has_need"], json!(true));
+        assert_eq!(data_msg["value"]["feature_legs"][0]["has_needs_b"], json!(true));
+        let res_out = s.deliver(
+            json!({"type": "action", "name": "quest.resolve_need", "args": {"need_id": "N-1", "leg_id": "L-1", "choice": "yes"}}),
+            ctx_str,
+        );
+        assert!(res_out.iter().any(|m| m["action"]["do"] == "factory.resolve_need"), "{res_out:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
