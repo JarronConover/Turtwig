@@ -842,6 +842,7 @@ pub fn build(caches: &Arc<Caches>, states: &ChatStates, last_seq: i64) -> Model 
         sync: sync_status(),
         inbox: vec![],
         applied_req_ids: vec![],
+        model_rev: 0,
         factory: None,
     }
 }

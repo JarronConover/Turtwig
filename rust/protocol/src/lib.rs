@@ -408,6 +408,9 @@ pub struct Model {
     /** Request IDs of mutations already reflected in this snapshot (per-connection). Older daemons omit this. */
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub applied_req_ids: Vec<u64>,
+    /** Monotonic per-daemon snapshot revision for linearizable stale-snapshot fencing (0 = older daemon). */
+    #[serde(default)]
+    pub model_rev: u64,
     /** Deterministic factory status (features, legs, phase_since clocks, open needs, reload flag). */
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub factory: Option<FactorySnapshot>,

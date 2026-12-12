@@ -74,6 +74,11 @@ pub(crate) enum Mutation {
         clear_reload: bool,
         now: f64,
     },
+    FactoryOrchState {
+        feature_id: String,
+        orch_state: String,
+        orch_chat_id: Option<String>,
+    },
     ChatScope {
         chat_id: String,
         scope: Option<String>,
@@ -268,6 +273,16 @@ impl Mutation {
                     }
                 }
             }
+            Mutation::FactoryOrchState { feature_id, orch_state, orch_chat_id } => {
+                if let Some(f) = model.factory.as_mut() {
+                    if let Some(feat) = f.features.iter_mut().find(|x| x.id == *feature_id) {
+                        feat.orch_state = orch_state.clone();
+                        if orch_chat_id.is_some() {
+                            feat.orch_chat_id = orch_chat_id.clone();
+                        }
+                    }
+                }
+            }
             Mutation::ChatScope { chat_id, scope } => {
                 if let Some(c) = model.chats.iter_mut().find(|c| c.id == *chat_id) {
                     c.scope = scope.clone().filter(|s| !s.is_empty());
@@ -346,6 +361,11 @@ impl Mutation {
             Mutation::FactoryRefresh { clear_reload, .. } => {
                 !*clear_reload || m.factory.as_ref().is_none_or(|f| !f.pending_reload)
             }
+            Mutation::FactoryOrchState { feature_id, orch_state, .. } => m
+                .factory
+                .as_ref()
+                .and_then(|f| f.features.iter().find(|x| x.id == *feature_id))
+                .is_none_or(|feat| feat.orch_state == *orch_state),
             Mutation::ChatScope { chat_id, scope } => {
                 let want = scope.as_deref().filter(|s| !s.is_empty());
                 m.chats.iter().find(|c| c.id == *chat_id).is_none_or(|c| c.scope.as_deref() == want)
@@ -389,6 +409,13 @@ pub(crate) fn reconcile(pending: &mut Vec<PendingMutation>, host: &str, incoming
             !pm.kind.is_reflected_in(incoming)
         }
     });
+}
+
+/** Liveness sweep: drops expired unconfirmed/stalled mutations so the UI can never stay wedged. */
+pub(crate) fn prune_expired(pending: &mut Vec<PendingMutation>) -> usize {
+    let before = pending.len();
+    pending.retain(|pm| pm.at.elapsed().as_secs_f64() < pm.ttl_secs);
+    before - pending.len()
 }
 
 pub(crate) fn apply_all(model: &mut Model, pending: &[PendingMutation]) {
@@ -637,5 +664,42 @@ mod tests {
         scope.apply(&mut m);
         assert_eq!(m.chats[0].scope.as_deref(), Some("feature:F-1"));
         assert!(scope.is_reflected_in(&m));
+
+        let orch = Mutation::FactoryOrchState {
+            feature_id: "F-1".into(),
+            orch_state: "live".into(),
+            orch_chat_id: Some("c1".into()),
+        };
+        assert!(!orch.is_reflected_in(&m));
+        orch.apply(&mut m);
+        assert_eq!(m.factory.as_ref().unwrap().features[0].orch_state, "live");
+        assert!(orch.is_reflected_in(&m));
+
+        // Liveness sweep drops expired overlays without blocking on server snapshots.
+        let mut pending = vec![
+            PendingMutation {
+                serial: 1,
+                host: "box".into(),
+                req_id: Some(99),
+                confirmed: false,
+                retire_on_ack: true,
+                at: Instant::now() - std::time::Duration::from_secs(20),
+                ttl_secs: 5.0,
+                kind: orch,
+            },
+            PendingMutation {
+                serial: 2,
+                host: "box".into(),
+                req_id: Some(100),
+                confirmed: false,
+                retire_on_ack: true,
+                at: Instant::now(),
+                ttl_secs: 15.0,
+                kind: scope,
+            },
+        ];
+        assert_eq!(prune_expired(&mut pending), 1);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].serial, 2);
     }
 }

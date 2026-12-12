@@ -128,6 +128,9 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("image.view", "{path} or {chat, index} (a transcript image): show the image full size over the window; a click or Escape closes it"),
     ("image.close", "close the full-size image"),
     ("image.copy / image.save / image.save_as / image.open", "{path, name?} or {chat, index} (a transcript image): copy it, save it to Downloads (as name), save it where you pick, or open it in its default app"),
+    ("ui.hitstop", "{ms?}: trigger a tactile motion freeze-frame (default `motion.hitstop_ms`, 55 ms) before spring motion resumes"),
+    ("ui.impact", "{key, kind?: success|warning|accent|danger, label?, hitstop_ms?}: fire a 3-beat hitstop -> flash -> settle impact frame exposed at `.app.impact`"),
+    ("factory.resolve_need / factory.refresh / factory.open_orch / factory.sleep_orch", "optimistic factory status mutations with hitstop and impact frames"),
 ];
 
 /** A one-shot local Claude Code run in the settings folder; it may only read and edit files there
@@ -522,6 +525,18 @@ impl Workspace {
                     );
                 }
             }
+            "ui.hitstop" => {
+                let ms = a.get("ms").and_then(Value::as_u64).unwrap_or_else(|| self.hitstop_ms());
+                self.motion.borrow_mut().trigger_hitstop(ms);
+                cx.notify();
+            }
+            "ui.impact" => {
+                let key = s("key").unwrap_or_else(|| "global".into());
+                let kind = s("kind").unwrap_or_else(|| "accent".into());
+                let label = s("label").unwrap_or_default();
+                let ms = a.get("hitstop_ms").and_then(Value::as_u64).unwrap_or_else(|| self.hitstop_ms());
+                self.trigger_impact(key, kind, label, ms, cx);
+            }
             "factory.resolve_need" => {
                 if let Some(id) = s("id") {
                     let resolution = s("resolution").or_else(|| s("choice")).unwrap_or_else(|| "a".into());
@@ -531,6 +546,14 @@ impl Workspace {
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_secs_f64())
                         .unwrap_or(0.0);
+                    let leg_key = self
+                        .model
+                        .factory
+                        .as_ref()
+                        .and_then(|f| f.needs.iter().find(|n| n.id == id).map(|n| n.leg_id.clone()))
+                        .unwrap_or_else(|| id.clone());
+                    let hs = self.hitstop_ms();
+                    self.trigger_impact(leg_key, "warning".into(), "LOCKED IN".into(), hs, cx);
                     self.mutate(
                         Call::FactoryNeedResolve {
                             id: id.clone(),
@@ -552,6 +575,14 @@ impl Workspace {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs_f64())
                     .unwrap_or(0.0);
+                let hs = self.hitstop_ms();
+                self.trigger_impact(
+                    "factory:refresh".into(),
+                    "success".into(),
+                    if clear_reload { "CHANGES LOADED".into() } else { "SYNCED".into() },
+                    hs,
+                    cx,
+                );
                 self.mutate(
                     Call::FactoryRefresh { feature_id: s("feature"), clear_reload },
                     crate::optimistic::Mutation::FactoryRefresh { clear_reload, now },
@@ -579,16 +610,22 @@ impl Workspace {
                     self.opened.insert(id.clone());
                     if let Some(c) = self.chat(&id).cloned() {
                         if !c.alive {
-                            self.call(Call::ChatStart { chat_id: id.clone() }, cx);
+                            self.mutate(
+                                Call::ChatStart { chat_id: id.clone() },
+                                crate::optimistic::Mutation::ChatState { chat_id: id.clone(), state: "idle".into(), clear_waiting: false, alive: Some(true) },
+                                true,
+                                20.0,
+                                cx,
+                            );
                         }
                     } else {
                         self.call(Call::ChatStart { chat_id: id.clone() }, cx);
                     }
                     if let Some(fid) = s("feature") {
                         if let Some(feat) = self.model.factory.as_ref().and_then(|f| f.features.iter().find(|x| x.id == fid)).cloned() {
-                            self.call(
+                            self.mutate(
                                 Call::FactoryUpsertFeature {
-                                    id: feat.id,
+                                    id: feat.id.clone(),
                                     name: feat.name,
                                     slug: feat.slug,
                                     section_id: feat.section_id,
@@ -596,10 +633,19 @@ impl Workspace {
                                     orch_state: Some("live".into()),
                                     orch_log_entry: None,
                                 },
+                                crate::optimistic::Mutation::FactoryOrchState {
+                                    feature_id: feat.id,
+                                    orch_state: "live".into(),
+                                    orch_chat_id: Some(id.clone()),
+                                },
+                                true,
+                                15.0,
                                 cx,
                             );
                         }
                     }
+                    let hs = (self.hitstop_ms() * 3 / 4).min(45);
+                    self.trigger_impact("factory:orch".into(), "success".into(), "ORCH LIVE".into(), hs, cx);
                     if let Some(p) = self.all_worktrees().iter().find(|w| w.chat_ids.contains(&id)).map(|w| w.path.clone()) {
                         self.active_chat.insert(p.clone(), id.clone());
                         self.select(p, window, cx);
@@ -618,21 +664,34 @@ impl Workspace {
                     self.closed.insert(id.clone());
                     self.opened.remove(&id);
                     self.active_chat.retain(|_, c| c != &id);
-                    self.call(Call::ChatStop { chat_id: id }, cx);
+                    self.mutate(
+                        Call::ChatStop { chat_id: id.clone() },
+                        crate::optimistic::Mutation::ChatState { chat_id: id, state: "stopped".into(), clear_waiting: true, alive: Some(false) },
+                        true,
+                        15.0,
+                        cx,
+                    );
                     self.sync_selection(window, cx);
                 }
                 if let Some(fid) = s("feature") {
                     if let Some(feat) = self.model.factory.as_ref().and_then(|f| f.features.iter().find(|x| x.id == fid)).cloned() {
-                        self.call(
+                        self.mutate(
                             Call::FactoryUpsertFeature {
-                                id: feat.id,
+                                id: feat.id.clone(),
                                 name: feat.name,
                                 slug: feat.slug,
                                 section_id: feat.section_id,
-                                orch_chat_id: feat.orch_chat_id,
+                                orch_chat_id: feat.orch_chat_id.clone(),
                                 orch_state: Some("dormant".into()),
                                 orch_log_entry: None,
                             },
+                            crate::optimistic::Mutation::FactoryOrchState {
+                                feature_id: feat.id,
+                                orch_state: "dormant".into(),
+                                orch_chat_id: feat.orch_chat_id,
+                            },
+                            true,
+                            15.0,
                             cx,
                         );
                     }

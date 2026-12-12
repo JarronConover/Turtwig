@@ -227,6 +227,16 @@ struct ScriptOverlay {
     commands: Vec<Value>,
 }
 
+/** First-class 2-stage impact frame state (`stage == 1`: hitstop-hold + crisp flash; `stage == 2`: tinted settle). */
+#[derive(Default, Clone, Debug)]
+pub(crate) struct ImpactState {
+    pub(crate) serial: u64,
+    pub(crate) key: String,
+    pub(crate) kind: String,
+    pub(crate) label: String,
+    pub(crate) stage: u8,
+}
+
 /** The palette while it's drawn from settings (`views.palette`): the highlighted entry (what's typed is
 state `palette_query`). */
 #[derive(Default, Clone)]
@@ -467,6 +477,17 @@ pub struct Workspace {
     /** Optimistic mutations overlaid onto `self.model` until confirmed by the daemon or rolled back on error. */
     pub(crate) pending_mutations: Vec<crate::optimistic::PendingMutation>,
     mutation_serial: u64,
+    /** Linearizability fencing: highest seen per-host `model_rev` and `factory.rev` in the current connection. */
+    host_model_rev: HashMap<String, u64>,
+    host_factory_rev: HashMap<String, i64>,
+    stale_snapshots_dropped: u64,
+    /** Coyote time: last valid drop target + timestamp so releasing slightly after leaving a zone still lands. */
+    pub(crate) coyote_drop: Option<(crate::ui::render::DropHint, std::time::Instant)>,
+    /** Coyote time: pending hover-end grace timers per node id (cancelled if pointer re-enters in time). */
+    pub(crate) hover_coyote: HashMap<String, Task<()>>,
+    /** First-class 2-stage impact frame state (exposed as `.app.impact`). */
+    pub(crate) impact: ImpactState,
+    impact_serial: u64,
     pub(crate) pending_script: Vec<Value>,
     /** Which load of the scripts is current (a build for an older one is dropped). */
     pub(crate) script_generation: u64,
@@ -587,6 +608,19 @@ impl Workspace {
             if app {
                 let _ = std::process::Command::new("/bin/sh").arg("-c").arg(restart).spawn();
                 let _ = this.update(cx, |_, cx| cx.quit());
+                break;
+            }
+        });
+        let liveness_loop = cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let keep = this.update(cx, |ws, cx| {
+                if crate::optimistic::prune_expired(&mut ws.pending_mutations) > 0 {
+                    ws.merge_models();
+                    ws.ctx_rev += 1;
+                    cx.notify();
+                }
+            });
+            if keep.is_err() {
                 break;
             }
         });
@@ -779,6 +813,13 @@ impl Workspace {
             pending_requests: vec![],
             pending_mutations: vec![],
             mutation_serial: 0,
+            host_model_rev: HashMap::new(),
+            host_factory_rev: HashMap::new(),
+            stale_snapshots_dropped: 0,
+            coyote_drop: None,
+            hover_coyote: HashMap::new(),
+            impact: ImpactState::default(),
+            impact_serial: 0,
             pending_script: vec![],
             script_generation: 0,
             notify_actions: HashMap::new(),
@@ -808,7 +849,7 @@ impl Workspace {
             diff_geom: Default::default(),
             diff_scroll: HashMap::new(),
             focus: cx.focus_handle(),
-            _tasks: [watch, env_push, designer_listen, usage_loop, system_loop, update_loop].into_iter().chain(clicks).collect(),
+            _tasks: [watch, env_push, liveness_loop, designer_listen, usage_loop, system_loop, update_loop].into_iter().chain(clicks).collect(),
             _subscriptions: vec![],
             live_md: HashMap::new(),
             spelling: HashMap::new(),
@@ -1653,6 +1694,13 @@ impl Workspace {
             }
         }
         for (event, chat, from) in fired {
+            if event == "chat.finished" {
+                let hs = self.hitstop_ms();
+                self.trigger_impact(chat.id.clone(), "success".into(), "DONE".into(), (hs * 4 / 5).max(35), cx);
+            } else if event == "chat.waiting" {
+                let hs = self.hitstop_ms();
+                self.trigger_impact(chat.id.clone(), "warning".into(), "NEEDS YOU".into(), (hs * 4 / 5).max(35), cx);
+            }
             self.fire_event(&event, vec![("chat".into(), to_val(&self.chat_json(&chat))), ("from".into(), to_val(&Value::String(from)))], window, cx);
         }
     }
@@ -1919,6 +1967,9 @@ impl Workspace {
             Incoming::Connected => {
                 self.host_up.insert(host.to_string(), true);
                 self.down_since.remove(host);
+                // Fresh connection epoch: reset linearizability watermarks for this host.
+                self.host_model_rev.remove(host);
+                self.host_factory_rev.remove(host);
                 self.connected = self.host_up.values().any(|u| *u);
                 self.status = self.tr("connected", "Connected", &[]);
                 self.watching.retain(|_, h| h != host);
@@ -1950,6 +2001,17 @@ impl Workspace {
                 }
             }
             Incoming::Event(Event::Model(m)) => {
+                // Linearizability fence: drop any out-of-order / stale snapshot so state never regresses.
+                if is_stale_snapshot(&self.host_model_rev, &self.host_factory_rev, host, &m) {
+                    self.stale_snapshots_dropped += 1;
+                    return;
+                }
+                if m.model_rev > 0 {
+                    self.host_model_rev.insert(host.to_string(), m.model_rev);
+                }
+                if let Some(f) = &m.factory {
+                    self.host_factory_rev.insert(host.to_string(), f.rev);
+                }
                 let before: HashMap<String, String> = self.model.chats.iter().map(|c| (c.id.clone(), c.state.clone())).collect();
                 let unbacked = no_backup(&m).map(str::to_string);
                 let was_unbacked = self.models.get(host).and_then(no_backup).is_some();
@@ -2973,6 +3035,22 @@ impl Workspace {
                 "status": self.status,
                 "ssh_host": self.model.ssh_host,
                 "settings_error": self.settings_error,
+                "liveness": {
+                    "pending_mutations": self.pending_mutations.len(),
+                    "inflight_rpcs": self.remotes.values().map(|r| r.inflight_count()).sum::<usize>(),
+                    "stale_fenced": self.stale_snapshots_dropped,
+                    "model_revs": self.host_model_rev,
+                    "healthy": self.connected && self.pending_mutations.len() < 16,
+                },
+                "impact": {
+                    "active": self.impact.stage > 0,
+                    "flash": self.impact.stage == 1,
+                    "settle": self.impact.stage == 2,
+                    "stage": self.impact.stage,
+                    "key": self.impact.key,
+                    "kind": self.impact.kind,
+                    "label": self.impact.label,
+                },
                 "errors": self.exprs.errors.borrow().iter().chain(self.settings.warnings.iter()).cloned().collect::<Vec<_>>(),
             },
             "now": now,
@@ -4700,7 +4778,99 @@ impl Workspace {
         }
     }
 
-    /** Applies `kind` to the local model immediately, sends `call` to its daemon, and rolls back with a toast on failure. */
+    /** Configured coyote time forgiveness window (ms) for drag-drop and hover disclosures. */
+    pub(crate) fn coyote_ms(&self) -> u64 {
+        if self.settings.get("motion.enabled").and_then(Value::as_bool) == Some(false) {
+            return 0;
+        }
+        self.settings.num("motion.coyote_ms", 160.).clamp(0., 500.) as u64
+    }
+
+    /** Configured hitstop freeze-frame duration (ms) for high-impact state transitions. */
+    pub(crate) fn hitstop_ms(&self) -> u64 {
+        if self.settings.get("motion.enabled").and_then(Value::as_bool) == Some(false) {
+            return 0;
+        }
+        self.settings.num("motion.hitstop_ms", 55.).clamp(0., 200.) as u64
+    }
+
+    /** Records an active drop target and refreshes its coyote-time window. */
+    pub(crate) fn record_drop_hint(&mut self, hint: crate::ui::render::DropHint) {
+        self.coyote_drop = Some((hint.clone(), std::time::Instant::now()));
+        self.drop_hint = Some(hint);
+    }
+
+    /** Consumes the current drop target, or falls back to the last valid target within `coyote_ms`. */
+    pub(crate) fn take_drop_hint_with_coyote(&mut self, drop_key: &str) -> Option<crate::ui::render::DropHint> {
+        if let Some(h) = self.drop_hint.take() {
+            self.coyote_drop = None;
+            if h.key == drop_key {
+                return Some(h);
+            }
+        }
+        let grace = self.coyote_ms();
+        if grace > 0 {
+            if let Some((h, at)) = self.coyote_drop.take() {
+                if h.key == drop_key && at.elapsed().as_millis() as u64 <= grace {
+                    return Some(h);
+                }
+            }
+        }
+        None
+    }
+
+    /** Fires the 3-beat game-feel choreography: Hitstop freeze -> High-contrast Flash Frame -> Tinted Settle Frame -> Clear. */
+    pub(crate) fn trigger_impact(
+        &mut self,
+        key: String,
+        kind: String,
+        label: String,
+        hitstop_ms: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.get("motion.enabled").and_then(Value::as_bool) == Some(false) {
+            return;
+        }
+        self.motion.borrow_mut().trigger_hitstop(hitstop_ms);
+        self.impact_serial += 1;
+        let serial = self.impact_serial;
+        self.impact = ImpactState { serial, key, kind, label, stage: 1 };
+        self.ctx_rev += 1;
+        cx.notify();
+
+        let flash_ms = hitstop_ms + 115;
+        let settle_ms = hitstop_ms + 680;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(flash_ms)).await;
+            let cont = this
+                .update(cx, |ws, cx| {
+                    if ws.impact.serial == serial {
+                        ws.impact.stage = 2;
+                        ws.ctx_rev += 1;
+                        cx.notify();
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if !cont {
+                return;
+            }
+            cx.background_executor().timer(Duration::from_millis(settle_ms.saturating_sub(flash_ms))).await;
+            let _ = this.update(cx, |ws, cx| {
+                if ws.impact.serial == serial {
+                    ws.impact = ImpactState::default();
+                    ws.ctx_rev += 1;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /** Applies `kind` to the local model immediately, sends `call` to its daemon with bounded liveness timeout,
+    and rolls back with a toast on failure or timeout. */
     pub(crate) fn mutate(
         &mut self,
         call: Call,
@@ -4711,7 +4881,7 @@ impl Workspace {
     ) {
         let host = self.route_host(&call);
         let remote = self.remote_for_host(&host);
-        let (req_id, rx) = remote.start_call(call);
+        let (req_id, rx) = remote.start_call_with_timeout(call, Duration::from_secs_f64(ttl_secs.max(5.0)));
         let serial = self.push_optimistic(host, Some(req_id), kind, retire_on_ack, ttl_secs);
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -4735,6 +4905,8 @@ impl Workspace {
 
     /** Dismisses a waiting card optimistically (state -> working) while sending the answer keys. */
     pub(crate) fn answer_waiting(&mut self, chat_id: &str, keys: Vec<String>, cx: &mut Context<Self>) {
+        let hs = self.hitstop_ms();
+        self.trigger_impact(chat_id.to_string(), "accent".into(), "SENT".into(), (hs * 4 / 5).max(35), cx);
         self.mutate(
             Call::ChatKeys { chat_id: chat_id.to_string(), keys },
             crate::optimistic::Mutation::ChatState {
@@ -6767,4 +6939,58 @@ pub(crate) struct PendingMove {
     pub before: Option<String>,
     pub host_before: Option<String>,
     pub at: std::time::Instant,
+}
+
+/** Linearizability fence: returns true when `incoming` has a strictly older monotonic `model_rev`
+or `factory.rev` than a snapshot already accepted from `host` in the current connection epoch. */
+pub(crate) fn is_stale_snapshot(
+    host_model_rev: &HashMap<String, u64>,
+    host_factory_rev: &HashMap<String, i64>,
+    host: &str,
+    incoming: &Model,
+) -> bool {
+    if incoming.model_rev > 0 {
+        if let Some(&prev) = host_model_rev.get(host) {
+            if incoming.model_rev < prev {
+                return true;
+            }
+        }
+    }
+    if let Some(f) = &incoming.factory {
+        if f.rev > 0 {
+            if let Some(&prev_f) = host_factory_rev.get(host) {
+                if f.rev < prev_f {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod linearizability_tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn stale_model_rev_and_factory_rev_are_fenced() {
+        let mut mrev = HashMap::new();
+        let mut frev = HashMap::new();
+        mrev.insert("box".into(), 10u64);
+        frev.insert("box".into(), 5i64);
+
+        let mut stale_model = Model::default();
+        stale_model.model_rev = 9;
+        assert!(is_stale_snapshot(&mrev, &frev, "box", &stale_model));
+
+        let mut stale_factory = Model::default();
+        stale_factory.model_rev = 11;
+        stale_factory.factory = Some(agent_box_protocol::FactorySnapshot { rev: 4, ..Default::default() });
+        assert!(is_stale_snapshot(&mrev, &frev, "box", &stale_factory));
+
+        let mut fresh = Model::default();
+        fresh.model_rev = 11;
+        fresh.factory = Some(agent_box_protocol::FactorySnapshot { rev: 6, ..Default::default() });
+        assert!(!is_stale_snapshot(&mrev, &frev, "box", &fresh));
+    }
 }

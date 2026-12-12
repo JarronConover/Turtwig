@@ -163,7 +163,31 @@ pub struct FeatureUpsert<'a> {
     pub orch_log_entry: Option<&'a str>,
 }
 
+/** Execute a write closure inside a `BEGIN IMMEDIATE` transaction (or reuse an enclosing transaction).
+Acquiring the SQLite RESERVED write lock up front guarantees strict serializability / linearizability
+across concurrent CLI, ingester, worker, and daemon writers while eliminating read-to-write upgrade deadlocks. */
+fn with_immediate_tx<T, F>(conn: &Connection, f: F) -> rusqlite::Result<T>
+where
+    F: FnOnce(&Connection) -> rusqlite::Result<T>,
+{
+    if !conn.is_autocommit() {
+        return f(conn);
+    }
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    match f(conn) {
+        Ok(v) => {
+            conn.execute_batch("COMMIT")?;
+            Ok(v)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
 pub fn upsert_feature(conn: &Connection, f: &FeatureUpsert, now: f64) -> rusqlite::Result<i64> {
+    with_immediate_tx(conn, |conn| {
     let existing: Option<(String, u32, Option<f64>, String)> = conn
         .query_row(
             "SELECT orch_state, orch_passes, orch_last_at, orch_log_json FROM factory_features WHERE id = ?1",
@@ -200,6 +224,7 @@ pub fn upsert_feature(conn: &Connection, f: &FeatureUpsert, now: f64) -> rusqlit
         params![f.id, f.name, f.slug, f.section_id, f.orch_chat_id, state, passes, last_at, log_json, now],
     )?;
     bump_rev(conn)
+    })
 }
 
 pub struct LegUpsert<'a> {
@@ -224,6 +249,7 @@ pub struct LegUpsert<'a> {
 /** Upsert a leg. When `phase` changes, records the completed phase in `factory_transitions` with its exact
 duration and stamps a fresh `phase_since = now`. When `phase` is unchanged, preserves `phase_since`. */
 pub fn upsert_leg(conn: &Connection, l: &LegUpsert, now: f64) -> rusqlite::Result<(bool, i64)> {
+    with_immediate_tx(conn, |conn| {
     let phase = normalize_phase(l.phase);
     let (step, _, _, _) = phase_meta(phase);
     // Ensure parent feature exists so feature rollups never orphan a leg.
@@ -313,15 +339,18 @@ pub fn upsert_leg(conn: &Connection, l: &LegUpsert, now: f64) -> rusqlite::Resul
     }
     let rev = bump_rev(conn)?;
     Ok((phase_changed, rev))
+    })
 }
 
 pub fn delete_leg(conn: &Connection, id: &str) -> rusqlite::Result<(usize, i64)> {
+    with_immediate_tx(conn, |conn| {
     let n = conn.execute("DELETE FROM factory_legs WHERE id = ?1", params![id])?;
     let _ = conn.execute("DELETE FROM factory_claims WHERE leg_id = ?1", params![id]);
     let _ = conn.execute("DELETE FROM factory_needs WHERE leg_id = ?1", params![id]);
     let _ = conn.execute("DELETE FROM factory_transitions WHERE leg_id = ?1", params![id]);
     let rev = bump_rev(conn)?;
     Ok((n, rev))
+    })
 }
 
 pub fn need_post(
@@ -335,6 +364,7 @@ pub fn need_post(
     recommend: Option<&str>,
     now: f64,
 ) -> rusqlite::Result<i64> {
+    with_immediate_tx(conn, |conn| {
     let opts_json = serde_json::to_string(options).unwrap_or_else(|_| "[]".into());
     conn.execute(
         "INSERT INTO factory_needs (id, leg_id, feature_id, title, problem, options_json, recommend, created_at, updated_at, resolved_at, resolution)
@@ -352,14 +382,17 @@ pub fn need_post(
         params![id, leg_id, feature_id, title, problem, opts_json, recommend, now],
     )?;
     bump_rev(conn)
+    })
 }
 
 pub fn need_mark_raised(conn: &Connection, id: &str, chat_id: &str) -> rusqlite::Result<i64> {
+    with_immediate_tx(conn, |conn| {
     conn.execute(
         "UPDATE factory_needs SET raised_chat = ?2 WHERE id = ?1 AND resolved_at IS NULL",
         params![id, chat_id],
     )?;
     bump_rev(conn)
+    })
 }
 
 pub fn need_resolve(
@@ -370,6 +403,7 @@ pub fn need_resolve(
     note: Option<&str>,
     now: f64,
 ) -> rusqlite::Result<(bool, i64)> {
+    with_immediate_tx(conn, |conn| {
     let leg_info: Option<(String, String)> = conn
         .query_row(
             "SELECT leg_id, feature_id FROM factory_needs WHERE id = ?1 AND resolved_at IS NULL",
@@ -414,6 +448,7 @@ pub fn need_resolve(
     }
     let rev = bump_rev(conn)?;
     Ok((n > 0, rev))
+    })
 }
 
 /** Atomically claim a leg. Fails with the current owner if another live unexpired claim holds it. */
@@ -425,6 +460,7 @@ pub fn claim_leg(
     ttl_secs: Option<f64>,
     now: f64,
 ) -> rusqlite::Result<Result<i64, String>> {
+    with_immediate_tx(conn, |conn| {
     let ttl = ttl_secs.unwrap_or(DEFAULT_CLAIM_TTL_SECS).max(30.0);
     let expires = now + ttl;
     let existing: Option<(String, String, f64)> = conn
@@ -451,18 +487,22 @@ pub fn claim_leg(
     )?;
     let rev = bump_rev(conn)?;
     Ok(Ok(rev))
+    })
 }
 
 pub fn release_leg(conn: &Connection, leg_id: &str, owner: Option<&str>) -> rusqlite::Result<(usize, i64)> {
+    with_immediate_tx(conn, |conn| {
     let n = match owner {
         Some(o) => conn.execute("DELETE FROM factory_claims WHERE leg_id = ?1 AND owner = ?2", params![leg_id, o])?,
         None => conn.execute("DELETE FROM factory_claims WHERE leg_id = ?1", params![leg_id])?,
     };
     let rev = bump_rev(conn)?;
     Ok((n, rev))
+    })
 }
 
 pub fn set_reload(conn: &Connection, pending: bool, note: Option<&str>) -> rusqlite::Result<i64> {
+    with_immediate_tx(conn, |conn| {
     meta_set(conn, "pending_reload", if pending { "1" } else { "0" })?;
     if let Some(n) = note {
         meta_set(conn, "pending_reload_note", n)?;
@@ -470,9 +510,11 @@ pub fn set_reload(conn: &Connection, pending: bool, note: Option<&str>) -> rusql
         meta_set(conn, "pending_reload_note", "")?;
     }
     bump_rev(conn)
+    })
 }
 
 pub fn request_refresh(conn: &Connection, clear_reload: bool, now: f64) -> rusqlite::Result<i64> {
+    with_immediate_tx(conn, |conn| {
     meta_set(conn, "refresh_requested_at", &format!("{now:.3}"))?;
     meta_set(conn, "last_sync_at", &format!("{now:.3}"))?;
     if clear_reload {
@@ -480,6 +522,7 @@ pub fn request_refresh(conn: &Connection, clear_reload: bool, now: f64) -> rusql
         meta_set(conn, "pending_reload_note", "")?;
     }
     bump_rev(conn)
+    })
 }
 
 /** Build the complete deterministic FactorySnapshot, deriving every feature's aggregate status
@@ -1041,5 +1084,40 @@ mod tests {
         // Release by wrong owner does nothing
         assert_eq!(release_leg(&c, "l1", Some("worker-1")).unwrap().0, 0);
         assert_eq!(release_leg(&c, "l1", Some("worker-2")).unwrap().0, 1);
+    }
+
+    #[test]
+    fn concurrent_immediate_tx_claims_are_linearizable_and_deadlock_free() {
+        let dir = std::env::temp_dir().join(format!("abx-factory-lin-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_file = dir.join("boxd.db");
+        {
+            let c = Connection::open(&db_file).unwrap();
+            c.pragma_update(None, "journal_mode", "WAL").unwrap();
+            init(&c).unwrap();
+        }
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let wins = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut threads = vec![];
+        for i in 0..8 {
+            let db_file = db_file.clone();
+            let barrier = barrier.clone();
+            let wins = wins.clone();
+            threads.push(std::thread::spawn(move || {
+                let c = Connection::open(&db_file).unwrap();
+                c.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+                barrier.wait();
+                let res = claim_leg(&c, "contended-leg", &format!("worker-{i}"), "fix", Some(120.0), 1000.0)
+                    .expect("no SQLITE_BUSY deadlock");
+                if res.is_ok() {
+                    wins.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }));
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(wins.load(std::sync::atomic::Ordering::SeqCst), 1, "exactly one concurrent worker wins atomic claim");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -38,6 +38,15 @@ struct Conn {
     dirty_acks: AtomicBool,
 }
 
+/** Poison-safe lock acquisition so an unrelated thread panic can never poison or deadlock the daemon.
+Strict lock hierarchy (deadlock freedom):
+  1. Never hold any lock across blocking I/O, SQLite, subprocesses, or channel sends.
+  2. When cloning subscriber acks, `conns` may acquire `Conn::applied_req_ids` (never reversed).
+  3. `model`, `states`, and `wake` are independent leaf locks (never nested). */
+fn lock_or_recover<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl Conn {
     fn event(&self, e: Event) {
         let _ = self.tx.send(encode(&ServerMessage::Event(e)));
@@ -47,7 +56,7 @@ impl Conn {
         if id == 0 {
             return;
         }
-        let mut q = self.applied_req_ids.lock().unwrap();
+        let mut q = lock_or_recover(&self.applied_req_ids);
         if q.len() >= 64 {
             q.pop_front();
         }
@@ -56,7 +65,7 @@ impl Conn {
     }
 
     fn snapshot_acks(&self) -> (Vec<u64>, bool) {
-        let ids: Vec<u64> = self.applied_req_ids.lock().unwrap().iter().copied().collect();
+        let ids: Vec<u64> = lock_or_recover(&self.applied_req_ids).iter().copied().collect();
         let dirty = self.dirty_acks.swap(false, Ordering::SeqCst);
         (ids, dirty)
     }
@@ -67,6 +76,7 @@ struct Shared {
     model: Mutex<Option<Model>>,
     states: Mutex<model::ChatStates>,
     last_seq: AtomicI64,
+    model_rev: AtomicU64,
     wake: (Mutex<(bool, bool)>, Condvar),
     caches: Arc<model::Caches>,
     next_term: AtomicU64,
@@ -75,20 +85,20 @@ struct Shared {
 impl Shared {
     fn poke(&self) {
         let (m, c) = &self.wake;
-        m.lock().unwrap().0 = true;
+        lock_or_recover(m).0 = true;
         c.notify_all();
     }
 
     /** Wake `model_loop` right away, skipping `model_debounce_ms` (e.g. interactive menu open/close). */
     fn poke_now(&self) {
         let (m, c) = &self.wake;
-        let mut w = m.lock().unwrap();
+        let mut w = lock_or_recover(m);
         *w = (true, true);
         c.notify_all();
     }
 
     fn apply_event(&self, e: &agent_box_protocol::HookEvent) {
-        model::apply_hook(&mut self.states.lock().unwrap(), e);
+        model::apply_hook(&mut lock_or_recover(&self.states), e);
     }
 }
 
@@ -110,6 +120,7 @@ pub fn run() -> anyhow::Result<()> {
         model: Mutex::new(None),
         states: Mutex::new(HashMap::new()),
         last_seq: AtomicI64::new(db::max_seq(&conn)),
+        model_rev: AtomicU64::new(0),
         wake: (Mutex::new((true, false)), Condvar::new()),
         caches: Arc::new(model::Caches::default()),
         next_term: AtomicU64::new(1),
@@ -208,7 +219,8 @@ fn event_loop(shared: &Arc<Shared>) {
         }
         let last = rows.last().map(|e| e.seq).unwrap_or(seq);
         shared.last_seq.store(last, Ordering::SeqCst);
-        for c in shared.conns.lock().unwrap().iter() {
+        let conns: Vec<Arc<Conn>> = lock_or_recover(&shared.conns).clone();
+        for c in conns {
             if !c.subscribed.load(Ordering::SeqCst) {
                 continue;
             }
@@ -226,9 +238,9 @@ fn event_loop(shared: &Arc<Shared>) {
 fn model_loop(shared: &Arc<Shared>) {
     let urgent = {
         let (m, c) = &shared.wake;
-        let mut woke = m.lock().unwrap();
+        let mut woke = lock_or_recover(m);
         if !woke.0 {
-            woke = c.wait_timeout(woke, config::ms("model_poll_ms", 2000)).unwrap().0;
+            woke = c.wait_timeout(woke, config::ms("model_poll_ms", 2000)).unwrap_or_else(|e| e.into_inner()).0;
         }
         let urgent = woke.1;
         *woke = (false, false);
@@ -240,15 +252,12 @@ fn model_loop(shared: &Arc<Shared>) {
     // Where `build_unwatched` is off (the Mac, where every build polls super.engineering), build only while
     // someone is watching.
     if !hosts::flag("build_unwatched", !cfg!(target_os = "macos"))
-        && !shared.conns.lock().unwrap().iter().any(|c| c.subscribed.load(Ordering::SeqCst)) {
-        *shared.model.lock().unwrap() = None;
+        && !lock_or_recover(&shared.conns).iter().any(|c| c.subscribed.load(Ordering::SeqCst)) {
+        *lock_or_recover(&shared.model) = None;
         return;
     }
     // Snapshot completed mutation IDs BEFORE `model::build()` so concurrent mutations aren't prematurely acked.
-    let sub_acks: Vec<(Arc<Conn>, Vec<u64>, bool)> = shared
-        .conns
-        .lock()
-        .unwrap()
+    let sub_acks: Vec<(Arc<Conn>, Vec<u64>, bool)> = lock_or_recover(&shared.conns)
         .iter()
         .filter(|c| c.subscribed.load(Ordering::SeqCst))
         .map(|c| {
@@ -256,24 +265,40 @@ fn model_loop(shared: &Arc<Shared>) {
             (c.clone(), ids, dirty)
         })
         .collect();
-    let states = shared.states.lock().unwrap().clone();
+    let states = lock_or_recover(&shared.states).clone();
     let mut next = model::build(&shared.caches, &states, shared.last_seq.load(Ordering::SeqCst));
     if let Ok(db) = db::open() {
         if config::get("inbox_post_waiting").and_then(|v| v.as_bool()).unwrap_or(true) {
-            let before = shared.model.lock().unwrap().as_ref().map(|m| m.chats.iter().map(|c| (c.id.clone(), c.state.clone())).collect::<HashMap<_, _>>());
+            let before = lock_or_recover(&shared.model).as_ref().map(|m| m.chats.iter().map(|c| (c.id.clone(), c.state.clone())).collect::<HashMap<_, _>>());
             post_waiting(&db, before.as_ref(), &next.chats);
         }
         next.inbox = db::inbox_unread(&db);
         next.factory = Some(factory::snapshot(&db, util::now()));
     }
-    let changed = shared.model.lock().unwrap().as_ref() != Some(&next);
+    let changed = {
+        let prev = lock_or_recover(&shared.model);
+        match prev.as_ref() {
+            Some(old) => {
+                let mut cmp = old.clone();
+                cmp.model_rev = next.model_rev;
+                cmp != next
+            }
+            None => true,
+        }
+    };
     if changed {
-        *shared.model.lock().unwrap() = Some(next.clone());
+        next.model_rev = shared.model_rev.fetch_add(1, Ordering::SeqCst) + 1;
+        *lock_or_recover(&shared.model) = Some(next.clone());
+    } else {
+        next.model_rev = shared.model_rev.load(Ordering::SeqCst);
     }
     for (c, acks, dirty) in sub_acks {
         if changed || dirty {
             let mut m = next.clone();
             m.applied_req_ids = acks;
+            if dirty && !changed {
+                m.model_rev = shared.model_rev.fetch_add(1, Ordering::SeqCst) + 1;
+            }
             c.event(Event::Model(m));
         }
     }

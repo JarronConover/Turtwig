@@ -15,6 +15,8 @@ struct UiState {
     active_leg: String,
     open: bool,
     orch_open: bool,
+    leg_details_open: bool,
+    hovered_leg: Option<String>,
     last_selected_wt: String,
     last_selected_chat: String,
     // Track previous phases to automatically fire 2-stage impact frames on live transitions!
@@ -38,6 +40,8 @@ impl Default for UiState {
             active_leg: String::new(),
             open: true,
             orch_open: false,
+            leg_details_open: false,
+            hovered_leg: None,
             last_selected_wt: String::new(),
             last_selected_chat: String::new(),
             prev_phases: HashMap::new(),
@@ -88,6 +92,8 @@ fn tone_tint(tone: &str) -> &'static str {
 }
 
 fn trigger_leg_impact(leg_id: String, label: String) {
+    // 3-beat choreography: 55ms GPUI motion hitstop -> high-contrast flash frame -> tinted settle frame.
+    ab::run(json!({ "do": "ui.hitstop", "ms": 55 }));
     UI.with(|c| {
         let mut st = c.borrow_mut();
         st.impact_leg = Some(leg_id.clone());
@@ -96,7 +102,7 @@ fn trigger_leg_impact(leg_id: String, label: String) {
     });
     publish(&ab::context());
     let l2 = leg_id.clone();
-    ab::after(140, move || {
+    ab::after(165, move || {
         UI.with(|c| {
             let mut st = c.borrow_mut();
             if st.impact_leg.as_deref() == Some(l2.as_str()) {
@@ -119,13 +125,14 @@ fn trigger_leg_impact(leg_id: String, label: String) {
 }
 
 fn trigger_global_impact(label: String) {
+    ab::run(json!({ "do": "ui.hitstop", "ms": 55 }));
     UI.with(|c| {
         let mut st = c.borrow_mut();
         st.impact_global = 1;
         st.impact_global_label = label;
     });
     publish(&ab::context());
-    ab::after(160, || {
+    ab::after(170, || {
         UI.with(|c| c.borrow_mut().impact_global = 2);
         publish(&ab::context());
     });
@@ -402,8 +409,23 @@ fn publish(ctx: &Value) {
             let mr_text = l["mr_number"].as_u64().map(|n| format!("!{n}")).unwrap_or_else(|| "—".into());
             let total_mins = ((now - created).max(0.0) / 60.0) as u64;
             let round = l["round"].as_u64().unwrap_or(1);
+            let history: Vec<Value> = l["history"]
+                .as_array()
+                .unwrap_or(&empty_vec)
+                .iter()
+                .rev()
+                .take(8)
+                .map(|h| {
+                    let dur = h["duration_secs"].as_f64().map(fmt_clock).unwrap_or_else(|| "—".into());
+                    json!({
+                        "phase": h["phase"].as_str().unwrap_or(""),
+                        "duration": dur,
+                        "note": h["note"].as_str().unwrap_or(""),
+                    })
+                })
+                .collect();
 
-            json!({
+            let mut leg_val = json!({
                 "id": id,
                 "feature_id": l["feature_id"],
                 "title": l["title"],
@@ -429,19 +451,29 @@ fn publish(ctx: &Value) {
                 "worker": l["worker"].as_str().unwrap_or(""),
                 "detail": l["detail"].as_str().unwrap_or(""),
                 "focused": focused,
-                "has_need": open_need.is_some(),
-                "need_id": need_id,
-                "needs_title": needs_title,
-                "needs_a_key": needs_a_key,
-                "needs_a": needs_a,
-                "needs_b_key": needs_b_key,
-                "needs_b": needs_b,
-                "has_needs_b": has_needs_b,
-                "impact_flash": impact_stage == 1,
-                "impact_settle": impact_stage == 2,
-                "impact_any": impact_stage > 0,
-                "impact_label": if is_impact { st.impact_label.clone() } else { String::new() },
-            })
+            });
+            if let Some(m) = leg_val.as_object_mut() {
+                m.insert("branch".into(), json!(l["branch"].as_str().unwrap_or("—")));
+                m.insert("worktree_path".into(), json!(l["worktree_path"].as_str().unwrap_or("")));
+                m.insert("claim_owner".into(), json!(l["claim_owner"].as_str().unwrap_or("")));
+                m.insert("has_history".into(), json!(!history.is_empty()));
+                m.insert("history".into(), json!(history));
+                m.insert("details_open".into(), json!(st.leg_details_open));
+                m.insert("hovered".into(), json!(st.hovered_leg.as_deref() == Some(id)));
+                m.insert("has_need".into(), json!(open_need.is_some()));
+                m.insert("need_id".into(), json!(need_id));
+                m.insert("needs_title".into(), json!(needs_title));
+                m.insert("needs_a_key".into(), json!(needs_a_key));
+                m.insert("needs_a".into(), json!(needs_a));
+                m.insert("needs_b_key".into(), json!(needs_b_key));
+                m.insert("needs_b".into(), json!(needs_b));
+                m.insert("has_needs_b".into(), json!(has_needs_b));
+                m.insert("impact_flash".into(), json!(impact_stage == 1));
+                m.insert("impact_settle".into(), json!(impact_stage == 2));
+                m.insert("impact_any".into(), json!(impact_stage > 0));
+                m.insert("impact_label".into(), json!(if is_impact { st.impact_label.clone() } else { String::new() }));
+            }
+            leg_val
         };
 
         let feature_legs: Vec<Value> = raw_legs
@@ -575,9 +607,37 @@ fn init() {
             let mut st = c.borrow_mut();
             if let Some(l) = ctx["factory"]["legs"].as_array().and_then(|a| a.iter().find(|x| x["id"].as_str() == Some(lid.as_str()))) {
                 st.active_feature = l["feature_id"].as_str().unwrap_or("").to_string();
+                if st.active_leg != lid {
+                    st.leg_details_open = false;
+                }
                 st.active_leg = lid;
                 st.level = "leg".into();
                 st.open = true;
+            }
+        });
+        publish(&ctx);
+    });
+
+    ab::action("quest.toggle_leg_details", |_, ctx| {
+        UI.with(|c| {
+            let mut st = c.borrow_mut();
+            st.leg_details_open = !st.leg_details_open;
+        });
+        publish(&ctx);
+    });
+
+    ab::action("quest.hover_leg", |args, ctx| {
+        let lid = args["id"].as_str().map(str::to_string).filter(|s| !s.is_empty());
+        UI.with(|c| c.borrow_mut().hovered_leg = lid);
+        publish(&ctx);
+    });
+
+    ab::action("quest.hover_leg_end", |args, ctx| {
+        let lid = args["id"].as_str().unwrap_or("");
+        UI.with(|c| {
+            let mut st = c.borrow_mut();
+            if st.hovered_leg.as_deref() == Some(lid) {
+                st.hovered_leg = None;
             }
         });
         publish(&ctx);

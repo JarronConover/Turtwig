@@ -112,7 +112,11 @@
     // How often spinners and pulsing lines redraw (each redraws the region around it). 0 holds them still.
     "animation_fps": 60,
     // How often pulsing lines (a running step) and indeterminate bars redraw: slow fades need far fewer.
-    "pulse_fps": 20
+    "pulse_fps": 20,
+    // Game-feel ergonomics: coyote_ms gives drop-zones and hover disclosures a forgiveness grace window;
+    // hitstop_ms freezes layout glide briefly at high-impact moments before spring motion and impact frames land.
+    "coyote_ms": 160,
+    "hitstop_ms": 55
   },
 
   "state": {
@@ -531,8 +535,8 @@
         "height": "{{ if .props.w.drop_gap then 66 else 33 end }}",
         "padding": "{{ (if .props.w.drop_gap then 33 else 0 end) as $top | (if .props.child then [0, 12, 0, 30] elif .props.in_section then [0, 12, 0, 8] else [0, 12, 0, 27] end) | .[0] = $top }}",
         "gap": 8, "align": "center", "radius": 8, "border": 1, "cursor": "pointer",
-        "border_color": "{{ if .props.w.selected then \"@selection_border\" else \"transparent\" end }}",
-        "background": "{{ if .props.w.selected then \"@selection\" else \"transparent\" end }}",
+        "border_color": "{{ if .app.impact.active and ((.app.impact.key == .props.w.path) or ((.props.w.chat_ids // []) | index(.app.impact.key))) then (if .app.impact.flash then \"#ffffff\" elif .app.impact.kind == \"warning\" then \"@warning\" elif .app.impact.kind == \"success\" then \"@success\" else \"@accent\" end) elif .props.w.selected then \"@selection_border\" else \"transparent\" end }}",
+        "background": "{{ if .app.impact.active and ((.app.impact.key == .props.w.path) or ((.props.w.chat_ids // []) | index(.app.impact.key))) then (if .app.impact.flash then \"#ffffff28\" elif .app.impact.kind == \"warning\" then \"@waiting_bg\" elif .app.impact.kind == \"success\" then \"#5ec28b1c\" else \"#6b9eff1a\" end) elif .props.w.selected then \"@selection\" else \"transparent\" end }}",
         "hover": "{{ if .props.w.selected then {} else {\"background\": \"@hover\"} end }}",
         "opacity": "{{ if .props.w.offline then 0.5 else 1 end }}",
         "position": "relative"
@@ -2230,6 +2234,16 @@
                 { "type": "divider", "style": { "margin": [2, 0, 0, 0] } }
               ]
             },
+            {
+              "type": "row",
+              "style": { "align": "center", "gap": 8, "padding": [4, 8], "radius": 6, "background": "@hover" },
+              "children": [
+                { "type": "box", "style": { "width": 6, "height": 6, "radius": 3, "background": "{{ if .app.liveness.healthy then \"@success\" else \"@warning\" end }}" } },
+                { "type": "text", "props": { "text": "Sync & liveness" }, "style": { "font_size": 11.5, "font_weight": "semibold", "color": "@text" } },
+                { "type": "spacer" },
+                { "type": "text", "props": { "text": "{{ .app.liveness.pending_mutations }} pending · {{ .app.liveness.inflight_rpcs }} rpc · {{ .app.liveness.stale_fenced }} fenced" }, "style": { "font_size": 11, "font_family": "@font_mono", "color": "@text_faint" } }
+              ]
+            },
             { "type": "text", "props": { "text": "Updates every {{ .settings.system.open_poll_secs // 2 }} s while this is open. On a container (the box), CPU and memory are its share: its CPU quota and memory limit." }, "style": { "font_size": 11.5, "color": "@text_faint", "margin": [-6, 0, 0, 0] } }
           ]
         }
@@ -2945,7 +2959,11 @@
                     "border_color": "{{ if .l.impact_any then \"#ffffff\" elif .l.tone == \"needs\" then \"@warning\" else \"@line\" end }}",
                     "cursor": "pointer", "hover": { "border_color": "@selection_border" }
                   },
-                  "on": { "click": { "do": "quest.go_leg", "id": "{{ .l.id }}" } },
+                  "on": {
+                    "click": { "do": "quest.go_leg", "id": "{{ .l.id }}" },
+                    "hover_start": { "do": "quest.hover_leg", "id": "{{ .l.id }}" },
+                    "hover_end": { "do": "quest.hover_leg_end", "id": "{{ .l.id }}" }
+                  },
                   "children": [
                     {
                       "type": "row",
@@ -3089,6 +3107,52 @@
                       ]
                     },
                     { "type": "text", "props": { "text": "{{ .data.quest.leg.detail }} · {{ .data.quest.leg.mr }} · {{ .data.quest.leg.ci }}" }, "style": { "font_size": 11, "color": "{{ if .data.quest.leg.impact_flash then \"#111214\" else \"@text_muted\" end }}" } },
+                    {
+                      "type": "column",
+                      "style": { "gap": 6, "padding": [4, 0, 0, 0], "border_top": 1, "border_color": "@line" },
+                      "children": [
+                        {
+                          "type": "row",
+                          "style": { "align": "center", "gap": 5, "cursor": "pointer", "padding": [2, 0], "hover": { "color": "@text" } },
+                          "on": { "click": "quest.toggle_leg_details" },
+                          "children": [
+                            { "type": "icon", "props": { "name": "{{ if .data.quest.leg.details_open then \"chevron-down\" else \"chevron-right\" end }}", "size": 11, "color": "@text_faint" } },
+                            { "type": "text", "props": { "text": "Details & history" }, "style": { "font_size": 10.5, "color": "@text_faint" } },
+                            { "type": "spacer" },
+                            { "type": "text", "props": { "text": "{{ .data.quest.leg.meta }}" }, "style": { "font_size": 10, "font_family": "@font_mono", "color": "@text_faint" } }
+                          ]
+                        },
+                        {
+                          "if": ".data.quest.leg.details_open",
+                          "type": "column",
+                          "style": { "gap": 4, "padding": [4, 6], "radius": 6, "background": "@hover" },
+                          "animate": { "from": { "opacity": 0, "y": -4 }, "duration": 120 },
+                          "children": [
+                            { "type": "text", "props": { "text": "branch: {{ .data.quest.leg.branch }}" }, "style": { "font_size": 10.5, "font_family": "@font_mono", "color": "@text_muted", "truncate": true } },
+                            { "if": "(.data.quest.leg.worker | length) > 0", "type": "text", "props": { "text": "worker: {{ .data.quest.leg.worker }}" }, "style": { "font_size": 10.5, "font_family": "@font_mono", "color": "@text_muted", "truncate": true } },
+                            { "if": "(.data.quest.leg.claim_owner | length) > 0", "type": "text", "props": { "text": "claim: {{ .data.quest.leg.claim_owner }}" }, "style": { "font_size": 10.5, "font_family": "@font_mono", "color": "@text_faint", "truncate": true } },
+                            {
+                              "if": ".data.quest.leg.has_history",
+                              "type": "column",
+                              "style": { "gap": 2, "padding": [3, 0, 0, 0], "border_top": 1, "border_color": "@line" },
+                              "children": [
+                                {
+                                  "for": ".data.quest.leg.history // []",
+                                  "as": "h",
+                                  "type": "row",
+                                  "style": { "align": "center", "gap": 6 },
+                                  "children": [
+                                    { "type": "text", "props": { "text": "{{ .h.phase }}" }, "style": { "font_size": 10, "color": "@text_muted" } },
+                                    { "type": "spacer" },
+                                    { "type": "text", "props": { "text": "{{ .h.duration }}" }, "style": { "font_size": 10, "font_family": "@font_mono", "color": "@text_faint" } }
+                                  ]
+                                }
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    },
                     {
                       "if": ".data.quest.leg.has_need",
                       "type": "column",

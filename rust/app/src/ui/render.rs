@@ -526,14 +526,53 @@ impl Workspace {
             super::drive::ui(|u| u.hovers.push((id.clone(), start.clone(), end.clone())));
             let me = id.clone();
             el = el.on_hover(cx.listener(move |ws, over: &bool, window, cx| {
-                let changed = super::drive::ui(|u| if *over { u.hovered.insert(me.clone()) } else { u.hovered.remove(&me) });
+                if *over {
+                    // Cancel any in-flight hover-end coyote grace timer if the pointer came back in time.
+                    ws.hover_coyote.remove(&me);
+                    let changed = super::drive::ui(|u| u.hovered.insert(me.clone()));
+                    if !changed {
+                        return;
+                    }
+                    ws.refresh_regions = true;
+                    if let Some(a) = &start {
+                        ws.run_action(a, window, cx);
+                    } else {
+                        cx.notify();
+                    }
+                    return;
+                }
+                let grace = if end.is_some() { ws.coyote_ms() } else { 0 };
+                if grace > 0 {
+                    let me_key = me.clone();
+                    let end_act = end.clone();
+                    let task = cx.spawn_in(window, async move |this, cx| {
+                        cx.background_executor().timer(std::time::Duration::from_millis(grace)).await;
+                        let _ = this.update_in(cx, |ws, window, cx| {
+                            ws.hover_coyote.remove(&me_key);
+                            let changed = super::drive::ui(|u| u.hovered.remove(&me_key));
+                            if !changed {
+                                return;
+                            }
+                            ws.refresh_regions = true;
+                            if let Some(a) = &end_act {
+                                ws.run_action(a, window, cx);
+                            } else {
+                                cx.notify();
+                            }
+                        });
+                    });
+                    ws.hover_coyote.insert(me.clone(), task);
+                    return;
+                }
+                let changed = super::drive::ui(|u| u.hovered.remove(&me));
                 if !changed {
                     return;
                 }
                 ws.refresh_regions = true;
-                match (*over, &start, &end) {
-                    (true, Some(a), _) | (false, _, Some(a)) => ws.run_action(a, window, cx),
-                    _ => cx.notify(),
+                if let Some(a) = &end {
+                    ws.run_action(a, window, cx);
+                } else {
+                    cx.notify();
                 }
             }));
         }
@@ -673,13 +712,16 @@ impl Workspace {
                     }
                     let hint = DropHint { key: k2.clone(), zone: zone.into(), kind: item.kind.clone(), value: item.value.clone() };
                     if ws.drop_hint.as_ref() != Some(&hint) {
-                        ws.drop_hint = Some(hint);
+                        ws.record_drop_hint(hint);
                         cx.notify();
+                    } else {
+                        // Refresh coyote timestamp while still hovering a valid zone.
+                        ws.coyote_drop = Some((hint, std::time::Instant::now()));
                     }
                 }));
                 el = el.on_drop(cx.listener(move |ws, item: &DragItem, window, cx| {
                     let Some((_, action, _)) = specs.iter().find(|(accept, _, _)| accept.is_empty() || accept.contains(&item.kind)) else { return };
-                    let Some(hint) = ws.drop_hint.take().filter(|h| h.key == drop_key) else { return };
+                    let Some(hint) = ws.take_drop_hint_with_coyote(&drop_key) else { return };
                     let mut action = action.clone();
                     let fill = |o: &mut Map<String, Value>| {
                         o.insert("dragged".into(), item.value.clone());
@@ -690,6 +732,9 @@ impl Workspace {
                         Value::Array(list) => list.iter_mut().filter_map(Value::as_object_mut).for_each(fill),
                         _ => {}
                     }
+                    let impact_key = item.value.as_str().map(str::to_string).unwrap_or_else(|| drop_key.clone());
+                    let hs = (ws.hitstop_ms() * 3 / 4).min(45);
+                    ws.trigger_impact(impact_key, "accent".into(), "MOVED".into(), hs, cx);
                     ws.run_action(&action, window, cx);
                     cx.stop_propagation();
                 }));

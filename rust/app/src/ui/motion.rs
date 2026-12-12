@@ -5,7 +5,7 @@ use gpui_kit::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Easing {
@@ -83,6 +83,10 @@ pub struct MotionStore {
     pub live_owners: std::collections::HashSet<String>,
     /** Each region's last two draws (frames): a reused region's nodes count as shown since its last. */
     draws: HashMap<String, (u64, u64)>,
+    /** Active hitstop window: while `now < hitstop_until`, layout glides freeze at `hitstop_started`,
+    then release seamlessly by shifting active entry start times forward by the frozen duration. */
+    hitstop_started: Option<Instant>,
+    hitstop_until: Option<Instant>,
 }
 
 impl MotionStore {
@@ -110,11 +114,51 @@ impl Default for MotionStore {
             owners: HashMap::new(),
             live_owners: Default::default(),
             draws: HashMap::new(),
+            hitstop_started: None,
+            hitstop_until: None,
         }
     }
 }
 
 impl MotionStore {
+    /** Trigger a tactile hitstop freeze-frame for `duration_ms` (e.g. 40–65ms on a high-impact action). */
+    pub fn trigger_hitstop(&mut self, duration_ms: u64) {
+        if !self.enabled || duration_ms == 0 {
+            return;
+        }
+        let now = Instant::now();
+        let until = now + Duration::from_millis(duration_ms.min(250));
+        if self.hitstop_until.is_none_or(|cur| now >= cur) {
+            self.hitstop_started = Some(now);
+            self.hitstop_until = Some(until);
+        } else if let Some(cur) = self.hitstop_until {
+            if until > cur {
+                self.hitstop_until = Some(until);
+            }
+        }
+    }
+
+    /** True while currently inside an active hitstop freeze-frame. */
+    pub fn in_hitstop(&self) -> bool {
+        self.hitstop_until.is_some_and(|u| Instant::now() < u)
+    }
+
+    /** Effective animation clock: frozen at `hitstop_started` during a hitstop; shifts active entry
+    start times forward once the hitstop releases so spring motion resumes with full energy. */
+    fn effective_now(&mut self, now: Instant) -> (Instant, bool) {
+        if let (Some(started), Some(until)) = (self.hitstop_started, self.hitstop_until) {
+            if now < until {
+                return (started, true);
+            }
+            let frozen = until.saturating_duration_since(started);
+            for e in self.entries.values_mut() {
+                e.start += frozen;
+            }
+            self.hitstop_started = None;
+            self.hitstop_until = None;
+        }
+        (now, false)
+    }
     /** Was this node on screen in the previous render? */
     pub fn was_visible(&self, key: &str) -> bool {
         self.entries.get(key).is_some_and(|e| self.recent(e.seen))
@@ -166,7 +210,10 @@ impl MotionStore {
         }
         let parent = self.stack.last().copied().unwrap_or_default();
         let rel = point(f32::from(origin.x) - parent.x, f32::from(origin.y) - parent.y);
-        let now = Instant::now();
+        let (now, frozen) = self.effective_now(Instant::now());
+        if frozen {
+            window.request_animation_frame();
+        }
         let frame = self.frame;
         let may_move = self.enabled && self.frame == self.trigger && self.snap_frame != self.frame;
         let (duration, easing) = (self.duration_ms.max(1.), self.easing);
@@ -326,5 +373,34 @@ impl Element for Track {
 
     fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut (), _: &mut (), window: &mut Window, cx: &mut App) {
         self.child.paint(window, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn hitstop_freezes_motion_clock_and_shifts_entries_on_release() {
+        let mut store = MotionStore::default();
+        let t0 = Instant::now();
+        store.entries.insert(
+            "card-1".into(),
+            Entry { rel: Point::default(), from: point(20., 0.), start: t0, seen: 1 },
+        );
+        store.trigger_hitstop(35);
+        assert!(store.in_hitstop());
+        let (eff1, frozen1) = store.effective_now(Instant::now());
+        assert!(frozen1);
+        std::thread::sleep(Duration::from_millis(12));
+        let (eff2, frozen2) = store.effective_now(Instant::now());
+        assert!(frozen2);
+        assert_eq!(eff1, eff2, "clock stays frozen during hitstop");
+
+        std::thread::sleep(Duration::from_millis(35));
+        let (_, frozen3) = store.effective_now(Instant::now());
+        assert!(!frozen3);
+        assert!(!store.in_hitstop());
+        assert!(store.entries["card-1"].start > t0, "entry start shifted forward by frozen duration");
     }
 }
