@@ -87,19 +87,30 @@ def pid_alive(pid):
         return False
 
 
+def active_label_features():
+    try:
+        r = subprocess.run(["tmux", "ls", "-F", "#{session_name}"], capture_output=True, text=True, timeout=5)
+        if r.returncode == 0:
+            return {line[len("labels-"):] for line in r.stdout.splitlines() if line.startswith("labels-")}
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return set()
+
+
 def discover_v2_features(snap, only_feature=None):
-    """Features running on the v2 engine: any `.feature.json` with `engine == 'v2'`, plus any
-    feature already present in `factory_features` (default ON for new features, opt-in for existing)."""
+    """Features tracked on the v2 engine: any `.feature.json` with `engine == 'v2'`,
+    any feature already in `factory_features`, or any feature with an active `labels-*` session."""
     out = {}
     for f in snap.get("features") or []:
         out[f["id"]] = f
+    active_tmux = active_label_features()
     if LEDGER_DIR.exists():
         for fp in sorted(LEDGER_DIR.glob("*.feature.json")):
             rec = load_json(fp)
             if not isinstance(rec, dict):
                 continue
             fid = fp.name[:-len(".feature.json")]
-            if rec.get("engine") == "v2" or fid in out:
+            if rec.get("engine") == "v2" or fid in out or fid in active_tmux:
                 out.setdefault(fid, {"id": fid, "name": rec.get("name") or fid, "slug": rec.get("slug")})
     if only_feature:
         return {k: v for k, v in out.items() if k == only_feature}

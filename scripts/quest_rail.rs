@@ -234,13 +234,31 @@ fn follow_selection(ctx: &Value) {
             }
         }
 
-        // 3. Match selected worktree's section to a tracked feature -> Level 1.
-        if !wt_sec_id.is_empty() {
-            if let Some(farr) = features {
-                if let Some(f) = farr.iter().find(|x| x["section_id"].as_str() == Some(wt_sec_id.as_str())) {
-                    st.active_feature = f["id"].as_str().unwrap_or("").to_string();
-                    st.level = "feature".into();
-                }
+        // 3. Match selected worktree's sidebar section (id or name) or branch slug to a tracked feature -> Level 1.
+        let sec_match = if !wt_path.is_empty() {
+            ctx["sections"].as_array().and_then(|secs| {
+                secs.iter().find(|s| {
+                    s["items"]
+                        .as_array()
+                        .is_some_and(|items| items.iter().any(|it| it["path"].as_str() == Some(wt_path.as_str())))
+                })
+            })
+        } else {
+            None
+        };
+        let sec_id = sec_match.and_then(|s| s["id"].as_str()).unwrap_or(wt_sec_id.as_str());
+        let sec_name = sec_match.and_then(|s| s["name"].as_str()).unwrap_or("");
+        if let Some(farr) = features {
+            let found = farr.iter().find(|x| {
+                (!sec_id.is_empty() && x["section_id"].as_str() == Some(sec_id))
+                    || (!sec_name.is_empty()
+                        && x["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(sec_name)))
+                    || (!wt_branch.is_empty()
+                        && x["slug"].as_str().is_some_and(|sl| !sl.is_empty() && wt_branch.contains(sl)))
+            });
+            if let Some(f) = found {
+                st.active_feature = f["id"].as_str().unwrap_or("").to_string();
+                st.level = "feature".into();
             }
         }
     });
@@ -347,6 +365,22 @@ fn publish(ctx: &Value) {
                 "selected": fid == st.active_feature,
             }));
         }
+        // Order Overall view by urgency: Needs decision -> In flight -> Ready to ship -> Shipped.
+        features_out.sort_by_key(|f| {
+            let needs = f["needs"].as_u64().unwrap_or(0);
+            let active = f["active"].as_u64().unwrap_or(0);
+            let total = f["total"].as_u64().unwrap_or(0);
+            let rank = if needs > 0 {
+                0u8
+            } else if active > 0 {
+                1
+            } else if total > 0 {
+                2
+            } else {
+                3
+            };
+            (rank, std::cmp::Reverse(needs), f["name"].as_str().unwrap_or("").to_string())
+        });
 
         let b = st.beat;
         let build_leg = |l: &Value, focused: bool| -> Value {
