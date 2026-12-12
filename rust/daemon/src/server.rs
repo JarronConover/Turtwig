@@ -9,7 +9,7 @@ use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use crate::{agents, config, db, hosts, model, term, util};
+use crate::{agents, config, db, factory, hosts, model, term, util};
 
 struct Watch {
     path: PathBuf,
@@ -190,8 +190,14 @@ fn event_loop(shared: &Arc<Shared>) {
         std::thread::sleep(Duration::from_secs(2));
         return;
     };
+    let mut last_factory_rev = factory::current_rev(&conn);
     loop {
         std::thread::sleep(config::ms("events_poll_ms", 250));
+        let cur_frev = factory::current_rev(&conn);
+        if cur_frev != last_factory_rev {
+            last_factory_rev = cur_frev;
+            shared.poke_now();
+        }
         let seq = shared.last_seq.load(Ordering::SeqCst);
         let rows = db::since(&conn, seq, config::count("events_batch", 500).max(1) as i64);
         if rows.is_empty() {
@@ -258,6 +264,7 @@ fn model_loop(shared: &Arc<Shared>) {
             post_waiting(&db, before.as_ref(), &next.chats);
         }
         next.inbox = db::inbox_unread(&db);
+        next.factory = Some(factory::snapshot(&db, util::now()));
     }
     let changed = shared.model.lock().unwrap().as_ref() != Some(&next);
     if changed {
@@ -1086,6 +1093,126 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, req_id: u64, call: Call) -> Re
             let read = db::inbox_read(&db, &ids, chat.as_deref(), None, all, util::now());
             shared.poke();
             return Ok(json!({ "read": read }));
+        }
+        Call::FactorySnapshot => {
+            let db = db::open().map_err(|e| e.to_string())?;
+            return Ok(serde_json::to_value(factory::snapshot(&db, util::now())).unwrap_or(Value::Null));
+        }
+        Call::FactoryUpsertFeature { id, name, slug, section_id, orch_chat_id, orch_state, orch_log_entry } => {
+            let db = db::open().map_err(|e| e.to_string())?;
+            let rev = factory::upsert_feature(
+                &db,
+                &factory::FeatureUpsert {
+                    id: &id,
+                    name: &name,
+                    slug: slug.as_deref(),
+                    section_id: section_id.as_deref(),
+                    orch_chat_id: orch_chat_id.as_deref(),
+                    orch_state: orch_state.as_deref(),
+                    orch_log_entry: orch_log_entry.as_deref(),
+                },
+                util::now(),
+            )
+            .map_err(|e| e.to_string())?;
+            shared.poke_now();
+            return Ok(json!({ "ok": true, "rev": rev }));
+        }
+        Call::FactoryUpsertLeg {
+            id, feature_id, title, worktree_path, branch, repo, phase, round,
+            mr_number, mr_url, ci, worker, detail, scenarios_done, scenarios_total, note,
+        } => {
+            let db = db::open().map_err(|e| e.to_string())?;
+            let (changed, rev) = factory::upsert_leg(
+                &db,
+                &factory::LegUpsert {
+                    id: &id,
+                    feature_id: &feature_id,
+                    title: &title,
+                    worktree_path: worktree_path.as_deref(),
+                    branch: branch.as_deref(),
+                    repo: repo.as_deref(),
+                    phase: &phase,
+                    round,
+                    mr_number,
+                    mr_url: mr_url.as_deref(),
+                    ci: ci.as_deref(),
+                    worker: worker.as_deref(),
+                    detail: detail.as_deref(),
+                    scenarios_done,
+                    scenarios_total,
+                    note: note.as_deref(),
+                },
+                util::now(),
+            )
+            .map_err(|e| e.to_string())?;
+            shared.poke_now();
+            return Ok(json!({ "ok": true, "phase_changed": changed, "rev": rev }));
+        }
+        Call::FactoryDeleteLeg { id } => {
+            let db = db::open().map_err(|e| e.to_string())?;
+            let (deleted, rev) = factory::delete_leg(&db, &id).map_err(|e| e.to_string())?;
+            shared.poke_now();
+            return Ok(json!({ "ok": true, "deleted": deleted, "rev": rev }));
+        }
+        Call::FactoryNeedPost { id, leg_id, feature_id, title, problem, options, recommend } => {
+            let db = db::open().map_err(|e| e.to_string())?;
+            let rev = factory::need_post(
+                &db, &id, &leg_id, &feature_id, &title, problem.as_deref(), &options, recommend.as_deref(), util::now(),
+            )
+            .map_err(|e| e.to_string())?;
+            shared.poke_now();
+            return Ok(json!({ "ok": true, "rev": rev }));
+        }
+        Call::FactoryNeedResolve { id, resolution, next_phase, note } => {
+            let db = db::open().map_err(|e| e.to_string())?;
+            let (resolved, rev) = factory::need_resolve(
+                &db, &id, &resolution, next_phase.as_deref(), note.as_deref(), util::now(),
+            )
+            .map_err(|e| e.to_string())?;
+            shared.poke_now();
+            return Ok(json!({ "ok": true, "resolved": resolved, "rev": rev }));
+        }
+        Call::FactoryNeedMarkRaised { id, chat_id } => {
+            let db = db::open().map_err(|e| e.to_string())?;
+            let rev = factory::need_mark_raised(&db, &id, &chat_id).map_err(|e| e.to_string())?;
+            shared.poke_now();
+            return Ok(json!({ "ok": true, "rev": rev }));
+        }
+        Call::FactoryClaimLeg { leg_id, owner, kind, ttl_secs } => {
+            let db = db::open().map_err(|e| e.to_string())?;
+            match factory::claim_leg(&db, &leg_id, &owner, &kind, ttl_secs, util::now()).map_err(|e| e.to_string())? {
+                Ok(rev) => {
+                    shared.poke_now();
+                    return Ok(json!({ "ok": true, "rev": rev }));
+                }
+                Err(why) => return Err(why),
+            }
+        }
+        Call::FactoryReleaseLeg { leg_id, owner } => {
+            let db = db::open().map_err(|e| e.to_string())?;
+            let (released, rev) = factory::release_leg(&db, &leg_id, owner.as_deref()).map_err(|e| e.to_string())?;
+            shared.poke_now();
+            return Ok(json!({ "ok": true, "released": released, "rev": rev }));
+        }
+        Call::FactorySetReload { pending, note } => {
+            let db = db::open().map_err(|e| e.to_string())?;
+            let rev = factory::set_reload(&db, pending, note.as_deref()).map_err(|e| e.to_string())?;
+            shared.poke_now();
+            return Ok(json!({ "ok": true, "rev": rev }));
+        }
+        Call::FactoryRefresh { feature_id: _, clear_reload } => {
+            let db = db::open().map_err(|e| e.to_string())?;
+            let rev = factory::request_refresh(&db, clear_reload, util::now()).map_err(|e| e.to_string())?;
+            shared.poke_now();
+            return Ok(json!({ "ok": true, "rev": rev }));
+        }
+        Call::ChatSetScope { chat_id, scope } => {
+            let scope_arg = scope.unwrap_or_default();
+            let res = chat_tool(&["scope", &chat_id, &scope_arg], "chat_timeout_secs", 60);
+            if res.is_ok() {
+                shared.poke_now();
+            }
+            return res;
         }
         Call::LogTail { name, lines } => {
             let path = hosts::log_path(&name).ok_or_else(|| format!("no log named {name} (option logs)"))?;

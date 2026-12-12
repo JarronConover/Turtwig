@@ -64,6 +64,20 @@ pub(crate) enum Mutation {
         chat: Option<String>,
         all: bool,
     },
+    FactoryNeedResolve {
+        id: String,
+        resolution: String,
+        next_phase: Option<String>,
+        now: f64,
+    },
+    FactoryRefresh {
+        clear_reload: bool,
+        now: f64,
+    },
+    ChatScope {
+        chat_id: String,
+        scope: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -177,6 +191,88 @@ impl Mutation {
             Mutation::InboxRead { .. } => {
                 // Applied via `filter_inbox` per host.
             }
+            Mutation::FactoryNeedResolve { id, resolution, next_phase, now } => {
+                if let Some(f) = model.factory.as_mut() {
+                    let leg_id = f.needs.iter().find(|n| n.id == *id).map(|n| n.leg_id.clone());
+                    f.needs.retain(|n| n.id != *id);
+                    if let Some(lid) = leg_id {
+                        let phase = next_phase.as_deref().unwrap_or("fixing");
+                        if let Some(l) = f.legs.iter_mut().find(|l| l.id == lid) {
+                            l.phase = phase.to_string();
+                            l.phase_since = *now;
+                            l.detail = Some(format!("Resolved ({resolution})"));
+                            let (step, label, icon, tone) = match phase {
+                                "ready_to_merge" => (6, "Ready to merge", "circle-check", "done"),
+                                "verifying" => (2, "Verifying", "orbit", "working"),
+                                "in_review" => (3, "In review", "eye", "working"),
+                                "ci" => (4, "CI running", "gitlab", "working"),
+                                "deploying" => (7, "Deploying", "arrow-up", "done"),
+                                "done" => (7, "Shipped", "circle-check", "done"),
+                                _ => (2, "Fixing", "code", "working"),
+                            };
+                            l.step = step;
+                            l.phase_label = label.into();
+                            l.icon = icon.into();
+                            l.tone = tone.into();
+                        }
+                        // Re-derive parent feature counts immediately on frame 0
+                        for feat in &mut f.features {
+                            let flegs: Vec<_> = f.legs.iter().filter(|l| l.feature_id == feat.id && l.phase != "done").collect();
+                            let needs_c = flegs.iter().filter(|l| l.tone == "needs" || l.tone == "error").count() as u32;
+                            let active_c = flegs.iter().filter(|l| l.tone == "working" || l.tone == "idle").count() as u32;
+                            let ready_c = flegs.iter().filter(|l| l.tone == "done").count() as u32;
+                            feat.needs_count = needs_c;
+                            feat.active_count = active_c;
+                            feat.ready_count = ready_c;
+                            feat.total_count = flegs.len() as u32;
+                            if flegs.is_empty() {
+                                feat.status = "Shipped".into();
+                                feat.tone = "done".into();
+                                feat.icon = "circle-check".into();
+                            } else if needs_c > 0 {
+                                feat.status = format!("Needs decision ({needs_c})");
+                                feat.tone = "needs".into();
+                                feat.icon = "bell".into();
+                            } else if active_c > 0 {
+                                feat.status = "In flight".into();
+                                feat.tone = "working".into();
+                                feat.icon = "orbit".into();
+                            } else {
+                                feat.status = "Ready to ship".into();
+                                feat.tone = "done".into();
+                                feat.icon = "circle-check".into();
+                            }
+                            feat.leg_nodes = flegs
+                                .iter()
+                                .map(|l| agent_box_protocol::FactoryFeatureLegNode {
+                                    id: l.id.clone(),
+                                    title: l.title.clone(),
+                                    phase: l.phase.clone(),
+                                    phase_label: l.phase_label.clone(),
+                                    icon: l.icon.clone(),
+                                    tone: l.tone.clone(),
+                                    step: l.step,
+                                    phase_since: l.phase_since,
+                                })
+                                .collect();
+                        }
+                    }
+                }
+            }
+            Mutation::FactoryRefresh { clear_reload, now } => {
+                if let Some(f) = model.factory.as_mut() {
+                    f.last_sync_at = *now;
+                    if *clear_reload {
+                        f.pending_reload = false;
+                        f.pending_reload_note = None;
+                    }
+                }
+            }
+            Mutation::ChatScope { chat_id, scope } => {
+                if let Some(c) = model.chats.iter_mut().find(|c| c.id == *chat_id) {
+                    c.scope = scope.clone().filter(|s| !s.is_empty());
+                }
+            }
         }
     }
 
@@ -243,6 +339,16 @@ impl Mutation {
             }
             Mutation::InboxRead { ids, chat, all } => {
                 !m.inbox.iter().any(|i| *all || ids.contains(&i.id) || (chat.is_some() && i.chat == *chat))
+            }
+            Mutation::FactoryNeedResolve { id, .. } => {
+                m.factory.as_ref().is_none_or(|f| !f.needs.iter().any(|n| n.id == *id))
+            }
+            Mutation::FactoryRefresh { clear_reload, .. } => {
+                !*clear_reload || m.factory.as_ref().is_none_or(|f| !f.pending_reload)
+            }
+            Mutation::ChatScope { chat_id, scope } => {
+                let want = scope.as_deref().filter(|s| !s.is_empty());
+                m.chats.iter().find(|c| c.id == *chat_id).is_none_or(|c| c.scope.as_deref() == want)
             }
         }
     }
@@ -449,5 +555,87 @@ mod tests {
         assert!(m.sections.is_empty());
         assert_eq!(m.projects[0].items.len(), 2);
         assert_eq!(m.projects[0].items[1].path, "/wt/b");
+    }
+
+    #[test]
+    fn factory_need_resolve_refresh_and_scope_apply_frame_0() {
+        let mut m = sample_model();
+        m.factory = Some(agent_box_protocol::FactorySnapshot {
+            rev: 1,
+            pending_reload: true,
+            pending_reload_note: Some("Updated quest_rail.rs".into()),
+            last_sync_at: 100.0,
+            refresh_requested_at: 0.0,
+            features: vec![agent_box_protocol::FactoryFeature {
+                id: "F-1".into(),
+                name: "Ask Redo".into(),
+                slug: Some("ask-redo".into()),
+                status: "Needs decision (1)".into(),
+                tone: "needs".into(),
+                icon: "bell".into(),
+                needs_count: 1,
+                total_count: 1,
+                status_since: 50.0,
+                orch_state: "dormant".into(),
+                ..Default::default()
+            }],
+            legs: vec![agent_box_protocol::FactoryLeg {
+                id: "L-1".into(),
+                feature_id: "F-1".into(),
+                repo: Some("redo".into()),
+                title: "Add toggle".into(),
+                branch: Some("tj/toggle".into()),
+                worktree_path: Some("/wt/a".into()),
+                phase: "needs_you".into(),
+                phase_label: "Needs you".into(),
+                icon: "bell".into(),
+                tone: "needs".into(),
+                step: 5,
+                phase_since: 50.0,
+                created_at: 10.0,
+                round: 1,
+                mr_number: Some(42),
+                ..Default::default()
+            }],
+            needs: vec![agent_box_protocol::FactoryNeed {
+                id: "N-1".into(),
+                feature_id: "F-1".into(),
+                leg_id: "L-1".into(),
+                title: "Use feature flag?".into(),
+                created_at: 50.0,
+                updated_at: 50.0,
+                ..Default::default()
+            }],
+        });
+
+        let resolve = Mutation::FactoryNeedResolve {
+            id: "N-1".into(),
+            resolution: "yes".into(),
+            next_phase: Some("fixing".into()),
+            now: 200.0,
+        };
+        assert!(!resolve.is_reflected_in(&m));
+        resolve.apply(&mut m);
+        let f = m.factory.as_ref().unwrap();
+        assert!(f.needs.is_empty());
+        assert_eq!(f.legs[0].phase, "fixing");
+        assert_eq!(f.legs[0].phase_since, 200.0);
+        assert_eq!(f.features[0].needs_count, 0);
+        assert_eq!(f.features[0].status, "In flight");
+        assert!(resolve.is_reflected_in(&m));
+
+        let refresh = Mutation::FactoryRefresh { clear_reload: true, now: 210.0 };
+        assert!(!refresh.is_reflected_in(&m));
+        refresh.apply(&mut m);
+        let f = m.factory.as_ref().unwrap();
+        assert!(!f.pending_reload);
+        assert_eq!(f.last_sync_at, 210.0);
+        assert!(refresh.is_reflected_in(&m));
+
+        let scope = Mutation::ChatScope { chat_id: "c1".into(), scope: Some("feature:F-1".into()) };
+        assert!(!scope.is_reflected_in(&m));
+        scope.apply(&mut m);
+        assert_eq!(m.chats[0].scope.as_deref(), Some("feature:F-1"));
+        assert!(scope.is_reflected_in(&m));
     }
 }

@@ -18,6 +18,9 @@ pub fn home() -> PathBuf {
 }
 
 pub fn agent_home() -> PathBuf {
+    if let Some(h) = std::env::var_os("AGENT_BOX_HOME").filter(|h| !h.is_empty()) {
+        return PathBuf::from(h);
+    }
     home().join(".agent-box")
 }
 

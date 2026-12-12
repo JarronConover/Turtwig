@@ -248,6 +248,113 @@ pub enum Call {
         #[serde(default)]
         host: Option<String>,
     },
+    /** Current deterministic factory status snapshot (features, legs, open needs, claims, reload state). */
+    FactorySnapshot,
+    /** Create or update a tracked feature/section record in the factory store. */
+    FactoryUpsertFeature {
+        id: String,
+        name: String,
+        #[serde(default)]
+        slug: Option<String>,
+        #[serde(default)]
+        section_id: Option<String>,
+        #[serde(default)]
+        orch_chat_id: Option<String>,
+        #[serde(default)]
+        orch_state: Option<String>,
+        #[serde(default)]
+        orch_log_entry: Option<String>,
+    },
+    /** Create or update a ticket leg; stamps `phase_since` automatically when `phase` changes. */
+    FactoryUpsertLeg {
+        id: String,
+        feature_id: String,
+        title: String,
+        #[serde(default)]
+        worktree_path: Option<String>,
+        #[serde(default)]
+        branch: Option<String>,
+        #[serde(default)]
+        repo: Option<String>,
+        phase: String,
+        #[serde(default)]
+        round: Option<u32>,
+        #[serde(default)]
+        mr_number: Option<u64>,
+        #[serde(default)]
+        mr_url: Option<String>,
+        #[serde(default)]
+        ci: Option<String>,
+        #[serde(default)]
+        worker: Option<String>,
+        #[serde(default)]
+        detail: Option<String>,
+        #[serde(default)]
+        scenarios_done: Option<u32>,
+        #[serde(default)]
+        scenarios_total: Option<u32>,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    /** Remove a leg from active factory tracking. */
+    FactoryDeleteLeg { id: String },
+    /** Post or update an open Needs-you decision on a leg. */
+    FactoryNeedPost {
+        id: String,
+        leg_id: String,
+        feature_id: String,
+        title: String,
+        #[serde(default)]
+        problem: Option<String>,
+        #[serde(default)]
+        options: Vec<FactoryNeedOption>,
+        #[serde(default)]
+        recommend: Option<String>,
+    },
+    /** Resolve an open Needs-you decision (and optionally advance the leg's phase atomically). */
+    FactoryNeedResolve {
+        id: String,
+        resolution: String,
+        #[serde(default)]
+        next_phase: Option<String>,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    /** Record which single Main Session chat proactively raised this Needs-you item. */
+    FactoryNeedMarkRaised { id: String, chat_id: String },
+    /** Atomically claim a leg for a worker/orchestrator pass (replaces feature-level locks). */
+    FactoryClaimLeg {
+        leg_id: String,
+        owner: String,
+        kind: String,
+        #[serde(default)]
+        ttl_secs: Option<f64>,
+    },
+    /** Release a leg claim (if `owner` is Some, only when owned by that owner). */
+    FactoryReleaseLeg {
+        leg_id: String,
+        #[serde(default)]
+        owner: Option<String>,
+    },
+    /** Flag (or clear) pending self-healed/rebuilt changes awaiting TJ's manual Load changes click. */
+    FactorySetReload {
+        pending: bool,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    /** Request an immediate refresh/sync from the box ingester (and clear pending_reload if requested). */
+    FactoryRefresh {
+        #[serde(default)]
+        feature_id: Option<String>,
+        #[serde(default)]
+        clear_reload: bool,
+    },
+    /** Set or clear a Main Session chat's subscription scope (`leg:<id>`, `feature:<id>`, `*`, etc.). */
+    ChatSetScope {
+        chat_id: String,
+        #[serde(default)]
+        scope: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -301,6 +408,168 @@ pub struct Model {
     /** Request IDs of mutations already reflected in this snapshot (per-connection). Older daemons omit this. */
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub applied_req_ids: Vec<u64>,
+    /** Deterministic factory status (features, legs, phase_since clocks, open needs, reload flag). */
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub factory: Option<FactorySnapshot>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct FactorySnapshot {
+    #[serde(default)]
+    pub features: Vec<FactoryFeature>,
+    #[serde(default)]
+    pub legs: Vec<FactoryLeg>,
+    #[serde(default)]
+    pub needs: Vec<FactoryNeed>,
+    #[serde(default)]
+    pub pending_reload: bool,
+    #[serde(default)]
+    pub pending_reload_note: Option<String>,
+    #[serde(default)]
+    pub last_sync_at: f64,
+    #[serde(default)]
+    pub refresh_requested_at: f64,
+    #[serde(default)]
+    pub rev: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct FactoryFeatureLegNode {
+    pub id: String,
+    pub title: String,
+    pub phase: String,
+    pub phase_label: String,
+    pub icon: String,
+    pub tone: String,
+    pub step: u8,
+    pub phase_since: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct FactoryFeature {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub slug: Option<String>,
+    #[serde(default)]
+    pub section_id: Option<String>,
+    #[serde(default)]
+    pub orch_chat_id: Option<String>,
+    #[serde(default)]
+    pub orch_state: String,
+    #[serde(default)]
+    pub orch_passes: u32,
+    #[serde(default)]
+    pub orch_last_at: Option<f64>,
+    #[serde(default)]
+    pub orch_log: Vec<String>,
+    /** Derived aggregate section status (e.g. "Needs decision (1)", "In flight", "Ready to ship", "Shipped"). */
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub icon: String,
+    #[serde(default)]
+    pub tone: String,
+    #[serde(default)]
+    pub ready_count: u32,
+    #[serde(default)]
+    pub active_count: u32,
+    #[serde(default)]
+    pub needs_count: u32,
+    #[serde(default)]
+    pub total_count: u32,
+    #[serde(default)]
+    pub status_since: f64,
+    #[serde(default)]
+    pub leg_nodes: Vec<FactoryFeatureLegNode>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct FactoryTransition {
+    pub step: u8,
+    pub phase: String,
+    pub at: f64,
+    #[serde(default)]
+    pub duration_secs: Option<f64>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct FactoryLeg {
+    pub id: String,
+    pub feature_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub repo: Option<String>,
+    /** Canonical phase key: queued | building | fixing | verifying | in_review | ci | needs_you | ready_to_merge | deploying | done | drift */
+    pub phase: String,
+    #[serde(default)]
+    pub phase_label: String,
+    #[serde(default)]
+    pub icon: String,
+    #[serde(default)]
+    pub tone: String,
+    pub phase_since: f64,
+    pub created_at: f64,
+    pub step: u8,
+    #[serde(default)]
+    pub round: u32,
+    #[serde(default)]
+    pub mr_number: Option<u64>,
+    #[serde(default)]
+    pub mr_url: Option<String>,
+    #[serde(default)]
+    pub ci: Option<String>,
+    #[serde(default)]
+    pub worker: Option<String>,
+    #[serde(default)]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub scenarios_done: u32,
+    #[serde(default)]
+    pub scenarios_total: u32,
+    #[serde(default)]
+    pub history: Vec<FactoryTransition>,
+    #[serde(default)]
+    pub claim_owner: Option<String>,
+    #[serde(default)]
+    pub claim_kind: Option<String>,
+    #[serde(default)]
+    pub claim_at: Option<f64>,
+    pub updated_at: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct FactoryNeedOption {
+    pub key: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct FactoryNeed {
+    pub id: String,
+    pub leg_id: String,
+    pub feature_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub problem: Option<String>,
+    #[serde(default)]
+    pub options: Vec<FactoryNeedOption>,
+    #[serde(default)]
+    pub recommend: Option<String>,
+    pub created_at: f64,
+    pub updated_at: f64,
+    #[serde(default)]
+    pub raised_chat: Option<String>,
+    #[serde(default)]
+    pub resolved_at: Option<f64>,
+    #[serde(default)]
+    pub resolution: Option<String>,
 }
 
 /** Something waiting for the user: posted by an agent, a script, or a chat that needs them. `rev` grows on every
@@ -463,6 +732,9 @@ pub struct Chat {
     /** Whether the chat skips tool permission prompts (turbo / bypass mode). */
     #[serde(default)]
     pub skip_permissions: bool,
+    /** Main Session subscription scope (`leg:<id>`, `feature:<id>`, `*`, or comma-separated scopes). */
+    #[serde(default)]
+    pub scope: Option<String>,
 }
 
 /** A working agent's status line, like Claude Code's "✻ Concocting… (4m 17s · ↓ 6.5k tokens)". */

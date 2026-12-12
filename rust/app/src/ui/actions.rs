@@ -30,6 +30,12 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("chat.fork", "{chat}: a new tab in the same worktree that starts from a copy of this chat's conversation"),
     ("chat.switch_model", "{chat, agent?, model?}: run the chat on another model (empty: the agent's default). Same agent: it restarts on the model, resumed. Another agent (a key of `daemon.agents`): a new chat takes its tab and carries the conversation over (`daemon.handoff_prompt`), renamed \"NAME → MODEL\"; a chat with nothing said yet is just replaced, keeping its name. The old chat stops"),
     ("chat.skip_permissions", "{chat, skip?}: toggle (or set) whether the chat skips tool permission prompts; a running chat restarts on it, resumed"),
+    ("chat.set_scope", "{chat, scope?}: set or clear a Main Session chat's subscription scope (`leg:<id>`, `feature:<id>`, `*`)"),
+    ("factory.resolve_need", "{id, choice | resolution, next_phase?, note?}: resolve an open factory Needs-you decision optimistically on frame 0"),
+    ("factory.refresh", "{feature?, clear_reload?}: request an immediate live factory refresh (and load pending self-healed changes when clear_reload is true)"),
+    ("factory.set_reload", "{pending, note?}: flag or clear pending self-healed changes awaiting manual Load changes"),
+    ("factory.open_orch", "{chat?, feature?}: attach/open a feature's dormant orchestrator as a live interactive chat"),
+    ("factory.sleep_orch", "{chat?, feature?}: return an opened orchestrator chat back to dormant mode (workers keep running)"),
     ("completion.accept", "{index?}: take an entry from the composer's completion list (`.app.completion`)"),
     ("inbox.post", "{title, text?, chat?, source?, key?, force?}: add an item to the inbox (on the `daemon.inbox_host` machine, default the box; this one while it's down). Same `key` = one item, made unread again when its title or text changes (or with force)"),
     ("inbox.read", "{uid? | uids?: [..], chat?, all?}: mark inbox items read (an item's `uid`, every item of a chat, or all); read items leave `.inbox`"),
@@ -393,6 +399,26 @@ impl Workspace {
             }
             "chat.close" => {
                 if let Some(id) = chat() {
+                    if let Some(feat) = self
+                        .model
+                        .factory
+                        .as_ref()
+                        .and_then(|f| f.features.iter().find(|x| x.orch_chat_id.as_deref() == Some(id.as_str()) && x.orch_state == "live"))
+                        .cloned()
+                    {
+                        self.call(
+                            Call::FactoryUpsertFeature {
+                                id: feat.id,
+                                name: feat.name,
+                                slug: feat.slug,
+                                section_id: feat.section_id,
+                                orch_chat_id: feat.orch_chat_id,
+                                orch_state: Some("dormant".into()),
+                                orch_log_entry: None,
+                            },
+                            cx,
+                        );
+                    }
                     self.closed.insert(id.clone());
                     self.opened.remove(&id);
                     self.active_chat.retain(|_, c| c != &id);
@@ -482,6 +508,134 @@ impl Workspace {
                     let force = a.get("force").and_then(Value::as_bool).unwrap_or(false);
                     let call = agent_box_protocol::Call::InboxPost { title, text: s("text").unwrap_or_default(), chat: s("chat"), source: s("source"), key: s("key"), force };
                     self.inbox_post(call, cx)
+                }
+            }
+            "chat.set_scope" => {
+                if let Some(c) = chat().and_then(|id| self.chat(&id).cloned()) {
+                    let scope = s("scope").filter(|x| !x.is_empty());
+                    self.mutate(
+                        Call::ChatSetScope { chat_id: c.id.clone(), scope: scope.clone() },
+                        crate::optimistic::Mutation::ChatScope { chat_id: c.id, scope },
+                        true,
+                        15.0,
+                        cx,
+                    );
+                }
+            }
+            "factory.resolve_need" => {
+                if let Some(id) = s("id") {
+                    let resolution = s("resolution").or_else(|| s("choice")).unwrap_or_else(|| "a".into());
+                    let next_phase = s("next_phase");
+                    let note = s("note");
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs_f64())
+                        .unwrap_or(0.0);
+                    self.mutate(
+                        Call::FactoryNeedResolve {
+                            id: id.clone(),
+                            resolution: resolution.clone(),
+                            next_phase: next_phase.clone(),
+                            note,
+                        },
+                        crate::optimistic::Mutation::FactoryNeedResolve { id, resolution, next_phase, now },
+                        true,
+                        15.0,
+                        cx,
+                    );
+                }
+            }
+            "factory.refresh" => {
+                let clear_reload = a.get("clear_reload").and_then(Value::as_bool)
+                    .unwrap_or_else(|| self.model.factory.as_ref().is_some_and(|f| f.pending_reload));
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0);
+                self.mutate(
+                    Call::FactoryRefresh { feature_id: s("feature"), clear_reload },
+                    crate::optimistic::Mutation::FactoryRefresh { clear_reload, now },
+                    true,
+                    15.0,
+                    cx,
+                );
+                if clear_reload {
+                    // Reload settings/scripts cleanly in-process when pending hot-reloadable changes are loaded.
+                    self.reload_settings(cx);
+                }
+            }
+            "factory.set_reload" => {
+                let pending = a.get("pending").and_then(Value::as_bool).unwrap_or(false);
+                let call = Call::FactorySetReload { pending, note: s("note") };
+                self.call(call, cx);
+            }
+            "factory.open_orch" => {
+                let chat_id = s("chat").or_else(|| {
+                    let fid = s("feature")?;
+                    self.model.factory.as_ref()?.features.iter().find(|f| f.id == fid)?.orch_chat_id.clone()
+                });
+                if let Some(id) = chat_id {
+                    self.closed.remove(&id);
+                    self.opened.insert(id.clone());
+                    if let Some(c) = self.chat(&id).cloned() {
+                        if !c.alive {
+                            self.call(Call::ChatStart { chat_id: id.clone() }, cx);
+                        }
+                    } else {
+                        self.call(Call::ChatStart { chat_id: id.clone() }, cx);
+                    }
+                    if let Some(fid) = s("feature") {
+                        if let Some(feat) = self.model.factory.as_ref().and_then(|f| f.features.iter().find(|x| x.id == fid)).cloned() {
+                            self.call(
+                                Call::FactoryUpsertFeature {
+                                    id: feat.id,
+                                    name: feat.name,
+                                    slug: feat.slug,
+                                    section_id: feat.section_id,
+                                    orch_chat_id: Some(id.clone()),
+                                    orch_state: Some("live".into()),
+                                    orch_log_entry: None,
+                                },
+                                cx,
+                            );
+                        }
+                    }
+                    if let Some(p) = self.all_worktrees().iter().find(|w| w.chat_ids.contains(&id)).map(|w| w.path.clone()) {
+                        self.active_chat.insert(p.clone(), id.clone());
+                        self.select(p, window, cx);
+                    } else if let Some(p) = self.selected.clone() {
+                        self.active_chat.insert(p, id);
+                        self.sync_selection(window, cx);
+                    }
+                }
+            }
+            "factory.sleep_orch" => {
+                let chat_id = s("chat").or_else(|| {
+                    let fid = s("feature")?;
+                    self.model.factory.as_ref()?.features.iter().find(|f| f.id == fid)?.orch_chat_id.clone()
+                });
+                if let Some(id) = chat_id {
+                    self.closed.insert(id.clone());
+                    self.opened.remove(&id);
+                    self.active_chat.retain(|_, c| c != &id);
+                    self.call(Call::ChatStop { chat_id: id }, cx);
+                    self.sync_selection(window, cx);
+                }
+                if let Some(fid) = s("feature") {
+                    if let Some(feat) = self.model.factory.as_ref().and_then(|f| f.features.iter().find(|x| x.id == fid)).cloned() {
+                        self.call(
+                            Call::FactoryUpsertFeature {
+                                id: feat.id,
+                                name: feat.name,
+                                slug: feat.slug,
+                                section_id: feat.section_id,
+                                orch_chat_id: feat.orch_chat_id,
+                                orch_state: Some("dormant".into()),
+                                orch_log_entry: None,
+                            },
+                            cx,
+                        );
+                    }
                 }
             }
             "history.load" => {

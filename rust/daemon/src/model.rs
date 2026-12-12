@@ -717,6 +717,7 @@ fn chats(states: &ChatStates) -> Vec<Chat> {
             screen,
             paused: !is_alive && v.get("paused").and_then(Value::as_bool).unwrap_or(false),
             skip_permissions,
+            scope: s("scope"),
         });
     }
     out
@@ -841,6 +842,7 @@ pub fn build(caches: &Arc<Caches>, states: &ChatStates, last_seq: i64) -> Model 
         sync: sync_status(),
         inbox: vec![],
         applied_req_ids: vec![],
+        factory: None,
     }
 }
 

@@ -16,6 +16,7 @@ pub fn open() -> rusqlite::Result<Connection> {
          CREATE INDEX IF NOT EXISTS events_session ON events(session_id, seq);",
     )?;
     init_inbox(&conn)?;
+    crate::factory::init(&conn)?;
     Ok(conn)
 }
 

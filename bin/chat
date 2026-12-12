@@ -837,7 +837,7 @@ def chat_kinds():
 
 
 def cmd_new(args):
-    chat_id = str(uuid.uuid4())
+    chat_id = getattr(args, "id", None) or str(uuid.uuid4())
     if args.kind not in chat_kinds():
         sys.exit(f"unknown kind {args.kind!r} (known: {', '.join(chat_kinds())})")
     if args.dir and not args.repo:
@@ -859,6 +859,7 @@ def cmd_new(args):
         "kind": args.kind,
         "parent": args.parent,
         "feature": args.feature,
+        "scope": getattr(args, "scope", None),
         "repo": args.repo,
         "branch": args.branch,
         "base": args.base,
@@ -876,7 +877,7 @@ def cmd_new(args):
         args.skip_permissions if getattr(args, "skip_permissions", None) is not None
         else default_skip_permissions(chat["agent"])
     )
-    launch(chat, resume=False, wait_rc=False)
+    launch(chat, resume=bool(getattr(args, "resume", False)), wait_rc=False)
     chat.pop("prompt", None)
     save(chat, f"chat new: {args.name}")
     after_launch(chat)
@@ -898,7 +899,7 @@ def cmd_fork(args):
     if src["host"] != HOST:
         sys.exit(f"{src['name']} lives on {src['host']}; fork it there")
     chat_id = str(uuid.uuid4())
-    chat = {k: src.get(k) for k in ("kind", "parent", "feature", "repo", "branch", "base", "dir", "model", "agent", "skip_permissions")}
+    chat = {k: src.get(k) for k in ("kind", "parent", "feature", "scope", "repo", "branch", "base", "dir", "model", "agent", "skip_permissions")}
     chat.update({"id": chat_id, "name": args.name or f"{src['name']} (fork)", "host": HOST, "status": "running",
                  "name_source": "creator" if args.name else "auto", "created_at": now(), "forked_from": src["id"]})
     chat["kind"] = (option("fork_kinds", {"orchestrator": "feature"}) or {}).get(chat["kind"], chat["kind"])
@@ -943,6 +944,17 @@ def cmd_model(args):
     print(f"{chat['id']}  {chat['name']}  {chat.get('dir')}")
 
 
+def cmd_scope(args):
+    """Set or clear a Main Session chat's subscription scope (`leg:<id>`, `feature:<id>`, `*`)."""
+    chat = find(args.chat)
+    if chat["host"] != HOST:
+        sys.exit(f"{chat['name']} lives on {chat['host']}; change it there")
+    val = (args.scope or "").strip() or None
+    chat["scope"] = val
+    save(chat, f"chat scope: {chat['name']} -> {val or 'none'}")
+    print(f"{chat['id']}  {chat['name']}  scope={val or ''}")
+
+
 def cmd_permissions(args):
     """Set whether the chat skips tool permission prompts: saved, and a running chat restarts on it, resumed."""
     chat = find(args.chat)
@@ -975,7 +987,7 @@ def cmd_handoff(args):
     if args.agent not in every:
         sys.exit(f"unknown agent {args.agent!r} (known: {', '.join(every)})")
     chat_id = str(uuid.uuid4())
-    chat = {k: src.get(k) for k in ("kind", "parent", "feature", "repo", "branch", "base", "dir")}
+    chat = {k: src.get(k) for k in ("kind", "parent", "feature", "scope", "repo", "branch", "base", "dir")}
     chat.update({"id": chat_id, "agent": args.agent, "model": args.model or None, "host": HOST, "status": "running",
                  "created_at": now(), "handed_off_from": src["id"],
                  "skip_permissions": src["skip_permissions"] if "skip_permissions" in src else default_skip_permissions(args.agent)})
@@ -998,7 +1010,7 @@ def cmd_handoff(args):
         chat["name_source"] = "creator"
     else:
         chat["name"], chat["name_source"] = src["name"], src.get("name_source") or "auto"
-    launch(chat, resume=False, wait_rc=False)
+    launch(chat, resume=bool(getattr(args, "resume", False)), wait_rc=False)
     chat.pop("prompt", None)
     save(chat, f"chat handoff: {src['name']} -> {chat['name']} ({args.agent})")
     after_launch(chat)
@@ -2245,6 +2257,8 @@ def main():
 
     n = sub.add_parser("new", help="start a chat")
     n.add_argument("name")
+    n.add_argument("--id", help="explicit chat/session UUID (e.g. attaching a dormant orchestrator session)")
+    n.add_argument("--resume", action="store_true", help="resume an existing agent session with --id")
     n.add_argument("--auto-name", action="store_true", help="name is a placeholder: follow the agent's own title")
     n.add_argument("--kind", default="feature", help=f"one of option chat_kinds ({', '.join(chat_kinds())})")
     n.add_argument("--branch", help="run in this branch's worktree (made by the repo's worktree_tool)")
@@ -2253,6 +2267,7 @@ def main():
     n.add_argument("--dir", help="no branch: run here (default: the primary checkout)")
     n.add_argument("--parent", help="orchestrator chat id")
     n.add_argument("--feature", help="feature slug for grouping")
+    n.add_argument("--scope", help="Main Session scope subscription (leg:<id>, feature:<id>, or *)")
     n.add_argument("--model")
     n.add_argument("--agent", help="agent CLI: claude (default: option default_agent), codex, or one in `agents`")
     n.add_argument("--prompt", help="first message")
@@ -2274,6 +2289,11 @@ def main():
     pm.add_argument("chat")
     pm.add_argument("mode", choices=["skip", "ask"])
     pm.set_defaults(fn=cmd_permissions)
+
+    sc = sub.add_parser("scope", help="set or clear a Main Session chat's subscription scope")
+    sc.add_argument("chat")
+    sc.add_argument("scope", nargs="?", default="", help="leg:<id>, feature:<id>, *, or empty to clear")
+    sc.set_defaults(fn=cmd_scope)
 
     ho = sub.add_parser("handoff", help="switch a chat to another agent, carrying the conversation over")
     ho.add_argument("chat")
