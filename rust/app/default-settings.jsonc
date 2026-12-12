@@ -535,8 +535,8 @@
         "height": "{{ if .props.w.drop_gap then 66 else 33 end }}",
         "padding": "{{ (if .props.w.drop_gap then 33 else 0 end) as $top | (if .props.child then [0, 12, 0, 30] elif .props.in_section then [0, 12, 0, 8] else [0, 12, 0, 27] end) | .[0] = $top }}",
         "gap": 8, "align": "center", "radius": 8, "border": 1, "cursor": "pointer",
-        "border_color": "{{ if .app.impact.active and ((.app.impact.key == .props.w.path) or ((.props.w.chat_ids // []) | index(.app.impact.key))) then (if .app.impact.flash then \"#ffffff\" elif .app.impact.kind == \"warning\" then \"@warning\" elif .app.impact.kind == \"success\" then \"@success\" else \"@accent\" end) elif .props.w.selected then \"@selection_border\" else \"transparent\" end }}",
-        "background": "{{ if .app.impact.active and ((.app.impact.key == .props.w.path) or ((.props.w.chat_ids // []) | index(.app.impact.key))) then (if .app.impact.flash then \"#ffffff28\" elif .app.impact.kind == \"warning\" then \"@waiting_bg\" elif .app.impact.kind == \"success\" then \"#5ec28b1c\" else \"#6b9eff1a\" end) elif .props.w.selected then \"@selection\" else \"transparent\" end }}",
+        "border_color": "{{ .app.impact as $im | if $im.active and (($im.key == .props.w.path) or ((.props.w.chat_ids // []) | index($im.key))) then (if $im.flash then \"#ffffff\" elif $im.kind == \"warning\" then \"@warning\" elif $im.kind == \"success\" then \"@success\" else \"@accent\" end) elif .props.w.selected then \"@selection_border\" else \"transparent\" end }}",
+        "background": "{{ .app.impact as $im | if $im.active and (($im.key == .props.w.path) or ((.props.w.chat_ids // []) | index($im.key))) then (if $im.flash then \"#ffffff28\" elif $im.kind == \"warning\" then \"@waiting_bg\" elif $im.kind == \"success\" then \"#5ec28b1c\" else \"#6b9eff1a\" end) elif .props.w.selected then \"@selection\" else \"transparent\" end }}",
         "hover": "{{ if .props.w.selected then {} else {\"background\": \"@hover\"} end }}",
         "opacity": "{{ if .props.w.offline then 0.5 else 1 end }}",
         "position": "relative"
