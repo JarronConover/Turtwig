@@ -349,7 +349,14 @@ def start_webhook_server(port):
         def log_message(self, fmt, *args):
             pass
 
-    srv = HTTPServer(("127.0.0.1", port), Handler)
+    class ReusableHTTPServer(HTTPServer):
+        allow_reuse_address = True
+
+    try:
+        srv = ReusableHTTPServer(("127.0.0.1", port), Handler)
+    except OSError as e:
+        log(f"webhook port {port} unavailable ({e}); continuing without webhook listener")
+        return
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
     log(f"webhook listener ready on 127.0.0.1:{port}")
