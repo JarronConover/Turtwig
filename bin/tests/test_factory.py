@@ -1,0 +1,205 @@
+import importlib.machinery
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+BIN_DIR = Path(__file__).resolve().parent.parent
+REPO_DIR = BIN_DIR.parent
+
+
+def load_script(name):
+    path = BIN_DIR / name
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+class FactoryIngestTests(unittest.TestCase):
+    def setUp(self):
+        self.mod = load_script("factory-ingest")
+
+    def test_discover_v2_features_only_opts_in_v2_or_tracked(self):
+        with tempfile.TemporaryDirectory() as td:
+            ledger = Path(td)
+            (ledger / "OLD-1.feature.json").write_text(json.dumps({"name": "Legacy", "slug": "old"}))
+            (ledger / "NEW-1.feature.json").write_text(json.dumps({"name": "New V2", "slug": "new", "engine": "v2"}))
+            (ledger / "OPT-1.feature.json").write_text(json.dumps({"name": "Adopted", "slug": "opt"}))
+            snap = {"features": [{"id": "OPT-1", "name": "Adopted"}]}
+            with mock.patch.object(self.mod, "LEDGER_DIR", ledger):
+                found = self.mod.discover_v2_features(snap)
+            self.assertNotIn("OLD-1", found)
+            self.assertIn("NEW-1", found)
+            self.assertIn("OPT-1", found)
+
+    def test_route_open_needs_prefers_most_specific_and_waits_for_idle(self):
+        snap = {
+            "needs": [{
+                "id": "N-1",
+                "leg_id": "L-1",
+                "feature_id": "F-1",
+                "title": "Use feature flag?",
+                "problem": "Two rollout options.",
+                "options": [{"key": "a", "label": "Flag"}, {"key": "b", "label": "Direct"}],
+            }]
+        }
+        chats_busy_feature = [
+            {"id": "c-meta", "name": "Meta", "alive": True, "scope": "*", "state": "idle"},
+            {"id": "c-feat", "name": "Feat", "alive": True, "scope": "feature:F-1", "state": "working"},
+        ]
+        sent = []
+        marked = []
+
+        def fake_run(argv, **kw):
+            sent.append(argv)
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(self.mod, "run_json", return_value=chats_busy_feature), \
+             mock.patch.object(self.mod.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(self.mod, "factory_cmd", side_effect=lambda *a: marked.append(a)):
+            self.mod.route_open_needs(snap)
+        # Most specific owner (feature:F-1) is working -> must NOT fall back to Meta or interrupt!
+        self.assertEqual(sent, [])
+        self.assertEqual(marked, [])
+
+        # Once feature:F-1 goes idle, it receives the single raise and marks raised_chat.
+        chats_idle_feature = [
+            {"id": "c-meta", "name": "Meta", "alive": True, "scope": "*", "state": "idle"},
+            {"id": "c-feat", "name": "Feat", "alive": True, "scope": "feature:F-1", "state": "idle"},
+        ]
+        with mock.patch.object(self.mod, "run_json", return_value=chats_idle_feature), \
+             mock.patch.object(self.mod.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(self.mod, "factory_cmd", side_effect=lambda *a: marked.append(a)):
+            self.mod.route_open_needs(snap)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][2], "c-feat")
+        self.assertEqual(marked, [("need-raised", "N-1", "c-feat")])
+
+    def test_heal_dead_claims_releases_and_marks_drift(self):
+        snap = {
+            "legs": [{
+                "id": "L-1",
+                "feature_id": "F-1",
+                "title": "Leg 1",
+                "claim_owner": "pid:999999@box",
+            }]
+        }
+        calls = []
+        with mock.patch.object(self.mod, "pid_alive", return_value=False), \
+             mock.patch.object(self.mod, "factory_cmd", side_effect=lambda *a: calls.append(a)), \
+             mock.patch.object(self.mod.subprocess, "Popen"):
+            self.mod.heal_dead_claims(snap)
+        self.assertEqual(calls[0], ("release", "L-1", "--owner", "pid:999999@box"))
+        self.assertEqual(calls[1][:5], ("upsert-leg", "L-1", "F-1", "Leg 1", "--phase"))
+        self.assertEqual(calls[1][5], "drift")
+
+    def test_self_heal_has_no_retry_cap_and_respects_cooldown(self):
+        with tempfile.TemporaryDirectory() as td:
+            sf = Path(td) / "state.json"
+            state = {}
+            spawned = []
+            with mock.patch.object(self.mod, "STATE_FILE", sf), \
+                 mock.patch.object(self.mod.subprocess, "run", return_value=mock.Mock(stdout="/usr/bin/claude\n")), \
+                 mock.patch.object(self.mod.subprocess, "Popen", side_effect=lambda *a, **k: spawned.append(a)):
+                # Attempt 1 fires immediately
+                self.mod.self_heal_exception("Traceback: boom", state)
+                self.assertEqual(len(spawned), 1)
+                # Immediate retry within cooldown is suppressed
+                self.mod.self_heal_exception("Traceback: boom", state)
+                self.assertEqual(len(spawned), 1)
+                # Simulate many prior attempts (past any hypothetical cap of 3 or 5) once cooldown passes -> still fires!
+                sig = next(iter(state["heals"]))
+                state["heals"][sig]["attempts"] = 12
+                state["heals"][sig]["last_at"] = time.time() - 700
+                self.mod.self_heal_exception("Traceback: boom", state)
+                self.assertEqual(len(spawned), 2)
+                self.assertEqual(state["heals"][sig]["attempts"], 13)
+
+    def test_map_ship_stage(self):
+        self.assertEqual(self.mod.map_ship_stage("parked: decide"), "needs_you")
+        self.assertEqual(self.mod.map_ship_stage("approved"), "ready_to_merge")
+        self.assertEqual(self.mod.map_ship_stage("verifying (cursor)"), "verifying")
+        self.assertEqual(self.mod.map_ship_stage("CI failed"), "fixing")
+        self.assertEqual(self.mod.map_ship_stage("CI running"), "ci")
+        self.assertEqual(self.mod.map_ship_stage("in review"), "in_review")
+        self.assertEqual(self.mod.map_ship_stage("done"), "done")
+
+
+class FactoryWorkerAndOrchEndToEndTests(unittest.TestCase):
+    def _boxd_path(self):
+        for p in (
+            REPO_DIR / "rust/target/debug/agent-boxd",
+            REPO_DIR / "rust/target/release/agent-boxd",
+        ):
+            if p.exists():
+                return str(p)
+        return None
+
+    def test_worker_claim_run_release_and_orch_adopt(self):
+        boxd = self._boxd_path()
+        if not boxd:
+            self.skipTest("agent-boxd binary not built yet")
+        with tempfile.TemporaryDirectory() as td:
+            env = os.environ.copy()
+            env["AGENT_BOX_HOME"] = td
+            env["AGENT_BOX_FACTORY_LOCAL"] = "1"
+            env["AGENT_BOXD"] = boxd
+            env["HOME"] = td  # isolate ~/.local/state/redo writes
+
+            # Adopt feature onto v2 engine
+            r = subprocess.run(
+                [str(BIN_DIR / "factory-orch"), "adopt", "F-TEST", "--name", "Test Feature", "--slug", "test-feat"],
+                env=env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            rec_file = Path(td) / ".local/state/redo/ship-feature/F-TEST.feature.json"
+            self.assertTrue(rec_file.exists())
+            self.assertEqual(json.loads(rec_file.read_text())["engine"], "v2")
+
+            # Steer dry-run produces deterministic orch_chat_id + prompt with steering text
+            r = subprocess.run(
+                [str(BIN_DIR / "factory-orch"), "steer", "F-TEST", "Use SQLite instead of JSON", "--dry-run"],
+                env=env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            out = json.loads(r.stdout)
+            self.assertIn("Use SQLite instead of JSON", out["prompt"])
+            self.assertTrue(out["orch_chat_id"])
+
+            # Launch a detached worker with an explicit shell command
+            marker = Path(td) / "worker-ran.txt"
+            r = subprocess.run(
+                [
+                    str(BIN_DIR / "factory-worker"), "launch",
+                    "--feature", "F-TEST", "--leg", "L-1", "--title", "Leg One",
+                    "--kind", "implement", "--phase", "building", "--no-wake",
+                    "--cmd", sys.executable, "-c",
+                    f"from pathlib import Path; Path({str(marker)!r}).write_text('done')",
+                ],
+                env=env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            # Wait briefly for detached worker to finish and release its claim
+            for _ in range(40):
+                if marker.exists():
+                    break
+                time.sleep(0.1)
+            self.assertTrue(marker.exists())
+            time.sleep(0.3)
+            snap_r = subprocess.run([str(BIN_DIR / "factory"), "snapshot"], env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(snap_r.returncode, 0)
+            snap = json.loads(snap_r.stdout)
+            self.assertEqual(len(snap["legs"]), 1)
+            self.assertIsNone(snap["legs"][0]["claim_owner"], "claim should be released on exit")
+
+
+if __name__ == "__main__":
+    unittest.main()

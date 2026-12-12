@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""factory-worker: detached, independent per-leg worker launcher with atomic claims.
+
+Workers run in their own session (`start_new_session=True`), completely decoupled from the
+orchestrator's lifecycle: putting an orchestrator to sleep or closing its chat never kills
+any running worker. Each worker:
+  1. Acquires an atomic per-leg claim via `bin/factory claim <leg> pid:<pid>@<host> <kind>`
+  2. Updates the leg's phase/worker/detail in `boxd.db` (pushing live UI updates immediately)
+  3. Runs either an explicit `--cmd` or a headless `claude -p` worker turn
+  4. Releases its claim on exit (finally) and wakes `bin/factory-orch wake <feature>`
+"""
+import argparse
+import json
+import os
+import shlex
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+BIN_DIR = Path(__file__).resolve().parent
+FACTORY_BIN = BIN_DIR / "factory"
+ORCH_BIN = BIN_DIR / "factory-orch"
+LOG_DIR = Path.home() / ".local/state/redo/factory-workers"
+
+
+def factory_cmd(*args):
+    return subprocess.run([str(FACTORY_BIN), *args], capture_output=True, text=True, timeout=30)
+
+
+def host_tag():
+    return os.environ.get("AGENT_HOST") or socket.gethostname().split(".")[0]
+
+
+def cmd_launch(args):
+    """Spawn `_run` fully detached (`start_new_session=True`) and return immediately."""
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    ts = time.strftime("%Y%m%d-%H%M%S")
+    log_path = LOG_DIR / f"{args.leg}-{args.kind}-{ts}.log"
+
+    spec = {
+        "feature": args.feature,
+        "leg": args.leg,
+        "title": args.title or args.leg,
+        "kind": args.kind,
+        "phase": args.phase,
+        "worktree": args.worktree,
+        "branch": args.branch,
+        "repo": args.repo,
+        "cwd": args.cwd or args.worktree or os.getcwd(),
+        "prompt": args.prompt,
+        "prompt_file": args.prompt_file,
+        "model": args.model,
+        "cmd": args.cmd,
+        "log_path": str(log_path),
+        "wake_orch": not args.no_wake,
+    }
+    spec_path = LOG_DIR / f"{args.leg}-{args.kind}-{ts}.spec.json"
+    spec_path.write_text(json.dumps(spec, indent=2))
+
+    with open(log_path, "ab") as lf:
+        proc = subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "_run", str(spec_path)],
+            stdin=subprocess.DEVNULL,
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    print(json.dumps({"ok": True, "pid": proc.pid, "log": str(log_path), "spec": str(spec_path)}))
+    return 0
+
+
+def cmd_run(args):
+    spec_path = Path(args.spec)
+    spec = json.loads(spec_path.read_text())
+    leg = spec["leg"]
+    feature = spec["feature"]
+    title = spec["title"]
+    kind = spec["kind"]
+    phase = spec["phase"]
+    owner = f"pid:{os.getpid()}@{host_tag()}"
+
+    # 1. Atomic per-leg claim (replaces feature-level locks).
+    r = factory_cmd("claim", leg, owner, kind, "--ttl", "7200")
+    if r.returncode == 3:
+        print(f"factory-worker: leg {leg} already claimed ({r.stdout.strip()}); skipping", flush=True)
+        return 3
+    if r.returncode != 0:
+        print(f"factory-worker: failed to claim {leg}: {r.stderr.strip() or r.stdout.strip()}", flush=True)
+        return r.returncode
+
+    exit_code = 1
+    try:
+        ul = ["upsert-leg", leg, feature, title, "--phase", phase, "--worker", f"{kind} ({owner})"]
+        if spec.get("worktree"):
+            ul += ["--worktree", spec["worktree"]]
+        if spec.get("branch"):
+            ul += ["--branch", spec["branch"]]
+        if spec.get("repo"):
+            ul += ["--repo", spec["repo"]]
+        ul += ["--detail", f"Running {kind}"]
+        factory_cmd(*ul)
+
+        cwd = spec.get("cwd") or os.getcwd()
+        if spec.get("cmd"):
+            argv = spec["cmd"]
+            print(f"factory-worker: running {shlex.join(argv)} in {cwd}", flush=True)
+            proc = subprocess.run(argv, cwd=cwd)
+            exit_code = proc.returncode
+        else:
+            prompt = spec.get("prompt") or ""
+            if not prompt and spec.get("prompt_file"):
+                prompt = Path(spec["prompt_file"]).read_text()
+            if not prompt:
+                print("factory-worker: neither --cmd nor --prompt provided", flush=True)
+                return 2
+            claude = os.environ.get("CLAUDE_BIN") or "claude"
+            argv = [claude, "-p", "--permission-mode", "bypassPermissions"]
+            if spec.get("model"):
+                argv += ["--model", spec["model"]]
+            argv.append(prompt)
+            print(f"factory-worker: launching headless {kind} agent in {cwd}", flush=True)
+            proc = subprocess.run(argv, cwd=cwd)
+            exit_code = proc.returncode
+
+        if exit_code != 0:
+            factory_cmd(
+                "upsert-leg", leg, feature, title,
+                "--phase", "drift",
+                "--detail", f"Worker {kind} exited {exit_code} (see {spec['log_path']})",
+            )
+    finally:
+        factory_cmd("release", leg, "--owner", owner)
+        if spec.get("wake_orch") and ORCH_BIN.exists():
+            subprocess.Popen(
+                [str(ORCH_BIN), "wake", feature, "--reason",
+                 f"worker {kind} on {leg} finished (rc={exit_code})"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+    return exit_code
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="factory-worker")
+    sub = ap.add_subparsers(dest="sub", required=True)
+
+    la = sub.add_parser("launch")
+    la.add_argument("--feature", required=True)
+    la.add_argument("--leg", required=True)
+    la.add_argument("--title")
+    la.add_argument("--kind", required=True, help="implement | fix | review | local-verify | self-heal")
+    la.add_argument("--phase", default="building")
+    la.add_argument("--worktree")
+    la.add_argument("--branch")
+    la.add_argument("--repo")
+    la.add_argument("--cwd")
+    la.add_argument("--prompt")
+    la.add_argument("--prompt-file")
+    la.add_argument("--model")
+    la.add_argument("--no-wake", action="store_true")
+    la.add_argument("--cmd", nargs=argparse.REMAINDER, help="Explicit command argv instead of headless claude")
+
+    rn = sub.add_parser("_run")
+    rn.add_argument("spec")
+
+    a = ap.parse_args()
+    if a.sub == "launch":
+        return cmd_launch(a)
+    if a.sub == "_run":
+        return cmd_run(a)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

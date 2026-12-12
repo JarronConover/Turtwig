@@ -1,0 +1,391 @@
+#!/usr/bin/env python3
+"""factory-ingest: box-side event-triggered adaptive status ingester + single-owner Needs-you router + self-healing loop.
+
+Replaces per-feature polling watchers and label-loops for v2 (Main Session) features:
+- Reads live GitLab MR/pipeline/approval/deploy, Cursor run & scenario progress, handoffs, reviews, and worker claims.
+- Writes directly into `agent-boxd factory ...` (`boxd.db`), which pushes live `Event::Model` to a.box and a.room (zero UI polling).
+- Routes open Needs-you items to the single most-specific active Main Session chat when idle (falling back to Meta `*` only when no feature Main Session is active).
+- Self-heals dead worker claims, stage drift, and tooling bugs without a retry cap (exponential cooldown backoff per distinct traceback).
+
+Usage:
+  factory-ingest --once [--feature ID]
+  factory-ingest --loop [--webhook-port PORT]
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+BIN_DIR = Path(__file__).resolve().parent
+FACTORY_BIN = BIN_DIR / "factory"
+CHAT_BIN = BIN_DIR / "chat"
+SHIP_PY = Path.home() / ".claude/skills/ship-feature/ship.py"
+LEDGER_DIR = Path.home() / ".local/state/redo/ship-feature"
+HANDOFFS_DIR = Path.home() / ".local/state/redo/handoffs"
+CH_STATE_DIR = Path.home() / ".local/state/redo/cursor-handoff"
+REVIEWS_DIR = Path.home() / ".factory/reviews"
+STATE_FILE = Path.home() / ".local/state/redo/factory-ingest/state.json"
+
+WAKE_EVENT = threading.Event()
+
+
+def log(msg):
+    ts = time.strftime("%H:%M:%S")
+    print(f"[{ts}] factory-ingest: {msg}", flush=True)
+
+
+def run_json(argv, timeout=30):
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
+    try:
+        return json.loads(r.stdout)
+    except ValueError:
+        return None
+
+
+def factory_cmd(*args):
+    return subprocess.run([str(FACTORY_BIN), *args], capture_output=True, text=True, timeout=30)
+
+
+def factory_snapshot():
+    return run_json([str(FACTORY_BIN), "snapshot"]) or {
+        "features": [], "legs": [], "needs": [], "refresh_requested_at": 0.0,
+    }
+
+
+def load_json(path, default=None):
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return default
+
+
+def save_json(path, data):
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2))
+    tmp.replace(p)
+
+
+def pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def discover_v2_features(snap, only_feature=None):
+    """Features running on the v2 engine: any `.feature.json` with `engine == 'v2'`, plus any
+    feature already present in `factory_features` (default ON for new features, opt-in for existing)."""
+    out = {}
+    for f in snap.get("features") or []:
+        out[f["id"]] = f
+    if LEDGER_DIR.exists():
+        for fp in sorted(LEDGER_DIR.glob("*.feature.json")):
+            rec = load_json(fp)
+            if not isinstance(rec, dict):
+                continue
+            fid = fp.name[:-len(".feature.json")]
+            if rec.get("engine") == "v2" or fid in out:
+                out.setdefault(fid, {"id": fid, "name": rec.get("name") or fid, "slug": rec.get("slug")})
+    if only_feature:
+        return {k: v for k, v in out.items() if k == only_feature}
+    return out
+
+
+def parse_scenarios_from_cursor(agent_id):
+    """Return (done, total) scenario counts from cursor-handoff state if present."""
+    if not agent_id:
+        return None, None
+    rec = load_json(CH_STATE_DIR / f"{agent_id}.json")
+    if not isinstance(rec, dict):
+        return None, None
+    split = rec.get("split") or {}
+    members = split.get("members") or []
+    if members:
+        total = len(members) + 1
+        done = sum(1 for m in members if str(m.get("status", "")).upper() in ("FINISHED", "DONE"))
+        if str(rec.get("status", "")).upper() in ("FINISHED", "DONE"):
+            done += 1
+        return done, total
+    rep = load_json(CH_STATE_DIR / agent_id / "report.json")
+    if isinstance(rep, dict):
+        sc = rep.get("scenarios") or []
+        if sc:
+            done = sum(1 for s in sc if str(s.get("status", "")).lower() == "pass")
+            return done, len(sc)
+    return None, None
+
+
+def map_ship_stage(stage):
+    s = (stage or "").lower()
+    if s.startswith("parked") or "needs you" in s or "for your review" in s or "awaiting approval" in s:
+        return "needs_you"
+    if "approved" in s or "ready to merge" in s:
+        return "ready_to_merge"
+    if "ci failed" in s or "fixing" in s:
+        return "fixing"
+    if "ci " in s or s == "ready":
+        return "ci"
+    if "review" in s or "bot comments" in s:
+        return "in_review"
+    if "verif" in s or "cursor" in s or "handed" in s:
+        return "verifying"
+    if "implement" in s or "build" in s:
+        return "building"
+    if "merged" in s or "deploy" in s:
+        return "deploying"
+    if "done" in s:
+        return "done"
+    return "queued"
+
+
+def sync_feature(fid, fmeta):
+    """Pull live ground-truth state for one v2 feature via ship.py labels --json --dry-run and upsert into boxd."""
+    feat_rec = load_json(LEDGER_DIR / f"{fid}.feature.json", {}) or {}
+    name = feat_rec.get("name") or fmeta.get("name") or fid
+    slug = feat_rec.get("slug") or fmeta.get("slug")
+    section_id = feat_rec.get("section_id") or fmeta.get("section_id")
+    orch_chat_id = feat_rec.get("orch_chat_id") or fmeta.get("orch_chat_id")
+
+    uf_args = ["upsert-feature", fid, name]
+    if slug:
+        uf_args += ["--slug", slug]
+    if section_id:
+        uf_args += ["--section", section_id]
+    if orch_chat_id:
+        uf_args += ["--orch-chat", orch_chat_id]
+    factory_cmd(*uf_args)
+
+    if not SHIP_PY.exists() or not (LEDGER_DIR / f"{fid}.snapshot.json").exists():
+        return []
+
+    r = subprocess.run([sys.executable, str(SHIP_PY), "labels", fid, "--json", "--dry-run"],
+                       capture_output=True, text=True, timeout=60)
+    if r.returncode != 0 or not r.stdout.lstrip().startswith("["):
+        return []
+    blocks = json.loads(r.stdout)
+    if not blocks:
+        return []
+    blk = blocks[0]
+    watch = blk.get("watch") or {}
+    plan = {p["leg"]: p for p in blk.get("plan") or [] if p.get("leg")}
+
+    synced_legs = []
+    for leg_id, p in plan.items():
+        w = watch.get(leg_id) or {}
+        phase = map_ship_stage(w.get("stage") or p.get("stage"))
+        handoff = load_json(HANDOFFS_DIR / leg_id / "handoff.json", {}) or {}
+        mr_url = handoff.get("mr") if isinstance(handoff, dict) else None
+        mr_num = w.get("iid")
+        if not mr_num and isinstance(mr_url, str) and "/merge_requests/" in mr_url:
+            m = re.search(r"/merge_requests/(\d+)", mr_url)
+            if m:
+                mr_num = int(m.group(1))
+        title = re.sub(r"^[^\w]+", "", p.get("label") or leg_id).strip() or leg_id
+        agent_id = handoff.get("agent") if isinstance(handoff, dict) else None
+        sc_done, sc_tot = parse_scenarios_from_cursor(agent_id)
+        wt_path = p.get("path") or (handoff.get("worktree") if isinstance(handoff, dict) else None)
+        branch = handoff.get("branch") if isinstance(handoff, dict) else None
+        repo = w.get("repo") or (handoff.get("repo") if isinstance(handoff, dict) else "redo")
+
+        ul_args = ["upsert-leg", leg_id, fid, title, "--phase", phase, "--repo", str(repo)]
+        if wt_path:
+            ul_args += ["--worktree", str(wt_path)]
+        if branch:
+            ul_args += ["--branch", str(branch)]
+        if mr_num:
+            ul_args += ["--mr", str(mr_num)]
+        if mr_url:
+            ul_args += ["--mr-url", str(mr_url)]
+        if w.get("stage"):
+            ul_args += ["--detail", str(w["stage"])]
+        if sc_done is not None and sc_tot:
+            ul_args += ["--scenarios", f"{sc_done}/{sc_tot}"]
+        factory_cmd(*ul_args)
+        synced_legs.append((leg_id, phase))
+    return synced_legs
+
+
+def route_open_needs(snap):
+    """Single-owner idle Needs-you routing:
+    Every Main Session sees open needs in the Quest Rail; proactive in-chat raising fires ONLY
+    in the single most-specific active Main Session (leg > feature > Meta `*`) when that chat is idle."""
+    open_needs = [n for n in snap.get("needs") or [] if not n.get("raised_chat")]
+    if not open_needs:
+        return
+    chats = run_json([str(CHAT_BIN), "list", "--json"]) or []
+    alive_chats = [c for c in chats if c.get("alive") and c.get("scope")]
+
+    def matches(scope_str, leg_id, feat_id):
+        parts = [p.strip() for p in (scope_str or "").split(",") if p.strip()]
+        if f"leg:{leg_id}" in parts:
+            return 3
+        if f"feature:{feat_id}" in parts:
+            return 2
+        if "*" in parts:
+            return 1
+        return 0
+
+    for n in open_needs:
+        leg_id, feat_id = n["leg_id"], n["feature_id"]
+        ranked = sorted(
+            [(matches(c.get("scope"), leg_id, feat_id), c) for c in alive_chats],
+            key=lambda x: -x[0],
+        )
+        ranked = [(score, c) for score, c in ranked if score > 0]
+        if not ranked:
+            continue
+        _, owner = ranked[0]
+        # Only raise proactively when the owner Main Session is idle (never interrupt mid-conversation).
+        if owner.get("state") != "idle":
+            continue
+        opts = n.get("options") or []
+        opt_lines = " | ".join(f"{o.get('key')}) {o.get('label')}" for o in opts)
+        prompt = (
+            f"[Needs your call · {n['leg_id']}] {n['title']}"
+            + (f" — {n['problem']}" if n.get("problem") else "")
+            + (f" ({opt_lines})" if opt_lines else "")
+            + f". Reply here or resolve in the Quest Rail (need id: {n['id']})."
+        )
+        r = subprocess.run([str(CHAT_BIN), "send", owner["id"], prompt], capture_output=True, text=True, timeout=20)
+        if r.returncode == 0:
+            factory_cmd("need-raised", n["id"], owner["id"])
+            log(f"raised need {n['id']} in idle owner chat {owner['name']} ({owner['id'][:8]})")
+
+
+def heal_dead_claims(snap):
+    """Self-heal dead worker claims immediately so a stuck leg never stalls."""
+    for l in snap.get("legs") or []:
+        owner = l.get("claim_owner") or ""
+        if not owner.startswith("pid:"):
+            continue
+        pid_str = owner.split(":", 1)[1].split("@", 1)[0]
+        if not pid_alive(pid_str):
+            log(f"self-heal: releasing dead worker claim {owner} on {l['id']}")
+            factory_cmd("release", l["id"], "--owner", owner)
+            factory_cmd("upsert-leg", l["id"], l["feature_id"], l["title"],
+                        "--phase", "drift", "--detail", f"Worker {owner} exited unexpectedly — recovering")
+            orch_bin = BIN_DIR / "factory-orch"
+            if orch_bin.exists():
+                subprocess.Popen([str(orch_bin), "wake", l["feature_id"], "--reason",
+                                  f"self-heal dead worker {owner} on {l['id']}"],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def self_heal_exception(err_text, state):
+    """Uncapped self-healing for ingester/tooling bugs with exponential cooldown per unique error signature."""
+    sig = hashlib.sha1(err_text.encode("utf-8", "replace")).hexdigest()[:12]
+    heals = state.setdefault("heals", {})
+    rec = heals.get(sig, {"attempts": 0, "last_at": 0.0})
+    now = time.time()
+    cooldown = min(600.0, 60.0 * (2 ** min(rec["attempts"], 4)))
+    if now - rec["last_at"] < cooldown:
+        return
+    rec["attempts"] += 1
+    rec["last_at"] = now
+    heals[sig] = rec
+    save_json(STATE_FILE, state)
+    log(f"self-heal attempt #{rec['attempts']} for error {sig}: {err_text.splitlines()[-1][:160]}")
+    # Spawn an independent headless fixer for hot-reloadable tooling bugs (no retry cap).
+    prompt = (
+        "You are the factory self-healer. The box-side status ingester hit an error:\n\n"
+        f"```\n{err_text[-3000:]}\n```\n\n"
+        "Diagnose the root cause in ~/agent-box/bin/factory-ingest or ~/.claude/skills/ship-feature/ship.py. "
+        "If it is a hot-reloadable script/settings bug, fix it cleanly, run its tests, and leave a crisp 1-line summary. "
+        "If it requires a compiled Rust a.box rebuild, patch + run `cargo test` on a branch and run "
+        "`~/agent-box/bin/factory set-reload --pending --note '<summary>'` instead of restarting a.box."
+    )
+    claude = subprocess.run(["which", "claude"], capture_output=True, text=True).stdout.strip()
+    if claude:
+        subprocess.Popen([claude, "-p", "--permission-mode", "bypassPermissions", prompt],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def run_pass(only_feature=None):
+    state = load_json(STATE_FILE, {}) or {}
+    snap = factory_snapshot()
+    features = discover_v2_features(snap, only_feature=only_feature)
+    any_active = False
+    for fid, fmeta in features.items():
+        try:
+            legs = sync_feature(fid, fmeta)
+            if any(p in ("building", "fixing", "verifying", "in_review", "ci", "deploying", "drift") for _, p in legs):
+                any_active = True
+        except Exception as e:
+            import traceback
+            self_heal_exception(traceback.format_exc(), state)
+    snap2 = factory_snapshot()
+    heal_dead_claims(snap2)
+    route_open_needs(snap2)
+    return any_active, snap2.get("refresh_requested_at", 0.0)
+
+
+def start_webhook_server(port):
+    """Webhook-ready receiver so GitLab/Linear webhooks wake the ingester in <1s when enabled."""
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length > 0:
+                self.rfile.read(min(length, 2_000_000))
+            WAKE_EVENT.set()
+            self.send_response(202)
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}\n')
+
+        def log_message(self, fmt, *args):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", port), Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    log(f"webhook listener ready on 127.0.0.1:{port}")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="factory-ingest")
+    ap.add_argument("--once", action="store_true")
+    ap.add_argument("--loop", action="store_true")
+    ap.add_argument("--feature")
+    ap.add_argument("--webhook-port", type=int, default=0)
+    a = ap.parse_args()
+
+    if a.once or not a.loop:
+        run_pass(only_feature=a.feature)
+        return 0
+
+    if a.webhook_port:
+        start_webhook_server(a.webhook_port)
+
+    last_refresh_req = 0.0
+    while True:
+        any_active, refresh_req = run_pass(only_feature=a.feature)
+        last_refresh_req = max(last_refresh_req, refresh_req)
+        # Adaptive sleep: fast when active, quiet when idle; wakes immediately on manual Refresh or webhook!
+        interval = 20.0 if any_active else 90.0
+        deadline = time.time() + interval
+        while time.time() < deadline:
+            if WAKE_EVENT.wait(timeout=2.0):
+                WAKE_EVENT.clear()
+                break
+            snap = factory_snapshot()
+            if (snap.get("refresh_requested_at") or 0.0) > last_refresh_req:
+                last_refresh_req = snap["refresh_requested_at"]
+                break
+
+
+if __name__ == "__main__":
+    sys.exit(main())
