@@ -403,8 +403,7 @@ class Run:
         self.log(f"[{status}] {message}")
         if self.store:
             try:
-                self.store.action("report_checkout", orderId=self.id, status=status, deterministicReport=self.report,
-                                  report=self.report)
+                self.store.action("report_checkout", orderId=self.id, status=status, report=wire_report(self.report))
             except Exception as e:  # noqa: BLE001
                 self.log(f"could not report to the store: {e}")
 
@@ -412,6 +411,20 @@ class Run:
         self.set("failed", reason)
         stop_instance(self)
         sys.exit(2)
+
+
+def wire_report(rep):
+    """The report as the store takes it: media as ids, bounded text, no local-only fields."""
+    out = {k: v for k, v in rep.items() if k not in ("verified", "adoptedSha", "undoneSha")}
+    out["message"] = str(out.get("message") or "")[:2000]
+    if "checks" in out:
+        out["checks"] = [{"item": str(c.get("item"))[:200], "id": str(c.get("id"))[:80], "passed": bool(c.get("passed")),
+                          "note": str(c.get("note") or "")[:2000], "mediaIds": [m for m in c.get("mediaIds") or [] if len(m) <= 120][:20]}
+                         for c in out["checks"]]
+    for k in ("before", "after"):
+        if k in out:
+            out[k] = [m for m in out[k] if len(m) <= 120 and "/" not in m][:20]
+    return out
 
 
 def short_id(order_id):
@@ -920,6 +933,11 @@ def cmd_run(box, run, args):
     plan_ = plan(run, force=args.replan)
     max_rounds = args.rounds
     run.set("applying", "Making your branch and applying the pieces", branch=run.branch)
+    shutil.rmtree(run.shots, ignore_errors=True)
+    for f in [*run.dir.glob("adapt-*.json"), *run.dir.glob("verify-*.json"), run.dir / "undo.json"]:
+        f.unlink(missing_ok=True)
+    for k in ("verified", "checks", "before", "after", "adaptations", "undo"):
+        run.report.pop(k, None)
     base = make_worktree(run, args.with_branch)
     run.report["baseCommitSha"] = box.core_sha()
     try:
@@ -1020,8 +1038,8 @@ def finish_verified(run, plan_, results, adaptations, before):
     before_ids = [m for m in (upload(run, Path(b), "Before") for b in before if Path(b).exists()) if m]
     after_ids = [m for c in checks for m in c["mediaIds"]]
     run.report.update(verified=True, branch=run.branch, diffStat=diffstat, checks=checks,
-                      before=before_ids or [str(b) for b in before],
-                      after=after_ids or [x for c in checks for x in c["screenshots"]], adaptations=adapt,
+                      before=before_ids if run.store else [str(b) for b in before],
+                      after=after_ids if run.store else [x for c in checks for x in c["screenshots"]], adaptations=adapt,
                       teamChanges=[{"area": a["item"], "change": a["note"][:400] or "Adapted to this box", "outcome": "adapted"}
                                    for a in adapt if a["note"]])
     run.save("report.json", run.report)
@@ -1114,8 +1132,8 @@ def cmd_adopt(box, run, args):
             if f.exists():
                 shutil.copy2(f, backup / "scripts" / p["name"])
     _, notes = apply_to_settings_dir(run, box.settings, order_title(run.order))
-    undo = {"preMergeSha": pre, "mergeCommit": merge, "settingsBackup": str(backup), "settingsAfterHash": settings_hash(box),
-            "scripts": scripts, "adoptedAt": now()}
+    undo = {"mergeCommitSha": merge, "previousMainSha": pre, "settingsBackupPath": str(backup), "repoPath": str(box.repo),
+            "settingsDir": str(box.settings), "settingsAfterHash": settings_hash(box), "scripts": scripts, "adoptedAt": now()}
     run.save("undo.json", undo)
     run.log(f"merged {merge[:10]}; settings backed up to {backup}; {'; '.join(notes) or 'no settings changes'}")
     ok, err, what = rebuild(run, pre, merge, relaunch=not args.no_relaunch)
@@ -1137,12 +1155,12 @@ def cmd_undo(box, run, args):
         die(f"{box.repo} is on {cur}, not {main}")
     run.log("undoing")
     before = git(box.repo, "rev-parse", "HEAD")[1].strip()
-    code, out = git(box.repo, "revert", "-m", "1", "--no-edit", undo["mergeCommit"])
+    code, out = git(box.repo, "revert", "-m", "1", "--no-edit", undo.get("mergeCommitSha") or undo.get("mergeCommit"))
     if code:
         git(box.repo, "revert", "--abort")
         run.set("adopted", f"Undo could not revert the merge (nothing was changed): {out.strip().splitlines()[-1][:300] if out.strip() else code}")
         sys.exit(2)
-    backup, notes = Path(undo["settingsBackup"]), []
+    backup, notes = Path(undo.get("settingsBackupPath") or undo.get("settingsBackup")), []
     f = box.settings / "settings.jsonc"
     if settings_hash(box) != undo.get("settingsAfterHash") and f.exists():
         shutil.copy2(f, backup / "settings.jsonc.at-undo")
@@ -1196,10 +1214,18 @@ def cmd_install_check(box, store, args):
     print(json.dumps({"listing": slug, "status": rep.get("status"), "message": rep.get("message")}, indent=2))
     if store.ok and not args.no_report:
         try:
-            store.action("report_install_check", slug=slug, coreSha=box.core_sha(), status="passed" if passed else "failed",
-                         checks=rep.get("checks") or [], message=rep.get("message"))
-            for a in rep.get("adaptations") or []:
-                store.action("offer_variant", slug=slug, coreSha=box.core_sha(), fromOrderId=order["id"], pieces=a["pieces"], note=a["note"])
+            ref = {"itemType": "engine_update" if item["itemType"] == "engine_update" else "feature", "slug": slug}
+            checks = [{"id": str(c.get("id"))[:80], "passed": bool(c.get("passed")), "note": str(c.get("note") or "")[:2000],
+                       **({"mediaId": c["mediaIds"][0]} if c.get("mediaIds") else {})} for c in rep.get("checks") or []]
+            adapt = rep.get("adaptations") or []
+            body = {"listing": ref, "coreSha": box.core_sha(), "status": "passed" if passed else "failed", "checks": checks}
+            if adapt and adapt[0].get("pieces"):
+                body["adaptations"] = {"pieces": adapt[0]["pieces"], "note": adapt[0]["note"][:4000]}
+            store.action("report_install_check", **body)
+            for a in adapt:
+                if a.get("pieces") and a.get("note"):
+                    store.action("offer_variant", listing=ref, coreSha=box.core_sha(), fromOrderId=order["id"],
+                                 pieces=a["pieces"], note=a["note"][:4000])
         except Exception as e:  # noqa: BLE001
             print(f"store-checkout: could not report the install check: {e}", file=sys.stderr)
     stop_instance(run)
@@ -1287,8 +1313,8 @@ def load_run(box, store, args):
     if not args.target:
         die("give an order id or --manifest FILE")
     local = box.runs / short_id(args.target) / "order.json"
-    if local.exists() and not store.ok:
-        return Run(box, json.loads(local.read_text()), None)
+    if local.exists():
+        return Run(box, json.loads(local.read_text()), store, report=not args.no_report)
     if not store.ok:
         die(f"no store.json in {box.settings} and no local run for {args.target}")
     r = store.api("get", {"targetType": "checkout", "idOrSlug": args.target})
