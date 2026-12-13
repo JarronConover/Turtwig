@@ -273,7 +273,7 @@ def cmd_adopt(args):
         work_dir = args.dir or rec.get("worktree") or str(Path.home() / "dev/redo")
         r = subprocess.run(
             [str(CHAT_BIN), "new", f"Main · {name}", "--kind", "primary",
-             "--dir", work_dir, "--scope", f"feature:{args.feature}",
+             "--dir", work_dir, "--scope", f"feature:{args.feature}", "--idempotent-scope",
              "--prompt", f"/main-session {args.feature}"],
             capture_output=True, text=True, timeout=60,
         )

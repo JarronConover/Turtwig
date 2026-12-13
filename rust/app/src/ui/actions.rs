@@ -380,6 +380,7 @@ impl Workspace {
                     agent,
                     auto_name: s("name").is_none(),
                     scope: s("scope"),
+                    idempotent_scope: a.get("idempotent_scope").and_then(Value::as_bool).unwrap_or(false),
                 };
                 self.start_chat(call, select, cx);
             }
@@ -658,7 +659,16 @@ impl Workspace {
                         self.sync_selection(window, cx);
                     }
                 } else {
-                    // 2. No Main Session exists for this feature yet -> create one cleanly in the feature's worktree (or default repo).
+                    // Idempotency guard: if a Main Session for this scope is already launching in-flight, do not spawn a second one.
+                    self.starting_main_scopes.retain(|_, at| at.elapsed().as_secs() < 30);
+                    if self.starting_main_scopes.contains_key(&want_scope) {
+                        self.status = self.tr("starting_chat", "Starting Main chat…", &[]);
+                        cx.notify();
+                        return;
+                    }
+                    self.starting_main_scopes.insert(want_scope.clone(), std::time::Instant::now());
+
+                    // 2. No Main Session exists for this feature yet -> create one idempotently in the feature's worktree (or default repo).
                     let feat_name = feat.as_ref().map(|f| f.name.clone()).unwrap_or_else(|| target.clone());
                     let feat_slug = feat.as_ref().and_then(|f| f.slug.clone());
                     let feat_sec = feat.as_ref().and_then(|f| f.section_id.clone());
@@ -717,6 +727,7 @@ impl Workspace {
                         agent: saved_agent,
                         auto_name: false,
                         scope: Some(want_scope),
+                        idempotent_scope: true,
                     };
                     let hs = (self.hitstop_ms() * 3 / 4).min(45);
                     self.trigger_impact(target, "accent".into(), "STARTING MAIN".into(), hs, cx);

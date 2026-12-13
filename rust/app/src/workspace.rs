@@ -364,6 +364,8 @@ pub struct Workspace {
     pub(crate) confirm: Option<Value>,
     /** Worktree a `chat.new` is starting in, for a placeholder tab until the chat shows up. */
     pub(crate) starting: Option<String>,
+    /** In-flight idempotent Main Session launches by scope (`feature:<id>` or `*`), guarding rapid double-clicks. */
+    pub(crate) starting_main_scopes: HashMap<String, std::time::Instant>,
     pub(crate) transcripts: HashMap<String, Transcript>,
     /** Watched chat IDs mapped to the host daemon watching them (so one host reconnecting never unwatches others). */
     watching: HashMap<String, String>,
@@ -742,6 +744,7 @@ impl Workspace {
             closed: HashSet::new(),
             confirm: None,
             starting: None,
+            starting_main_scopes: HashMap::new(),
             transcripts,
             watching: HashMap::new(),
             composers: HashMap::new(),
@@ -2023,6 +2026,19 @@ impl Workspace {
                     self.toast(format!("{host}: {e}"), window, cx);
                 }
                 self.merge_models();
+                // Clear any in-flight Main Session scope guard once its scoped chat appears in the model.
+                if !self.starting_main_scopes.is_empty() {
+                    let live_scopes: Vec<String> = self
+                        .model
+                        .chats
+                        .iter()
+                        .filter_map(|c| c.scope.as_deref())
+                        .flat_map(|sc| sc.split(',').map(|p| p.trim().to_string()))
+                        .collect();
+                    self.starting_main_scopes.retain(|k, at| {
+                        at.elapsed().as_secs() < 30 && !live_scopes.iter().any(|s| s == k)
+                    });
+                }
                 self.drop_screens(window, cx);
                 if let Some(old) = old {
                     // A chat that left this host (moved to another machine) is read from where it went now.

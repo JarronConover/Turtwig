@@ -318,36 +318,77 @@ fn publish(ctx: &Value) {
         ];
 
         let raw_chats = ctx["chats"].as_array().unwrap_or(&empty_vec);
-        let find_main_chat = |want_scope: &str, orch_id: Option<&str>| -> (bool, bool) {
-            let mut found = false;
-            let mut alive = false;
+        let selected_chat_id = ctx["selected"]["chat"]["id"].as_str().unwrap_or("");
+        let find_main_chat_info = |want_scope: &str, orch_id: Option<&str>| -> Option<&Value> {
+            let mut best: Option<&Value> = None;
             for ch in raw_chats {
                 let cid = ch["id"].as_str().unwrap_or("");
-                if orch_id == Some(cid) {
+                if orch_id == Some(cid) || ch["kind"].as_str() == Some("orchestrator") {
                     continue;
                 }
                 let sc = ch["scope"].as_str().unwrap_or("");
                 if sc.split(',').any(|p| p.trim() == want_scope) {
-                    found = true;
-                    if ch["alive"].as_bool() == Some(true) {
-                        alive = true;
-                        break;
+                    let is_alive = ch["alive"].as_bool() == Some(true);
+                    let best_alive = best.and_then(|b| b["alive"].as_bool()).unwrap_or(false);
+                    if best.is_none() || (is_alive && !best_alive) {
+                        best = Some(ch);
                     }
                 }
             }
-            (found, alive)
+            best
         };
-        let (has_meta_chat, meta_chat_alive) = find_main_chat("*", None);
+        let meta_chat = find_main_chat_info("*", None);
+        let has_meta_chat = meta_chat.is_some();
+        let meta_chat_alive = meta_chat.and_then(|c| c["alive"].as_bool()).unwrap_or(false);
+        let meta_chat_state = meta_chat.and_then(|c| c["state"].as_str()).unwrap_or("");
+        let meta_chat_selected = meta_chat.and_then(|c| c["id"].as_str()) == Some(selected_chat_id) && !selected_chat_id.is_empty();
 
+        let mut main_chats_out: Vec<Value> = Vec::new();
+        let mut section_main_map = ab::serde_json::Map::new();
         let mut features_out = Vec::new();
         for f in raw_features {
             let fid = f["id"].as_str().unwrap_or("");
+            let fname = f["name"].as_str().unwrap_or(fid);
             let tone = f["tone"].as_str().unwrap_or("working");
             let ready = f["ready_count"].as_u64().unwrap_or(0);
             let total = f["total_count"].as_u64().unwrap_or(0);
             let since = f["status_since"].as_f64().unwrap_or(now);
             let want_scope = format!("feature:{fid}");
-            let (has_main_chat, main_chat_alive) = find_main_chat(&want_scope, f["orch_chat_id"].as_str());
+            let main_chat = find_main_chat_info(&want_scope, f["orch_chat_id"].as_str());
+            let has_main_chat = main_chat.is_some();
+            let main_chat_alive = main_chat.and_then(|c| c["alive"].as_bool()).unwrap_or(false);
+            let main_chat_state = main_chat.and_then(|c| c["state"].as_str()).unwrap_or("");
+            let main_chat_id = main_chat.and_then(|c| c["id"].as_str()).unwrap_or("");
+            let main_chat_name = main_chat.and_then(|c| c["name"].as_str()).unwrap_or("Main chat");
+            let main_chat_selected = !main_chat_id.is_empty() && main_chat_id == selected_chat_id;
+
+            let sec_entry = json!({
+                "feature_id": fid,
+                "feature_name": fname,
+                "chat_id": main_chat_id,
+                "name": if has_main_chat { main_chat_name } else { "Main chat" },
+                "has_chat": has_main_chat,
+                "alive": main_chat_alive,
+                "state": main_chat_state,
+                "selected": main_chat_selected,
+                "needs": f["needs_count"].as_u64().unwrap_or(0),
+            });
+            section_main_map.insert(fname.to_ascii_lowercase(), sec_entry.clone());
+            if let Some(sid) = f["section_id"].as_str().filter(|s| !s.is_empty()) {
+                section_main_map.insert(sid.to_string(), sec_entry.clone());
+            }
+            if has_main_chat {
+                main_chats_out.push(json!({
+                    "id": main_chat_id,
+                    "feature_id": fid,
+                    "name": main_chat_name,
+                    "feature_name": fname,
+                    "alive": main_chat_alive,
+                    "state": main_chat_state,
+                    "selected": main_chat_selected,
+                    "needs": f["needs_count"].as_u64().unwrap_or(0),
+                }));
+            }
             let nodes: Vec<Value> = f["leg_nodes"]
                 .as_array()
                 .unwrap_or(&empty_vec)
@@ -559,36 +600,40 @@ fn publish(ctx: &Value) {
 
         let orch_live = current_feature["orch_state"].as_str() == Some("live");
 
-        ab::data(
-            "quest",
-            json!({
-                "has_data": !features_out.is_empty(),
-                "level": st.level,
-                "is_overall": st.level == "overall",
-                "is_feature": st.level == "feature",
-                "is_leg": st.level == "leg",
-                "open": st.open,
-                "features": features_out,
-                "feature": current_feature,
-                "feature_legs": feature_legs,
-                "leg": focused_leg,
-                "refreshing": st.refreshing,
-                "pending_reload": pending_reload,
-                "pending_reload_note": pending_reload_note,
-                "last_sync": if last_sync_at > 0.0 { fmt_clock(now - last_sync_at) } else { "—".into() },
-                "impact_global_flash": st.impact_global == 1,
-                "impact_global_any": st.impact_global > 0,
-                "impact_global_label": st.impact_global_label,
-                "has_meta_chat": has_meta_chat,
-                "meta_chat_alive": meta_chat_alive,
-                "orch": {
-                    "open": st.orch_open,
-                    "live": orch_live,
-                    "chat_id": current_feature["orch_chat_id"],
-                    "log": current_feature["orch_log"],
-                },
-            }),
-        );
+        let mut quest_val = json!({
+            "has_data": !features_out.is_empty(),
+            "level": st.level,
+            "is_overall": st.level == "overall",
+            "is_feature": st.level == "feature",
+            "is_leg": st.level == "leg",
+            "open": st.open,
+            "features": features_out,
+            "feature": current_feature,
+            "feature_legs": feature_legs,
+            "leg": focused_leg,
+            "refreshing": st.refreshing,
+            "pending_reload": pending_reload,
+            "pending_reload_note": pending_reload_note,
+            "last_sync": if last_sync_at > 0.0 { fmt_clock(now - last_sync_at) } else { "—".into() },
+            "impact_global_flash": st.impact_global == 1,
+            "impact_global_any": st.impact_global > 0,
+            "impact_global_label": st.impact_global_label,
+            "has_meta_chat": has_meta_chat,
+            "meta_chat_alive": meta_chat_alive,
+            "orch": {
+                "open": st.orch_open,
+                "live": orch_live,
+                "chat_id": current_feature["orch_chat_id"],
+                "log": current_feature["orch_log"],
+            },
+        });
+        if let Some(m) = quest_val.as_object_mut() {
+            m.insert("meta_chat_state".into(), json!(meta_chat_state));
+            m.insert("meta_chat_selected".into(), json!(meta_chat_selected));
+            m.insert("main_chats".into(), json!(main_chats_out));
+            m.insert("section_main".into(), Value::Object(section_main_map));
+        }
+        ab::data("quest", quest_val);
     });
 }
 

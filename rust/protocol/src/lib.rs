@@ -49,6 +49,9 @@ pub enum Call {
         /** Optional Main Session scope subscription (`leg:<id>`, `feature:<id>`, or `*`). */
         #[serde(default)]
         scope: Option<String>,
+        /** When true with `scope`, reuse/restart an existing non-orchestrator chat for that scope instead of creating a duplicate. */
+        #[serde(default)]
+        idempotent_scope: bool,
     },
     ChatStart { chat_id: String },
     /** A new chat in the same folder that starts with a copy of this one's conversation; replies like ChatNew. */

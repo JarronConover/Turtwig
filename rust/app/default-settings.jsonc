@@ -196,6 +196,64 @@
                   ]
                 },
                 {
+                  "if": ".data.quest.has_data",
+                  "id": "main-sessions-label",
+                  "type": "SectionLabel",
+                  "props": { "text": "Main Sessions", "collapsed": "{{ .state[\"collapsed:main-sessions\"] // false }}" },
+                  "style": { "cursor": "pointer", "radius": 6 },
+                  "tooltip": "{{ if .state[\"collapsed:main-sessions\"] then \"Show\" else \"Hide\" end }} Main Sessions",
+                  "on": { "click": { "do": "state.toggle", "key": "collapsed:main-sessions" } }
+                },
+                {
+                  "if": ".data.quest.has_data and (.state[\"collapsed:main-sessions\"] | not)",
+                  "id": "main-sessions-card",
+                  "type": "column",
+                  "style": { "margin": [0, 0, 6, 0], "padding": 2, "gap": 2, "radius": 6, "border": 1, "border_color": "@line", "background": "@card" },
+                  "children": [
+                    {
+                      "id": "meta-main-row",
+                      "type": "row",
+                      "style": {
+                        "height": 31, "padding": [0, 10, 0, 8], "gap": 8, "align": "center", "radius": 6, "border": 1, "cursor": "pointer",
+                        "border_color": "{{ if .data.quest.meta_chat_selected then \"@selection_border\" else \"transparent\" end }}",
+                        "background": "{{ if .data.quest.meta_chat_selected then \"@selection\" else \"transparent\" end }}",
+                        "hover": { "background": "@hover" }
+                      },
+                      "tooltip": "Meta Main Session (*) across all features",
+                      "on": { "click": "quest.open_meta" },
+                      "children": [
+                        { "type": "icon", "props": { "name": "message-square", "size": 13, "color": "{{ if .data.quest.meta_chat_alive then \"@accent\" else \"@text_muted\" end }}" } },
+                        { "type": "text", "props": { "text": "Meta Main (*)" }, "style": { "font_size": 12.5, "font_weight": "semibold", "color": "@text", "grow": 1, "truncate": true } },
+                        { "if": ".data.quest.meta_chat_state == \"working\"", "type": "spinner", "props": { "size": "xsmall", "color": "@accent" } },
+                        { "if": ".data.quest.meta_chat_state == \"waiting\"", "type": "box", "style": { "width": 6, "height": 6, "radius": 3, "background": "@warning" } },
+                        { "if": ".data.quest.meta_chat_alive and .data.quest.meta_chat_state != \"working\" and .data.quest.meta_chat_state != \"waiting\"", "type": "box", "style": { "width": 6, "height": 6, "radius": 3, "background": "@accent" } },
+                        { "if": ".data.quest.has_meta_chat | not", "type": "text", "props": { "text": "start" }, "style": { "font_size": 10.5, "color": "@text_faint" } }
+                      ]
+                    },
+                    {
+                      "for": ".data.quest.main_chats // []",
+                      "as": "mc",
+                      "key": ".mc.id",
+                      "type": "row",
+                      "style": {
+                        "height": 30, "padding": [0, 10, 0, 8], "gap": 8, "align": "center", "radius": 6, "border": 1, "cursor": "pointer",
+                        "border_color": "{{ if .mc.selected then \"@selection_border\" else \"transparent\" end }}",
+                        "background": "{{ if .mc.selected then \"@selection\" else \"transparent\" end }}",
+                        "hover": { "background": "@hover" }
+                      },
+                      "tooltip": "{{ .mc.name }} ({{ .mc.feature_name }})",
+                      "on": { "click": { "do": "quest.open_main", "id": "{{ .mc.feature_id }}" } },
+                      "children": [
+                        { "type": "icon", "props": { "name": "message-square", "size": 12.5, "color": "{{ if .mc.needs > 0 then \"@warning\" elif .mc.alive then \"@accent\" else \"@text_faint\" end }}" } },
+                        { "type": "text", "props": { "text": "{{ .mc.name }}" }, "style": { "font_size": 12.5, "color": "@text", "grow": 1, "min_width": 0, "truncate": true } },
+                        { "if": ".mc.state == \"working\"", "type": "spinner", "props": { "size": "xsmall", "color": "@accent" } },
+                        { "if": ".mc.state == \"waiting\"", "type": "box", "style": { "width": 6, "height": 6, "radius": 3, "background": "@warning" } },
+                        { "if": ".mc.alive and .mc.state != \"working\" and .mc.state != \"waiting\"", "type": "box", "style": { "width": 6, "height": 6, "radius": 3, "background": "@success" } }
+                      ]
+                    }
+                  ]
+                },
+                {
                   "id": "projects-label",
                   "type": "SectionLabel",
                   "props": { "text": "Projects", "collapsed": "{{ .state[\"collapsed:projects\"] // false }}" },
@@ -330,6 +388,12 @@
                             { "separator": true },
                             { "label": "Delete section", "do": { "do": "section.delete", "id": "{{ .s.id }}" } }
                           ]
+                        },
+                        {
+                          "if": "(\"collapsed:\" + .s.id) as $k | (if .state | has($k) then .state[$k] else .s.collapsed end | not) and ((.data.quest.section_main[.s.id] // .data.quest.section_main[.s.name | ascii_downcase]) != null)",
+                          "id": "section-main-chat",
+                          "type": "MainChatSidebarRow",
+                          "props": { "m": "{{ .data.quest.section_main[.s.id] // .data.quest.section_main[.s.name | ascii_downcase] }}" }
                         },
                         {
                           "if": "(\"collapsed:\" + .s.id) as $k | if .state | has($k) then .state[$k] else .s.collapsed end | not",
@@ -2708,6 +2772,27 @@
           "type": "box",
           "style": { "width": 5, "height": 5, "radius": 3, "background": "@accent" }
         }
+      ]
+    },
+
+    "MainChatSidebarRow": {
+      "about": "Separate sidebar row at the top of a feature section for its Main Session chat. props: m (from .data.quest.section_main).",
+      "type": "row",
+      "style": {
+        "height": 31, "padding": [0, 10, 0, 8], "gap": 8, "align": "center", "radius": 7, "border": 1, "cursor": "pointer",
+        "border_color": "{{ if .props.m.selected then \"@selection_border\" elif .props.m.alive then \"#6b9eff35\" else \"transparent\" end }}",
+        "background": "{{ if .props.m.selected then \"@selection\" elif .props.m.alive then \"#6b9eff12\" else \"transparent\" end }}",
+        "hover": { "background": "@hover" }
+      },
+      "tooltip": "{{ if .props.m.has_chat then \"Go to Main chat for \" + .props.m.feature_name else \"Start Main chat for \" + .props.m.feature_name end }}",
+      "on": { "click": { "do": "quest.open_main", "id": "{{ .props.m.feature_id }}" } },
+      "children": [
+        { "type": "icon", "props": { "name": "message-square", "size": 13, "color": "{{ if .props.m.needs > 0 then \"@warning\" elif .props.m.alive then \"@accent\" else \"@text_muted\" end }}" } },
+        { "type": "text", "props": { "text": "{{ .props.m.name }}" }, "style": { "font_size": 12.5, "font_weight": "{{ if .props.m.has_chat then \"semibold\" else \"normal\" end }}", "color": "{{ if .props.m.has_chat then \"@text\" else \"@text_muted\" end }}", "grow": 1, "min_width": 0, "truncate": true } },
+        { "if": ".props.m.state == \"working\"", "type": "spinner", "props": { "size": "xsmall", "color": "@accent" } },
+        { "if": ".props.m.state == \"waiting\"", "type": "box", "style": { "width": 6, "height": 6, "radius": 3, "background": "@warning" } },
+        { "if": ".props.m.alive and .props.m.state != \"working\" and .props.m.state != \"waiting\"", "type": "box", "style": { "width": 6, "height": 6, "radius": 3, "background": "@accent" } },
+        { "if": ".props.m.has_chat | not", "type": "text", "props": { "text": "start" }, "style": { "font_size": 10.5, "color": "@text_faint" } }
       ]
     },
 

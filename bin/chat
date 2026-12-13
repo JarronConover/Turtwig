@@ -836,52 +836,97 @@ def chat_kinds():
     return list(option("chat_kinds", ["orchestrator", "feature", "primary"]))
 
 
+def find_existing_scoped_chat(scope):
+    """Find an existing non-orchestrator chat on this host subscribed to `scope` (for idempotent creation)."""
+    want = (scope or "").strip()
+    if not want:
+        return None
+    matches = []
+    for c in all_chats():
+        if c.get("host") != HOST or c.get("kind") == "orchestrator":
+            continue
+        parts = [p.strip() for p in (c.get("scope") or "").split(",") if p.strip()]
+        if want in parts:
+            alive = tmux_alive(tmux_name(c))
+            not_archived = c.get("status") != "archived"
+            created = str(c.get("created_at") or "")
+            matches.append((alive, not_archived, created, c))
+    if not matches:
+        return None
+    matches.sort(key=lambda t: (t[0], t[1], t[2]), reverse=True)
+    return matches[0][3]
+
+
 def cmd_new(args):
-    chat_id = getattr(args, "id", None) or str(uuid.uuid4())
-    if args.kind not in chat_kinds():
-        sys.exit(f"unknown kind {args.kind!r} (known: {', '.join(chat_kinds())})")
-    if args.dir and not args.repo:
-        args.repo = repo_of(args.dir)
-    args.repo = args.repo or default_repo()
-    if args.kind in option("branch_kinds", ["orchestrator"]) and not args.branch:
-        # Like super.engineering, an orchestrator gets a blank worktree of its own (`orchestrator_branch`:
-        # {slug} of its name, {id4} of its id); /ship-feature renames its branch when it takes it over.
-        args.branch = abxcfg.subst(option("orchestrator_branch", "sc-{slug}-{id4}"),
-                                   {"slug": slug(args.name), "id4": chat_id[:4], "id": chat_id})
-    if args.branch:
-        directory = None
-    else:
-        directory = Path(args.dir).expanduser().resolve() if args.dir else primary_of(args.repo)
-    chat = {
-        "id": chat_id,
-        "name": args.name,
-        "name_source": "auto" if args.auto_name else "creator",
-        "kind": args.kind,
-        "parent": args.parent,
-        "feature": args.feature,
-        "scope": getattr(args, "scope", None),
-        "repo": args.repo,
-        "branch": args.branch,
-        "base": args.base,
-        "dir": str(directory) if directory else None,
-        "model": args.model,
-        "prompt": args.prompt,
-        "agent": args.agent or option("default_agent", "claude"),
-        "host": HOST,
-        "status": "running",
-        "created_at": now(),
-    }
-    if chat["agent"] not in agents():
-        sys.exit(f"unknown agent {chat['agent']!r} (known: {', '.join(agents())})")
-    chat["skip_permissions"] = (
-        args.skip_permissions if getattr(args, "skip_permissions", None) is not None
-        else default_skip_permissions(chat["agent"])
-    )
-    launch(chat, resume=bool(getattr(args, "resume", False)), wait_rc=False)
-    chat.pop("prompt", None)
-    save(chat, f"chat new: {args.name}")
-    after_launch(chat)
-    print(f"{chat_id}  {args.name}  {chat['dir']}")
+    import fcntl
+    lock_fh = None
+    idempotent_scope = getattr(args, "idempotent_scope", False) and bool(getattr(args, "scope", None))
+    if idempotent_scope:
+        lock_fh = open("/tmp/agent-box-chat-new.lock", "w")
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+    try:
+        if idempotent_scope:
+            existing = find_existing_scoped_chat(args.scope)
+            if existing is not None:
+                if not tmux_alive(tmux_name(existing)) or existing.get("status") != "running":
+                    stop_elsewhere(existing)
+                    launch(existing, resume=True, wait_rc=False)
+                    existing["status"], existing["started_at"] = "running", time.time()
+                    existing.pop("paused", None)
+                    existing.pop("archived_at", None)
+                    save(existing, f"chat start (idempotent scope): {existing['name']}")
+                    after_launch(existing)
+                print(f"{existing['id']}  {existing['name']}  {existing['dir']}")
+                return
+        chat_id = getattr(args, "id", None) or str(uuid.uuid4())
+        if args.kind not in chat_kinds():
+            sys.exit(f"unknown kind {args.kind!r} (known: {', '.join(chat_kinds())})")
+        if args.dir and not args.repo:
+            args.repo = repo_of(args.dir)
+        args.repo = args.repo or default_repo()
+        if args.kind in option("branch_kinds", ["orchestrator"]) and not args.branch:
+            # Like super.engineering, an orchestrator gets a blank worktree of its own (`orchestrator_branch`:
+            # {slug} of its name, {id4} of its id); /ship-feature renames its branch when it takes it over.
+            args.branch = abxcfg.subst(option("orchestrator_branch", "sc-{slug}-{id4}"),
+                                       {"slug": slug(args.name), "id4": chat_id[:4], "id": chat_id})
+        if args.branch:
+            directory = None
+        else:
+            directory = Path(args.dir).expanduser().resolve() if args.dir else primary_of(args.repo)
+        chat = {
+            "id": chat_id,
+            "name": args.name,
+            "name_source": "auto" if args.auto_name else "creator",
+            "kind": args.kind,
+            "parent": args.parent,
+            "feature": args.feature,
+            "scope": getattr(args, "scope", None),
+            "repo": args.repo,
+            "branch": args.branch,
+            "base": args.base,
+            "dir": str(directory) if directory else None,
+            "model": args.model,
+            "prompt": args.prompt,
+            "agent": args.agent or option("default_agent", "claude"),
+            "host": HOST,
+            "status": "running",
+            "created_at": now(),
+        }
+        if chat["agent"] not in agents():
+            sys.exit(f"unknown agent {chat['agent']!r} (known: {', '.join(agents())})")
+        chat["skip_permissions"] = (
+            args.skip_permissions if getattr(args, "skip_permissions", None) is not None
+            else default_skip_permissions(chat["agent"])
+        )
+        launch(chat, resume=bool(getattr(args, "resume", False)), wait_rc=False)
+        chat.pop("prompt", None)
+        save(chat, f"chat new: {args.name}")
+        after_launch(chat)
+        print(f"{chat_id}  {args.name}  {chat['dir']}")
+    finally:
+        if lock_fh is not None:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            lock_fh.close()
 
 
 def after_launch(chat):
@@ -2268,6 +2313,7 @@ def main():
     n.add_argument("--parent", help="orchestrator chat id")
     n.add_argument("--feature", help="feature slug for grouping")
     n.add_argument("--scope", help="Main Session scope subscription (leg:<id>, feature:<id>, or *)")
+    n.add_argument("--idempotent-scope", action="store_true", help="reuse/restart an existing non-orchestrator chat with the same --scope instead of creating a duplicate")
     n.add_argument("--model")
     n.add_argument("--agent", help="agent CLI: claude (default: option default_agent), codex, or one in `agents`")
     n.add_argument("--prompt", help="first message")

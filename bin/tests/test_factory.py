@@ -133,6 +133,22 @@ class FactoryIngestTests(unittest.TestCase):
         self.assertEqual(self.mod.map_ship_stage("done"), "done")
 
 
+class ChatIdempotentScopeTests(unittest.TestCase):
+    def test_find_existing_scoped_chat_reuses_non_orchestrator_and_prefers_alive(self):
+        chat_mod = load_script("chat")
+        chats = [
+            {"id": "orch-1", "kind": "orchestrator", "host": chat_mod.HOST, "scope": "feature:F-1", "status": "running", "created_at": "2026-12-13T01:00:00Z"},
+            {"id": "main-old", "kind": "primary", "host": chat_mod.HOST, "scope": "feature:F-1", "status": "archived", "created_at": "2026-12-13T01:00:00Z"},
+            {"id": "main-live", "kind": "primary", "host": chat_mod.HOST, "scope": "feature:F-1", "status": "running", "created_at": "2026-12-13T02:00:00Z"},
+        ]
+        with mock.patch.object(chat_mod, "all_chats", return_value=chats), \
+             mock.patch.object(chat_mod, "tmux_alive", side_effect=lambda name: "main-liv" in name or name.endswith("main-live")):
+            found = chat_mod.find_existing_scoped_chat("feature:F-1")
+            self.assertIsNotNone(found)
+            self.assertEqual(found["id"], "main-live")
+            self.assertIsNone(chat_mod.find_existing_scoped_chat("feature:F-NONE"))
+
+
 class FactoryWorkerAndOrchEndToEndTests(unittest.TestCase):
     def _boxd_path(self):
         for p in (
