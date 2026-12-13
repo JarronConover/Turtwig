@@ -42,6 +42,7 @@ DEFAULT_SETTINGS = HOME / ".agent-box/state/settings"
 CLAUDE_ENV_DROP = ("CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT", "AI_AGENT", "CLAUDE_CODE_SESSION_ID",
                    "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_EXECPATH",
                    "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_SESSION_ATTENDED")
+ACTIVE = ("claimed", "planning", "plan_ready", "applying", "adapting", "verifying")
 SETTINGS_COPY_SKIP = {"inspect.json", "snapshot.png", "run.json", "run.d", "results", "activity.log", "history",
                       "cache", "designer-session", "store.json", "problems.txt"}
 
@@ -666,51 +667,62 @@ def make_worktree(run, with_branches):
     return git(wt, "rev-parse", "HEAD")[1].strip()
 
 
+def exclude_paths(wt, patterns):
+    """Puts excluded paths back as they are at HEAD (also resolving their conflicts)."""
+    for pat in patterns:
+        git(wt, "rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", pat)
+        git(wt, "checkout", "HEAD", "--", pat)
+        git(wt, "clean", "-fdq", "--", pat)
+
+
+def unmerged(wt):
+    return [x for x in git(wt, "diff", "--name-only", "--diff-filter=U")[1].splitlines() if x]
+
+
 def apply_commits(run, plan_):
-    """Cherry-picks every commits piece (dependencies first). Returns (applied, failed) lists of dicts."""
-    wt, applied, failed, done = run.worktree, [], [], set()
+    """Cherry-picks every commits piece (dependencies first). Returns (applied, failed): a failed commit that is the
+    last one keeps its conflict markers in the worktree (`left_in_worktree`) for the adaptation agent."""
+    wt, applied, failed, todo = run.worktree, [], [], []
     for item in plan_["items"]:
         for p in item.get("pieces") or []:
             if p.get("kind") != "commits":
                 continue
-            mirror = repo_cache(p["repoUrl"])
             remote = "store-" + slugify(item["slug"], 40)
             git(wt, "remote", "remove", remote)
-            git(wt, "remote", "add", remote, str(mirror))
-            code, out = git(wt, "fetch", "-q", "--no-tags", remote, "+refs/heads/*:refs/remotes/" + remote + "/*",
-                            "+refs/pull/*/head:refs/remotes/" + remote + "/pull/*")
+            git(wt, "remote", "add", remote, str(repo_cache(p["repoUrl"])))
+            code, _ = git(wt, "fetch", "-q", "--no-tags", remote, "+refs/heads/*:refs/remotes/" + remote + "/*",
+                          "+refs/pull/*/head:refs/remotes/" + remote + "/pull/*")
             if code:
                 git(wt, "fetch", "-q", "--no-tags", remote)
             for sha in [*(p.get("dependsOn") or []), *(p.get("commitShas") or [])]:
-                if sha in done:
-                    continue
-                done.add(sha)
-                rec = {"item": item["slug"], "sha": sha}
-                parents = git(wt, "rev-list", "--parents", "-n", "1", sha)[1].split()
-                cmd = ["cherry-pick", "--no-commit"]
-                if len(parents) > 2:
-                    cmd += ["-m", str(p.get("mainline") or 1)]
-                code, out = git(wt, *cmd, sha)
-                if code:
-                    rec["conflicts"] = [x for x in git(wt, "diff", "--name-only", "--diff-filter=U")[1].splitlines() if x]
-                    rec["error"] = out[-600:]
-                    git(wt, "cherry-pick", "--abort")
-                    git(wt, "reset", "-q", "--hard")
-                    failed.append(rec)
-                    run.log(f"commit {sha[:10]} did not apply cleanly ({len(rec['conflicts'])} conflicts)")
-                    continue
-                for pat in p.get("excludePaths") or []:
-                    git(wt, "rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", pat)
-                    git(wt, "checkout", "HEAD", "--", pat)
-                    git(wt, "clean", "-fdq", "--", pat)
-                code, out = git(wt, "commit", "-q", "-C", sha)
-                if code and "nothing to commit" not in out:
-                    rec["error"] = out[-400:]
-                    failed.append(rec)
-                    git(wt, "reset", "-q", "--hard")
-                    continue
-                applied.append(rec)
-                run.log(f"commit {sha[:10]} applied")
+                if sha not in [t[0] for t in todo]:
+                    todo.append((sha, item["slug"], p))
+    for n, (sha, slug, p) in enumerate(todo):
+        rec = {"item": slug, "sha": sha}
+        parents = git(wt, "rev-list", "--parents", "-n", "1", sha)[1].split()
+        cmd = ["cherry-pick", "--no-commit"] + (["-m", str(p.get("mainline") or 1)] if len(parents) > 2 else [])
+        code, out = git(wt, *cmd, sha)
+        exclude_paths(wt, p.get("excludePaths") or [])
+        if code and unmerged(wt):
+            rec["conflicts"], rec["error"] = unmerged(wt), out[-600:]
+            if n == len(todo) - 1:
+                git(wt, "cherry-pick", "--quit")
+                rec["left_in_worktree"] = True
+            else:
+                git(wt, "cherry-pick", "--abort")
+                git(wt, "reset", "-q", "--hard")
+            failed.append(rec)
+            run.log(f"commit {sha[:10]} conflicts in {len(rec['conflicts'])} path(s)")
+            continue
+        git(wt, "cherry-pick", "--quit")
+        code, out = git(wt, "commit", "-q", "-C", sha)
+        if code and "nothing to commit" not in out:
+            rec["error"] = out[-400:]
+            failed.append(rec)
+            git(wt, "reset", "-q", "--hard")
+            continue
+        applied.append(rec)
+        run.log(f"commit {sha[:10]} applied" + (" (excluded paths left out)" if p.get("excludePaths") else ""))
     return applied, failed
 
 
@@ -735,7 +747,20 @@ def commit_all(run, message):
     wt = run.worktree
     git(wt, "add", "-A")
     if git(wt, "diff", "--cached", "--quiet")[0]:
-        git(wt, "commit", "-q", "-m", message)
+        code, out = git(wt, "commit", "-q", "-m", message)
+        if code:
+            run.fail(f"Could not commit in the checkout worktree: {out.strip().splitlines()[-1][:300] if out.strip() else code}")
+
+
+def ensure_identity(repo):
+    """Commits need an identity; a box repo without one (and no global one) gets a store one, as git config,
+    so a cherry-pick still keeps its original author."""
+    if git(repo, "config", "user.email")[1].strip():
+        return
+    pairs = [("user.name", "a.box store"), ("user.email", "store-checkout@a.box.invalid")]
+    os.environ["GIT_CONFIG_COUNT"] = str(len(pairs))
+    for i, (k, v) in enumerate(pairs):
+        os.environ[f"GIT_CONFIG_KEY_{i}"], os.environ[f"GIT_CONFIG_VALUE_{i}"] = k, v
 
 
 def prep_test_settings(run, target, with_pieces):
@@ -808,6 +833,7 @@ def checks_of(plan_):
 
 def adapt_prompt(run, plan_, applied, failed, build_err, round_no, max_rounds, base_sha):
     box = run.box
+    build_note = ("The release build fails:\n" + build_err) if build_err else ""
     return f"""You adapt an a.box store checkout so it fits this box. Round {round_no} of {max_rounds}.
 
 Worktree (agent-box, branch {run.branch}, from the box's main {base_sha[:12]}): {run.worktree}
@@ -823,8 +849,10 @@ User notes: {json.dumps([{"item": i.get("slug"), "note": i.get("note")} for i in
 
 Commits applied cleanly: {json.dumps(applied)}
 Commits that did NOT apply (bring their changes in by hand, adapted to this core, or drop parts that cannot work
-here with a stated reason): {json.dumps(failed, indent=2)}
-{("The release build fails:\n" + build_err) if build_err else ""}
+here with a stated reason; one with `left_in_worktree` is half-applied in the worktree with conflict markers in
+its `conflicts` paths: resolve them, keeping this core's code where the plan says to, and `git add` them):
+{json.dumps(failed, indent=2)}
+{build_note}
 
 {FACTS}
 
@@ -1085,11 +1113,27 @@ def spawn_detached(argv, log):
     return p.pid
 
 
+def reap(box, store):
+    """Runs whose runner died without finishing are failed, so nothing waits on them forever."""
+    for f in box.runs.glob("*/status.json"):
+        s = read_json_file(f) or {}
+        if s.get("status") not in ACTIVE:
+            continue
+        try:
+            os.kill(int(s.get("pid") or 0), 0)
+        except (ProcessLookupError, ValueError):
+            order = read_json_file(f.parent / "order.json")
+            if order:
+                Run(box, order, store).set("failed", "The checkout stopped before it finished (its runner exited)")
+        except PermissionError:
+            pass
+
+
 def busy(box):
     """A run still going on this box (one at a time)."""
     for f in box.runs.glob("*/status.json"):
         s = read_json_file(f) or {}
-        if s.get("status") in ("claimed", "planning", "plan_ready", "applying", "adapting", "verifying"):
+        if s.get("status") in ACTIVE:
             try:
                 os.kill(int(s.get("pid") or 0), 0)
                 return s
@@ -1104,6 +1148,7 @@ def cmd_next(box, store, args):
         print(json.dumps({"started": None, "reason": "no store.json"}))
         return 0
     common = [sys.executable, str(Path(__file__).resolve()), "--repo", str(box.repo), "--settings-dir", str(box.settings)]
+    reap(box, store)
     if busy(box):
         print(json.dumps({"started": None, "reason": "a checkout is already running"}))
         return 0
@@ -1180,6 +1225,7 @@ def main():
     sub.add_parser("sync-pieces").add_argument("--order", required=True)
     args = ap.parse_args()
     box = Box(args.repo, args.settings_dir)
+    ensure_identity(box.repo)
     store = Store(box, args.store_url)
     Run.sargs = lambda self: f"--repo {self.box.repo} --settings-dir {self.box.settings} --order {self.short}"
 

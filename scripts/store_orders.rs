@@ -11,7 +11,7 @@ use std::collections::HashMap;
 struct St {
     settings: String,
     runs_dir: String,
-    runner: String,
+    source: String, // the box's agent-box checkout
     seen: HashMap<String, String>, // run -> last status seen
     primed: bool,
     polling: bool,
@@ -41,6 +41,10 @@ fn label(status: &str) -> &'static str {
         "cancelled" => "Cancelled",
         _ => "Queued",
     }
+}
+
+fn short_title(t: &str) -> String {
+    if t.chars().count() <= 32 { t.to_string() } else { format!("{}…", t.chars().take(31).collect::<String>().trim_end()) }
 }
 
 /** Reads every run's status.json and publishes them; says once when a run becomes ready or fails. */
@@ -78,7 +82,7 @@ fn refresh() {
         let status = r["status"].as_str().unwrap_or("");
         json!({
             "order": r["order"], "short": r["short"], "status": status,
-            "label": format!("{}: {}", label(status), r["title"].as_str().unwrap_or("store order")),
+            "label": format!("{}: {}", label(status), short_title(r["title"].as_str().unwrap_or("store order"))),
             "message": r["message"],
         })
     });
@@ -90,15 +94,15 @@ fn refresh() {
 
 /** Asks the store for work; the runner claims it and starts in the background. */
 fn poll() {
-    let (settings, runner, polling) = ST.with(|s| {
+    let (settings, source, polling) = ST.with(|s| {
         let s = s.borrow();
-        (s.settings.clone(), s.runner.clone(), s.polling)
+        (s.settings.clone(), s.source.clone(), s.polling)
     });
     if polling || !ab::fs::exists(&format!("{settings}/store.json")) {
         return;
     }
     ST.with(|s| s.borrow_mut().polling = true);
-    let cmd = format!("'{runner}' --settings-dir '{settings}' next");
+    let cmd = format!("'{source}/bin/store-checkout' --repo '{source}' --settings-dir '{settings}' next");
     ab::shell(&cmd, json!({ "timeout": 60 }), |r, err| {
         ST.with(|s| s.borrow_mut().polling = false);
         let out = r["stdout"].as_str().unwrap_or("").trim().to_string();
@@ -124,7 +128,7 @@ fn init() {
         ST.with(|s| {
             let mut s = s.borrow_mut();
             s.runs_dir = format!("{parent}/store-checkouts");
-            s.runner = format!("{source}/bin/store-checkout");
+            s.source = source;
             s.settings = settings;
         });
         ab::patch(json!([{
