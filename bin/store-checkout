@@ -1151,7 +1151,9 @@ def cmd_adopt(box, run, args):
 def cmd_undo(box, run, args):
     undo = run.load("undo.json")
     if run.report.get("status") != "adopted" or not undo:
-        die(f"order {run.short} is {run.report.get('status') or 'not run'}, not adopted")
+        if run.store:  # tell the store, so its Undo is not left waiting on this box
+            run.set(run.order.get("status") or "adopted", "Undo did not run: this box has no record of adopting this order")
+        die(f"order {run.short} is {run.report.get('status') or 'not run'}, not adopted here")
     main = box.main_branch()
     cur = git(box.repo, "rev-parse", "--abbrev-ref", "HEAD")[1].strip()
     if cur != main:
