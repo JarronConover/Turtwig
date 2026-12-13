@@ -828,13 +828,13 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, req_id: u64, call: Call) -> Re
             conn.watches.lock().unwrap().retain(|k, _| !k.starts_with(&chat_id));
             return Ok(json!({}));
         }
-        Call::ChatNew { name, kind, branch, base, dir, repo, prompt, model, agent, auto_name } => {
+        Call::ChatNew { name, kind, branch, base, dir, repo, prompt, model, agent, auto_name, scope } => {
             let mut args: Vec<String> = vec!["new".into(), name, "--kind".into(), kind];
             if auto_name {
                 args.push("--auto-name".into());
             }
             for (flag, v) in [("--branch", branch), ("--base", base), ("--dir", dir), ("--repo", repo),
-                              ("--prompt", prompt), ("--model", model), ("--agent", agent)] {
+                              ("--prompt", prompt), ("--model", model), ("--agent", agent), ("--scope", scope)] {
                 if let Some(v) = v.filter(|v| !v.is_empty()) {
                     args.push(flag.into());
                     args.push(v);

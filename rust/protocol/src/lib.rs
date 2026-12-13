@@ -46,6 +46,9 @@ pub enum Call {
         /** `name` is a placeholder: the chat takes its agent's own title (auto_title). */
         #[serde(default)]
         auto_name: bool,
+        /** Optional Main Session scope subscription (`leg:<id>`, `feature:<id>`, or `*`). */
+        #[serde(default)]
+        scope: Option<String>,
     },
     ChatStart { chat_id: String },
     /** A new chat in the same folder that starts with a copy of this one's conversation; replies like ChatNew. */

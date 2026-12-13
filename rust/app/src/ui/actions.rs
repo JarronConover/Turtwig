@@ -130,6 +130,7 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("image.copy / image.save / image.save_as / image.open", "{path, name?} or {chat, index} (a transcript image): copy it, save it to Downloads (as name), save it where you pick, or open it in its default app"),
     ("ui.hitstop", "{ms?}: trigger a tactile motion freeze-frame (default `motion.hitstop_ms`, 55 ms) before spring motion resumes"),
     ("ui.impact", "{key, kind?: success|warning|accent|danger, label?, hitstop_ms?}: fire a 3-beat hitstop -> flash -> settle impact frame exposed at `.app.impact`"),
+    ("factory.open_main", "{feature?}: jump to the feature's Main Session chat (or `*` for Meta Main), creating one if none exists yet"),
     ("factory.resolve_need / factory.refresh / factory.open_orch / factory.sleep_orch", "optimistic factory status mutations with hitstop and impact frames"),
 ];
 
@@ -378,6 +379,7 @@ impl Workspace {
                     model,
                     agent,
                     auto_name: s("name").is_none(),
+                    scope: s("scope"),
                 };
                 self.start_chat(call, select, cx);
             }
@@ -599,6 +601,127 @@ impl Workspace {
                 let pending = a.get("pending").and_then(Value::as_bool).unwrap_or(false);
                 let call = Call::FactorySetReload { pending, note: s("note") };
                 self.call(call, cx);
+            }
+            "factory.open_main" => {
+                let target = s("feature").unwrap_or_else(|| "*".into());
+                let is_meta = target == "*";
+                let want_scope = if is_meta { "*".to_string() } else { format!("feature:{target}") };
+                let feat = if is_meta {
+                    None
+                } else {
+                    self.model.factory.as_ref().and_then(|f| f.features.iter().find(|x| x.id == target)).cloned()
+                };
+                let orch_id = feat.as_ref().and_then(|f| f.orch_chat_id.as_deref());
+
+                // 1. Find an existing Main Session chat subscribed to this scope (preferring alive, excluding orchestrator).
+                let scope_matches = |c: &agent_box_protocol::Chat| -> bool {
+                    if orch_id == Some(c.id.as_str()) {
+                        return false;
+                    }
+                    c.scope
+                        .as_deref()
+                        .is_some_and(|sc| sc.split(',').any(|part| part.trim() == want_scope))
+                };
+                let existing = self
+                    .model
+                    .chats
+                    .iter()
+                    .filter(|c| scope_matches(c))
+                    .max_by_key(|c| (c.alive, c.last_activity.map(|t| (t * 1000.0) as i64).unwrap_or(0)))
+                    .cloned();
+
+                if let Some(c) = existing {
+                    let id = c.id.clone();
+                    self.closed.remove(&id);
+                    self.opened.insert(id.clone());
+                    if !c.alive {
+                        self.mutate(
+                            Call::ChatStart { chat_id: id.clone() },
+                            crate::optimistic::Mutation::ChatState {
+                                chat_id: id.clone(),
+                                state: "idle".into(),
+                                clear_waiting: false,
+                                alive: Some(true),
+                            },
+                            true,
+                            20.0,
+                            cx,
+                        );
+                    }
+                    let hs = (self.hitstop_ms() * 3 / 4).min(45);
+                    self.trigger_impact(id.clone(), "accent".into(), "MAIN CHAT".into(), hs, cx);
+                    if let Some(p) = self.all_worktrees().iter().find(|w| w.chat_ids.contains(&id)).map(|w| w.path.clone()) {
+                        self.active_chat.insert(p.clone(), id);
+                        self.select(p, window, cx);
+                    } else if let Some(p) = self.selected.clone() {
+                        self.active_chat.insert(p, id);
+                        self.sync_selection(window, cx);
+                    }
+                } else {
+                    // 2. No Main Session exists for this feature yet -> create one cleanly in the feature's worktree (or default repo).
+                    let feat_name = feat.as_ref().map(|f| f.name.clone()).unwrap_or_else(|| target.clone());
+                    let feat_slug = feat.as_ref().and_then(|f| f.slug.clone());
+                    let feat_sec = feat.as_ref().and_then(|f| f.section_id.clone());
+                    let dir = if is_meta {
+                        None
+                    } else {
+                        // Prefer the feature's orchestrator worktree in its matching sidebar section, else any worktree in that section, else a leg's worktree.
+                        let sec_wt = self.model.sections.iter().find(|sec| {
+                            feat_sec.as_deref() == Some(sec.id.as_str())
+                                || sec.name.eq_ignore_ascii_case(&feat_name)
+                        }).and_then(|sec| {
+                            sec.items
+                                .iter()
+                                .find(|w| w.branch.as_deref().is_some_and(|b| b.ends_with("-orchestrator")) || w.title.contains('🧠'))
+                                .or_else(|| sec.items.first())
+                                .map(|w| w.path.clone())
+                        });
+                        sec_wt
+                            .or_else(|| {
+                                feat_slug.as_deref().and_then(|sl| {
+                                    self.all_worktrees()
+                                        .into_iter()
+                                        .find(|w| w.branch.as_deref().is_some_and(|b| b.contains(sl) && b.ends_with("-orchestrator")))
+                                        .map(|w| w.path.clone())
+                                })
+                            })
+                            .or_else(|| {
+                                self.model.factory.as_ref().and_then(|f| {
+                                    f.legs
+                                        .iter()
+                                        .find(|l| l.feature_id == target && l.worktree_path.is_some())
+                                        .and_then(|l| l.worktree_path.clone())
+                                })
+                            })
+                    };
+                    let chat_name = if is_meta { "Meta Main".into() } else { format!("Main · {feat_name}") };
+                    let prompt = if is_meta { "/main-session *".into() } else { format!("/main-session {target}") };
+                    let saved_agent = self
+                        .state
+                        .get("last_chat_agent")
+                        .and_then(Value::as_str)
+                        .filter(|v| !v.is_empty() && self.settings.get("daemon.agents").and_then(|m| m.get(*v)).is_some())
+                        .map(str::to_string);
+                    let saved_model = saved_agent
+                        .as_ref()
+                        .and_then(|_| self.state.get("last_chat_model").and_then(Value::as_str).filter(|v| !v.is_empty()).map(str::to_string));
+                    let call = Call::ChatNew {
+                        name: chat_name,
+                        kind: "primary".into(),
+                        branch: None,
+                        base: None,
+                        dir: dir.clone(),
+                        repo: if dir.is_none() { Some("redo".into()) } else { None },
+                        prompt: Some(prompt),
+                        model: saved_model,
+                        agent: saved_agent,
+                        auto_name: false,
+                        scope: Some(want_scope),
+                    };
+                    let hs = (self.hitstop_ms() * 3 / 4).min(45);
+                    self.trigger_impact(target, "accent".into(), "STARTING MAIN".into(), hs, cx);
+                    self.start_chat(call, true, cx);
+                }
             }
             "factory.open_orch" => {
                 let chat_id = s("chat").or_else(|| {

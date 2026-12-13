@@ -317,6 +317,28 @@ fn publish(ctx: &Value) {
             (7, "Shipped", "arrow-up"),
         ];
 
+        let raw_chats = ctx["chats"].as_array().unwrap_or(&empty_vec);
+        let find_main_chat = |want_scope: &str, orch_id: Option<&str>| -> (bool, bool) {
+            let mut found = false;
+            let mut alive = false;
+            for ch in raw_chats {
+                let cid = ch["id"].as_str().unwrap_or("");
+                if orch_id == Some(cid) {
+                    continue;
+                }
+                let sc = ch["scope"].as_str().unwrap_or("");
+                if sc.split(',').any(|p| p.trim() == want_scope) {
+                    found = true;
+                    if ch["alive"].as_bool() == Some(true) {
+                        alive = true;
+                        break;
+                    }
+                }
+            }
+            (found, alive)
+        };
+        let (has_meta_chat, meta_chat_alive) = find_main_chat("*", None);
+
         let mut features_out = Vec::new();
         for f in raw_features {
             let fid = f["id"].as_str().unwrap_or("");
@@ -324,6 +346,8 @@ fn publish(ctx: &Value) {
             let ready = f["ready_count"].as_u64().unwrap_or(0);
             let total = f["total_count"].as_u64().unwrap_or(0);
             let since = f["status_since"].as_f64().unwrap_or(now);
+            let want_scope = format!("feature:{fid}");
+            let (has_main_chat, main_chat_alive) = find_main_chat(&want_scope, f["orch_chat_id"].as_str());
             let nodes: Vec<Value> = f["leg_nodes"]
                 .as_array()
                 .unwrap_or(&empty_vec)
@@ -362,6 +386,8 @@ fn publish(ctx: &Value) {
                 "orch_state": f["orch_state"],
                 "orch_passes": f["orch_passes"],
                 "orch_log": f["orch_log"],
+                "has_main_chat": has_main_chat,
+                "main_chat_alive": main_chat_alive,
                 "selected": fid == st.active_feature,
             }));
         }
@@ -553,6 +579,8 @@ fn publish(ctx: &Value) {
                 "impact_global_flash": st.impact_global == 1,
                 "impact_global_any": st.impact_global > 0,
                 "impact_global_label": st.impact_global_label,
+                "has_meta_chat": has_meta_chat,
+                "meta_chat_alive": meta_chat_alive,
                 "orch": {
                     "open": st.orch_open,
                     "live": orch_live,
@@ -709,6 +737,31 @@ fn init() {
         let title = args["title"].as_str().unwrap_or("the open decision");
         let text = format!("Let's discuss the decision on {leg}: {title}");
         ab::run(json!({ "do": "composer.set", "text": text }));
+    });
+
+    ab::action("quest.open_main", |args, ctx| {
+        let fid = args["id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| UI.with(|c| c.borrow().active_feature.clone()));
+        if !fid.is_empty() {
+            UI.with(|c| {
+                let mut st = c.borrow_mut();
+                st.active_feature = fid.clone();
+                if st.level == "overall" {
+                    st.level = "feature".into();
+                }
+            });
+            ab::run(json!({ "do": "factory.open_main", "feature": fid }));
+            publish(&ctx);
+        }
+    });
+
+    ab::action("quest.open_meta", |_, ctx| {
+        UI.with(|c| c.borrow_mut().level = "overall".into());
+        ab::run(json!({ "do": "factory.open_main", "feature": "*" }));
+        publish(&ctx);
     });
 
     ab::action("quest.toggle_orch", |_, ctx| {

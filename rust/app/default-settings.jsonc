@@ -2711,6 +2711,24 @@
       ]
     },
 
+    "FactoryMainChatBtn": {
+      "about": "Jump directly to the active feature's Main Session chat (or start one if none exists yet).",
+      "type": "row",
+      "style": {
+        "height": 22, "padding": [0, 6], "gap": 4, "align": "center", "radius": 6,
+        "cursor": "pointer", "shrink": 0,
+        "background": "{{ if .data.quest.feature.main_chat_alive then \"#6b9eff1a\" else \"transparent\" end }}",
+        "color": "{{ if .data.quest.feature.main_chat_alive then \"@accent\" else \"@text_faint\" end }}",
+        "hover": { "background": "@hover", "color": "@text" }
+      },
+      "tooltip": "{{ if .data.quest.feature.has_main_chat then \"Go to Main chat (\" + (.data.quest.feature.name // \"feature\") + \")\" else \"Start Main chat for \" + (.data.quest.feature.name // \"feature\") end }}",
+      "on": { "click": { "do": "quest.open_main", "id": "{{ .data.quest.feature.id }}" } },
+      "children": [
+        { "type": "icon", "props": { "name": "message-square", "size": 12 } },
+        { "if": ".data.quest.feature.main_chat_alive", "type": "box", "style": { "width": 5, "height": 5, "radius": 3, "background": "@accent" } }
+      ]
+    },
+
     "FactoryOrchBtn": {
       "about": "Open the feature orchestrator drawer (inspect pass log or attach as a live interactive chat).",
       "type": "row",
@@ -2830,6 +2848,7 @@
           ]
         },
         { "type": "spacer" },
+        { "type": "FactoryMainChatBtn" },
         { "type": "FactoryRefreshBtn" },
         { "type": "FactoryOrchBtn" }
       ]
@@ -2881,6 +2900,23 @@
               "style": { "grow": 1, "min_height": 0, "gap": 10 },
               "children": [
                 {
+                  "type": "row",
+                  "style": {
+                    "padding": [6, 10], "gap": 6, "align": "center", "radius": 8,
+                    "background": "{{ if .data.quest.meta_chat_alive then \"#6b9eff1a\" else \"@card\" end }}",
+                    "border": 1, "border_color": "{{ if .data.quest.meta_chat_alive then \"#6b9eff55\" else \"@line\" end }}",
+                    "cursor": "pointer", "hover": { "border_color": "@selection_border" }
+                  },
+                  "tooltip": "Open Meta Main Session (*) across all features",
+                  "on": { "click": "quest.open_meta" },
+                  "children": [
+                    { "type": "icon", "props": { "name": "message-square", "size": 12, "color": "@accent" } },
+                    { "type": "text", "props": { "text": "Meta Main (*)" }, "style": { "font_size": 11.5, "font_weight": "semibold", "color": "@text" } },
+                    { "type": "spacer" },
+                    { "type": "text", "props": { "text": "{{ if .data.quest.meta_chat_alive then \"live\" elif .data.quest.has_meta_chat then \"open\" else \"start\" end }}" }, "style": { "font_size": 10, "color": "{{ if .data.quest.meta_chat_alive then \"@accent\" else \"@text_faint\" end }}" } }
+                  ]
+                },
+                {
                   "for": ".data.quest.features // []",
                   "as": "f",
                   "key": ".f.id",
@@ -2915,7 +2951,31 @@
                         }
                       ]
                     },
-                    { "type": "FeatureNodeChain", "props": { "nodes": "{{ .f.leg_nodes }}" } }
+                    { "type": "FeatureNodeChain", "props": { "nodes": "{{ .f.leg_nodes }}" } },
+                    {
+                      "type": "row",
+                      "style": { "align": "center", "gap": 6, "padding": [2, 0, 0, 0] },
+                      "children": [
+                        {
+                          "type": "row",
+                          "style": {
+                            "height": 22, "padding": [0, 8], "gap": 5, "align": "center", "radius": 6,
+                            "background": "{{ if .f.main_chat_alive then \"#6b9eff1a\" else \"@pill\" end }}",
+                            "border": 1, "border_color": "{{ if .f.main_chat_alive then \"#6b9eff55\" else \"@line\" end }}",
+                            "cursor": "pointer", "hover": { "background": "@pill_hover" }
+                          },
+                          "tooltip": "{{ if .f.has_main_chat then \"Go to Main chat for \" + .f.name else \"Start Main chat for \" + .f.name end }}",
+                          "on": { "click": { "do": "quest.open_main", "id": "{{ .f.id }}" } },
+                          "children": [
+                            { "type": "icon", "props": { "name": "message-square", "size": 11, "color": "{{ if .f.main_chat_alive then \"@accent\" else \"@text_muted\" end }}" } },
+                            { "type": "text", "props": { "text": "Main chat" }, "style": { "font_size": 10.5, "font_weight": "semibold", "color": "{{ if .f.main_chat_alive then \"@accent\" else \"@text\" end }}" } },
+                            { "if": ".f.main_chat_alive", "type": "box", "style": { "width": 5, "height": 5, "radius": 3, "background": "@accent" } }
+                          ]
+                        },
+                        { "type": "spacer" },
+                        { "type": "text", "props": { "text": "{{ .f.total }} legs" }, "style": { "font_size": 10, "color": "@text_faint" } }
+                      ]
+                    }
                   ]
                 }
               ]
@@ -2936,10 +2996,25 @@
                         { "type": "text", "props": { "text": "{{ .data.quest.feature.fraction }}" }, "style": { "font_size": 20, "font_weight": "semibold", "color": "@text" } },
                         {
                           "type": "column",
-                          "style": { "grow": 1, "gap": 1 },
+                          "style": { "grow": 1, "min_width": 0, "gap": 1 },
                           "children": [
                             { "type": "text", "props": { "text": "{{ .data.quest.feature.feature_status }}" }, "style": { "font_size": 12, "font_weight": "semibold", "color": "{{ .data.quest.feature.color }}" } },
                             { "type": "text", "props": { "text": "ready to ship · {{ .data.quest.feature.elapsed }}" }, "style": { "font_size": 10.5, "color": "@text_faint" } }
+                          ]
+                        },
+                        {
+                          "type": "row",
+                          "style": {
+                            "height": 24, "padding": [0, 8], "gap": 5, "align": "center", "radius": 6, "shrink": 0,
+                            "background": "{{ if .data.quest.feature.main_chat_alive then \"#6b9eff1a\" else \"@pill\" end }}",
+                            "border": 1, "border_color": "{{ if .data.quest.feature.main_chat_alive then \"#6b9eff55\" else \"@line\" end }}",
+                            "cursor": "pointer", "hover": { "background": "@pill_hover" }
+                          },
+                          "tooltip": "{{ if .data.quest.feature.has_main_chat then \"Go to Main chat\" else \"Start Main chat\" end }}",
+                          "on": { "click": { "do": "quest.open_main", "id": "{{ .data.quest.feature.id }}" } },
+                          "children": [
+                            { "type": "icon", "props": { "name": "message-square", "size": 11.5, "color": "{{ if .data.quest.feature.main_chat_alive then \"@accent\" else \"@text_muted\" end }}" } },
+                            { "type": "text", "props": { "text": "Main chat" }, "style": { "font_size": 10.5, "font_weight": "semibold", "color": "{{ if .data.quest.feature.main_chat_alive then \"@accent\" else \"@text\" end }}" } }
                           ]
                         }
                       ]
@@ -3201,8 +3276,9 @@
               "type": "row",
               "style": { "align": "center", "gap": 6, "padding": [6, 0, 0, 0], "border_top": 1, "border_color": "@line" },
               "children": [
+                { "type": "FactoryMainChatBtn" },
                 { "type": "FactoryOrchBtn" },
-                { "type": "text", "props": { "text": "{{ if .data.quest.orch.live then \"orchestrator live\" else \"orchestrator dormant\" end }}" }, "style": { "font_size": 10.5, "color": "@text_faint" } },
+                { "type": "text", "props": { "text": "{{ if .data.quest.orch.live then \"orch live\" else \"orch dormant\" end }}" }, "style": { "font_size": 10.5, "color": "@text_faint" } },
                 { "type": "spacer" },
                 { "type": "text", "props": { "text": "synced {{ .data.quest.last_sync }}" }, "style": { "font_size": 10, "color": "@text_faint" } }
               ]
@@ -3453,6 +3529,8 @@
     { "label": "Factory: collapse/expand Quest Rail spine", "if": ".data.quest.has_data", "do": "quest.toggle_open" },
     { "label": "Factory: refresh status / load changes", "do": "quest.refresh" },
     { "label": "Factory: show all features", "if": ".data.quest.has_data", "do": "quest.go_overall" },
+    { "label": "Factory: open feature Main chat", "if": ".data.quest.has_data", "do": "quest.open_main" },
+    { "label": "Factory: open Meta Main Session (*)", "do": "quest.open_meta" },
     { "label": "Factory: open orchestrator drawer", "if": ".data.quest.has_data", "do": "quest.toggle_orch" },
     { "label": "Open in Cursor", "if": ".selected.worktree", "do": { "do": "open", "url": "{{ if .selected.worktree.host == \"mac\" then \"cursor://file\" + .selected.worktree.path else \"cursor://vscode-remote/ssh-remote+\" + .app.ssh_host + .selected.worktree.path end }}" } },
     { "label": "Open in VS Code", "if": ".selected.worktree", "do": { "do": "open", "url": "vscode://vscode-remote/ssh-remote+{{ .app.ssh_host }}{{ .selected.worktree.path }}" } },
