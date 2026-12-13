@@ -903,6 +903,9 @@ abx drives the person's real app, which you must never do.
 Rules: never send a message into any chat (no `abx type --send`, no chat.send); selecting chats, scrolling and
 clicking UI are fine. Never launch or kill any other a.box. `abx do` can print "didn't pick up" even when the
 action ran: read state back (abx state / inspect.json in the test settings dir) instead of retrying blindly.
+Scripts compile a few seconds after the instance starts: before calling a script's action, wait until it is in
+`abx state scripts.actions`. A person sees "settings error" when problems.txt is not "No problems.", so a check
+whose screenshot shows it does not pass until you know the cause and it is gone.
 
 The code: worktree {run.worktree} (branch {run.branch}); settings-side pieces in {pieces_dir(run)} (scripts/*.rs and
 settings.json). If you change a piece, run `store-checkout sync-pieces {run.sargs()}` to re-apply it to the test
