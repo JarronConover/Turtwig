@@ -1064,9 +1064,19 @@ def rebuild(run, old, new, relaunch):
             return False, out, what
         what.append("app")
         if relaunch:
-            (box.runs / "restart-pending.json").write_text(json.dumps({"order": run.short, "at": now()}) + "\n")
+            (box.runs / "restart-pending.json").write_text(json.dumps({"order": run.short, "at": now(),
+                                                                       "command": restart_command(box)}) + "\n")
     (run.dir / "rebuild.log").write_text("\n".join(out_all))
     return True, "", what
+
+
+def restart_command(box):
+    """The user's `app.restart_command`, else a.box's own (what its updater runs after a new build)."""
+    try:
+        cmd = (jsonc_load((box.settings / "settings.jsonc").read_text()).get("app") or {}).get("restart_command")
+    except (OSError, ValueError):
+        cmd = None
+    return cmd or 'sleep 1; open "$HOME/Applications/a.box.app"'
 
 
 def settings_hash(box):

@@ -16,7 +16,7 @@ struct St {
     seen: HashMap<String, String>, // run -> last status seen
     primed: bool,
     polling: bool,
-    away_since: Option<f64>, // when the window last lost focus
+    away_ticks: u32, // refreshes (5s apart) since the window last lost focus
 }
 
 thread_local! {
@@ -24,7 +24,7 @@ thread_local! {
 }
 
 const ACTIVE: [&str; 8] = ["queued", "claimed", "planning", "plan_ready", "applying", "adapting", "verifying", "adopting"];
-const QUIET_SECS: f64 = 60.0;
+const QUIET_TICKS: u32 = 12; // a minute of refreshes
 
 fn env(name: &str) -> String {
     ab::call_sync("env", json!({ "name": name })).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
@@ -128,24 +128,24 @@ fn maybe_restart(dir: &str) {
     }
     let ctx = ab::context();
     let app = &ctx["app"];
-    let now = ctx["now"].as_f64().unwrap_or(0.0);
     let busy = app["focused"].as_bool() != Some(false)
         || !app["dialog"].is_null() || !app["confirm"].is_null() || !app["dictation"].is_null() || app["dragging"].as_bool() == Some(true);
     let away = ST.with(|s| {
         let mut s = s.borrow_mut();
-        if busy {
-            s.away_since = None;
-        } else if s.away_since.is_none() {
-            s.away_since = Some(now);
-        }
-        s.away_since.map(|t| now - t).unwrap_or(0.0)
+        s.away_ticks = if busy { 0 } else { s.away_ticks + 1 };
+        s.away_ticks
     });
-    if away < QUIET_SECS {
+    if away < QUIET_TICKS {
         return;
     }
+    let command = ab::read(&pending)
+        .and_then(|t| ab::serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v["command"].as_str().map(str::to_string))
+        .unwrap_or_else(|| "sleep 1; open \"$HOME/Applications/a.box.app\"".into());
     let _ = ab::fs::remove(&pending);
     ab::log("store_orders: restarting on the adopted build");
-    ab::shell("nohup /bin/sh -c 'sleep 1; open \"$HOME/Applications/a.box.app\"' > /dev/null 2>&1 &", json!({ "timeout": 10 }), |_, _| {
+    let quoted = command.replace('\'', "'\\''");
+    ab::shell(&format!("nohup /bin/sh -c '{quoted}' > /dev/null 2>&1 &"), json!({ "timeout": 10 }), |_, _| {
         ab::run(json!("app.quit"));
     });
 }
