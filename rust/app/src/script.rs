@@ -696,6 +696,30 @@ fn init() {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /** Compiles the built-in `scripts/store_orders.rs` to Wasm. */
+    #[test]
+    #[ignore]
+    fn store_orders_script_builds() {
+        let dir = std::env::temp_dir().join(format!("abx-store-orders-{}", std::process::id()));
+        let home = std::env::var("HOME").unwrap_or_default();
+        let options = Options {
+            build_dir: dir.clone(),
+            sdk_dir: std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../script-sdk"),
+            dependencies: Map::new(),
+            time_limit_ms: 500,
+            path: format!("{home}/.cargo/bin:/usr/bin:/bin"),
+        };
+        let mut inline = Map::new();
+        inline.insert("store_orders.rs".into(), json!(include_str!("../../../scripts/store_orders.rs")));
+        let mut s = Scripts::load(&inline, options, 1).unwrap();
+        let (b, o) = s.take_builds().into_iter().find(|(b, _)| b.name == "store_orders.rs").expect("store_orders build");
+        let wasm = build(&b, &o).expect("store_orders.rs compiles to wasm");
+        let _ = s.built("store_orders.rs", Ok(wasm), Rc::from("{}"));
+        assert!(s.errors.is_empty(), "{:?}", s.errors);
+        assert!(s.has_action("store.poll"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /** Compiles `scripts/quest_rail.rs` to Wasm and verifies live start/select/resolve/refresh delivery. */
     #[test]
     #[ignore]

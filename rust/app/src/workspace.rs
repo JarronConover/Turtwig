@@ -1020,6 +1020,10 @@ impl Workspace {
                 Value::String(include_str!("../../../scripts/quest_rail.rs").into()),
             );
         }
+        let has_custom_store = scripts_map.contains_key("store_orders.rs") || crate::script::scripts_dir().join("store_orders.rs").exists();
+        if !has_custom_store && self.settings.get("store.orders").and_then(Value::as_bool) != Some(false) {
+            scripts_map.insert("store_orders.rs".into(), Value::String(include_str!("../../../scripts/store_orders.rs").into()));
+        }
         self.scripts = crate::script::Scripts::load(&scripts_map, self.script_options(), self.script_generation);
         self.pending_script.push(json!({"type": "event", "name": "start", "payload": null}));
     }

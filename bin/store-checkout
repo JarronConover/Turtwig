@@ -1,0 +1,1232 @@
+#!/usr/bin/env python3
+"""store-checkout: run an a.box store order on this box, from plan to a branch that is ready to adopt.
+
+  store-checkout plan ORDER          read the listings, notes and this box; an agent writes the plan (plan_ready)
+  store-checkout run ORDER           plan if needed, then a worktree from the box's main with the pieces applied,
+                                     adapted until it builds, proven by the behavior checks in a test instance
+                                     (ready_to_adopt, or failed with the reason)
+  store-checkout adopt ORDER         merge the branch into the box's main, apply the settings pieces (backup
+                                     first), build and install (--no-relaunch: build only, nothing restarts)
+  store-checkout install-check LISTING   `run` with a one-item order against core main; adaptations become a variant
+  store-checkout next                claim the oldest queued order from the store and start `run` in the background
+  store-checkout status [ORDER]      what a run has done so far (status.json), or every run's
+  store-checkout instance start|stop [--before] --order ORDER   the test instance an agent drives (abx)
+
+ORDER is a store checkout id, or use --manifest FILE (an order as JSON) to run without a store. Every command
+takes --repo (the box's agent-box checkout, ~/dev/agent-box) and --settings-dir (~/.agent-box/state/settings).
+The store is `<settings dir>/store.json` ({"url", "token"}); reports go to it for store orders (--no-report:
+never). A run's files live in `<settings dir>/../store-checkouts/<short id>/`.
+"""
+import argparse
+import base64
+import copy
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+HOME = Path.home()
+BIN = Path(__file__).resolve().parent
+CACHE = HOME / ".agent-box/state/store-cache"
+DEFAULT_REPO = HOME / "dev/agent-box"
+DEFAULT_SETTINGS = HOME / ".agent-box/state/settings"
+# Env a nested `claude -p` must not inherit from a Claude session that started us.
+CLAUDE_ENV_DROP = ("CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT", "AI_AGENT", "CLAUDE_CODE_SESSION_ID",
+                   "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_EXECPATH",
+                   "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_SESSION_ATTENDED")
+SETTINGS_COPY_SKIP = {"inspect.json", "snapshot.png", "run.json", "run.d", "results", "activity.log", "history",
+                      "cache", "designer-session", "store.json", "problems.txt"}
+
+FACTS = """Facts about this a.box core that fork code often gets wrong:
+- inspect.json `views.transcripts.<chat>.rows[]` are drawn list rows `{row, kind, x, y, w, h}`: `row` is the
+  list row number and `kind` the block it draws, `one:ITEM` (a single transcript item, ITEM its index) or
+  `steps:N` (a group of N steps, N is a count, not an index) or a label like `Working`. A row is never an
+  item index. `transcripts.<chat>` (top level of inspect.json) has `top` (the first visible list row),
+  `top_offset`, `rows` (how many list rows there are) and `kinds` (every list row's block, in order), so
+  `kinds[top]` says which item is at the top even when `views` rows are not drawn.
+- `views.transcripts.<chat>.items` holds only the newest `inspect.transcript_items` items (each with its
+  `index`), not the whole chat; older items are not there. Use `kinds` to map rows to items.
+- Fork scripts can depend on fork-only state (for example `state.tile_focus`) or fork-only engine events
+  (for example `Event::ChatLive`). Detect such dependencies, then adapt them to what core has, or drop that
+  part with a stated reason. Never leave code gated on state core never sets.
+- A covered window stops drawing (and so publishes no row bounds) unless the app runs with
+  `GPUI_DRAW_OCCLUDED=1` on an engine that has the draw-covered change (branch tj/draw-covered until it is
+  on main). The test instance is launched with it.
+- User scripts are `scripts/<name>.rs` in the settings dir, each with `fn init()`, compiled to wasm a few
+  seconds after a change; compile errors and panics go to `problems.txt` in that settings dir. SETTINGS.md
+  in the settings dir is the reference for settings, patch ops, actions and the script API (`ab::`)."""
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def die(msg, code=1):
+    print(f"store-checkout: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def sh(cmd, cwd=None, env=None, timeout=None, input=None):
+    """(code, combined output) of a command list."""
+    try:
+        r = subprocess.run(cmd, cwd=cwd and str(cwd), env=env, timeout=timeout, input=input,
+                           capture_output=True, text=True)
+        return r.returncode, (r.stdout + (("\n" + r.stderr) if r.stderr.strip() else "")).strip()
+    except subprocess.TimeoutExpired:
+        return 124, f"timed out after {timeout}s: {' '.join(map(str, cmd))[:200]}"
+    except OSError as e:
+        return 127, str(e)
+
+
+def git(repo, *args, timeout=600):
+    return sh(["git", "-C", str(repo), *args], timeout=timeout)
+
+
+def slugify(s, n=48):
+    return re.sub(r"[^a-zA-Z0-9_-]+", "-", s).strip("-")[:n] or "x"
+
+
+# ---------------------------------------------------------------- JSONC (comment-preserving where it matters)
+
+def jsonc_strip(text):
+    """JSONC as plain JSON text: comments and trailing commas dropped, strings untouched."""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            out.append(text[i:j + 1])
+            i = j + 1
+        elif text.startswith("//", i):
+            while i < n and text[i] != "\n":
+                i += 1
+        elif text.startswith("/*", i):
+            e = text.find("*/", i + 2)
+            i = n if e < 0 else e + 2
+        else:
+            out.append(c)
+            i += 1
+    return re.sub(r",(\s*[}\]])", r"\1", "".join(out))
+
+
+def jsonc_load(text):
+    return json.loads(jsonc_strip(text)) if text.strip() else {}
+
+
+def _skip(text, i):
+    n = len(text)
+    while i < n:
+        if text[i].isspace():
+            i += 1
+        elif text.startswith("//", i):
+            while i < n and text[i] != "\n":
+                i += 1
+        elif text.startswith("/*", i):
+            e = text.find("*/", i + 2)
+            i = n if e < 0 else e + 2
+        else:
+            break
+    return i
+
+
+def _value_end(text, i):
+    """End index of the JSON(C) value starting at i."""
+    n, depth = len(text), 0
+    while i < n:
+        c = text[i]
+        if c == '"':
+            i += 1
+            while i < n and text[i] != '"':
+                i += 2 if text[i] == "\\" else 1
+            i += 1
+            if depth == 0:
+                return i
+            continue
+        if text.startswith("//", i) or text.startswith("/*", i):
+            i = _skip(text, i)
+            continue
+        if c in "[{":
+            depth += 1
+        elif c in "]}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+            if depth < 0:
+                return i
+        elif depth == 0 and c in ",":
+            return i
+        i += 1
+    return n
+
+
+def jsonc_top_spans(text):
+    """{key: (value_start, value_end)} for the top-level object's keys, and the index after its `{`."""
+    i = _skip(text, 0)
+    if i >= len(text) or text[i] != "{":
+        raise ValueError("settings file is not a JSON object")
+    open_at, i, spans = i + 1, i + 1, {}
+    while True:
+        i = _skip(text, i)
+        if i >= len(text) or text[i] == "}":
+            return spans, open_at
+        if text[i] == ",":
+            i += 1
+            continue
+        k_end = _value_end(text, i)
+        key = json.loads(text[i:k_end])
+        i = _skip(text, k_end)
+        i = _skip(text, i + 1)  # past ':'
+        v_end = _value_end(text, i)
+        spans[key] = (i, v_end)
+        i = v_end
+
+
+def deep_merge(base, extra, only_unset=False):
+    out = copy.deepcopy(base) if isinstance(base, dict) else {}
+    for k, v in (extra or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = deep_merge(out[k], v, only_unset)
+        elif not only_unset or k not in out:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+def indent_json(value, pad):
+    return json.dumps(value, indent=2, ensure_ascii=False).replace("\n", "\n" + pad)
+
+
+def entry_id(e):
+    if not isinstance(e, dict):
+        return None
+    ins = e.get("insert")
+    return (ins.get("id") if isinstance(ins, dict) else None) or e.get("id")
+
+
+def _after_last_value(text, start, stop):
+    """Where to add to a list or object body text[start:stop]: (index, needs_comma)."""
+    i, last = start, None
+    while True:
+        i = _skip(text, i)
+        if i >= stop:
+            break
+        if text[i] == ",":
+            i += 1
+            continue
+        last = i = _value_end(text, i)
+    if last is None:
+        return start, False
+    j = _skip(text, last)
+    return (j + 1, False) if j < stop and text[j] == "," else (last, True)
+
+
+def top_insert(text, key, value, raw=None):
+    """Adds a top-level key as the object's first member."""
+    spans, open_at = jsonc_top_spans(text)
+    body = raw if raw is not None else indent_json(value, "  ")
+    return text[:open_at] + f"\n  {json.dumps(key)}: {body}" + ("," if spans else "\n") + text[open_at:]
+
+
+def apply_settings_pieces(path, pieces, label):
+    """Applies settings_patch / settings_merge / state_defaults pieces to a settings.jsonc, keeping its comments
+    except inside a top-level key that a merge rewrites. Returns notes about what it did or skipped."""
+    text = path.read_text() if path.exists() else "{\n}\n"
+    notes = []
+    for p in pieces:
+        data = jsonc_load(text)
+        spans, open_at = jsonc_top_spans(text)
+        kind = p.get("kind")
+        if kind == "settings_patch":
+            have = {entry_id(e) for e in data.get("patch") or [] if entry_id(e)}
+            entries = [e for e in p.get("entries") or [] if not entry_id(e) or entry_id(e) not in have]
+            for e in p.get("entries") or []:
+                if entry_id(e) and entry_id(e) in have:
+                    notes.append(f"patch entry `{entry_id(e)}` already in settings, kept the existing one")
+            if not entries:
+                continue
+            body = ",\n".join("    " + indent_json(e, "    ") for e in entries)
+            block = f"\n    // From the store: {label}\n{body}"
+            if "patch" in spans:
+                s, e = spans["patch"]
+                at, comma = _after_last_value(text, s + 1, text.rfind("]", s, e))
+                text = text[:at] + ("," if comma else "") + block + "\n  " + text[at:].lstrip(" ")
+            else:
+                text = top_insert(text, "patch", None, f"[{block}\n  ]")
+            notes.append(f"added {len(entries)} patch entr{'y' if len(entries) == 1 else 'ies'}")
+        elif kind in ("settings_merge", "state_defaults"):
+            value = p.get("value") or {}
+            if kind == "state_defaults":
+                value = {"state": value}
+            for key, v in value.items():
+                spans, open_at = jsonc_top_spans(text)
+                data = jsonc_load(text)
+                if key in spans:
+                    merged = deep_merge(data[key], v, only_unset=kind == "state_defaults") if isinstance(v, dict) else v
+                    if merged == data[key]:
+                        continue
+                    s, e = spans[key]
+                    text = text[:s] + indent_json(merged, "  ") + text[e:]
+                else:
+                    text = top_insert(text, key, v)
+                notes.append(f"merged `{key}`")
+    jsonc_load(text)  # still valid
+    path.write_text(text)
+    return notes
+
+
+# ---------------------------------------------------------------- the box, the store, a run
+
+class Box:
+    def __init__(self, repo, settings_dir):
+        self.repo = Path(repo).expanduser().resolve()
+        self.settings = Path(settings_dir).expanduser().resolve()
+        self.runs = self.settings.parent / "store-checkouts"
+        if not (self.repo / ".git").exists():
+            die(f"{self.repo} is not an agent-box checkout")
+
+    def main_branch(self):
+        for b in ("main", "master"):
+            if git(self.repo, "rev-parse", "--verify", "-q", b)[0] == 0:
+                return b
+        return "HEAD"
+
+    def core_sha(self):
+        return git(self.repo, "rev-parse", self.main_branch())[1].strip()
+
+    def scripts(self):
+        d = self.settings / "scripts"
+        return sorted(p.name for p in d.glob("*.rs")) if d.exists() else []
+
+    def settings_summary(self):
+        f = self.settings / "settings.jsonc"
+        try:
+            data = jsonc_load(f.read_text())
+        except Exception as e:  # noqa: BLE001
+            return {"error": str(e)}
+        return {"top_level_keys": sorted(data), "patch_ids": [entry_id(e) for e in data.get("patch") or [] if entry_id(e)],
+                "inline_scripts": sorted((data.get("scripts") or {}).keys()), "state_keys": sorted((data.get("state") or {}).keys())}
+
+
+class Store:
+    def __init__(self, box, url=None):
+        cfg = {}
+        f = box.settings / "store.json"
+        if f.exists():
+            try:
+                cfg = json.loads(f.read_text())
+            except ValueError:
+                pass
+        self.url = (url or cfg.get("url") or "").rstrip("/")
+        self.token = cfg.get("token") or ""
+
+    @property
+    def ok(self):
+        return bool(self.url)
+
+    def api(self, op, body, timeout=30):
+        if not self.url:
+            raise RuntimeError("no store: write <settings dir>/store.json with {\"url\", \"token\"}")
+        req = urllib.request.Request(f"{self.url}/api/box/{op}", data=json.dumps(body).encode(), method="POST",
+                                     headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.token}"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.loads(r.read().decode() or "{}")
+        except urllib.error.HTTPError as e:
+            raise RuntimeError(f"store {op} {body.get('action', '')}: HTTP {e.code} {e.read().decode()[:300]}") from e
+
+    def action(self, action, **fields):
+        return self.api("cart_and_checkout", {"action": action, **fields})
+
+    def upload(self, path, caption):
+        r = self.api("upload_media", {"filename": path.name, "contentType": "image/png", "kind": "screenshot",
+                                      "caption": caption[:300], "contentBase64": base64.b64encode(path.read_bytes()).decode()},
+                     timeout=120)
+        m = r.get("media") or r
+        return m.get("id")
+
+
+class Run:
+    """One order on this box: its folder, status, report, and the store it reports to (when it came from one)."""
+
+    def __init__(self, box, order, store=None, report=True):
+        self.box, self.order = box, order
+        self.id = str(order.get("id") or "local")
+        self.short = short_id(self.id)
+        self.dir = box.runs / self.short
+        self.dir.mkdir(parents=True, exist_ok=True)
+        (self.dir / "order.json").write_text(json.dumps(order, indent=2) + "\n")
+        self.store = store if (store and store.ok and report and self.id != "local") else None
+        self.report = self.load("report.json") or {"teamChanges": []}
+        self.worktree = box.repo.parent / "agent-box-worktrees" / f"checkout-{self.short}"
+        self.branch = f"store/checkout-{self.short}"
+        self.test_dir = self.dir / "test-settings"
+        self.before_dir = self.dir / "before-settings"
+        self.shots = self.dir / "screenshots"
+
+    def load(self, name):
+        f = self.dir / name
+        try:
+            return json.loads(f.read_text()) if f.exists() else None
+        except ValueError:
+            return None
+
+    def save(self, name, data):
+        (self.dir / name).write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+
+    def log(self, msg):
+        line = f"{now()} {msg}"
+        print(line, flush=True)
+        with open(self.dir / "run.log", "a") as f:
+            f.write(line + "\n")
+
+    def set(self, status, message, **fields):
+        self.report.update({k: v for k, v in fields.items() if v is not None})
+        self.report.update({"status": status, "message": message})
+        self.save("report.json", self.report)
+        self.save("status.json", {"order": self.id, "short": self.short, "status": status, "message": message,
+                                  "at": now(), "pid": os.getpid(), "branch": self.report.get("branch"),
+                                  "worktree": str(self.worktree), "title": order_title(self.order)})
+        self.log(f"[{status}] {message}")
+        if self.store:
+            try:
+                self.store.action("report_checkout", orderId=self.id, status=status, deterministicReport=self.report,
+                                  report=self.report)
+            except Exception as e:  # noqa: BLE001
+                self.log(f"could not report to the store: {e}")
+
+    def fail(self, reason):
+        self.set("failed", reason)
+        stop_instance(self)
+        sys.exit(2)
+
+
+def short_id(order_id):
+    """A run's folder and branch name: a uuid's first block, else the whole id."""
+    return order_id[:8] if re.match(r"^[0-9a-f]{8}-[0-9a-f]{4}-", order_id) else slugify(order_id, 40)
+
+
+def order_title(order):
+    items = order.get("items") or []
+    return ", ".join(str(i.get("title") or i.get("slug")) for i in items)[:120] or "Store order"
+
+
+# ---------------------------------------------------------------- source repos and listing pieces
+
+def repo_cache(url):
+    """A mirror of a listing's repo (fetched again each call) so plans and agents can read any ref."""
+    CACHE.mkdir(parents=True, exist_ok=True)
+    d = CACHE / (slugify(re.sub(r"^https?://", "", url).removesuffix(".git"), 80) + ".git")
+    if d.exists():
+        git(d, "fetch", "-q", "--prune", "origin", timeout=600)
+    else:
+        code, out = sh(["git", "clone", "-q", "--mirror", url, str(d)], timeout=900)
+        if code:
+            raise RuntimeError(f"could not fetch {url}: {out[-300:]}")
+    return d
+
+
+def item_repo(item):
+    return str(item.get("repoUrl") or "").strip()
+
+
+def infer_pieces(item):
+    """Pieces for a listing without an `install` package, from its old fields (as the first runner did)."""
+    pieces, shas = [], []
+    if item.get("scriptSource"):
+        pieces.append({"kind": "script", "name": f"{slugify(item.get('slug', 'store_feature'), 60).replace('-', '_')}.rs",
+                       "source": item["scriptSource"]})
+    for loc in item.get("codeLocations") or []:
+        for p in loc.get("paths") or []:
+            if re.search(r"(^|/)scripts/[^/]+\.rs$", p) and "rust/" not in p:
+                pieces.append({"kind": "script", "name": Path(p).name, "path": p, "ref": loc.get("ref") or item.get("ref") or "main",
+                               "repoUrl": loc.get("repoUrl") or item_repo(item)})
+        shas += loc.get("commitShas") or []
+        if loc.get("commitRange"):
+            shas.append(loc["commitRange"])
+    if item.get("settingsPatch"):
+        pieces.append({"kind": "settings_merge", "value": item["settingsPatch"]})
+    shas = [s for s in [item.get("commitRange") or item.get("commitSha"), *(item.get("commitShas") or []), *shas] if s]
+    if shas:
+        pieces.append({"kind": "commits", "repoUrl": item_repo(item), "commitShas": list(dict.fromkeys(shas))})
+    return pieces
+
+
+def item_package(item, core_sha):
+    inst = item.get("install") or {}
+    variant = next((v for v in inst.get("variants") or [] if core_sha.startswith(v.get("coreSha", "~")[:12])), None)
+    return {
+        "pieces": inst.get("pieces") or infer_pieces(item),
+        "variant": variant,
+        "requires": inst.get("requires") or {},
+        "behaviorChecks": inst.get("behaviorChecks") or [],
+        "behaviorSummary": inst.get("behaviorSummary") or "",
+        "verified": inst.get("verified") or [],
+        "packaged": bool(inst),
+    }
+
+
+# ---------------------------------------------------------------- headless agents
+
+def claude(run, name, prompt, cwd, add_dirs=(), timeout=3600, budget=None):
+    """A headless `claude -p` pass; its prompt, transcript and result are kept in the run folder."""
+    (run.dir / f"{name}.prompt.md").write_text(prompt)
+    env = {k: v for k, v in os.environ.items() if k not in CLAUDE_ENV_DROP}
+    env["PATH"] = f"{BIN}:{env.get('PATH', '')}"
+    cmd = ["claude", "-p", "--permission-mode", "bypassPermissions", "--output-format", "json"]
+    for d in add_dirs:
+        cmd += ["--add-dir", str(d)]
+    if budget:
+        cmd += ["--max-budget-usd", str(budget)]
+    model = os.environ.get("STORE_CHECKOUT_MODEL")
+    if model:
+        cmd += ["--model", model]
+    run.log(f"agent `{name}` started")
+    t0 = time.time()
+    code, out = sh(cmd, cwd=cwd, env=env, timeout=timeout, input=prompt)
+    (run.dir / f"{name}.out.json").write_text(out)
+    result = ""
+    try:
+        j = json.loads(out[out.find("{"):]) if "{" in out else {}
+        result = j.get("result") or ""
+        run.log(f"agent `{name}` finished in {int(time.time() - t0)}s (cost ${j.get('total_cost_usd', 0):.2f})")
+    except (ValueError, IndexError, AttributeError):
+        run.log(f"agent `{name}` exited {code} in {int(time.time() - t0)}s")
+    return code, result
+
+
+def read_json_file(path):
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return None
+
+
+# ---------------------------------------------------------------- plan
+
+def plan(run, force=False):
+    existing = run.load("plan.json")
+    if existing and not force:
+        return existing
+    box, order = run.box, run.order
+    run.set("planning", "Reading the listings and your box")
+    core = box.core_sha()
+    items = []
+    for it in order.get("items") or []:
+        pkg = item_package(it, core)
+        caches = {}
+        for url in {item_repo(it), *(p.get("repoUrl", "") for p in pkg["pieces"])} - {""}:
+            try:
+                caches[url] = str(repo_cache(url))
+            except RuntimeError as e:
+                run.fail(str(e))
+        items.append({"slug": it.get("slug"), "title": it.get("title"), "type": it.get("itemType"), "repoUrl": item_repo(it),
+                      "ref": it.get("ref") or "main", "note": it.get("note") or "", "codeLocations": it.get("codeLocations") or [],
+                      "package": pkg, "repo_mirrors": caches})
+    facts = {"core_sha": core, "box_scripts": box.scripts(), "box_settings": box.settings_summary(),
+             "user_preferences": order.get("userPreferences") or ""}
+    out = run.dir / "plan.json"
+    prompt = f"""You plan a checkout from the a.box store onto one person's box. Do not change any files except the
+plan file. Read the listing sources from the mirrors (for example `git -C <mirror> show <ref>:<path>`,
+`git -C <mirror> show --stat <sha>`, `git -C <mirror> log`), and this box's agent-box checkout at {box.repo}
+(core {core[:12]}) and settings dir {box.settings} (read only).
+
+The order (each item's `package` is its install package; `packaged: false` means the pieces were inferred from
+a listing that never recorded them, so they can be wrong or incomplete):
+{json.dumps(items, indent=2)}
+
+This box: {json.dumps(facts, indent=2)}
+
+{FACTS}
+
+Write the plan as JSON to {out}:
+{{"summary": "one or two plain sentences: what this box will get",
+  "steps": [{{"item": "<slug>", "action": "what will be done", "why": "why"}}],
+  "items": [{{"slug": "<slug>",
+             "pieces": [<the exact pieces to apply, same shapes as the contract below>],
+             "checks": [{{"id": "kebab-id", "title": "...", "setup": "steps an agent runs against the test instance with abx",
+                         "expect": "what must be true or visible", "screenshot": true}}],
+             "dropped": [{{"what": "...", "why": "..."}}],
+             "risks": ["what will likely need adapting on this core, and why"]}}]}}
+
+Piece shapes: {{"kind":"script","name":"x.rs","source":"<full text>"}} or {{"kind":"script","name":"x.rs",
+"repoUrl":"...","ref":"<ref or sha>","path":"<path in repo>"}}; {{"kind":"settings_patch","entries":[<layout patch
+ops as strict JSON>]}}; {{"kind":"settings_merge","value":{{...}}}}; {{"kind":"state_defaults","value":{{...}}}};
+{{"kind":"commits","repoUrl":"...","commitShas":["<full sha>"],"mainline":1 (merge commits only),
+"dependsOn":["<sha that must be applied first>"],"excludePaths":["<paths to leave out>"]}}.
+
+Rules:
+- A user note is binding. "I only want X" means only the pieces X needs: find X's script(s) and the settings
+  patch entries that show it (copy those entries out of the source settings.jsonc as strict JSON, with ids),
+  and drop everything else with a reason.
+- If an item has a `variant` for this core, use its pieces as they are.
+- Commits: give full shas. For a merge commit set mainline 1. Look at what the commit touches and what it
+  depends on that this core lacks (an engine event, a vendored crate, another fork commit); list those in
+  risks, and in dependsOn when an earlier commit from the same repo provides it and is small enough to bring.
+- Checks: keep the listing's behaviorChecks; when it has none, write checks that prove what the item does as a
+  person sees it, honest about what it does not do. Every visible feature gets a screenshot check.
+  Use the behavior the listing and the user describe, not just what the source code does today.
+- Do not invent pieces the item does not need."""
+    for attempt in (1, 2):
+        out.unlink(missing_ok=True)
+        claude(run, f"plan{attempt}", prompt, cwd=box.repo, add_dirs=[CACHE, box.settings], timeout=1800)
+        p = read_json_file(out)
+        if p and isinstance(p.get("items"), list) and p.get("summary"):
+            break
+        prompt += f"\n\nThe last attempt did not write a valid plan to {out}. Write it now."
+    else:
+        run.fail("The planning agent did not produce a plan")
+    p["coreSha"] = core
+    run.save("plan.json", p)
+    run.set("plan_ready", p["summary"], plan={"summary": p["summary"], "steps": p.get("steps") or []})
+    return p
+
+
+# ---------------------------------------------------------------- run: apply, adapt, build, verify
+
+def resolve_source(piece):
+    if piece.get("source") is not None:
+        return piece["source"]
+    mirror = repo_cache(piece["repoUrl"])
+    code, out = sh(["git", "-C", str(mirror), "show", f"{piece.get('ref') or 'HEAD'}:{piece['path']}"])
+    if code:
+        raise RuntimeError(f"{piece['path']} is not in {piece['repoUrl']} at {piece.get('ref')}")
+    return out + ("\n" if not out.endswith("\n") else "")
+
+
+def pieces_dir(run):
+    return run.dir / "pieces"
+
+
+def write_pieces(run, plan_):
+    """The settings-side pieces as files the adaptation agents edit: scripts/<name>, settings.json (the rest)."""
+    d = pieces_dir(run)
+    if d.exists():
+        shutil.rmtree(d)
+    (d / "scripts").mkdir(parents=True)
+    rest = []
+    for item in plan_["items"]:
+        for p in item.get("pieces") or []:
+            if p.get("kind") == "script":
+                (d / "scripts" / p["name"]).write_text(resolve_source(p))
+                rest.append({"kind": "script", "name": p["name"], "item": item["slug"]})
+            elif p.get("kind") in ("settings_patch", "settings_merge", "state_defaults"):
+                rest.append({**p, "item": item["slug"]})
+    (d / "settings.json").write_text(json.dumps(rest, indent=2, ensure_ascii=False) + "\n")
+
+
+def load_pieces(run):
+    """The current settings-side pieces, scripts with their (maybe adapted) source inline."""
+    d = pieces_dir(run)
+    out = []
+    for p in read_json_file(d / "settings.json") or []:
+        if p.get("kind") == "script":
+            f = d / "scripts" / p["name"]
+            if f.exists():
+                out.append({**p, "source": f.read_text()})
+        else:
+            out.append(p)
+    return out
+
+
+def apply_to_settings_dir(run, target, label):
+    pieces = load_pieces(run)
+    (target / "scripts").mkdir(parents=True, exist_ok=True)
+    for p in pieces:
+        if p["kind"] == "script":
+            (target / "scripts" / p["name"]).write_text(p["source"])
+    notes = apply_settings_pieces(target / "settings.jsonc", [p for p in pieces if p["kind"] != "script"], label)
+    return pieces, notes
+
+
+def make_worktree(run, with_branches):
+    box, wt = run.box, run.worktree
+    if wt.exists():
+        git(box.repo, "worktree", "remove", "--force", str(wt))
+        shutil.rmtree(wt, ignore_errors=True)
+    git(box.repo, "worktree", "prune")
+    git(box.repo, "branch", "-D", run.branch)
+    wt.parent.mkdir(parents=True, exist_ok=True)
+    code, out = git(box.repo, "worktree", "add", "-b", run.branch, str(wt), box.main_branch())
+    if code:
+        run.fail(f"Could not make the checkout worktree: {out[-300:]}")
+    for b in with_branches:
+        code, out = git(wt, "merge", "--no-edit", "-m", f"Merge {b} (engine change this checkout needs)", b)
+        if code:
+            git(wt, "merge", "--abort")
+            run.fail(f"Could not merge {b} into the checkout: {out[-300:]}")
+    return git(wt, "rev-parse", "HEAD")[1].strip()
+
+
+def apply_commits(run, plan_):
+    """Cherry-picks every commits piece (dependencies first). Returns (applied, failed) lists of dicts."""
+    wt, applied, failed, done = run.worktree, [], [], set()
+    for item in plan_["items"]:
+        for p in item.get("pieces") or []:
+            if p.get("kind") != "commits":
+                continue
+            mirror = repo_cache(p["repoUrl"])
+            remote = "store-" + slugify(item["slug"], 40)
+            git(wt, "remote", "remove", remote)
+            git(wt, "remote", "add", remote, str(mirror))
+            code, out = git(wt, "fetch", "-q", "--no-tags", remote, "+refs/heads/*:refs/remotes/" + remote + "/*",
+                            "+refs/pull/*/head:refs/remotes/" + remote + "/pull/*")
+            if code:
+                git(wt, "fetch", "-q", "--no-tags", remote)
+            for sha in [*(p.get("dependsOn") or []), *(p.get("commitShas") or [])]:
+                if sha in done:
+                    continue
+                done.add(sha)
+                rec = {"item": item["slug"], "sha": sha}
+                parents = git(wt, "rev-list", "--parents", "-n", "1", sha)[1].split()
+                cmd = ["cherry-pick", "--no-commit"]
+                if len(parents) > 2:
+                    cmd += ["-m", str(p.get("mainline") or 1)]
+                code, out = git(wt, *cmd, sha)
+                if code:
+                    rec["conflicts"] = [x for x in git(wt, "diff", "--name-only", "--diff-filter=U")[1].splitlines() if x]
+                    rec["error"] = out[-600:]
+                    git(wt, "cherry-pick", "--abort")
+                    git(wt, "reset", "-q", "--hard")
+                    failed.append(rec)
+                    run.log(f"commit {sha[:10]} did not apply cleanly ({len(rec['conflicts'])} conflicts)")
+                    continue
+                for pat in p.get("excludePaths") or []:
+                    git(wt, "rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", pat)
+                    git(wt, "checkout", "HEAD", "--", pat)
+                    git(wt, "clean", "-fdq", "--", pat)
+                code, out = git(wt, "commit", "-q", "-C", sha)
+                if code and "nothing to commit" not in out:
+                    rec["error"] = out[-400:]
+                    failed.append(rec)
+                    git(wt, "reset", "-q", "--hard")
+                    continue
+                applied.append(rec)
+                run.log(f"commit {sha[:10]} applied")
+    return applied, failed
+
+
+def build(run):
+    wt = run.worktree
+    rel = wt / "rust/target/release"
+    if not rel.exists():
+        src = next((p for p in (run.box.repo / "rust/target/release", DEFAULT_REPO / "rust/target/release") if p.exists()), None)
+        if src:
+            (wt / "rust/target").mkdir(parents=True, exist_ok=True)
+            sh(["cp", "-cR", str(src), str(rel)], timeout=1800)
+    env = {**os.environ, "PATH": f"{HOME}/.cargo/bin:{os.environ.get('PATH', '')}"}
+    run.log("building (cargo build --release -p agent-box-app)")
+    code, out = sh(["cargo", "build", "--release", "-p", "agent-box-app", "--message-format", "short"], cwd=wt / "rust",
+                   env=env, timeout=3600)
+    (run.dir / "build.log").write_text(out)
+    errors = "\n".join(l for l in out.splitlines() if "error" in l)[-6000:] or out[-4000:]
+    return code == 0, errors
+
+
+def commit_all(run, message):
+    wt = run.worktree
+    git(wt, "add", "-A")
+    if git(wt, "diff", "--cached", "--quiet")[0]:
+        git(wt, "commit", "-q", "-m", message)
+
+
+def prep_test_settings(run, target, with_pieces):
+    """A copy of the box's settings for a test instance: no auto-update, no env push, no store polling."""
+    if target.exists():
+        shutil.rmtree(target)
+    shutil.copytree(run.box.settings, target, ignore=lambda d, names: [n for n in names if Path(d) == run.box.settings
+                                                                       and n in SETTINGS_COPY_SKIP])
+    f = target / "settings.jsonc"
+    if not f.exists():
+        f.write_text("{\n}\n")
+    apply_settings_pieces(f, [{"kind": "settings_merge", "value": {
+        "app": {"auto_update": False}, "connection": {"env_push_seconds": 0},
+        "window": {"activate_on_start": False, "remember_frame": False}, "store": {"orders": False}}}], "test instance")
+    if with_pieces:
+        apply_to_settings_dir(run, target, order_title(run.order))
+
+
+# ---------------------------------------------------------------- the test instance
+
+def instance_pidfile(run, before=False):
+    return run.dir / ("instance-before.pid" if before else "instance.pid")
+
+
+def start_instance(run, before=False):
+    stop_instance(run)
+    binary = (run.box.repo if before else run.worktree) / "rust/target/release/agent-box"
+    settings = run.before_dir if before else run.test_dir
+    if not binary.exists():
+        return None, f"no build at {binary}"
+    insp = settings / "inspect.json"
+    insp.unlink(missing_ok=True)
+    env = {**os.environ, "AGENT_BOX_SETTINGS_DIR": str(settings), "AGENT_BOX_SOURCE": str(run.worktree),
+           "GPUI_DRAW_OCCLUDED": "1"}
+    log = open(run.dir / ("instance-before.log" if before else "instance.log"), "a")
+    p = subprocess.Popen([str(binary)], env=env, stdout=log, stderr=log, start_new_session=True)
+    instance_pidfile(run, before).write_text(str(p.pid))
+    for _ in range(120):
+        if insp.exists() and p.poll() is None:
+            time.sleep(4)  # scripts and the first model arrive just after the first inspect write
+            return p.pid, f"running (pid {p.pid}) with AGENT_BOX_SETTINGS_DIR={settings}"
+        if p.poll() is not None:
+            return None, f"exited with {p.returncode}; see {log.name}"
+        time.sleep(0.5)
+    return p.pid, f"started (pid {p.pid}) but wrote no inspect.json in 60s"
+
+
+def stop_instance(run):
+    for before in (False, True):
+        f = instance_pidfile(run, before)
+        if not f.exists():
+            continue
+        try:
+            pid = int(f.read_text().strip())
+            os.killpg(pid, signal.SIGTERM)
+            for _ in range(20):
+                os.kill(pid, 0)
+                time.sleep(0.25)
+            os.killpg(pid, signal.SIGKILL)
+        except (ValueError, ProcessLookupError, PermissionError):
+            pass
+        f.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------- run
+
+def checks_of(plan_):
+    return [{"item": it["slug"], **c} for it in plan_["items"] for c in it.get("checks") or []]
+
+
+def adapt_prompt(run, plan_, applied, failed, build_err, round_no, max_rounds, base_sha):
+    box = run.box
+    return f"""You adapt an a.box store checkout so it fits this box. Round {round_no} of {max_rounds}.
+
+Worktree (agent-box, branch {run.branch}, from the box's main {base_sha[:12]}): {run.worktree}
+Settings-side pieces (adapt these files; they are what gets installed into the settings dir):
+  {pieces_dir(run)}/scripts/*.rs  and  {pieces_dir(run)}/settings.json (patch entries, merges; scripts listed by name)
+Listing source mirrors (read only): {CACHE}
+The box's settings dir (read only, for reference): {box.settings}  (SETTINGS.md there documents settings, actions, script API)
+
+The plan: {json.dumps({k: plan_[k] for k in ('summary', 'steps', 'items') if k in plan_}, indent=2)}
+
+User notes: {json.dumps([{"item": i.get("slug"), "note": i.get("note")} for i in run.order.get("items") or [] if i.get("note")])}
+{("Overall preferences: " + run.order.get("userPreferences")) if run.order.get("userPreferences") else ""}
+
+Commits applied cleanly: {json.dumps(applied)}
+Commits that did NOT apply (bring their changes in by hand, adapted to this core, or drop parts that cannot work
+here with a stated reason): {json.dumps(failed, indent=2)}
+{("The release build fails:\n" + build_err) if build_err else ""}
+
+{FACTS}
+
+What to do:
+1. Make every piece work on this core: read the scripts against the core's script SDK
+   ({run.worktree}/rust/script-sdk/src/lib.rs) and inspect.json shape, fix wrong assumptions (above), and port or
+   drop fork-only dependencies. Keep the behavior the plan's checks describe.
+2. Bring in failed commits' intent by editing the worktree (stage what you change; do not commit, the runner does).
+3. Make `cargo build --release -p agent-box-app` pass in {run.worktree}/rust (the target dir is warm; run it).
+4. Keep changes minimal and in the style of the code around them.
+5. Write {run.dir}/adapt-{round_no}.json: {{"pieces_changed": [...], "code_changed": [...],
+   "adaptations": [{{"item": "<slug>", "note": "what you changed for this core and why"}}],
+   "dropped": [{{"item": "<slug>", "what": "...", "why": "..."}}], "build": "passed" | "failed", "notes": "..."}}
+Do not launch a.box, do not touch {box.settings} or any other settings dir, do not push, do not touch main."""
+
+
+def verify_prompt(run, plan_, round_no, max_rounds, prior):
+    out = run.dir / f"verify-{round_no}.json"
+    before_note = (f"""First, before shots: run `store-checkout instance start --before {run.sargs()}` (the box as it is
+today, settings dir {run.before_dir}), do each screenshot check's setup there and save
+`{run.shots}/before-<check id>.png` with `AGENT_BOX_SETTINGS_DIR={run.before_dir} abx shot <path>`, then
+`store-checkout instance stop {run.sargs()}`.""" if round_no == 1 and (run.box.repo / "rust/target/release/agent-box").exists()
+                   else "Skip before shots (already taken or no box build).")
+    return f"""You verify an a.box store checkout in a test instance and fix what fails. Round {round_no} of {max_rounds}.
+
+Test instance: `store-checkout instance start {run.sargs()}` launches the checkout's build with its own settings
+dir {run.test_dir} (a copy of the user's, with the pieces applied, GPUI_DRAW_OCCLUDED=1); `store-checkout instance
+stop {run.sargs()}` ends it. Drive it ONLY with `AGENT_BOX_SETTINGS_DIR={run.test_dir} abx ...` (abx state, abx
+layout, abx do, abx shot, abx clickable, abx click, abx problems). Every abx call needs that env var: without it
+abx drives the person's real app, which you must never do.
+Rules: never send a message into any chat (no `abx type --send`, no chat.send); selecting chats, scrolling and
+clicking UI are fine. Never launch or kill any other a.box. `abx do` can print "didn't pick up" even when the
+action ran: read state back (abx state / inspect.json in the test settings dir) instead of retrying blindly.
+
+The code: worktree {run.worktree} (branch {run.branch}); settings-side pieces in {pieces_dir(run)} (scripts/*.rs and
+settings.json). If you change a piece, run `store-checkout sync-pieces {run.sargs()}` to re-apply it to the test
+settings dir (scripts rebuild a few seconds later; check {run.test_dir}/problems.txt). If you change Rust code,
+rebuild with `cargo build --release -p agent-box-app` in {run.worktree}/rust and restart the instance.
+
+The plan and its checks: {json.dumps({"summary": plan_.get("summary"), "checks": checks_of(plan_)}, indent=2)}
+User notes: {json.dumps([{"item": i.get("slug"), "note": i.get("note")} for i in run.order.get("items") or [] if i.get("note")])}
+{("Earlier rounds found: " + json.dumps(prior, indent=2)) if prior else ""}
+
+{FACTS}
+
+{before_note}
+
+Then start the test instance and for each check: do its setup, look (abx state/layout for facts, `abx shot
+{run.shots}/after-<check id>.png` for screenshot checks, and READ every screenshot you take), and decide
+honestly whether what a person would see matches `expect`. When one fails, find out why, fix the piece or
+code, and check again. Stop the instance when done.
+
+Write {out}: {{"checks": [{{"item": "<slug>", "id": "<check id>", "passed": true|false, "note": "what you saw",
+"screenshots": ["<abs path>"]}}], "before": ["<abs path>"], "fixed": [{{"item": "<slug>", "note": "what you changed and why"}}],
+"needs_rebuild": false, "summary": "..."}}"""
+
+
+def cmd_run(box, run, args):
+    plan_ = plan(run, force=args.replan)
+    max_rounds = args.rounds
+    run.set("applying", "Making your branch and applying the pieces", branch=run.branch)
+    base = make_worktree(run, args.with_branch)
+    run.report["baseCommitSha"] = box.core_sha()
+    try:
+        write_pieces(run, plan_)
+    except RuntimeError as e:
+        run.fail(str(e))
+    applied, failed = apply_commits(run, plan_)
+    has_scripts = any(p.get("kind") == "script" for it in plan_["items"] for p in it.get("pieces") or [])
+    ok, err = build(run) if not failed else (False, "")
+    adaptations = []
+    if failed or not ok or has_scripts:
+        run.set("adapting", "Adapting the pieces to your box" + (f" ({len(failed)} commit(s) did not apply cleanly)" if failed else ""))
+        for r in range(1, max_rounds + 1):
+            claude(run, f"adapt{r}", adapt_prompt(run, plan_, applied, failed, err if not ok else "", r, max_rounds, base),
+                   cwd=run.worktree, add_dirs=[run.dir, CACHE, box.settings], timeout=args.agent_timeout)
+            res = read_json_file(run.dir / f"adapt-{r}.json") or {}
+            adaptations += [a for a in res.get("adaptations") or []]
+            ok, err = build(run)
+            if ok:
+                break
+            failed = []  # their intent is the agent's now; what's left is the build error
+            run.log(f"build still fails after adaptation round {r}")
+        else:
+            run.fail(f"The checkout does not build after {max_rounds} adaptation rounds: {err.strip().splitlines()[-1][:300] if err.strip() else 'see build.log'}")
+        commit_all(run, f"Adapt store order {run.short} to this box\n\n" + "\n".join(f"- {a.get('item')}: {a.get('note')}" for a in adaptations))
+
+    run.set("verifying", "Checking the behavior in a test instance")
+    run.shots.mkdir(exist_ok=True)
+    prep_test_settings(run, run.before_dir, with_pieces=False)
+    prep_test_settings(run, run.test_dir, with_pieces=True)
+    checks = checks_of(plan_)
+    results, prior, fixes, before = [], [], [], []
+    for r in range(1, max_rounds + 1):
+        claude(run, f"verify{r}", verify_prompt(run, plan_, r, max_rounds, prior), cwd=run.worktree,
+               add_dirs=[run.dir, CACHE, run.test_dir, run.before_dir], timeout=args.agent_timeout)
+        stop_instance(run)
+        res = read_json_file(run.dir / f"verify-{r}.json") or {}
+        results = res.get("checks") or []
+        fixes += res.get("fixed") or []
+        before += res.get("before") or []
+        by_id = {(c.get("item"), c.get("id")): c for c in results}
+        missing = [c for c in checks if (c["item"], c["id"]) not in by_id]
+        bad = [c for c in results if not c.get("passed")]
+        if not missing and not bad and results:
+            break
+        prior = [{"id": c.get("id"), "note": c.get("note")} for c in bad] + [{"id": c["id"], "note": "not checked"} for c in missing]
+        run.log(f"verify round {r}: {len(bad)} failed, {len(missing)} not checked")
+        if res.get("needs_rebuild") or git(run.worktree, "status", "--porcelain")[1].strip():
+            ok, err = build(run)
+            if not ok:
+                prior.append({"id": "build", "note": err[-1500:]})
+    else:
+        commit_all(run, f"Fixes from verifying store order {run.short}")
+        reasons = "; ".join(f"{c.get('id')}: {c.get('note')}" for c in prior)[:900]
+        run.report["checks"] = report_checks(run, results)
+        run.fail(f"Behavior checks still fail after {max_rounds} rounds: {reasons}")
+    commit_all(run, f"Fixes from verifying store order {run.short}\n\n" + "\n".join(f"- {f.get('item')}: {f.get('note')}" for f in fixes))
+    finish_ready(run, plan_, results, adaptations + fixes, before)
+
+
+def report_checks(run, results):
+    out = []
+    for c in results:
+        shots = [Path(s) for s in c.get("screenshots") or [] if Path(s).exists()]
+        out.append({"item": c.get("item"), "id": c.get("id"), "passed": bool(c.get("passed")), "note": c.get("note"),
+                    "mediaIds": [m for m in (upload(run, s, f"{c.get('id')}: {c.get('note', '')}") for s in shots) if m],
+                    "screenshots": [str(s) for s in shots]})
+    return out
+
+
+def upload(run, path, caption):
+    if not run.store:
+        return None
+    try:
+        return run.store.upload(path, caption)
+    except Exception as e:  # noqa: BLE001
+        run.log(f"could not upload {path.name}: {e}")
+        return None
+
+
+def finish_ready(run, plan_, results, adaptations, before):
+    wt, base = run.worktree, run.report.get("baseCommitSha")
+    diffstat = git(wt, "diff", "--stat", f"{base}..HEAD")[1][-3000:]
+    (run.dir / "branch.diff").write_text(git(wt, "diff", f"{base}..HEAD")[1])
+    pieces = load_pieces(run)
+    (run.dir / "pieces.final.json").write_text(json.dumps(pieces, indent=2, ensure_ascii=False) + "\n")
+    checks = report_checks(run, results)
+    by_item = {}
+    for a in adaptations:
+        by_item.setdefault(a.get("item"), []).append(a.get("note", ""))
+    adapt = [{"item": item, "note": " ".join(n for n in notes if n)[:1500],
+              "pieces": [{k: v for k, v in p.items() if k != "item"} for p in pieces if p.get("item") == item]
+              + [p for it in plan_["items"] if it["slug"] == item for p in it.get("pieces") or [] if p.get("kind") == "commits"]}
+             for item, notes in by_item.items()]
+    before_ids = [m for m in (upload(run, Path(b), "Before") for b in before if Path(b).exists()) if m]
+    after_ids = [m for c in checks for m in c["mediaIds"]]
+    run.set("ready_to_adopt", f"Ready to adopt: {plan_.get('summary', '')}"[:600], branch=run.branch, diffStat=diffstat,
+            checks=checks, before=before_ids or [str(b) for b in before], after=after_ids or [s for c in checks for s in c["screenshots"]],
+            adaptations=adapt, teamChanges=[{"area": a["item"], "change": a["note"][:400] or "Adapted to this box", "outcome": "adapted"}
+                                            for a in adapt if a["note"]])
+    post_inbox(run, f"Ready to adopt: {order_title(run.order)}", plan_.get("summary", ""))
+
+
+def post_inbox(run, title, text):
+    if run.box.settings != DEFAULT_SETTINGS.resolve():
+        return
+    sh([str(BIN / "inbox"), "post", title, "--text", text[:400], "--source", "store", "--key", f"store-{run.short}"], timeout=40)
+
+
+# ---------------------------------------------------------------- adopt, install-check, next
+
+def cmd_adopt(box, run, args):
+    rep = run.report
+    if rep.get("status") not in ("ready_to_adopt", "adopted") and not args.force:
+        die(f"order {run.short} is {rep.get('status') or 'not run'}, not ready_to_adopt (--force to adopt anyway)")
+    main = box.main_branch()
+    if git(box.repo, "status", "--porcelain", "--untracked-files=no")[1].strip():
+        die(f"{box.repo} has uncommitted changes; commit them first")
+    cur = git(box.repo, "rev-parse", "--abbrev-ref", "HEAD")[1].strip()
+    if cur != main:
+        die(f"{box.repo} is on {cur}, not {main}")
+    run.set("applying", "Adopting into your box")
+    code, out = git(box.repo, "merge", "--no-edit", "-m", f"Adopt store order {run.short}: {order_title(run.order)}", run.branch)
+    if code:
+        git(box.repo, "merge", "--abort")
+        run.fail(f"Could not merge {run.branch} into {main}: {out[-300:]}")
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup = box.settings.parent / "store-backups" / f"{run.short}-{stamp}"
+    backup.mkdir(parents=True, exist_ok=True)
+    for name in ("settings.jsonc", "scripts"):
+        src = box.settings / name
+        if src.is_dir():
+            shutil.copytree(src, backup / name)
+        elif src.exists():
+            shutil.copy2(src, backup / name)
+    pieces, notes = apply_to_settings_dir(run, box.settings, order_title(run.order))
+    run.log(f"settings backed up to {backup}; {'; '.join(notes) or 'no settings changes'}")
+    if args.no_relaunch:
+        env = {**os.environ, "PATH": f"{HOME}/.cargo/bin:{os.environ.get('PATH', '')}"}
+        code, out = sh(["cargo", "build", "--release", "-p", "agent-box-app", "-p", "agent-boxd"], cwd=box.repo / "rust",
+                       env=env, timeout=3600)
+    else:
+        code, out = sh([str(box.repo / "rust/app/bundle.sh")], cwd=box.repo, timeout=3600)
+    (run.dir / "adopt-build.log").write_text(out)
+    if code:
+        run.fail(f"Merged and applied, but the build failed (settings backup in {backup}): {out.strip().splitlines()[-1][:300]}")
+    if not args.no_relaunch:
+        sh(["/bin/sh", "-c", "pkill -x AgentBox; sleep 1; open -a \"$HOME/Applications/a.box.app\""], timeout=30)
+    run.set("adopted", f"Adopted into {main}; settings backup in {backup}", adoptedSha=box.core_sha(), settingsBackup=str(backup))
+
+
+def cmd_install_check(box, store, args):
+    listing = None
+    if args.manifest:
+        listing = json.loads(Path(args.manifest).read_text())
+    elif store.ok:
+        for t in ("feature", "engine_update", "fork"):
+            try:
+                r = store.api("get", {"targetType": t, "idOrSlug": args.target})
+            except RuntimeError:
+                continue
+            listing = r.get(t) or r.get("feature") or r.get("engineUpdate") or r.get("fork")
+            if listing:
+                listing["itemType"] = t
+                break
+    if not listing:
+        die(f"listing {args.target} not found")
+    slug = listing.get("slug") or args.target
+    item = {"itemType": listing.get("itemType", "feature"), "slug": slug, "title": listing.get("title", slug),
+            "repoUrl": listing.get("repoUrl") or (listing.get("codeLocations") or [{}])[0].get("repoUrl", ""),
+            "ref": listing.get("ref") or listing.get("branch") or "main", **{k: listing[k] for k in
+            ("commitSha", "commitShas", "codeLocations", "settingsPatch", "scriptSource", "install") if k in listing}}
+    order = {"id": f"install-check-{slugify(slug, 30)}", "items": [item], "userPreferences": ""}
+    run = Run(box, order, store=None)
+    try:
+        cmd_run(box, run, args)
+    except SystemExit:
+        pass
+    rep = run.load("report.json") or {}
+    passed = rep.get("status") == "ready_to_adopt"
+    print(json.dumps({"listing": slug, "status": rep.get("status"), "message": rep.get("message")}, indent=2))
+    if store.ok and not args.no_report:
+        try:
+            store.action("report_install_check", slug=slug, coreSha=box.core_sha(), status="passed" if passed else "failed",
+                         checks=rep.get("checks") or [], message=rep.get("message"))
+            for a in rep.get("adaptations") or []:
+                store.action("offer_variant", slug=slug, coreSha=box.core_sha(), fromOrderId=order["id"], pieces=a["pieces"], note=a["note"])
+        except Exception as e:  # noqa: BLE001
+            print(f"store-checkout: could not report the install check: {e}", file=sys.stderr)
+    stop_instance(run)
+    return 0 if passed else 2
+
+
+def spawn_detached(argv, log):
+    with open(log, "a") as f:
+        p = subprocess.Popen(argv, stdout=f, stderr=f, stdin=subprocess.DEVNULL, start_new_session=True)
+    return p.pid
+
+
+def busy(box):
+    """A run still going on this box (one at a time)."""
+    for f in box.runs.glob("*/status.json"):
+        s = read_json_file(f) or {}
+        if s.get("status") in ("claimed", "planning", "plan_ready", "applying", "adapting", "verifying"):
+            try:
+                os.kill(int(s.get("pid") or 0), 0)
+                return s
+            except (ProcessLookupError, ValueError, PermissionError):
+                continue
+    return None
+
+
+def cmd_next(box, store, args):
+    """Claims and starts the next order, or an adopt the store asked for. Prints what it did as JSON."""
+    if not store.ok:
+        print(json.dumps({"started": None, "reason": "no store.json"}))
+        return 0
+    common = [sys.executable, str(Path(__file__).resolve()), "--repo", str(box.repo), "--settings-dir", str(box.settings)]
+    if busy(box):
+        print(json.dumps({"started": None, "reason": "a checkout is already running"}))
+        return 0
+    try:
+        req = store.action("adopt_requested")
+    except Exception:  # noqa: BLE001
+        req = {}
+    order = (req or {}).get("order")
+    if order:
+        run = Run(box, order, store)
+        pid = spawn_detached(common + ["adopt", run.id], run.dir / "runner.log")
+        print(json.dumps({"started": "adopt", "order": run.id, "pid": pid}))
+        return 0
+    try:
+        order = (store.action("next_order") or {}).get("order")
+    except Exception as e:  # noqa: BLE001
+        print(json.dumps({"started": None, "reason": str(e)[:300]}))
+        return 1
+    if not order:
+        print(json.dumps({"started": None, "reason": "no queued orders"}))
+        return 0
+    run = Run(box, order, store)
+    run.set("claimed", "Picked up by your box")
+    pid = spawn_detached(common + ["run", run.id, "--order-file", str(run.dir / "order.json")], run.dir / "runner.log")
+    print(json.dumps({"started": "run", "order": run.id, "pid": pid}))
+    return 0
+
+
+def load_run(box, store, args):
+    if args.manifest:
+        order = json.loads(Path(args.manifest).read_text())
+        return Run(box, order, store, report=args.report)
+    if getattr(args, "order_file", None):
+        order = json.loads(Path(args.order_file).read_text())
+        return Run(box, order, store, report=not args.no_report)
+    if not args.target:
+        die("give an order id or --manifest FILE")
+    local = box.runs / short_id(args.target) / "order.json"
+    if local.exists() and not store.ok:
+        return Run(box, json.loads(local.read_text()), None)
+    if not store.ok:
+        die(f"no store.json in {box.settings} and no local run for {args.target}")
+    r = store.api("get", {"targetType": "checkout", "idOrSlug": args.target})
+    order = r.get("order") or r.get("checkout")
+    if not order:
+        die(f"order {args.target} not found in the store")
+    return Run(box, order, store, report=not args.no_report)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="store-checkout", description=__doc__.split("\n\n")[0])
+    ap.add_argument("--repo", default=str(DEFAULT_REPO))
+    ap.add_argument("--settings-dir", default=os.environ.get("AGENT_BOX_SETTINGS_DIR") or str(DEFAULT_SETTINGS))
+    ap.add_argument("--store-url")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("plan", "run", "adopt", "install-check", "status"):
+        p = sub.add_parser(name)
+        p.add_argument("target", nargs="?")
+        p.add_argument("--manifest")
+        p.add_argument("--order-file", help=argparse.SUPPRESS)
+        p.add_argument("--report", action="store_true", help="report a --manifest order to the store too")
+        p.add_argument("--no-report", action="store_true")
+        p.add_argument("--rounds", type=int, default=3, help="adaptation and verification rounds before failing")
+        p.add_argument("--agent-timeout", type=int, default=3600)
+        p.add_argument("--with-branch", action="append", default=[], help="merge this branch into the checkout first")
+        p.add_argument("--replan", action="store_true")
+        p.add_argument("--no-relaunch", action="store_true", help="adopt: build only, restart nothing")
+        p.add_argument("--force", action="store_true")
+    sub.add_parser("next")
+    p = sub.add_parser("instance")
+    p.add_argument("op", choices=["start", "stop"])
+    p.add_argument("--before", action="store_true")
+    p.add_argument("--order", required=True)
+    sub.add_parser("sync-pieces").add_argument("--order", required=True)
+    args = ap.parse_args()
+    box = Box(args.repo, args.settings_dir)
+    store = Store(box, args.store_url)
+    Run.sargs = lambda self: f"--repo {self.box.repo} --settings-dir {self.box.settings} --order {self.short}"
+
+    if args.cmd == "next":
+        return cmd_next(box, store, args)
+    if args.cmd in ("instance", "sync-pieces"):
+        f = box.runs / args.order / "order.json"
+        if not f.exists():
+            die(f"no run {args.order} in {box.runs}")
+        run = Run(box, json.loads(f.read_text()))
+        if args.cmd == "sync-pieces":
+            pieces, notes = apply_to_settings_dir(run, run.test_dir, order_title(run.order))
+            print(f"applied {len(pieces)} piece(s) to {run.test_dir}" + (f" ({'; '.join(notes)})" if notes else ""))
+            return 0
+        if args.op == "stop":
+            stop_instance(run)
+            print("stopped")
+            return 0
+        pid, msg = start_instance(run, before=args.before)
+        print(msg)
+        return 0 if pid else 1
+    if args.cmd == "status" and not (args.target or args.manifest):
+        for f in sorted(box.runs.glob("*/status.json")):
+            print(json.dumps(read_json_file(f)))
+        return 0
+    if args.cmd == "install-check":
+        if not (args.target or args.manifest):
+            die("give a listing slug or --manifest LISTING.json")
+        args.target = args.target or Path(args.manifest).stem
+        return cmd_install_check(box, store, args)
+    run = load_run(box, store, args)
+    if args.cmd == "status":
+        print(json.dumps(run.load("status.json"), indent=2))
+        return 0
+    if args.cmd == "plan":
+        p = plan(run, force=True)
+        print(json.dumps({k: p.get(k) for k in ("summary", "steps")}, indent=2))
+        return 0
+    if args.cmd == "run":
+        cmd_run(box, run, args)
+        print(json.dumps({k: run.report.get(k) for k in ("status", "message", "branch", "diffStat")}, indent=2))
+        return 0
+    if args.cmd == "adopt":
+        cmd_adopt(box, run, args)
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
