@@ -2525,6 +2525,7 @@ impl Workspace {
             | Call::FactoryUpsertFeature { .. }
             | Call::FactoryUpsertLeg { .. }
             | Call::FactoryDeleteLeg { .. }
+            | Call::FactoryDeleteFeature { .. }
             | Call::FactoryNeedPost { .. }
             | Call::FactoryNeedResolve { .. }
             | Call::FactoryNeedMarkRaised { .. }

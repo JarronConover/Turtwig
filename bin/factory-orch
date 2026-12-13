@@ -270,7 +270,8 @@ def cmd_adopt(args):
 
     main_chat_id = None
     if args.main_session:
-        work_dir = args.dir or rec.get("worktree") or str(Path.home() / "dev/redo")
+        # Always place Main Session chats in the main checkout so history survives full worktree cleanup.
+        work_dir = args.dir or str(Path.home() / "dev/redo")
         r = subprocess.run(
             [str(CHAT_BIN), "new", f"Main · {name}", "--kind", "primary",
              "--dir", work_dir, "--scope", f"feature:{args.feature}", "--idempotent-scope",

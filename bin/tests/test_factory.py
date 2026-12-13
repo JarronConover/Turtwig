@@ -132,6 +132,38 @@ class FactoryIngestTests(unittest.TestCase):
         self.assertEqual(self.mod.map_ship_stage("in review"), "in_review")
         self.assertEqual(self.mod.map_ship_stage("done"), "done")
 
+    def test_cleanup_shipped_features_archives_single_scope_and_protects_meta(self):
+        with tempfile.TemporaryDirectory() as td:
+            ledger = Path(td)
+            (ledger / "F-DONE.feature.json").write_text(json.dumps({"name": "Done Feat", "engine": "v2"}))
+            snap = {
+                "features": [{"id": "F-DONE", "name": "Done Feat", "status": "Shipped", "total_count": 0}],
+                "legs": [],
+                "needs": [],
+            }
+            chats = [
+                {"id": "c-meta", "name": "Meta Main", "scope": "*", "alive": True, "state": "idle", "status": "running"},
+                {"id": "c-multi", "name": "Multi", "scope": "feature:F-DONE,feature:F-OTHER", "alive": True, "state": "idle", "status": "running"},
+                {"id": "c-feat", "name": "Main · Done Feat", "scope": "feature:F-DONE", "alive": True, "state": "idle", "status": "running"},
+            ]
+            archived = []
+            deleted = []
+
+            def fake_sub(argv, **kw):
+                if len(argv) >= 3 and argv[1] == "archive":
+                    archived.append(argv[2])
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(self.mod, "LEDGER_DIR", ledger), \
+                 mock.patch.object(self.mod, "run_json", return_value=chats), \
+                 mock.patch.object(self.mod.subprocess, "run", side_effect=fake_sub), \
+                 mock.patch.object(self.mod, "factory_cmd", side_effect=lambda *a: deleted.append(a)):
+                self.mod.cleanup_shipped_features(snap)
+
+            self.assertEqual(archived, ["c-feat"])
+            self.assertEqual(deleted, [("delete-feature", "F-DONE")])
+            self.assertTrue(json.loads((ledger / "F-DONE.feature.json").read_text())["archived"])
+
 
 class ChatIdempotentScopeTests(unittest.TestCase):
     def test_find_existing_scoped_chat_reuses_non_orchestrator_and_prefers_alive(self):

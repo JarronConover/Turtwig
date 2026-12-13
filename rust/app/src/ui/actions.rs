@@ -668,42 +668,9 @@ impl Workspace {
                     }
                     self.starting_main_scopes.insert(want_scope.clone(), std::time::Instant::now());
 
-                    // 2. No Main Session exists for this feature yet -> create one idempotently in the feature's worktree (or default repo).
+                    // 2. Always place Main Session chats in the main checkout (`redo` primary) so full
+                    // history is preserved and every feature/orchestrator/leg worktree can be deleted cleanly.
                     let feat_name = feat.as_ref().map(|f| f.name.clone()).unwrap_or_else(|| target.clone());
-                    let feat_slug = feat.as_ref().and_then(|f| f.slug.clone());
-                    let feat_sec = feat.as_ref().and_then(|f| f.section_id.clone());
-                    let dir = if is_meta {
-                        None
-                    } else {
-                        // Prefer the feature's orchestrator worktree in its matching sidebar section, else any worktree in that section, else a leg's worktree.
-                        let sec_wt = self.model.sections.iter().find(|sec| {
-                            feat_sec.as_deref() == Some(sec.id.as_str())
-                                || sec.name.eq_ignore_ascii_case(&feat_name)
-                        }).and_then(|sec| {
-                            sec.items
-                                .iter()
-                                .find(|w| w.branch.as_deref().is_some_and(|b| b.ends_with("-orchestrator")) || w.title.contains('🧠'))
-                                .or_else(|| sec.items.first())
-                                .map(|w| w.path.clone())
-                        });
-                        sec_wt
-                            .or_else(|| {
-                                feat_slug.as_deref().and_then(|sl| {
-                                    self.all_worktrees()
-                                        .into_iter()
-                                        .find(|w| w.branch.as_deref().is_some_and(|b| b.contains(sl) && b.ends_with("-orchestrator")))
-                                        .map(|w| w.path.clone())
-                                })
-                            })
-                            .or_else(|| {
-                                self.model.factory.as_ref().and_then(|f| {
-                                    f.legs
-                                        .iter()
-                                        .find(|l| l.feature_id == target && l.worktree_path.is_some())
-                                        .and_then(|l| l.worktree_path.clone())
-                                })
-                            })
-                    };
                     let chat_name = if is_meta { "Meta Main".into() } else { format!("Main · {feat_name}") };
                     let prompt = if is_meta { "/main-session *".into() } else { format!("/main-session {target}") };
                     let saved_agent = self
@@ -720,8 +687,8 @@ impl Workspace {
                         kind: "primary".into(),
                         branch: None,
                         base: None,
-                        dir: dir.clone(),
-                        repo: if dir.is_none() { Some("redo".into()) } else { None },
+                        dir: None,
+                        repo: Some("redo".into()),
                         prompt: Some(prompt),
                         model: saved_model,
                         agent: saved_agent,

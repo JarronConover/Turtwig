@@ -1182,6 +1182,12 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, req_id: u64, call: Call) -> Re
             shared.poke_now();
             return Ok(json!({ "ok": true, "deleted": deleted, "rev": rev }));
         }
+        Call::FactoryDeleteFeature { id } => {
+            let db = db::open().map_err(|e| e.to_string())?;
+            let (deleted, rev) = factory::delete_feature(&db, &id).map_err(|e| e.to_string())?;
+            shared.poke_now();
+            return Ok(json!({ "ok": true, "deleted": deleted, "rev": rev }));
+        }
         Call::FactoryNeedPost { id, leg_id, feature_id, title, problem, options, recommend } => {
             let db = db::open().map_err(|e| e.to_string())?;
             let rev = factory::need_post(

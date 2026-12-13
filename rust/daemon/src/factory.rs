@@ -353,6 +353,24 @@ pub fn delete_leg(conn: &Connection, id: &str) -> rusqlite::Result<(usize, i64)>
     })
 }
 
+pub fn delete_feature(conn: &Connection, id: &str) -> rusqlite::Result<(usize, i64)> {
+    with_immediate_tx(conn, |conn| {
+    let _ = conn.execute(
+        "DELETE FROM factory_claims WHERE leg_id IN (SELECT id FROM factory_legs WHERE feature_id = ?1)",
+        params![id],
+    );
+    let _ = conn.execute(
+        "DELETE FROM factory_transitions WHERE leg_id IN (SELECT id FROM factory_legs WHERE feature_id = ?1)",
+        params![id],
+    );
+    let _ = conn.execute("DELETE FROM factory_needs WHERE feature_id = ?1", params![id]);
+    let _ = conn.execute("DELETE FROM factory_legs WHERE feature_id = ?1", params![id]);
+    let n = conn.execute("DELETE FROM factory_features WHERE id = ?1", params![id])?;
+    let rev = bump_rev(conn)?;
+    Ok((n, rev))
+    })
+}
+
 pub fn need_post(
     conn: &Connection,
     id: &str,
@@ -858,6 +876,22 @@ pub fn cli(args: &[String]) -> i32 {
                 }
             }
         }
+        Some("delete-feature") => {
+            let Some(id) = args.get(1) else {
+                eprintln!("factory delete-feature ID");
+                return 2;
+            };
+            match delete_feature(&conn, id) {
+                Ok((deleted, rev)) => {
+                    println!("{}", json!({"ok": true, "deleted": deleted, "rev": rev}));
+                    0
+                }
+                Err(e) => {
+                    eprintln!("factory delete-feature: {e}");
+                    1
+                }
+            }
+        }
         Some("need-post") => {
             let v = read_stdin();
             let s = |k: &str| v.get(k).and_then(Value::as_str);
@@ -984,7 +1018,7 @@ pub fn cli(args: &[String]) -> i32 {
             }
         }
         _ => {
-            eprintln!("usage: agent-boxd factory snapshot | upsert-feature | upsert-leg | delete-leg | need-post | need-resolve | need-raised | claim | release | set-reload | refresh");
+            eprintln!("usage: agent-boxd factory snapshot | upsert-feature | upsert-leg | delete-leg | delete-feature | need-post | need-resolve | need-raised | claim | release | set-reload | refresh");
             2
         }
     }

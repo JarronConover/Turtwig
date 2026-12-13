@@ -11,6 +11,7 @@ Commands:
                      [--round N] [--mr N] [--mr-url U] [--ci TEXT] [--worker W] [--detail D]
                      [--scenarios DONE/TOTAL] [--note N]
   factory delete-leg ID
+  factory delete-feature ID
   factory need-post ID LEG_ID FEATURE_ID TITLE [--problem P] [--options JSON] [--recommend K]
   factory need-resolve ID RESOLUTION [--next-phase P] [--note N]
   factory need-raised ID CHAT_ID
@@ -110,6 +111,9 @@ def main():
     dl = sub.add_parser("delete-leg")
     dl.add_argument("id")
 
+    df = sub.add_parser("delete-feature")
+    df.add_argument("id")
+
     np = sub.add_parser("need-post")
     np.add_argument("id")
     np.add_argument("leg_id")
@@ -169,6 +173,8 @@ def main():
         })
     if a.cmd == "delete-leg":
         return dispatch(["delete-leg", a.id])
+    if a.cmd == "delete-feature":
+        return dispatch(["delete-feature", a.id])
     if a.cmd == "need-post":
         return dispatch(["need-post"], {
             "id": a.id, "leg_id": a.leg_id, "feature_id": a.feature_id, "title": a.title,

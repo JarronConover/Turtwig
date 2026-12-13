@@ -304,6 +304,8 @@ pub enum Call {
     },
     /** Remove a leg from active factory tracking. */
     FactoryDeleteLeg { id: String },
+    /** Remove a finished feature (and its legs/needs/claims/transitions) from active factory tracking. */
+    FactoryDeleteFeature { id: String },
     /** Post or update an open Needs-you decision on a leg. */
     FactoryNeedPost {
         id: String,
