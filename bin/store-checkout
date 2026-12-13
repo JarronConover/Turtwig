@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""store-checkout: run an a.box store order on this box, from plan to a branch that is ready to adopt.
+"""store-checkout: run an a.box store order on this box, from plan to adopted (with undo), nothing waiting on you.
 
   store-checkout plan ORDER          read the listings, notes and this box; an agent writes the plan (plan_ready)
   store-checkout run ORDER           plan if needed, then a worktree from the box's main with the pieces applied,
-                                     adapted until it builds, proven by the behavior checks in a test instance
-                                     (ready_to_adopt, or failed with the reason)
-  store-checkout adopt ORDER         merge the branch into the box's main, apply the settings pieces (backup
-                                     first), build and install (--no-relaunch: build only, nothing restarts)
-  store-checkout install-check LISTING   `run` with a one-item order against core main; adaptations become a variant
-  store-checkout next                claim the oldest queued order from the store and start `run` in the background
+                                     adapted until it builds, proven by the behavior checks in a test instance, then
+                                     adopted on its own (adopted), or failed with the reason and nothing changed
+  store-checkout adopt ORDER         merge the branch into the box's main, apply the settings pieces (backup and an
+                                     undo record first), rebuild what changed; the app restarts when you are away
+                                     from it (--no-relaunch: build only). A sandbox settings dir only ever builds.
+  store-checkout undo ORDER          revert that merge, put the settings back, rebuild the same way (undone)
+  store-checkout install-check LISTING   `run --no-adopt` with a one-item order against core main; adaptations
+                                     become a variant
+  store-checkout next                start an undo the store asked for, else claim the oldest queued order and
+                                     start `run`, in the background
   store-checkout status [ORDER]      what a run has done so far (status.json), or every run's
   store-checkout instance start|stop [--before] --order ORDER   the test instance an agent drives (abx)
 
@@ -42,7 +46,7 @@ DEFAULT_SETTINGS = HOME / ".agent-box/state/settings"
 CLAUDE_ENV_DROP = ("CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT", "AI_AGENT", "CLAUDE_CODE_SESSION_ID",
                    "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_EXECPATH",
                    "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_SESSION_ATTENDED")
-ACTIVE = ("claimed", "planning", "plan_ready", "applying", "adapting", "verifying")
+ACTIVE = ("claimed", "planning", "plan_ready", "applying", "adapting", "verifying", "adopting")
 SETTINGS_COPY_SKIP = {"inspect.json", "snapshot.png", "run.json", "run.d", "results", "activity.log", "history",
                       "cache", "designer-session", "store.json", "problems.txt"}
 
@@ -903,9 +907,11 @@ User notes: {json.dumps([{"item": i.get("slug"), "note": i.get("note")} for i in
 Then start the test instance and for each check: do its setup, look (abx state/layout for facts, `abx shot
 {run.shots}/after-<check id>.png` for screenshot checks, and READ every screenshot you take), and decide
 honestly whether what a person would see matches `expect`. When one fails, find out why, fix the piece or
-code, and check again. Stop the instance when done.
+code, and check again. Be efficient: one long chat usually serves every transcript check, and a check passes on
+what you saw, not on extra exploration. Stop the instance when done.
 
-Write {out}: {{"checks": [{{"item": "<slug>", "id": "<check id>", "passed": true|false, "note": "what you saw",
+Keep {out} current: rewrite it after EVERY check (a round can be cut off; what is in the file counts), as
+{{"checks": [{{"item": "<slug>", "id": "<check id>", "passed": true|false, "note": "what you saw",
 "screenshots": ["<abs path>"]}}], "before": ["<abs path>"], "fixed": [{{"item": "<slug>", "note": "what you changed and why"}}],
 "needs_rebuild": false, "summary": "..."}}"""
 
@@ -971,7 +977,9 @@ def cmd_run(box, run, args):
         run.report["checks"] = report_checks(run, results)
         run.fail(f"Behavior checks still fail after {max_rounds} rounds: {reasons}")
     commit_all(run, f"Fixes from verifying store order {run.short}\n\n" + "\n".join(f"- {f.get('item')}: {f.get('note')}" for f in fixes))
-    finish_ready(run, plan_, results, adaptations + fixes, before)
+    finish_verified(run, plan_, results, adaptations + fixes, before)
+    if not args.no_adopt:
+        cmd_adopt(box, run, args)
 
 
 def report_checks(run, results):
@@ -994,7 +1002,8 @@ def upload(run, path, caption):
         return None
 
 
-def finish_ready(run, plan_, results, adaptations, before):
+def finish_verified(run, plan_, results, adaptations, before):
+    """Every check passed: the report gets the diff, checks, media and adaptations (offered back as variants)."""
     wt, base = run.worktree, run.report.get("baseCommitSha")
     diffstat = git(wt, "diff", "--stat", f"{base}..HEAD")[1][-3000:]
     (run.dir / "branch.diff").write_text(git(wt, "diff", f"{base}..HEAD")[1])
@@ -1010,59 +1019,138 @@ def finish_ready(run, plan_, results, adaptations, before):
              for item, notes in by_item.items()]
     before_ids = [m for m in (upload(run, Path(b), "Before") for b in before if Path(b).exists()) if m]
     after_ids = [m for c in checks for m in c["mediaIds"]]
-    run.set("ready_to_adopt", f"Ready to adopt: {plan_.get('summary', '')}"[:600], branch=run.branch, diffStat=diffstat,
-            checks=checks, before=before_ids or [str(b) for b in before], after=after_ids or [s for c in checks for s in c["screenshots"]],
-            adaptations=adapt, teamChanges=[{"area": a["item"], "change": a["note"][:400] or "Adapted to this box", "outcome": "adapted"}
-                                            for a in adapt if a["note"]])
-    post_inbox(run, f"Ready to adopt: {order_title(run.order)}", plan_.get("summary", ""))
+    run.report.update(verified=True, branch=run.branch, diffStat=diffstat, checks=checks,
+                      before=before_ids or [str(b) for b in before],
+                      after=after_ids or [x for c in checks for x in c["screenshots"]], adaptations=adapt,
+                      teamChanges=[{"area": a["item"], "change": a["note"][:400] or "Adapted to this box", "outcome": "adapted"}
+                                   for a in adapt if a["note"]])
+    run.save("report.json", run.report)
 
 
-def post_inbox(run, title, text):
-    if run.box.settings != DEFAULT_SETTINGS.resolve():
-        return
-    sh([str(BIN / "inbox"), "post", title, "--text", text[:400], "--source", "store", "--key", f"store-{run.short}"], timeout=40)
+# ---------------------------------------------------------------- adopt, undo
+
+APP_PATHS = ("rust/app/src/", "rust/app/Cargo", "rust/app/bundle", "rust/protocol/", "rust/Cargo", "rust/vendor/")
+DAEMON_PATHS = ("rust/daemon/", "rust/protocol/", "rust/Cargo")
 
 
-# ---------------------------------------------------------------- adopt, install-check, next
+def real_box(box):
+    """Only the box's own settings dir gets the installed app rebuilt and relaunched; a sandbox only builds."""
+    return box.settings == DEFAULT_SETTINGS.resolve()
+
+
+def rebuild(run, old, new, relaunch):
+    """Rebuilds what changed between two commits of the box's main, as a.box's own update does: the daemon
+    (restarted at once), the app (bundled, then restarted by store_orders.rs when you are away from it)."""
+    box = run.box
+    changed = git(box.repo, "diff", "--name-only", old, new)[1].splitlines()
+    daemon = any(c.startswith(DAEMON_PATHS) for c in changed)
+    app = any(c.startswith(APP_PATHS) for c in changed)
+    relaunch = relaunch and real_box(box)
+    env = {**os.environ, "PATH": f"{HOME}/.cargo/bin:{os.environ.get('PATH', '')}"}
+    out_all, what = [], []
+    if daemon:
+        code, out = sh(["cargo", "build", "--release", "-p", "agent-boxd"], cwd=box.repo / "rust", env=env, timeout=3600)
+        out_all.append(out)
+        if code:
+            return False, out, what
+        what.append("daemon")
+        if relaunch:
+            sh(["pkill", "-f", "[a]gent-boxd run"])
+    if app:
+        cmd = [str(box.repo / "rust/app/bundle.sh")] if relaunch else ["cargo", "build", "--release", "-p", "agent-box-app"]
+        code, out = sh(cmd, cwd=box.repo / ("rust" if not relaunch else "."), env=env, timeout=3600)
+        out_all.append(out)
+        if code:
+            return False, out, what
+        what.append("app")
+        if relaunch:
+            (box.runs / "restart-pending.json").write_text(json.dumps({"order": run.short, "at": now()}) + "\n")
+    (run.dir / "rebuild.log").write_text("\n".join(out_all))
+    return True, "", what
+
+
+def settings_hash(box):
+    import hashlib
+    f = box.settings / "settings.jsonc"
+    return hashlib.sha256(f.read_bytes()).hexdigest() if f.exists() else None
+
 
 def cmd_adopt(box, run, args):
     rep = run.report
-    if rep.get("status") not in ("ready_to_adopt", "adopted") and not args.force:
-        die(f"order {run.short} is {rep.get('status') or 'not run'}, not ready_to_adopt (--force to adopt anyway)")
+    if not rep.get("verified") and not args.force:
+        die(f"order {run.short} has not passed its checks ({rep.get('status') or 'not run'}); --force to adopt anyway")
+    if rep.get("status") == "adopted":
+        die(f"order {run.short} is already adopted")
     main = box.main_branch()
-    if git(box.repo, "status", "--porcelain", "--untracked-files=no")[1].strip():
-        die(f"{box.repo} has uncommitted changes; commit them first")
+    cur = git(box.repo, "rev-parse", "--abbrev-ref", "HEAD")[1].strip()
+    if cur != main:
+        run.fail(f"Checks passed, but your agent-box checkout is on {cur}, not {main}, so nothing was adopted")
+    run.set("adopting", "Putting it in your box")
+    pre = git(box.repo, "rev-parse", "HEAD")[1].strip()
+    code, out = git(box.repo, "merge", "--no-ff", "--no-edit", "-m", f"Adopt store order {run.short}: {order_title(run.order)}", run.branch)
+    if code:
+        git(box.repo, "merge", "--abort")
+        run.fail(f"Checks passed, but the branch could not be merged into your {main} (nothing was changed): {out.strip().splitlines()[-1][:300] if out.strip() else code}")
+    merge = git(box.repo, "rev-parse", "HEAD")[1].strip()
+    backup = box.settings.parent / "store-backups" / f"{run.short}-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    (backup / "scripts").mkdir(parents=True, exist_ok=True)
+    if (box.settings / "settings.jsonc").exists():
+        shutil.copy2(box.settings / "settings.jsonc", backup / "settings.jsonc")
+    scripts = []
+    for p in load_pieces(run):
+        if p["kind"] == "script":
+            f = box.settings / "scripts" / p["name"]
+            scripts.append({"name": p["name"], "existed": f.exists()})
+            if f.exists():
+                shutil.copy2(f, backup / "scripts" / p["name"])
+    _, notes = apply_to_settings_dir(run, box.settings, order_title(run.order))
+    undo = {"preMergeSha": pre, "mergeCommit": merge, "settingsBackup": str(backup), "settingsAfterHash": settings_hash(box),
+            "scripts": scripts, "adoptedAt": now()}
+    run.save("undo.json", undo)
+    run.log(f"merged {merge[:10]}; settings backed up to {backup}; {'; '.join(notes) or 'no settings changes'}")
+    ok, err, what = rebuild(run, pre, merge, relaunch=not args.no_relaunch)
+    if not ok:
+        run.set("adopted", f"In your box, but the rebuild failed; undo puts it back: {err.strip().splitlines()[-1][:300] if err.strip() else ''}", undo=undo)
+        sys.exit(2)
+    later = " a.box restarts on the new build the next time you are away from it." if "app" in what and real_box(box) and not args.no_relaunch else ""
+    run.set("adopted", f"In your box: {run.load('plan.json').get('summary', order_title(run.order)) if run.load('plan.json') else order_title(run.order)}"[:500] + later,
+            undo=undo, adoptedSha=merge)
+
+
+def cmd_undo(box, run, args):
+    undo = run.load("undo.json")
+    if run.report.get("status") != "adopted" or not undo:
+        die(f"order {run.short} is {run.report.get('status') or 'not run'}, not adopted")
+    main = box.main_branch()
     cur = git(box.repo, "rev-parse", "--abbrev-ref", "HEAD")[1].strip()
     if cur != main:
         die(f"{box.repo} is on {cur}, not {main}")
-    run.set("applying", "Adopting into your box")
-    code, out = git(box.repo, "merge", "--no-edit", "-m", f"Adopt store order {run.short}: {order_title(run.order)}", run.branch)
+    run.log("undoing")
+    before = git(box.repo, "rev-parse", "HEAD")[1].strip()
+    code, out = git(box.repo, "revert", "-m", "1", "--no-edit", undo["mergeCommit"])
     if code:
-        git(box.repo, "merge", "--abort")
-        run.fail(f"Could not merge {run.branch} into {main}: {out[-300:]}")
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    backup = box.settings.parent / "store-backups" / f"{run.short}-{stamp}"
-    backup.mkdir(parents=True, exist_ok=True)
-    for name in ("settings.jsonc", "scripts"):
-        src = box.settings / name
-        if src.is_dir():
-            shutil.copytree(src, backup / name)
-        elif src.exists():
-            shutil.copy2(src, backup / name)
-    pieces, notes = apply_to_settings_dir(run, box.settings, order_title(run.order))
-    run.log(f"settings backed up to {backup}; {'; '.join(notes) or 'no settings changes'}")
-    if args.no_relaunch:
-        env = {**os.environ, "PATH": f"{HOME}/.cargo/bin:{os.environ.get('PATH', '')}"}
-        code, out = sh(["cargo", "build", "--release", "-p", "agent-box-app", "-p", "agent-boxd"], cwd=box.repo / "rust",
-                       env=env, timeout=3600)
-    else:
-        code, out = sh([str(box.repo / "rust/app/bundle.sh")], cwd=box.repo, timeout=3600)
-    (run.dir / "adopt-build.log").write_text(out)
-    if code:
-        run.fail(f"Merged and applied, but the build failed (settings backup in {backup}): {out.strip().splitlines()[-1][:300]}")
-    if not args.no_relaunch:
-        sh(["/bin/sh", "-c", "pkill -x AgentBox; sleep 1; open -a \"$HOME/Applications/a.box.app\""], timeout=30)
-    run.set("adopted", f"Adopted into {main}; settings backup in {backup}", adoptedSha=box.core_sha(), settingsBackup=str(backup))
+        git(box.repo, "revert", "--abort")
+        run.set("adopted", f"Undo could not revert the merge (nothing was changed): {out.strip().splitlines()[-1][:300] if out.strip() else code}")
+        sys.exit(2)
+    backup, notes = Path(undo["settingsBackup"]), []
+    f = box.settings / "settings.jsonc"
+    if settings_hash(box) != undo.get("settingsAfterHash") and f.exists():
+        shutil.copy2(f, backup / "settings.jsonc.at-undo")
+        notes.append(f"settings.jsonc had changed since; that version is kept at {backup / 'settings.jsonc.at-undo'}")
+    if (backup / "settings.jsonc").exists():
+        shutil.copy2(backup / "settings.jsonc", f)
+    for sc in undo.get("scripts") or []:
+        target = box.settings / "scripts" / sc["name"]
+        if sc["existed"] and (backup / "scripts" / sc["name"]).exists():
+            shutil.copy2(backup / "scripts" / sc["name"], target)
+        elif not sc["existed"]:
+            target.unlink(missing_ok=True)
+    after = git(box.repo, "rev-parse", "HEAD")[1].strip()
+    ok, err, _ = rebuild(run, before, after, relaunch=not args.no_relaunch)
+    msg = "Undone: the merge is reverted and your settings are back" + (f" ({'; '.join(notes)})" if notes else "")
+    if not ok:
+        msg += f"; the rebuild failed: {err.strip().splitlines()[-1][:200] if err.strip() else ''}"
+    run.set("undone", msg, undoneSha=after)
 
 
 def cmd_install_check(box, store, args):
@@ -1088,12 +1176,13 @@ def cmd_install_check(box, store, args):
             ("commitSha", "commitShas", "codeLocations", "settingsPatch", "scriptSource", "install") if k in listing}}
     order = {"id": f"install-check-{slugify(slug, 30)}", "items": [item], "userPreferences": ""}
     run = Run(box, order, store=None)
+    args.no_adopt = True
     try:
         cmd_run(box, run, args)
     except SystemExit:
         pass
     rep = run.load("report.json") or {}
-    passed = rep.get("status") == "ready_to_adopt"
+    passed = bool(rep.get("verified")) and rep.get("status") != "failed"
     print(json.dumps({"listing": slug, "status": rep.get("status"), "message": rep.get("message")}, indent=2))
     if store.ok and not args.no_report:
         try:
@@ -1143,7 +1232,7 @@ def busy(box):
 
 
 def cmd_next(box, store, args):
-    """Claims and starts the next order, or an adopt the store asked for. Prints what it did as JSON."""
+    """Starts an undo the store asked for, else claims and starts the next order. Prints what it did as JSON."""
     if not store.ok:
         print(json.dumps({"started": None, "reason": "no store.json"}))
         return 0
@@ -1153,14 +1242,15 @@ def cmd_next(box, store, args):
         print(json.dumps({"started": None, "reason": "a checkout is already running"}))
         return 0
     try:
-        req = store.action("adopt_requested")
+        req = store.action("undo_requested") or {}
     except Exception:  # noqa: BLE001
         req = {}
-    order = (req or {}).get("order")
+    order = req.get("order")
     if order:
         run = Run(box, order, store)
-        pid = spawn_detached(common + ["adopt", run.id], run.dir / "runner.log")
-        print(json.dumps({"started": "adopt", "order": run.id, "pid": pid}))
+        local = run.dir / "order.json"
+        pid = spawn_detached(common + ["undo", run.id, "--order-file", str(local)], run.dir / "runner.log")
+        print(json.dumps({"started": "undo", "order": run.id, "pid": pid}))
         return 0
     try:
         order = (store.action("next_order") or {}).get("order")
@@ -1204,7 +1294,7 @@ def main():
     ap.add_argument("--settings-dir", default=os.environ.get("AGENT_BOX_SETTINGS_DIR") or str(DEFAULT_SETTINGS))
     ap.add_argument("--store-url")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("plan", "run", "adopt", "install-check", "status"):
+    for name in ("plan", "run", "adopt", "undo", "install-check", "status"):
         p = sub.add_parser(name)
         p.add_argument("target", nargs="?")
         p.add_argument("--manifest")
@@ -1215,7 +1305,8 @@ def main():
         p.add_argument("--agent-timeout", type=int, default=3600)
         p.add_argument("--with-branch", action="append", default=[], help="merge this branch into the checkout first")
         p.add_argument("--replan", action="store_true")
-        p.add_argument("--no-relaunch", action="store_true", help="adopt: build only, restart nothing")
+        p.add_argument("--no-relaunch", action="store_true", help="adopt/undo: build only, restart nothing")
+        p.add_argument("--no-adopt", action="store_true", help="run: stop after the checks pass")
         p.add_argument("--force", action="store_true")
     sub.add_parser("next")
     p = sub.add_parser("instance")
@@ -1270,6 +1361,9 @@ def main():
         return 0
     if args.cmd == "adopt":
         cmd_adopt(box, run, args)
+        return 0
+    if args.cmd == "undo":
+        cmd_undo(box, run, args)
         return 0
     return 1
 

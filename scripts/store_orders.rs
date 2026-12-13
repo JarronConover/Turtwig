@@ -1,7 +1,8 @@
 /* Store orders for a.box (built in; settings `store.orders: false` turns it off).
-When `<settings dir>/store.json` exists, asks the store every 30s for an order or adopt this box should run
-(`bin/store-checkout next`, which claims it and starts the runner in the background, so a script reload
-never stops a run). Publishes every run's progress as `.data.store_orders` and says when one is ready.
+When `<settings dir>/store.json` exists, asks the store every 30s for work (`bin/store-checkout next`: an undo the
+store asked for, else the next order, started in the background so a script reload never stops it). Publishes
+every run's progress as `.data.store_orders`, posts an inbox note when an order is in your box or failed, offers
+Undo in the palette, and restarts the app on an adopted build once you have been away from the window a minute.
 */
 
 use std::cell::RefCell;
@@ -11,17 +12,19 @@ use std::collections::HashMap;
 struct St {
     settings: String,
     runs_dir: String,
-    source: String, // the box's agent-box checkout
+    source: String,                // the box's agent-box checkout
     seen: HashMap<String, String>, // run -> last status seen
     primed: bool,
     polling: bool,
+    away_since: Option<f64>, // when the window last lost focus
 }
 
 thread_local! {
     static ST: RefCell<St> = RefCell::new(St::default());
 }
 
-const ACTIVE: [&str; 7] = ["claimed", "planning", "plan_ready", "applying", "adapting", "verifying", "queued"];
+const ACTIVE: [&str; 8] = ["queued", "claimed", "planning", "plan_ready", "applying", "adapting", "verifying", "adopting"];
+const QUIET_SECS: f64 = 60.0;
 
 fn env(name: &str) -> String {
     ab::call_sync("env", json!({ "name": name })).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
@@ -35,8 +38,9 @@ fn label(status: &str) -> &'static str {
         "applying" => "Applying",
         "adapting" => "Adapting",
         "verifying" => "Checking",
-        "ready_to_adopt" => "Ready to adopt",
-        "adopted" => "Adopted",
+        "adopting" => "Adding to your box",
+        "adopted" => "In your box",
+        "undone" => "Undone",
         "failed" => "Failed",
         "cancelled" => "Cancelled",
         _ => "Queued",
@@ -47,7 +51,16 @@ fn short_title(t: &str) -> String {
     if t.chars().count() <= 32 { t.to_string() } else { format!("{}…", t.chars().take(31).collect::<String>().trim_end()) }
 }
 
-/** Reads every run's status.json and publishes them; says once when a run becomes ready or fails. */
+fn runner(cmd: &str) -> String {
+    let (settings, source) = ST.with(|s| (s.borrow().settings.clone(), s.borrow().source.clone()));
+    format!("'{source}/bin/store-checkout' --repo '{source}' --settings-dir '{settings}' {cmd}")
+}
+
+fn add_undo_command(short: &str, title: &str) {
+    ab::command(&format!("Undo store checkout: {}", short_title(title)), json!({ "do": "store.undo", "order": short }), json!({}));
+}
+
+/** Reads every run's status.json and publishes them; says once when a run is adopted, fails, or is undone. */
 fn refresh() {
     let dir = ST.with(|s| s.borrow().runs_dir.clone());
     let mut runs: Vec<Value> = ab::fs::list(&dir)
@@ -64,21 +77,32 @@ fn refresh() {
     for r in &runs {
         let id = r["short"].as_str().unwrap_or("").to_string();
         let status = r["status"].as_str().unwrap_or("").to_string();
+        let title = r["title"].as_str().unwrap_or("Store order").to_string();
         let before = ST.with(|s| s.borrow_mut().seen.insert(id.clone(), status.clone()));
-        if !primed || before.as_deref() == Some(status.as_str()) {
+        if before.as_deref() == Some(status.as_str()) {
             continue;
         }
-        let title = r["title"].as_str().unwrap_or("Store order");
+        if status == "adopted" {
+            add_undo_command(&id, &title);
+        }
+        if !primed {
+            continue;
+        }
         let message = r["message"].as_str().unwrap_or("");
-        if status == "ready_to_adopt" || status == "failed" {
-            let head = if status == "failed" { format!("Checkout failed: {title}") } else { format!("Ready to adopt: {title}") };
+        let note = match status.as_str() {
+            "adopted" => Some((format!("In your box: {title}"),
+                format!("{message} To undo it, use Undo on the order in the store, or \"Undo store checkout\" in the palette."))),
+            "failed" => Some((format!("Checkout failed: {title}"), format!("{message} Nothing in your box changed."))),
+            "undone" => Some((format!("Undone: {title}"), message.to_string())),
+            _ => None,
+        };
+        if let Some((head, text)) = note {
             ab::notify(&head);
-            ab::run(json!({ "do": "inbox.post", "title": head, "text": message, "source": "store", "key": format!("store-{id}") }));
+            ab::run(json!({ "do": "inbox.post", "title": head, "text": text, "source": "store", "key": format!("store-{id}") }));
         }
     }
     ST.with(|s| s.borrow_mut().primed = true);
-    let active = runs.iter().find(|r| ACTIVE.contains(&r["status"].as_str().unwrap_or(""))).cloned();
-    let active = active.map(|r| {
+    let active = runs.iter().find(|r| ACTIVE.contains(&r["status"].as_str().unwrap_or(""))).map(|r| {
         let status = r["status"].as_str().unwrap_or("");
         json!({
             "order": r["order"], "short": r["short"], "status": status,
@@ -86,24 +110,54 @@ fn refresh() {
             "message": r["message"],
         })
     });
-    let next = json!({ "runs": runs, "active": active, "connected": ab::fs::exists(&format!("{}/store.json", ST.with(|s| s.borrow().settings.clone()))) });
+    let settings = ST.with(|s| s.borrow().settings.clone());
+    let next = json!({ "runs": runs, "active": active, "booted": true,
+                       "connected": ab::fs::exists(&format!("{settings}/store.json")),
+                       "restart_pending": ab::fs::exists(&format!("{dir}/restart-pending.json")) });
     if ab::context()["data"]["store_orders"] != next {
         ab::data("store_orders", next);
     }
+    maybe_restart(&dir);
+}
+
+/** An adopted order rebuilt the app: start the new build once you have been away from the window a minute. */
+fn maybe_restart(dir: &str) {
+    let pending = format!("{dir}/restart-pending.json");
+    if !ab::fs::exists(&pending) {
+        return;
+    }
+    let ctx = ab::context();
+    let app = &ctx["app"];
+    let now = ctx["now"].as_f64().unwrap_or(0.0);
+    let busy = app["focused"].as_bool() != Some(false)
+        || !app["dialog"].is_null() || !app["confirm"].is_null() || !app["dictation"].is_null() || app["dragging"].as_bool() == Some(true);
+    let away = ST.with(|s| {
+        let mut s = s.borrow_mut();
+        if busy {
+            s.away_since = None;
+        } else if s.away_since.is_none() {
+            s.away_since = Some(now);
+        }
+        s.away_since.map(|t| now - t).unwrap_or(0.0)
+    });
+    if away < QUIET_SECS {
+        return;
+    }
+    let _ = ab::fs::remove(&pending);
+    ab::log("store_orders: restarting on the adopted build");
+    ab::shell("nohup /bin/sh -c 'sleep 1; open \"$HOME/Applications/a.box.app\"' > /dev/null 2>&1 &", json!({ "timeout": 10 }), |_, _| {
+        ab::run(json!("app.quit"));
+    });
 }
 
 /** Asks the store for work; the runner claims it and starts in the background. */
 fn poll() {
-    let (settings, source, polling) = ST.with(|s| {
-        let s = s.borrow();
-        (s.settings.clone(), s.source.clone(), s.polling)
-    });
+    let (settings, polling) = ST.with(|s| (s.borrow().settings.clone(), s.borrow().polling));
     if polling || !ab::fs::exists(&format!("{settings}/store.json")) {
         return;
     }
     ST.with(|s| s.borrow_mut().polling = true);
-    let cmd = format!("'{source}/bin/store-checkout' --repo '{source}' --settings-dir '{settings}' next");
-    ab::shell(&cmd, json!({ "timeout": 60 }), |r, err| {
+    ab::shell(&runner("next"), json!({ "timeout": 60 }), |r, err| {
         ST.with(|s| s.borrow_mut().polling = false);
         let out = r["stdout"].as_str().unwrap_or("").trim().to_string();
         if let Some(e) = err {
@@ -125,9 +179,14 @@ fn init() {
         let settings = Some(env("AGENT_BOX_SETTINGS_DIR")).filter(|s| !s.is_empty()).unwrap_or(format!("{home}/.agent-box/state/settings"));
         let source = Some(env("AGENT_BOX_SOURCE")).filter(|s| !s.is_empty()).unwrap_or(format!("{home}/dev/agent-box"));
         let parent = settings.trim_end_matches('/').rsplit_once('/').map(|(p, _)| p.to_string()).unwrap_or_default();
+        let runs_dir = format!("{parent}/store-checkouts");
+        // A fresh app process (not a script reload) already runs the newest build.
+        if ab::context()["data"]["store_orders"]["booted"].as_bool() != Some(true) {
+            let _ = ab::fs::remove(&format!("{runs_dir}/restart-pending.json"));
+        }
         ST.with(|s| {
             let mut s = s.borrow_mut();
-            s.runs_dir = format!("{parent}/store-checkouts");
+            s.runs_dir = runs_dir;
             s.source = source;
             s.settings = settings;
         });
@@ -146,4 +205,15 @@ fn init() {
         ab::every(30_000, poll);
     });
     ab::action("store.poll", |_, _| poll());
+    ab::action("store.undo", |args, _| {
+        let Some(order) = args["order"].as_str().map(str::to_string) else { return };
+        let log = format!("{}/{order}/runner.log", ST.with(|s| s.borrow().runs_dir.clone()));
+        ab::shell(&format!("nohup {} >> '{log}' 2>&1 &", runner(&format!("undo '{order}'"))), json!({ "timeout": 10 }), move |_, err| {
+            if let Some(e) = err {
+                ab::notify(format!("Could not start the undo: {e}"));
+            } else {
+                ab::notify(format!("Undoing the store checkout {order}"));
+            }
+        });
+    });
 }

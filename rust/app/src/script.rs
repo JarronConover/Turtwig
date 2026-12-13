@@ -717,6 +717,7 @@ fn init() {
         let _ = s.built("store_orders.rs", Ok(wasm), Rc::from("{}"));
         assert!(s.errors.is_empty(), "{:?}", s.errors);
         assert!(s.has_action("store.poll"));
+        assert!(s.has_action("store.undo"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
