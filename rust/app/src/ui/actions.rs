@@ -79,6 +79,7 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("ui.menu", "{id? | node?, item}: run an item of a node's right-click menu (node by exact id, else id or tooltip containing `node`; item by label, exact or containing)"),
     ("dialog.submit", "{values?: [..]}: fill the open dialog's fields in order (`.app.dialog`, values in inspect.json) and save it. With `views.dialog` in settings, text dialogs are drawn by it and each field is state `dialog_field:N`"),
     ("dialog.cancel", "close the open dialog without saving"),
+    ("app.open_url", "{url}: handle an `abox://` URL as if the system opened it in a.box (the `url` event; `abox://store/connect?...` connects to the store)"),
     ("palette.run", "{label | index}: run a command palette entry (label exact, else the first containing it) without opening the palette"),
     ("chat.answer", "{chat?, option: index | label | \"cancel\", question?}: answer a waiting chat's question card (its options are in `.chats[].waiting_on`), with its agent's `answer_key` / `cancel_keys`; on a card of several questions, picks for `question` (0-based; default the first unpicked), then sends every answer and `submit_keys` once each has one"),
     ("chat.jump_to_latest", "{chat?}: scroll to the newest message and keep following"),
@@ -1765,6 +1766,11 @@ impl Workspace {
             "open" => {
                 if let Some(u) = s("url") {
                     cx.open_url(&u);
+                }
+            }
+            "app.open_url" => {
+                if let Some(u) = s("url") {
+                    self.open_system_url(&u, window, cx);
                 }
             }
             "shell" => {

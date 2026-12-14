@@ -1873,6 +1873,18 @@ impl Workspace {
         }
     }
 
+    /** A URL the system opened in a.box: the `url` event (`.url {url, host, path, query}`) for scripts and settings handlers. */
+    pub(crate) fn open_system_url(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let payload = url_parts(url);
+        if payload["host"] == "store" && self.scripts.is_some() && self.settings.get("store.orders").and_then(Value::as_bool) == Some(false) {
+            let t = self.tr("store_off", "Store orders are off in settings (store.orders), so this box can't connect", &[]);
+            self.toast(t, window, cx);
+        }
+        self.fire_event_as("url", vec![("url".into(), crate::ui::expr::to_val(&payload))], Some(payload), window, cx);
+        self.flush(window, cx);
+        cx.notify();
+    }
+
     pub(crate) fn fire_event(&mut self, event: &str, extra: Vec<(String, Val)>, window: &mut Window, cx: &mut Context<Self>) {
         self.fire_event_as(event, extra, None, window, cx)
     }
@@ -7020,5 +7032,51 @@ mod linearizability_tests {
         fresh.model_rev = 11;
         fresh.factory = Some(agent_box_protocol::FactorySnapshot { rev: 6, ..Default::default() });
         assert!(!is_stale_snapshot(&mrev, &frev, "box", &fresh));
+    }
+}
+
+/** `scheme://host/path?query` as `{url, scheme, host, path, query: {name: value}}` (values percent-decoded). */
+pub(crate) fn url_parts(url: &str) -> Value {
+    let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
+    let (before, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let before = before.split('#').next().unwrap_or("");
+    let (host, path) = before.find('/').map(|i| (&before[..i], &before[i..])).unwrap_or((before, ""));
+    let decode = |s: &str| {
+        let b = s.replace('+', " ").into_bytes();
+        let mut out = Vec::with_capacity(b.len());
+        let mut i = 0;
+        while i < b.len() {
+            let hex = |c: u8| (c as char).to_digit(16);
+            match (b[i], b.get(i + 1).copied().and_then(hex), b.get(i + 2).copied().and_then(hex)) {
+                (b'%', Some(h), Some(l)) => {
+                    out.push((h * 16 + l) as u8);
+                    i += 3;
+                }
+                (c, _, _) => {
+                    out.push(c);
+                    i += 1;
+                }
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    };
+    let query: serde_json::Map<String, Value> = query.split('#').next().unwrap_or("").split('&').filter(|kv| !kv.is_empty())
+        .map(|kv| kv.split_once('=').unwrap_or((kv, "")))
+        .map(|(k, v)| (decode(k), Value::String(decode(v))))
+        .collect();
+    json!({"url": url, "scheme": scheme.to_ascii_lowercase(), "host": host.to_ascii_lowercase(), "path": path, "query": query})
+}
+
+#[cfg(test)]
+mod url_tests {
+    #[test]
+    fn store_connect_link_parts() {
+        let v = super::url_parts("abox://Store/connect?v=1&store=https%3A%2F%2Fabox-store.redo.builders&code=abxc_a-b_c#x");
+        assert_eq!(v["scheme"], "abox");
+        assert_eq!(v["host"], "store");
+        assert_eq!(v["path"], "/connect");
+        assert_eq!(v["query"]["store"], "https://abox-store.redo.builders");
+        assert_eq!(v["query"]["code"], "abxc_a-b_c");
+        assert_eq!(super::url_parts("abox://store")["path"], "");
     }
 }
