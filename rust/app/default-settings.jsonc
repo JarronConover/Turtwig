@@ -2762,8 +2762,8 @@
             "background": "{{ .n.tint }}", "border": 1, "border_color": "{{ .n.color }}",
             "cursor": "pointer", "hover": { "opacity": 0.9 }
           },
-          "tooltip": "{{ .n.title }} · {{ .n.phase }} ({{ .n.elapsed }})",
-          "on": { "click": { "do": "quest.go_leg", "id": "{{ .n.id }}" } },
+          "tooltip": "{{ .n.title }} · {{ .n.phase }} ({{ .n.elapsed }}) · click to open",
+          "on": { "click": { "do": "quest.go_leg", "id": "{{ .n.id }}", "jump": true } },
           "children": [
             { "type": "icon", "props": { "name": "{{ .n.icon }}", "size": 12, "color": "{{ .n.color }}" } }
           ]
@@ -2933,7 +2933,7 @@
             "cursor": "pointer", "hover": { "background": "@hover" }
           },
           "tooltip": "{{ .l.title }} · {{ .l.phase }} ({{ .l.elapsed }})",
-          "on": { "click": { "do": "quest.go_leg", "id": "{{ .l.id }}" } },
+          "on": { "click": { "do": "quest.go_leg", "id": "{{ .l.id }}", "jump": true } },
           "children": [
             { "type": "icon", "props": { "name": "{{ .l.icon }}", "size": 13, "color": "{{ if .l.impact_flash then \"#111214\" else .l.color end }}" } },
             { "type": "text", "props": { "text": "{{ .l.elapsed }}" }, "style": { "font_size": 9, "color": "{{ if .l.impact_flash then \"#111214\" elif .l.tone == \"needs\" then \"@warning\" else \"@text_muted\" end }}" } },
@@ -3113,6 +3113,16 @@
               "style": { "align": "center", "gap": 4 },
               "children": [
                 { "type": "FactoryBreadcrumb" },
+                {
+                  "if": ".data.quest.is_overall or .data.quest.is_feature",
+                  "type": "IconButton",
+                  "props": {
+                    "icon": "{{ if .data.quest.all_collapsed then \"chevrons-up-down\" else \"chevrons-down-up\" end }}",
+                    "size": 20, "icon_size": 11,
+                    "tooltip": "{{ if .data.quest.all_collapsed then \"Expand all cards\" else \"Collapse all cards\" end }}",
+                    "do": "quest.toggle_all_cards"
+                  }
+                },
                 { "type": "FactoryRefreshBtn" },
                 { "type": "IconButton", "props": { "icon": "chevron-right", "size": 20, "icon_size": 11, "tooltip": "Collapse to icon spine", "do": "quest.toggle_open" } }
               ]
@@ -3154,12 +3164,48 @@
                   ]
                 },
                 {
+                  "if": ".data.quest.has_completed or .data.quest.is_completed_tab",
+                  "type": "row",
+                  "style": { "gap": 4, "padding": 2, "radius": 8, "background": "@card", "border": 1, "border_color": "@line" },
+                  "children": [
+                    {
+                      "type": "row",
+                      "style": {
+                        "grow": 1, "height": 22, "align": "center", "justify": "center", "gap": 4, "radius": 6, "cursor": "pointer",
+                        "background": "{{ if .data.quest.is_active_tab then \"@selection\" else \"transparent\" end }}",
+                        "border": 1, "border_color": "{{ if .data.quest.is_active_tab then \"@selection_border\" else \"transparent\" end }}",
+                        "hover": { "background": "@hover" }
+                      },
+                      "on": { "click": "quest.tab_active" },
+                      "children": [
+                        { "type": "text", "props": { "text": "Active" }, "style": { "font_size": 10.5, "font_weight": "{{ if .data.quest.is_active_tab then \"semibold\" else \"normal\" end }}", "color": "{{ if .data.quest.is_active_tab then \"@text\" else \"@text_muted\" end }}" } },
+                        { "type": "text", "props": { "text": "{{ .data.quest.active_count }}" }, "style": { "font_size": 9.5, "color": "@text_faint" } }
+                      ]
+                    },
+                    {
+                      "type": "row",
+                      "style": {
+                        "grow": 1, "height": 22, "align": "center", "justify": "center", "gap": 4, "radius": 6, "cursor": "pointer",
+                        "background": "{{ if .data.quest.is_completed_tab then \"#5ec28b1a\" else \"transparent\" end }}",
+                        "border": 1, "border_color": "{{ if .data.quest.is_completed_tab then \"#5ec28b55\" else \"transparent\" end }}",
+                        "hover": { "background": "@hover" }
+                      },
+                      "on": { "click": "quest.tab_completed" },
+                      "children": [
+                        { "type": "icon", "props": { "name": "circle-check", "size": 10, "color": "{{ if .data.quest.is_completed_tab then \"@success\" else \"@text_faint\" end }}" } },
+                        { "type": "text", "props": { "text": "Completed" }, "style": { "font_size": 10.5, "font_weight": "{{ if .data.quest.is_completed_tab then \"semibold\" else \"normal\" end }}", "color": "{{ if .data.quest.is_completed_tab then \"@success\" else \"@text_muted\" end }}" } },
+                        { "type": "text", "props": { "text": "{{ .data.quest.completed_count }}" }, "style": { "font_size": 9.5, "color": "{{ if .data.quest.is_completed_tab then \"@success\" else \"@text_faint\" end }}" } }
+                      ]
+                    }
+                  ]
+                },
+                {
                   "for": ".data.quest.features // []",
                   "as": "f",
                   "key": ".f.id",
                   "type": "column",
                   "style": {
-                    "position": "relative", "padding": [10, 10], "gap": 8, "radius": 10,
+                    "position": "relative", "padding": "{{ if .f.collapsed then [7, 9] else [10, 10] end }}", "gap": "{{ if .f.collapsed then 0 else 8 end }}", "radius": 10,
                     "background": "{{ .app.impact as $im | if $im.active and $im.key == .f.id then (if $im.flash then \"#ffffff24\" else \"#6b9eff18\" end) else \"@card\" end }}",
                     "border": 1,
                     "border_color": "{{ .app.impact as $im | if $im.active and $im.key == .f.id then (if $im.flash then \"#ffffff\" else \"@accent\" end) elif .f.needs > 0 then \"#e5a94e45\" else \"@line\" end }}",
@@ -3177,6 +3223,8 @@
                     }
                   },
                   "menu": [
+                    { "label": "{{ if .f.collapsed then \"Expand card\" else \"Collapse card\" end }}", "icon": "{{ if .f.collapsed then \"chevron-down\" else \"chevron-right\" end }}", "do": { "do": "quest.toggle_feature_collapse", "id": "{{ .f.id }}" } },
+                    { "separator": true },
                     { "label": "Move to top", "icon": "arrow-up", "do": { "do": "factory.move_feature", "id": "{{ .f.id }}", "index": 0 } },
                     { "label": "Move up", "icon": "arrow-up", "do": { "do": "factory.move_feature", "id": "{{ .f.id }}", "delta": -1 } },
                     { "label": "Move down", "icon": "arrow-down", "do": { "do": "factory.move_feature", "id": "{{ .f.id }}", "delta": 1 } },
@@ -3187,29 +3235,57 @@
                     { "type": "DropLine", "props": { "key": "feat:{{ .f.id }}" } },
                     {
                       "type": "row",
-                      "style": { "align": "center", "gap": 8 },
+                      "style": { "align": "center", "gap": 7 },
                       "children": [
-                        { "type": "StageEmblem", "props": { "icon": "{{ .f.icon }}", "color": "{{ .f.color }}", "tint": "{{ .f.tint }}", "size": 28, "icon_size": 14, "flash": false } },
+                        {
+                          "type": "box",
+                          "style": { "shrink": 0, "cursor": "pointer" },
+                          "tooltip": "{{ if .f.needs > 0 then \"Jump to \" + .f.feature_status else .f.feature_status end }}",
+                          "on": { "click": { "do": "quest.open_feature_needs", "id": "{{ .f.id }}" } },
+                          "children": [
+                            { "type": "StageEmblem", "props": { "icon": "{{ .f.icon }}", "color": "{{ .f.color }}", "tint": "{{ .f.tint }}", "size": "{{ if .f.collapsed then 22 else 28 end }}", "icon_size": "{{ if .f.collapsed then 11 else 14 end }}", "flash": false } }
+                          ]
+                        },
                         {
                           "type": "column",
                           "style": { "grow": 1, "min_width": 0, "gap": 1 },
                           "children": [
-                            { "type": "text", "props": { "text": "{{ .f.name }}" }, "style": { "font_size": 12.5, "font_weight": "semibold", "color": "@text", "truncate": true } },
-                            { "type": "text", "props": { "text": "{{ .f.feature_status }}" }, "style": { "font_size": 11, "color": "{{ .f.color }}" } }
+                            { "type": "text", "props": { "text": "{{ .f.name }}" }, "style": { "font_size": "{{ if .f.collapsed then 12 else 12.5 end }}", "font_weight": "semibold", "color": "@text", "truncate": true } },
+                            {
+                              "type": "row",
+                              "style": { "align": "center", "gap": 4 },
+                              "on": { "click": { "do": "quest.open_feature_needs", "id": "{{ .f.id }}" } },
+                              "children": [
+                                { "type": "text", "props": { "text": "{{ .f.feature_status }}" }, "style": { "font_size": 10.5, "color": "{{ .f.color }}", "truncate": true } }
+                              ]
+                            }
                           ]
                         },
                         {
                           "type": "column",
                           "style": { "align": "end", "shrink": 0 },
                           "children": [
-                            { "type": "text", "props": { "text": "{{ .f.fraction }}" }, "style": { "font_size": 14, "font_weight": "semibold", "color": "@text" } },
-                            { "type": "text", "props": { "text": "{{ .f.elapsed }}" }, "style": { "font_size": 10, "color": "@text_faint" } }
+                            { "type": "text", "props": { "text": "{{ .f.fraction }}" }, "style": { "font_size": "{{ if .f.collapsed then 12 else 14 end }}", "font_weight": "semibold", "color": "@text" } },
+                            { "type": "text", "props": { "text": "{{ .f.elapsed }}" }, "style": { "font_size": 9.5, "color": "@text_faint" } }
+                          ]
+                        },
+                        {
+                          "type": "row",
+                          "style": {
+                            "width": 18, "height": 18, "align": "center", "justify": "center", "radius": 4, "shrink": 0,
+                            "cursor": "pointer", "color": "@text_faint", "hover": { "background": "@hover", "color": "@text" }
+                          },
+                          "tooltip": "{{ if .f.collapsed then \"Expand card\" else \"Collapse card\" end }}",
+                          "on": { "click": { "do": "quest.toggle_feature_collapse", "id": "{{ .f.id }}" } },
+                          "children": [
+                            { "type": "icon", "props": { "name": "{{ if .f.collapsed then \"chevron-right\" else \"chevron-down\" end }}", "size": 11 } }
                           ]
                         }
                       ]
                     },
-                    { "type": "FeatureNodeChain", "props": { "nodes": "{{ .f.leg_nodes }}" } },
+                    { "if": ".f.collapsed | not", "type": "FeatureNodeChain", "props": { "nodes": "{{ .f.leg_nodes }}" } },
                     {
+                      "if": ".f.collapsed | not",
                       "type": "row",
                       "style": { "align": "center", "gap": 5, "padding": [2, 0, 0, 0] },
                       "children": [
@@ -3270,7 +3346,7 @@
                           "style": { "grow": 1, "min_width": 0, "gap": 1 },
                           "children": [
                             { "type": "text", "props": { "text": "{{ .data.quest.feature.feature_status }}" }, "style": { "font_size": 12, "font_weight": "semibold", "color": "{{ .data.quest.feature.color }}" } },
-                            { "type": "text", "props": { "text": "ready to ship · {{ .data.quest.feature.elapsed }}" }, "style": { "font_size": 10.5, "color": "@text_faint" } }
+                            { "type": "text", "props": { "text": "{{ .data.quest.feature.legs_label }} · {{ .data.quest.feature.elapsed }}" }, "style": { "font_size": 10.5, "color": "@text_faint" } }
                           ]
                         },
                         {
@@ -3313,23 +3389,23 @@
                   "key": ".l.id",
                   "type": "column",
                   "style": {
-                    "padding": [9, 10], "gap": 7, "radius": 10,
+                    "padding": "{{ if .l.collapsed then [7, 9] else [9, 10] end }}", "gap": "{{ if .l.collapsed then 0 else 7 end }}", "radius": 10,
                     "background": "{{ if .l.impact_flash then \"#ffffff\" elif .l.impact_settle then .l.tint elif .l.tone == \"needs\" then \"@waiting_bg\" else \"@card\" end }}",
                     "border": 1,
                     "border_color": "{{ if .l.impact_any then \"#ffffff\" elif .l.tone == \"needs\" then \"@warning\" else \"@line\" end }}",
                     "cursor": "pointer", "hover": { "border_color": "@selection_border" }
                   },
                   "on": {
-                    "click": { "do": "quest.go_leg", "id": "{{ .l.id }}" },
+                    "click": { "do": "quest.go_leg", "id": "{{ .l.id }}", "jump": true },
                     "hover_start": { "do": "quest.hover_leg", "id": "{{ .l.id }}" },
                     "hover_end": { "do": "quest.hover_leg_end", "id": "{{ .l.id }}" }
                   },
                   "children": [
                     {
                       "type": "row",
-                      "style": { "align": "center", "gap": 8 },
+                      "style": { "align": "center", "gap": 7 },
                       "children": [
-                        { "type": "StageEmblem", "props": { "icon": "{{ .l.icon }}", "color": "{{ .l.color }}", "tint": "{{ .l.tint }}", "size": 26, "icon_size": 13, "flash": "{{ .l.impact_flash }}" } },
+                        { "type": "StageEmblem", "props": { "icon": "{{ .l.icon }}", "color": "{{ .l.color }}", "tint": "{{ .l.tint }}", "size": "{{ if .l.collapsed then 22 else 26 end }}", "icon_size": "{{ if .l.collapsed then 11 else 13 end }}", "flash": "{{ .l.impact_flash }}" } },
                         {
                           "type": "column",
                           "style": { "grow": 1, "min_width": 0, "gap": 1 },
@@ -3350,14 +3426,27 @@
                           "style": { "align": "end", "shrink": 0 },
                           "tooltip": "{{ .l.meta }}",
                           "children": [
-                            { "type": "text", "props": { "text": "{{ .l.elapsed }}" }, "style": { "font_size": 12, "font_weight": "semibold", "color": "{{ if .l.impact_flash then \"#111214\" elif .l.tone == \"needs\" then \"@warning\" else \"@text\" end }}" } },
+                            { "type": "text", "props": { "text": "{{ .l.elapsed }}" }, "style": { "font_size": 11.5, "font_weight": "semibold", "color": "{{ if .l.impact_flash then \"#111214\" elif .l.tone == \"needs\" then \"@warning\" else \"@text\" end }}" } },
                             { "if": "(.l.linear_status | length) > 0", "type": "text", "props": { "text": "{{ .l.linear_status }}" }, "style": { "font_size": 9.5, "color": "{{ if .l.impact_flash then \"#111214\" else \"@text_faint\" end }}" } }
+                          ]
+                        },
+                        {
+                          "type": "row",
+                          "style": {
+                            "width": 18, "height": 18, "align": "center", "justify": "center", "radius": 4, "shrink": 0,
+                            "cursor": "pointer", "color": "@text_faint", "hover": { "background": "@hover", "color": "@text" }
+                          },
+                          "tooltip": "{{ if .l.collapsed then \"Expand card\" else \"Collapse card\" end }}",
+                          "on": { "click": { "do": "quest.toggle_leg_collapse", "id": "{{ .l.id }}" } },
+                          "children": [
+                            { "type": "icon", "props": { "name": "{{ if .l.collapsed then \"chevron-right\" else \"chevron-down\" end }}", "size": 11 } }
                           ]
                         }
                       ]
                     },
-                    { "type": "ScenarioSlots", "props": { "show": "{{ .l.show_scenarios }}", "scenarios": "{{ .l.scenarios }}" } },
+                    { "if": ".l.collapsed | not", "type": "ScenarioSlots", "props": { "show": "{{ .l.show_scenarios }}", "scenarios": "{{ .l.scenarios }}" } },
                     {
+                      "if": ".l.collapsed | not",
                       "type": "row",
                       "style": { "gap": 3, "width": "full" },
                       "children": [
@@ -3372,9 +3461,9 @@
                         }
                       ]
                     },
-                    { "type": "LegActionBar", "props": { "leg": "{{ .l }}" } },
+                    { "if": ".l.collapsed | not", "type": "LegActionBar", "props": { "leg": "{{ .l }}" } },
                     {
-                      "if": ".l.has_need",
+                      "if": ".l.has_need and (.l.collapsed | not)",
                       "type": "column",
                       "style": { "gap": 5, "padding": [2, 0, 0, 0] },
                       "children": [

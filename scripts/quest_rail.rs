@@ -7,15 +7,19 @@ Consumes live `.factory` state pushed by `agent-boxd` (zero UI polling):
 */
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 struct UiState {
     level: String, // "overall" | "feature" | "leg"
+    tab: String,   // "active" | "completed"
     active_feature: String,
     active_leg: String,
     open: bool,
     orch_open: bool,
     leg_details_open: bool,
+    collapsed_features: HashSet<String>,
+    collapsed_legs: HashSet<String>,
+    skip_next_follow: bool,
     hovered_leg: Option<String>,
     last_selected_wt: String,
     last_selected_chat: String,
@@ -36,11 +40,15 @@ impl Default for UiState {
     fn default() -> Self {
         Self {
             level: "feature".into(),
+            tab: "active".into(),
             active_feature: String::new(),
             active_leg: String::new(),
             open: true,
             orch_open: false,
             leg_details_open: false,
+            collapsed_features: HashSet::new(),
+            collapsed_legs: HashSet::new(),
+            skip_next_follow: false,
             hovered_leg: None,
             last_selected_wt: String::new(),
             last_selected_chat: String::new(),
@@ -196,6 +204,12 @@ fn follow_selection(ctx: &Value) {
 
     UI.with(|c| {
         let mut st = c.borrow_mut();
+        if st.skip_next_follow {
+            st.skip_next_follow = false;
+            st.last_selected_wt = wt_path.clone();
+            st.last_selected_chat = chat_id.clone();
+            return;
+        }
         if st.last_selected_wt == wt_path && st.last_selected_chat == chat_id {
             return;
         }
@@ -459,12 +473,17 @@ fn publish(ctx: &Value) {
                 "orch_passes": f["orch_passes"],
                 "orch_log": f["orch_log"],
             });
+            let fstatus = f["status"].as_str().unwrap_or("");
+            let is_completed = matches!(fstatus, "Deployed" | "Shipped");
+            let collapsed = st.collapsed_features.contains(fid);
             if let Some(fm) = feat_val.as_object_mut() {
                 fm.insert("has_main_chat".into(), json!(has_main_chat));
                 fm.insert("main_chat_alive".into(), json!(main_chat_alive));
                 fm.insert("selected".into(), json!(fid == st.active_feature));
                 fm.insert("linear_url".into(), json!(flinear));
                 fm.insert("has_linear".into(), json!(!flinear.is_empty()));
+                fm.insert("is_completed".into(), json!(is_completed));
+                fm.insert("collapsed".into(), json!(collapsed));
             }
             features_out.push(feat_val);
         }
@@ -726,6 +745,7 @@ fn publish(ctx: &Value) {
                 m.insert("has_history".into(), json!(!history.is_empty()));
                 m.insert("history".into(), json!(history));
                 m.insert("details_open".into(), json!(st.leg_details_open));
+                m.insert("collapsed".into(), json!(st.collapsed_legs.contains(id)));
                 m.insert("hovered".into(), json!(st.hovered_leg.as_deref() == Some(id)));
                 m.insert("has_need".into(), json!(open_need.is_some()));
                 m.insert("need_id".into(), json!(need_id));
@@ -766,6 +786,27 @@ fn publish(ctx: &Value) {
 
         let orch_live = current_feature["orch_state"].as_str() == Some("live");
 
+        let active_features: Vec<Value> = features_out
+            .iter()
+            .filter(|f| f["is_completed"].as_bool() != Some(true))
+            .cloned()
+            .collect();
+        let completed_features: Vec<Value> = features_out
+            .iter()
+            .filter(|f| f["is_completed"].as_bool() == Some(true))
+            .cloned()
+            .collect();
+        let visible_features: Vec<Value> = if st.tab == "completed" {
+            completed_features.clone()
+        } else {
+            active_features.clone()
+        };
+        let all_cards_collapsed = if st.level == "overall" {
+            !visible_features.is_empty() && visible_features.iter().all(|f| f["collapsed"].as_bool() == Some(true))
+        } else {
+            !feature_legs.is_empty() && feature_legs.iter().all(|l| l["collapsed"].as_bool() == Some(true))
+        };
+
         let mut quest_val = json!({
             "has_data": !features_out.is_empty(),
             "level": st.level,
@@ -773,7 +814,7 @@ fn publish(ctx: &Value) {
             "is_feature": st.level == "feature",
             "is_leg": st.level == "leg",
             "open": st.open,
-            "features": features_out,
+            "features": visible_features,
             "feature": current_feature,
             "feature_legs": feature_legs,
             "leg": focused_leg,
@@ -799,6 +840,13 @@ fn publish(ctx: &Value) {
             m.insert("main_chats".into(), json!(main_chats_out));
             m.insert("section_main".into(), Value::Object(section_main_map));
             m.insert("has_custom_order".into(), json!(has_custom_order));
+            m.insert("tab".into(), json!(st.tab));
+            m.insert("is_active_tab".into(), json!(st.tab != "completed"));
+            m.insert("is_completed_tab".into(), json!(st.tab == "completed"));
+            m.insert("active_count".into(), json!(active_features.len()));
+            m.insert("completed_count".into(), json!(completed_features.len()));
+            m.insert("has_completed".into(), json!(!completed_features.is_empty()));
+            m.insert("all_collapsed".into(), json!(all_cards_collapsed));
         }
         ab::data("quest", quest_val);
     });
@@ -877,16 +925,180 @@ fn init() {
 
     ab::action("quest.go_leg", |args, ctx| {
         let lid = args["id"].as_str().unwrap_or("").to_string();
+        let jump = args["jump"].as_bool().unwrap_or(false);
+        let mut jump_action: Option<Value> = None;
         UI.with(|c| {
             let mut st = c.borrow_mut();
             if let Some(l) = ctx["factory"]["legs"].as_array().and_then(|a| a.iter().find(|x| x["id"].as_str() == Some(lid.as_str()))) {
-                st.active_feature = l["feature_id"].as_str().unwrap_or("").to_string();
+                let fid = l["feature_id"].as_str().unwrap_or("").to_string();
+                st.active_feature = fid.clone();
                 if st.active_leg != lid {
                     st.leg_details_open = false;
                 }
-                st.active_leg = lid;
+                st.active_leg = lid.clone();
                 st.level = "leg".into();
                 st.open = true;
+
+                if jump {
+                    let phase = l["phase"].as_str().unwrap_or("");
+                    let lgtm = l["lgtm_url"].as_str().filter(|s| !s.is_empty()).or_else(|| l["mr_url"].as_str().filter(|s| !s.is_empty()));
+                    let wt = l["worktree_path"].as_str().filter(|s| !s.is_empty());
+                    let has_open_need = ctx["factory"]["needs"]
+                        .as_array()
+                        .is_some_and(|arr| arr.iter().any(|n| n["leg_id"].as_str() == Some(lid.as_str())));
+
+                    // Check if the leg's worktree exists in a.box and whether it has an actively waiting chat.
+                    let wt_entry = wt.and_then(|p| {
+                        ctx["worktrees"]
+                            .as_array()
+                            .and_then(|arr| arr.iter().find(|w| w["path"].as_str() == Some(p)))
+                    });
+                    let wt_has_waiting_chat = wt_entry.is_some_and(|w| {
+                        w["chat_ids"].as_array().is_some_and(|cids| {
+                            ctx["chats"].as_array().is_some_and(|chats| {
+                                chats.iter().any(|ch| {
+                                    cids.iter().any(|cid| cid.as_str() == ch["id"].as_str())
+                                        && ch["state"].as_str() == Some("waiting")
+                                })
+                            })
+                        })
+                    });
+
+                    if matches!(phase, "for_your_review" | "ready_to_merge") {
+                        if let Some(url) = lgtm {
+                            jump_action = Some(json!({ "do": "open", "url": url }));
+                        } else if wt_entry.is_some() {
+                            st.skip_next_follow = true;
+                            jump_action = Some(json!({ "do": "select", "worktree": wt.unwrap() }));
+                        }
+                    } else if matches!(phase, "needs_you" | "drift") || has_open_need {
+                        if wt_has_waiting_chat {
+                            st.skip_next_follow = true;
+                            jump_action = Some(json!({ "do": "select", "worktree": wt.unwrap() }));
+                        } else if !fid.is_empty() {
+                            // Jump right into the feature's Main chat while keeping Level 2 pinned on this leg's blocker card!
+                            st.skip_next_follow = true;
+                            jump_action = Some(json!({ "do": "factory.open_main", "feature": fid }));
+                        } else if let Some(url) = lgtm {
+                            jump_action = Some(json!({ "do": "open", "url": url }));
+                        }
+                    } else if wt_entry.is_some() {
+                        st.skip_next_follow = true;
+                        jump_action = Some(json!({ "do": "select", "worktree": wt.unwrap() }));
+                    }
+                }
+            }
+        });
+        if let Some(act) = jump_action {
+            ab::run(act);
+        }
+        publish(&ctx);
+    });
+
+    ab::action("quest.open_feature_needs", |args, ctx| {
+        let fid = args["id"].as_str().unwrap_or("").to_string();
+        let first_leg = ctx["factory"]["legs"].as_array().and_then(|arr| {
+            arr.iter()
+                .find(|l| {
+                    l["feature_id"].as_str() == Some(fid.as_str())
+                        && matches!(l["phase"].as_str(), Some("needs_you" | "for_your_review" | "drift" | "ready_to_merge"))
+                })
+                .and_then(|l| l["id"].as_str())
+                .map(str::to_string)
+        });
+        if let Some(lid) = first_leg {
+            ab::run(json!({ "do": "quest.go_leg", "id": lid, "jump": true }));
+        } else if !fid.is_empty() {
+            ab::run(json!({ "do": "quest.go_feature", "id": fid }));
+        }
+    });
+
+    ab::action("quest.tab_active", |_, ctx| {
+        UI.with(|c| {
+            let mut st = c.borrow_mut();
+            st.tab = "active".into();
+            st.level = "overall".into();
+        });
+        publish(&ctx);
+    });
+
+    ab::action("quest.tab_completed", |_, ctx| {
+        UI.with(|c| {
+            let mut st = c.borrow_mut();
+            st.tab = "completed".into();
+            st.level = "overall".into();
+        });
+        publish(&ctx);
+    });
+
+    ab::action("quest.toggle_feature_collapse", |args, ctx| {
+        let fid = args["id"].as_str().unwrap_or("").to_string();
+        if !fid.is_empty() {
+            UI.with(|c| {
+                let mut st = c.borrow_mut();
+                if !st.collapsed_features.remove(&fid) {
+                    st.collapsed_features.insert(fid);
+                }
+            });
+            publish(&ctx);
+        }
+    });
+
+    ab::action("quest.toggle_leg_collapse", |args, ctx| {
+        let lid = args["id"].as_str().unwrap_or("").to_string();
+        if !lid.is_empty() {
+            UI.with(|c| {
+                let mut st = c.borrow_mut();
+                if !st.collapsed_legs.remove(&lid) {
+                    st.collapsed_legs.insert(lid);
+                }
+            });
+            publish(&ctx);
+        }
+    });
+
+    ab::action("quest.toggle_all_cards", |_, ctx| {
+        UI.with(|c| {
+            let mut st = c.borrow_mut();
+            if st.level == "overall" {
+                let ids: Vec<String> = ctx["factory"]["features"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|f| {
+                        let done = matches!(f["status"].as_str(), Some("Deployed" | "Shipped"));
+                        if st.tab == "completed" { done } else { !done }
+                    })
+                    .filter_map(|f| f["id"].as_str().map(str::to_string))
+                    .collect();
+                let all_closed = !ids.is_empty() && ids.iter().all(|id| st.collapsed_features.contains(id));
+                if all_closed {
+                    for id in ids {
+                        st.collapsed_features.remove(&id);
+                    }
+                } else {
+                    for id in ids {
+                        st.collapsed_features.insert(id);
+                    }
+                }
+            } else {
+                let ids: Vec<String> = ctx["factory"]["legs"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|l| l["feature_id"].as_str() == Some(st.active_feature.as_str()) && l["phase"].as_str() != Some("done"))
+                    .filter_map(|l| l["id"].as_str().map(str::to_string))
+                    .collect();
+                let all_closed = !ids.is_empty() && ids.iter().all(|id| st.collapsed_legs.contains(id));
+                if all_closed {
+                    for id in ids {
+                        st.collapsed_legs.remove(&id);
+                    }
+                } else {
+                    for id in ids {
+                        st.collapsed_legs.insert(id);
+                    }
+                }
             }
         });
         publish(&ctx);

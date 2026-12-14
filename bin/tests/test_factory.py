@@ -268,8 +268,11 @@ class FactoryDetailAndBridgeTests(unittest.TestCase):
         )
         self.assertEqual(ingest.linear_ticket_url("AIOPSUP-943@internal-tools"), "https://linear.app/redo/issue/AIOPSUP-943")
         self.assertEqual(ingest.map_ship_stage("blocked (fix, cached): findings: F3 not_fixed"), "needs_you")
-        self.assertEqual(ingest.map_ship_stage("ready: approval requested"), "needs_you")
+        self.assertEqual(ingest.map_ship_stage("ready: for your review"), "for_your_review")
+        self.assertEqual(ingest.map_ship_stage("ready: approval requested"), "awaiting_approval")
         self.assertEqual(ingest.map_ship_stage("ready: approved"), "ready_to_merge")
+        self.assertEqual(ingest.map_ship_stage("merged: deployed"), "deployed")
+        self.assertEqual(ingest.map_ship_stage("merged: deploying & testing"), "deploying")
         notes = ingest.build_leg_notes(
             "blocked (fix, cached): findings: F3 not_fixed",
             {"notes": ["Linear 'Reviewing' mismatch"], "fix_findings": {"F3": "not_fixed"}, "proxies_open": ["s1"],

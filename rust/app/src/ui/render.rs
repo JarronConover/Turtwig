@@ -788,10 +788,12 @@ impl Workspace {
             }
             if let Some(c) = click {
                 // A button takes every press as a click (a quick second one too); only a node that also
-                // has a double_click leaves the second press of a pair to it.
+                // has a double_click leaves the second press of a pair to it. Stop propagation so nested
+                // buttons (leg nodes, collapse chevrons, link pills) don't also trigger their parent card.
                 el = el.on_click(cx.listener(move |ws, e: &ClickEvent, window, cx| {
                     if !has_double || e.click_count() < 2 {
                         ws.run_action(&c, window, cx);
+                        cx.stop_propagation();
                     }
                 }));
                 if !has_down && !has_double && !obj.contains_key("drag") {

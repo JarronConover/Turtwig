@@ -242,11 +242,12 @@ def map_ship_stage(stage):
         or s.startswith("mr closed")
         or s.startswith("merged into")
         or "needs you" in s
-        or "for your review" in s
-        or "awaiting approval" in s
-        or "approval requested" in s
     ):
         return "needs_you"
+    if "for your review" in s:
+        return "for_your_review"
+    if "approval requested" in s or "awaiting approval" in s:
+        return "awaiting_approval"
     if "approved" in s or "ready to merge" in s:
         return "ready_to_merge"
     if "ci failed" in s or "ci canceled" in s or "ci fixing" in s or "conflicts" in s or "fixing" in s or s.startswith("fix "):
@@ -259,6 +260,8 @@ def map_ship_stage(stage):
         return "verifying"
     if "implement" in s or "build" in s:
         return "building"
+    if s == "merged: deployed" or "deployed" in s:
+        return "deployed"
     if s.startswith("merged:") or "deploy" in s:
         return "deploying"
     if s == "done" or s.startswith("done"):

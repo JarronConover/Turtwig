@@ -20,15 +20,18 @@ const DEFAULT_CLAIM_TTL_SECS: f64 = 14_400.0; // 4h safety cap
 /** Canonical phase metadata: (step 1..=7, human label, icon name, tone). */
 pub fn phase_meta(phase: &str) -> (u8, &'static str, &'static str, &'static str) {
     match phase {
-        "queued" | "blocked" | "todo" | "waiting" => (1, "Queued", "clock", "idle"),
+        "queued" | "todo" | "waiting" => (1, "Queued", "clock", "idle"),
         "building" | "implementing" => (1, "Building", "code", "working"),
         "fixing" | "ci_fixing" => (2, "Fixing", "code", "working"),
         "verifying" | "handed_off" => (2, "Verifying", "orbit", "working"),
         "in_review" | "reviewing" => (3, "In review", "eye", "working"),
         "ci" | "ci_running" | "ready" => (4, "CI running", "gitlab", "working"),
-        "needs_you" | "final_look" | "awaiting_approval" | "parked" => (5, "Needs you", "bell", "needs"),
+        "for_your_review" | "final_look" => (5, "For your review", "eye", "needs"),
+        "awaiting_approval" => (5, "Awaiting approval", "clock", "idle"),
+        "needs_you" | "blocked" | "parked" => (5, "Needs you", "bell", "needs"),
         "ready_to_merge" | "approved" => (6, "Ready to merge", "circle-check", "done"),
         "deploying" | "merged" => (7, "Deploying", "arrow-up", "done"),
+        "deployed" | "after_merge" => (7, "Deployed", "circle-check", "done"),
         "done" | "shipped" => (7, "Shipped", "circle-check", "done"),
         "drift" | "error" => (5, "Drift", "bell", "error"),
         _ => (1, "Building", "code", "working"),
@@ -37,15 +40,18 @@ pub fn phase_meta(phase: &str) -> (u8, &'static str, &'static str, &'static str)
 
 pub fn normalize_phase(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
-        "queued" | "blocked" | "todo" | "waiting" => "queued",
+        "queued" | "todo" | "waiting" => "queued",
         "building" | "implementing" => "building",
         "fixing" | "ci_fixing" => "fixing",
         "verifying" | "handed_off" | "readying" => "verifying",
         "in_review" | "reviewing" | "reviewed" => "in_review",
         "ci" | "ci_running" | "ready" => "ci",
-        "needs_you" | "final_look" | "awaiting_approval" | "parked" | "parked_blocker" | "parked_contract" => "needs_you",
+        "for_your_review" | "final_look" => "for_your_review",
+        "awaiting_approval" | "approval_requested" => "awaiting_approval",
+        "needs_you" | "blocked" | "parked" | "parked_blocker" | "parked_contract" => "needs_you",
         "ready_to_merge" | "approved" => "ready_to_merge",
-        "deploying" | "merged" | "deployed" | "after_merge" => "deploying",
+        "deploying" | "merged" => "deploying",
+        "deployed" | "after_merge" => "deployed",
         "done" | "shipped" => "done",
         "drift" | "error" => "drift",
         _ => "building",
@@ -784,9 +790,17 @@ pub fn snapshot(conn: &Connection, now: f64) -> FactorySnapshot {
 
     for f in &mut features {
         let flegs: Vec<&FactoryLeg> = legs.iter().filter(|l| l.feature_id == f.id && l.phase != "done").collect();
-        let needs_c = flegs.iter().filter(|l| l.tone == "needs" || l.tone == "error").count() as u32;
-        let active_c = flegs.iter().filter(|l| l.tone == "working" || l.tone == "idle").count() as u32;
-        let ready_c = flegs.iter().filter(|l| l.tone == "done").count() as u32;
+        let blocked_c = flegs.iter().filter(|l| l.phase == "needs_you" || l.phase == "drift" || open_need_legs.contains_key(&l.id)).count() as u32;
+        let review_me_c = flegs.iter().filter(|l| l.phase == "for_your_review" && !open_need_legs.contains_key(&l.id)).count() as u32;
+        let approval_c = flegs.iter().filter(|l| l.phase == "awaiting_approval" && !open_need_legs.contains_key(&l.id)).count() as u32;
+        let working_c = flegs.iter().filter(|l| matches!(l.phase.as_str(), "queued" | "building" | "fixing" | "verifying" | "in_review" | "ci") && !open_need_legs.contains_key(&l.id)).count() as u32;
+        let ready_merge_c = flegs.iter().filter(|l| l.phase == "ready_to_merge").count() as u32;
+        let deploying_c = flegs.iter().filter(|l| l.phase == "deploying").count() as u32;
+        let deployed_c = flegs.iter().filter(|l| l.phase == "deployed").count() as u32;
+
+        let needs_c = blocked_c + review_me_c;
+        let active_c = working_c + approval_c;
+        let ready_c = ready_merge_c + deploying_c + deployed_c;
         let total_c = flegs.len() as u32;
         f.needs_count = needs_c;
         f.active_count = active_c;
@@ -798,16 +812,25 @@ pub fn snapshot(conn: &Connection, now: f64) -> FactorySnapshot {
             f.tone = "done".into();
             f.icon = "circle-check".into();
             f.status_since = f.orch_last_at.unwrap_or(now);
-        } else if needs_c > 0 {
-            f.status = format!("Needs decision ({needs_c})");
+        } else if blocked_c > 0 {
+            f.status = format!("Needs decision ({blocked_c})");
             f.tone = "needs".into();
             f.icon = "bell".into();
             f.status_since = flegs
                 .iter()
-                .filter(|l| l.tone == "needs" || l.tone == "error")
+                .filter(|l| l.phase == "needs_you" || l.phase == "drift" || open_need_legs.contains_key(&l.id))
                 .map(|l| l.phase_since)
                 .fold(f64::INFINITY, f64::min);
-        } else if active_c > 0 {
+        } else if review_me_c > 0 {
+            f.status = format!("For your review ({review_me_c})");
+            f.tone = "needs".into();
+            f.icon = "eye".into();
+            f.status_since = flegs
+                .iter()
+                .filter(|l| l.phase == "for_your_review")
+                .map(|l| l.phase_since)
+                .fold(f64::INFINITY, f64::min);
+        } else if working_c > 0 {
             f.status = "In flight".into();
             f.tone = "working".into();
             f.icon = "orbit".into();
@@ -816,8 +839,27 @@ pub fn snapshot(conn: &Connection, now: f64) -> FactorySnapshot {
                 .filter(|l| l.tone == "working" || l.tone == "idle")
                 .map(|l| l.phase_since)
                 .fold(f64::INFINITY, f64::min);
-        } else {
+        } else if approval_c > 0 {
+            f.status = format!("Awaiting approval ({approval_c})");
+            f.tone = "idle".into();
+            f.icon = "clock".into();
+            f.status_since = flegs
+                .iter()
+                .filter(|l| l.phase == "awaiting_approval")
+                .map(|l| l.phase_since)
+                .fold(f64::INFINITY, f64::min);
+        } else if ready_merge_c > 0 {
             f.status = "Ready to ship".into();
+            f.tone = "done".into();
+            f.icon = "circle-check".into();
+            f.status_since = flegs.iter().filter(|l| l.phase == "ready_to_merge").map(|l| l.phase_since).fold(f64::INFINITY, f64::min);
+        } else if deploying_c > 0 {
+            f.status = "Deploying".into();
+            f.tone = "done".into();
+            f.icon = "arrow-up".into();
+            f.status_since = flegs.iter().filter(|l| l.phase == "deploying").map(|l| l.phase_since).fold(f64::INFINITY, f64::min);
+        } else {
+            f.status = "Deployed".into();
             f.tone = "done".into();
             f.icon = "circle-check".into();
             f.status_since = flegs.iter().map(|l| l.phase_since).fold(f64::INFINITY, f64::min);
