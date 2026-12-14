@@ -2799,8 +2799,8 @@
       "type": "row",
       "style": {
         "height": 31, "padding": [0, 10, 0, 8], "gap": 8, "align": "center", "radius": 7, "border": 1, "cursor": "pointer",
-        "border_color": "{{ if .props.m.selected then \"@selection_border\" elif .props.m.alive then \"#6b9eff35\" else \"transparent\" end }}",
-        "background": "{{ if .props.m.selected then \"@selection\" elif .props.m.alive then \"#6b9eff12\" else \"transparent\" end }}",
+        "border_color": "{{ if .props.m.selected then \"@selection_border\" else \"transparent\" end }}",
+        "background": "{{ if .props.m.selected then \"@selection\" else \"transparent\" end }}",
         "hover": { "background": "@hover" }
       },
       "tooltip": "{{ if .props.m.has_chat then \"Go to Main chat for \" + .props.m.feature_name else \"Start Main chat for \" + .props.m.feature_name end }}",
