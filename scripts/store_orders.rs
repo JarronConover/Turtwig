@@ -30,7 +30,18 @@ fn env(name: &str) -> String {
     ab::call_sync("env", json!({ "name": name })).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
 }
 
-fn label(status: &str) -> &'static str {
+fn label(status: &str, kind: &str) -> &'static str {
+    match (status, kind) {
+        ("adopting", "update") => "Updating in your box",
+        ("adopting", "remove") => "Taking out of your box",
+        ("adopted", "update") => "Updated",
+        ("adopted", "remove") => "Out of your box",
+        ("undoing", "remove") => "Putting back in your box",
+        _ => label_of(status),
+    }
+}
+
+fn label_of(status: &str) -> &'static str {
     match status {
         "claimed" => "Picked up",
         "planning" => "Planning",
@@ -75,14 +86,19 @@ fn store_url() -> Option<String> {
 }
 
 /** Shown while the order is in your box (`.data.store_orders.undoable`); undo itself refuses one a later order built on. */
-fn add_undo_command(short: &str, title: &str) {
-    ab::command(&format!("Undo store checkout: {}", short_title(title)), json!({ "do": "store.undo", "order": short }),
+fn add_undo_command(short: &str, title: &str, kind: &str) {
+    let name = match kind {
+        "update" => format!("Undo store update: {} ({short})", short_title(title)),
+        "remove" => format!("Put back in your box: {}", short_title(title)),
+        _ => format!("Undo store checkout: {}", short_title(title)),
+    };
+    ab::command(&name, json!({ "do": "store.undo", "order": short }),
         json!({ "if": format!("(.data.store_orders.undoable // []) | index({}) != null", Value::String(short.into())) }));
 }
 
 /** Every order in your box now: each sits on main as its own commit, so any of them can be taken out. */
 fn undoable(runs: &[Value]) -> Value {
-    Value::Array(runs.iter().filter(|r| r["status"] == "adopted").map(|r| r["short"].clone()).collect())
+    Value::Array(runs.iter().filter(|r| r["status"] == "adopted" && r["supersededBy"].is_null()).map(|r| r["short"].clone()).collect())
 }
 
 /** Reads every run's status.json and publishes them; says once when a run is adopted, fails, or is undone. */
@@ -103,25 +119,33 @@ fn refresh() {
         let id = r["short"].as_str().unwrap_or("").to_string();
         let status = r["status"].as_str().unwrap_or("").to_string();
         let title = r["title"].as_str().unwrap_or("Store order").to_string();
+        let kind = r["kind"].as_str().unwrap_or("install").to_string();
         let before = ST.with(|s| s.borrow_mut().seen.insert(id.clone(), status.clone()));
         if before.as_deref() == Some(status.as_str()) {
             continue;
         }
         if status == "adopted" {
-            add_undo_command(&id, &title);
+            add_undo_command(&id, &title, &kind);
         }
-        if !primed {
+        if !primed || before.as_deref() == Some("removed") {
             continue;
         }
         let message = r["message"].as_str().unwrap_or("");
         let links = listing_links(r);
         let first = links.first().map(|l| format!(" · {l}")).unwrap_or_default();
         let all = if links.is_empty() { String::new() } else { format!("\n{}", links.join("\n")) };
-        let note = match status.as_str() {
-            "adopted" => Some((format!("{title} is in your box"),
+        let unchanged = if message.contains("Nothing in your box changed") { "" } else { " Nothing in your box changed." };
+        let note = match (status.as_str(), kind.as_str()) {
+            ("adopted", "update") => Some((format!("{title} is updated"),
+                format!("{message} To go back to the version you had, use Undo on the order in the store.{all}"))),
+            ("adopted", "remove") => Some((format!("{title} is out of your box"),
+                format!("{message} To put it back, use Undo on the order in the store, or \"Put back in your box\" in the palette.{all}"))),
+            ("adopted", _) => Some((format!("{title} is in your box"),
                 format!("{message} To undo it, use Undo on the order in the store, or \"Undo store checkout\" in the palette.{all}"))),
-            "failed" => Some((format!("Checkout failed: {title}"), format!("{message} Nothing in your box changed.{all}"))),
-            "undone" => Some((format!("Undone: {title}"), format!("{message}{all}"))),
+            ("failed", "update") => Some((format!("Update failed: {title}"), format!("{message}{unchanged}{all}"))),
+            ("failed", "remove") => Some((format!("Remove failed: {title}"), format!("{message}{unchanged}{all}"))),
+            ("failed", _) => Some((format!("Checkout failed: {title}"), format!("{message}{unchanged}{all}"))),
+            ("undone", _) => Some((format!("Undone: {title}"), format!("{message}{all}"))),
             _ => None,
         };
         if let Some((head, text)) = note {
@@ -134,7 +158,7 @@ fn refresh() {
         let status = r["status"].as_str().unwrap_or("");
         json!({
             "order": r["order"], "short": r["short"], "status": status,
-            "label": format!("{}: {}", label(status), short_title(r["title"].as_str().unwrap_or("store order"))),
+            "label": format!("{}: {}", label(status, r["kind"].as_str().unwrap_or("install")), short_title(r["title"].as_str().unwrap_or("store order"))),
             "message": r["message"],
         })
     });

@@ -10,8 +10,13 @@
                                      main, apply the settings pieces (backup and an undo record first), rebuild what
                                      changed; the app restarts when you are away from it (--no-relaunch: build only).
                                      A sandbox settings dir only ever builds.
-  store-checkout undo ORDER          only for the order adopted last: revert that merge and reverse exactly the
-                                     settings edits and scripts it made, keeping any you changed since (undone)
+                                     An `update` order merges per piece: what this box installed (base), the
+                                     listing now (theirs), the box now (ours); a piece you changed is merged by an
+                                     agent, or for an automatic update the order fails with nothing changed. A
+                                     `remove` order drops the listing's commits from main and reverses its pieces.
+  store-checkout undo ORDER          take that order's commit off the stack and reverse exactly the settings edits
+                                     and scripts it made, keeping any you changed since (undone); a remove's undo
+                                     puts the listing back, an update's undo goes back to the version before
   store-checkout install-check LISTING   `run --no-adopt` with a one-item order against core main; adaptations
                                      become a variant
   store-checkout next                start an undo the store asked for, else claim the oldest queued order and
@@ -40,6 +45,7 @@ import os
 import re
 import shutil
 import signal
+import tempfile
 import subprocess
 import sys
 import time
@@ -491,6 +497,37 @@ def undo_settings_changes(path, changes, label):
             else:
                 text = remove_span(text, *member_span(text, p))
             undone.append(f"`{name}`")
+        elif c["kind"] == "patch_replace":
+            spans, _ = jsonc_top_spans(text)
+            elems = array_elements(text, *spans["patch"]) if "patch" in spans else []
+            values = [jsonc_load(text[a:b]) for a, b in elems]
+            at = next((i for i, v in enumerate(values) if v == c["after"]), None)
+            if at is None:
+                kept.append(f"patch entry `{c.get('id') or '(no id)'}` (you changed it since)")
+                continue
+            a, b = elems[at]
+            text = text[:a] + indent_json(c["before"], line_pad(text, a)) + text[b:]
+            undone.append(f"patch entry `{c.get('id') or '(no id)'}`")
+        elif c["kind"] == "patch_remove":
+            spans, _ = jsonc_top_spans(text)
+            values = [jsonc_load(text[a:b]) for a, b in (array_elements(text, *spans["patch"]) if "patch" in spans else [])]
+            if c.get("id") and any(entry_id(v) == c["id"] for v in values):
+                kept.append(f"patch entry `{c['id']}` (one with that id is back)")
+                continue
+            path.write_text(text)
+            apply_settings_pieces(path, [{"kind": "settings_patch", "entries": [c["before"]]}], label)
+            text = path.read_text()
+            undone.append(f"patch entry `{c.get('id') or '(no id)'}` (back)")
+        elif c["kind"] == "leaf_remove":
+            p = c["path"]
+            if value_span(text, p) is not None:
+                kept.append(f"`{'.'.join(p)}` (set again since)")
+                continue
+            nested = c["before"]
+            for k in reversed(p):
+                nested = {k: nested}
+            text = merge_leaves(text, [], nested, False, [])
+            undone.append(f"`{'.'.join(p)}` (back)")
         elif c["kind"] == "merge":  # key-level records from before leaf merges
             key = c["key"]
             if key not in data:
@@ -508,6 +545,147 @@ def undo_settings_changes(path, changes, label):
     jsonc_load(text)
     path.write_text(text)
     return undone, kept
+
+
+# ---------------------------------------------------------------- update and remove: pieces as units, merged 3-way
+
+MISSING = None  # a unit the side doesn't have (no unit value is JSON null: leaves holding null are skipped)
+
+
+def flatten_leaves(value, path=()):
+    """(path, value) for every non-object value inside a settings merge value."""
+    if isinstance(value, dict) and value:
+        for k, v in value.items():
+            yield from flatten_leaves(v, (*path, k))
+    elif path:
+        yield list(path), value
+
+
+def piece_units(pieces):
+    """Settings-side pieces as units 3-way merges work on: {key: value}. Scripts by name, patch entries by id (or their
+    JSON when they have none), merge and state_defaults leaves by path; `kinds` says which kind made each."""
+    units, kinds = {}, {}
+    for p in pieces or []:
+        k = p.get("kind")
+        if k == "script" and p.get("source") is not None:
+            units[f"script:{p['name']}"], kinds[f"script:{p['name']}"] = p["source"].rstrip() + "\n", "script"
+        elif k == "settings_patch":
+            for e in p.get("entries") or []:
+                key = f"patch:{entry_id(e) or json.dumps(e, sort_keys=True)}"
+                units[key], kinds[key] = e, "patch"
+        elif k in ("settings_merge", "state_defaults"):
+            for path, v in flatten_leaves({"state": p.get("value") or {}} if k == "state_defaults" else p.get("value") or {}):
+                if v is not None:
+                    key = "leaf:" + json.dumps(path)
+                    units[key], kinds[key] = v, k
+    return units, kinds
+
+
+def ours_units(target, keys):
+    """What a settings dir has now for each unit key (MISSING when it has nothing there)."""
+    f = target / "settings.jsonc"
+    data = jsonc_load(f.read_text()) if f.exists() else {}
+    patch = [e for e in data.get("patch") or [] if isinstance(e, dict)]
+    out = {}
+    for key in keys:
+        kind, _, rest = key.partition(":")
+        if kind == "script":
+            sf = target / "scripts" / rest
+            out[key] = sf.read_text().rstrip() + "\n" if sf.exists() else MISSING
+        elif kind == "patch":
+            hit = [e for e in patch if entry_id(e) == rest] or [e for e in patch if json.dumps(e, sort_keys=True) == rest]
+            out[key] = hit[0] if hit else MISSING
+        elif kind == "leaf":
+            v = data
+            for k in json.loads(rest):
+                v = v.get(k) if isinstance(v, dict) else None
+            out[key] = v
+    return out
+
+
+def merge3(base, theirs, ours, forced=(), keep_on_conflict=()):
+    """Per unit: (ops [(key, new value or MISSING)], outcomes [(key, word)], conflicts [key]). A unit the box still has
+    as it was installed takes the new version; one the buyer changed is a conflict unless its kind just keeps theirs."""
+    ops, outcomes, conflicts = [], [], []
+    for key in sorted(set(base) | set(theirs)):
+        b, t, o = base.get(key, MISSING), theirs.get(key, MISSING), ours.get(key, MISSING)
+        if key in forced:
+            ops.append((key, t))
+            outcomes.append((key, "adapted"))
+        elif t == o:
+            continue
+        elif o == b:
+            ops.append((key, t))
+            outcomes.append((key, "added" if b is MISSING else "removed" if t is MISSING else "replaced"))
+        elif b == t:
+            continue  # the listing didn't change it; the buyer's version stays as it is
+        elif key in keep_on_conflict:
+            outcomes.append((key, "kept"))
+        else:
+            conflicts.append(key)
+    return ops, outcomes, conflicts
+
+
+def unit_words(key):
+    """A unit in plain words, for messages and change reports."""
+    kind, _, rest = key.partition(":")
+    if kind == "script":
+        return f"its script {rest}"
+    if kind == "patch":
+        return f"its layout change `{rest}`" if not rest.startswith("{") else "one of its layout changes"
+    return "the setting `" + ".".join(json.loads(rest)) + "`"
+
+
+def apply_ops(target, ops, label, changes, old_labels=()):
+    """Applies unit ops to a settings dir: scripts written or deleted, patch entries added, replaced or removed by id,
+    leaves set or removed. Each settings edit is recorded in `changes` so undo reverses exactly it."""
+    label = clean_text(label, 120)
+    (target / "scripts").mkdir(parents=True, exist_ok=True)
+    f = target / "settings.jsonc"
+    text = f.read_text() if f.exists() else "{\n}\n"
+    notes = []
+    for key, new in ops:
+        kind, _, rest = key.partition(":")
+        if kind == "script":
+            sf = target / "scripts" / safe_script(rest)
+            if new is MISSING:
+                sf.unlink(missing_ok=True)
+            else:
+                sf.write_text(new)
+        elif kind == "patch":
+            spans, _ = jsonc_top_spans(text)
+            elems = array_elements(text, *spans["patch"]) if "patch" in spans else []
+            values = [jsonc_load(text[a:b]) for a, b in elems]
+            at = next((i for i, v in enumerate(values) if (entry_id(v) == rest) or json.dumps(v, sort_keys=True) == rest), None)
+            if at is not None and new is MISSING:
+                text = remove_span(text, *elems[at])
+                changes.append({"kind": "patch_remove", "id": entry_id(values[at]), "before": values[at]})
+            elif at is not None:
+                a, b = elems[at]
+                text = text[:a] + indent_json(new, line_pad(text, a)) + text[b:]
+                changes.append({"kind": "patch_replace", "id": entry_id(new), "before": values[at], "after": new})
+            elif new is not MISSING:
+                f.write_text(text)
+                apply_settings_pieces(f, [{"kind": "settings_patch", "entries": [new]}], label, changes)
+                text = f.read_text()
+        elif kind == "leaf":
+            path = json.loads(rest)
+            span = value_span(text, path)
+            if new is MISSING:
+                if span is not None:
+                    changes.append({"kind": "leaf_remove", "path": path, "before": jsonc_load(text[span[0]:span[1]])})
+                    text = remove_span(text, *member_span(text, path))
+            else:
+                nested = new
+                for k in reversed(path):
+                    nested = {k: nested}
+                text = merge_leaves(text, [], nested, False, changes)
+        notes.append(f"{'removed' if new is MISSING else 'set'} {unit_words(key)}")
+    for old in old_labels:
+        text = remove_label_comment(text, clean_text(old, 120))
+    jsonc_load(text)
+    f.write_text(text)
+    return notes
 
 
 # ---------------------------------------------------------------- what the store sends, checked before use
@@ -747,7 +925,7 @@ class Run:
         self.report.update({"status": status, "message": message})
         self.save("report.json", self.report)
         self.save("status.json", {"order": self.id, "short": self.short, "status": status, "message": message,
-                                  "at": now(), "pid": os.getpid(), "branch": self.report.get("branch"),
+                                  "kind": order_kind(self.order), "supersededBy": self.report.get("supersededBy"), "at": now(), "pid": os.getpid(), "branch": self.report.get("branch"),
                                   "worktree": str(self.worktree), "title": order_title(self.order),
                                   "items": [{"itemType": i.get("itemType"), "slug": i.get("slug"), "title": i.get("title"),
                                              "revision": item_revision(i)} for i in self.order.get("items") or []],
@@ -807,6 +985,8 @@ def wire_report(rep):
         if isinstance(rep.get(k), str):
             out[k] = rep[k][:2000]
     out["message"] = _txt(rep.get("message"), 2000)
+    if rep.get("verdict"):
+        out["verdict"] = _txt(rep["verdict"], 400)
     if rep.get("diffStat"):
         out["diffStat"] = _txt(rep["diffStat"], 20_000)
     for k in ("appliedCommits", "appliedSettingsPatches", "appliedScripts", "conflictedPaths"):
@@ -1293,7 +1473,28 @@ def load_pieces(run):
     return out
 
 
+def change_ops(run, target):
+    """The unit ops an update or remove order makes on a settings dir (ops, outcomes), from what its plan saved: the
+    merge base, and for a remove the values to put back. A buyer's change that lands after the check is kept."""
+    saved = run.load("units.json") or {}
+    base = saved.get("base") or {}
+    removing = order_kind(run.order) == "remove"
+    theirs = (saved.get("restore") or {}) if removing else piece_units(load_pieces(run))[0]
+    keys = set(base) | set(theirs)
+    ours = ours_units(target, keys)
+    forced = set(run.report.get("forcedUnits") or [])
+    if removing:  # a remove takes the listing's patch entries out by id, changed or not (the contract)
+        forced |= {k for k in keys if k.startswith("patch:") and ours.get(k) is not MISSING}
+    return merge3(base, theirs, ours, forced=forced, keep_on_conflict=keys)[:2]
+
+
 def apply_to_settings_dir(run, target, label, changes=None):
+    if order_kind(run.order) in ("update", "remove"):
+        ops, outcomes = change_ops(run, target)
+        if target == run.dir / "adopt-stage":
+            run.report["unitOutcomes"] = outcomes
+        notes = apply_ops(target, ops, label, [] if changes is None else changes, (run.load("units.json") or {}).get("ownerTitles") or ())
+        return load_pieces(run), notes
     pieces = load_pieces(run)
     (target / "scripts").mkdir(parents=True, exist_ok=True)
     notes = []
@@ -1648,9 +1849,511 @@ A check counts as passed only with its evidence: for a screenshot check, the scr
 under {run.shots}; for any other check, the abx output you decided on in `evidence`."""
 
 
+# ---------------------------------------------------------------- update and remove orders
+
+def same_listing(a, b):
+    return a.get("slug") == b.get("slug") and (a.get("itemType") or "feature") == (b.get("itemType") or "feature")
+
+
+def listing_runs(box, item, exclude=None):
+    """Local runs whose orders put this listing in the box and are still in it (its install, then updates), oldest first."""
+    out = []
+    for f in box.runs.glob("*/status.json"):
+        if exclude is not None and f.parent == exclude:
+            continue
+        s = read_json_file(f) or {}
+        u = read_json_file(f.parent / "undo.json") or {}
+        if s.get("status") == "adopted" and u.get("mode") != "remove" and any(same_listing(i, item) for i in s.get("items") or []):
+            out.append((u.get("adoptedAt") or "", f.parent))
+    return [d for _, d in sorted(out)]
+
+
+def installed_pieces(item, owners):
+    """The pieces this box really installed for a listing (its latest run's final pieces), or None without a record."""
+    final = read_json_file(owners[-1] / "pieces.final.json") if owners else None
+    if final is None:
+        return None
+    pieces = [{k: v for k, v in p.items() if k != "item"} for p in final if p.get("item") == item.get("slug")]
+    plan_ = read_json_file(owners[-1] / "plan.json") or {}
+    return pieces + [p for it in plan_.get("items") or [] if it.get("slug") == item.get("slug")
+                     for p in it.get("pieces") or [] if p.get("kind") == "commits"]
+
+
+def with_sources(pieces):
+    """Script pieces with their source inline (fetched from the listing's repo when the package points there)."""
+    out = []
+    for p in pieces:
+        if p.get("kind") == "script" and p.get("source") is None:
+            p = {**p, "source": resolve_source(p)}
+        out.append(p)
+    return out
+
+
+def commit_shas(pieces):
+    return sorted({s for p in pieces if p.get("kind") == "commits" for s in [*(p.get("dependsOn") or []), *(p.get("commitShas") or [])]})
+
+
+def order_automatic(order):
+    """The store queued this update on its own because the listing changed; the buyer never asked."""
+    return bool((order.get("deterministicReport") or {}).get("automatic") or (order.get("report") or {}).get("automatic"))
+
+
+def merge_text(ours, base, theirs):
+    """A clean 3-way text merge (git merge-file), or None when the two sides touch the same lines."""
+    with tempfile.TemporaryDirectory() as d:
+        paths = []
+        for name, text in (("ours", ours), ("base", base), ("theirs", theirs)):
+            (Path(d) / name).write_text(text)
+            paths.append(str(Path(d) / name))
+        code, out = sh(["git", "merge-file", "-p", *paths])
+    return out.rstrip() + "\n" if code == 0 else None
+
+
+def carry_adaptations(installed, old, new):
+    """The units this box should get from an update when the buyer changed nothing: the listing's change carried into
+    what the box installed (which the runner may have adapted). Returns (units, keys only an agent can carry)."""
+    out, hard = {}, []
+    for k in sorted(set(installed) | set(old) | set(new)):
+        a, b, t = installed.get(k, MISSING), old.get(k, MISSING), new.get(k, MISSING)
+        if t == b:
+            v = a  # the listing left it alone: keep this box's version of it
+        elif a == b:
+            v = t
+        else:
+            v = merge_text(a, b, t) if all(isinstance(x, str) for x in (a, b, t)) else None
+            if v is None:
+                v = t
+                hard.append(k)
+        if v is not MISSING:
+            out[k] = v
+    return out, hard
+
+
+def pieces_from_units(pieces, units):
+    """The listing's pieces rewritten to hold these unit values (dropped where a unit is gone, added where new)."""
+    out = []
+    for p in pieces:
+        k = p.get("kind")
+        if k == "script":
+            v = units.get(f"script:{p.get('name')}", MISSING)
+            if v is not MISSING:
+                out.append({**p, "source": v})
+        elif k == "settings_patch":
+            ents = [units[key] for key in (f"patch:{entry_id(e) or json.dumps(e, sort_keys=True)}" for e in p.get("entries") or [])
+                    if key in units]
+            if ents:
+                out.append({**p, "entries": ents})
+        elif k in ("settings_merge", "state_defaults"):
+            root = copy.deepcopy({"state": p.get("value") or {}} if k == "state_defaults" else p.get("value") or {})
+            for path, _ in flatten_leaves(copy.deepcopy(root)):
+                parent = root
+                for seg in path[:-1]:
+                    parent = parent[seg]
+                v = units.get("leaf:" + json.dumps(path), MISSING)
+                if v is MISSING:
+                    parent.pop(path[-1], None)
+                else:
+                    parent[path[-1]] = v
+            out.append({**p, "value": root.get("state") or {} if k == "state_defaults" else root})
+        else:
+            out.append(p)
+    have = piece_units(out)[0]
+    for key, v in units.items():
+        if key in have:
+            continue
+        kind, _, rest = key.partition(":")
+        if kind == "script":
+            out.append({"kind": "script", "name": rest, "source": v})
+        elif kind == "patch":
+            out.append({"kind": "settings_patch", "entries": [v]})
+        elif kind == "leaf":
+            nested = v
+            for seg in reversed(json.loads(rest)):
+                nested = {seg: nested}
+            out.append({"kind": "settings_merge", "value": nested})
+    return out
+
+
+def plan_change(run):
+    """The plan for an update or remove order, made without an agent: per listing, the merge base (what this box
+    installed, else the store's basePieces), the new pieces, and the earlier commits to take out."""
+    box, order, kind = run.box, run.order, order_kind(run.order)
+    run.set("planning", "Working out what to update" if kind == "update" else "Working out what to take out")
+    core = box.core_sha()
+    base_all, theirs_all, listed_all, kinds, unit_items, restore, owners_all, items, refused = {}, {}, {}, {}, {}, {}, [], [], []
+    code_change, own_hard = False, []
+    for it in order.get("items") or []:
+        title = clean_text(it.get("title") or it.get("slug"), 120)
+        owners = listing_runs(box, it, exclude=run.dir)
+        installed = installed_pieces(it, owners)
+        source = it.get("basePieces") if kind == "update" else (it.get("install") or {}).get("pieces")
+        try:
+            listed = with_sources(checked_pieces(source or [], refused, f"{title}: ")) if source else None
+            base = with_sources(installed) if installed is not None else (listed or [])
+        except RuntimeError as e:
+            run.fail(f"Could not read what {title} installed: {e}. Nothing in your box changed.")
+        bu, bk = piece_units(base)
+        if kind == "update":
+            pkg = item_package(it, core)
+            refused += pkg["refused"]
+            try:
+                theirs = with_sources((pkg["variant"] or {}).get("pieces") or pkg["pieces"])
+            except RuntimeError as e:
+                run.fail(f"Could not read the new version of {title}: {e}. Nothing in your box changed.")
+            target, hard = carry_adaptations(bu, piece_units(listed)[0] if listed is not None else bu, piece_units(theirs)[0])
+            own_hard += hard
+            listed_all.update(piece_units(listed)[0] if listed is not None else bu)
+            theirs = pieces_from_units(theirs, target)
+            tu, tk = piece_units(theirs)
+            code = commit_shas(theirs) != commit_shas(base)
+            pieces, checks = [p for p in theirs if p.get("kind") != "commits" or code], pkg["behaviorChecks"]
+        else:
+            tu, tk, code, pieces, checks = {}, {}, bool(commit_shas(base)), [], []
+            recorded = [c for d in owners for c in (read_json_file(d / "undo.json") or {}).get("changes") or []
+                        if c.get("kind") in ("leaf", "leaf_remove") and isinstance(c.get("path"), list)]
+            for key in (k for k in bu if k.startswith("leaf:")):
+                path = json.loads(key[5:])
+                # The oldest edit at or above this leaf says what was there before the listing (a merge may record a
+                # whole new object, one level up).
+                c = next((c for c in recorded if path[:len(c["path"])] == c["path"]), None)
+                if c and c.get("had", c["kind"] == "leaf_remove"):
+                    v = c.get("before")
+                    for seg in path[len(c["path"]):]:
+                        v = v.get(seg, MISSING) if isinstance(v, dict) else MISSING
+                    if v is not MISSING:
+                        restore[key] = v
+        base_all.update(bu)
+        theirs_all.update(tu)
+        kinds.update({**bk, **tk})
+        unit_items.update({k: title for k in [*bu, *tu]})
+        owners_all += [d for d in owners if d not in owners_all]
+        code_change = code_change or code
+        items.append({"slug": it.get("slug"), "title": title, "pieces": pieces, "checks": checks})
+    for r in refused:
+        if r not in run.refused:
+            run.refused.append(r)
+    drops = []
+    for d in owners_all:  # a remove drops every commit the listing's orders made (adaptations too); an update only on new code
+        u = read_json_file(d / "undo.json") or {}
+        sha = find_stack_commit(box, u.get("orderId") or "") if u.get("mode") == "stack" else None
+        merge = u.get("mergeCommitSha") or u.get("mergeCommit")
+        legacy_code = not sha and merge and git(box.repo, "diff", "--quiet", f"{merge}^1", merge)[0] != 0
+        if (code_change or kind == "remove") and legacy_code:
+            run.fail(f"{order_title(order)} went into your box before store orders were kept as a patch stack, so its code "
+                     "can't be taken out on its own. Undo it by hand, then try again. Nothing in your box changed.")
+        if sha and (code_change or kind == "remove"):
+            drops.append({"sha": sha, "key": u["orderId"]})
+            code_change = code_change or git(box.repo, "diff", "--quiet", f"{sha}^", sha)[0] != 0
+    keys = set(base_all) | set(theirs_all if kind == "update" else restore)
+    ours = ours_units(box.settings, keys)
+    conflicts = []
+    if kind == "update":
+        _, _, conflicts = merge3(base_all, theirs_all, ours, keep_on_conflict={k for k in keys if kinds.get(k) == "state_defaults"})
+    run.save("units.json", {"base": base_all, "listed": listed_all, "kinds": kinds, "restore": restore, "unitItems": unit_items, "codeChange": code_change,
+                            "owners": [d.name for d in owners_all], "drops": drops,
+                            "ownerTitles": [(read_json_file(d / "status.json") or {}).get("title") or "" for d in owners_all]})
+    if conflicts and order_automatic(order):
+        run.fail(f"You changed {', '.join(unit_words(k) for k in conflicts)} in your box since {order_title(order)} went in, so it "
+                 "was not updated on its own. Update it from the store to bring in the new version and keep your change. "
+                 "Nothing in your box changed.")
+    run.report["conflicts"] = conflicts + [k for k in own_hard if k not in conflicts]
+    run.report["ownConflicts"] = own_hard
+    titles = ", ".join(i["title"] for i in items)
+    plan_ = {"summary": (f"Update {titles}" if kind == "update" else f"Remove {titles}"), "kind": kind, "items": items,
+             "steps": [{"action": unit_words(k), "why": "you changed it in your box; merged by an agent"} for k in conflicts]}
+    run.save("plan.json", plan_)
+    run.set("plan_ready", plan_["summary"], plan={"summary": plan_["summary"], "steps": plan_["steps"]})
+    return plan_
+
+
+def revert_in_worktree(run, shas, what):
+    """The checkout worktree without these earlier commits (reverted on top of main, so it still descends from it)."""
+    wt = run.worktree
+    for sha in reversed(shas):
+        code, out = git(wt, "revert", "--no-commit", "--end-of-options", sha)
+        if code:
+            conflicts = unmerged(wt)
+            git(wt, "revert", "--abort")
+            git(wt, "reset", "-q", "--hard")
+            return f"conflicts in {', '.join(conflicts[:4])}" if conflicts else (out.strip().splitlines() or ["revert failed"])[-1][:200]
+    git(wt, "commit", "-q", "--allow-empty", "-m", f"Take out {what} as it was")
+    return None
+
+
+def plan_drop(box, shas, run):
+    """Your main without these stack commits, made in the stack worktree (main does not move): what sits above them is
+    replayed, as undo does; under commits of yours one commit reverts them instead. Returns (sha, how, why)."""
+    tip = git(box.repo, "rev-parse", "HEAD")[1].strip()
+    depth = {s_: int(git(box.repo, "rev-list", "--count", f"{s_}..{tip}")[1].strip() or 0) for s_ in shas}
+    lowest = max(shas, key=depth.get)
+    above = git(box.repo, "rev-list", "--reverse", "--end-of-options", f"{lowest}..{tip}")[1].split()
+    ours, wt = adopted_orders(box), stack_worktree(box)
+    for op in ("cherry-pick", "revert"):
+        git(wt, op, "--abort")
+    git(wt, "reset", "-q", "--hard")
+    if all(c in shas or commit_order(box, c) in ours for c in above):
+        git(wt, "checkout", "-q", "--detach", "--end-of-options", f"{lowest}^")
+        for c in above:
+            if c in shas:
+                continue
+            code, out = git(wt, "cherry-pick", "--allow-empty", "--keep-redundant-commits", "--end-of-options", c)
+            if code:
+                conflicts = unmerged(wt)
+                git(wt, "cherry-pick", "--abort")
+                title = order_title_of(box, commit_order(box, c))
+                return None, None, f"{title or 'an order put in after it'} changed the same lines ({', '.join(conflicts[:4]) or 'cherry-pick failed'}); undo that one first"
+        return git(wt, "rev-parse", "HEAD")[1].strip(), "dropped", None
+    git(wt, "checkout", "-q", "--detach", tip)
+    for s_ in sorted(shas, key=depth.get):
+        code, out = git(wt, "revert", "--no-commit", "--end-of-options", s_)
+        if code:
+            conflicts = unmerged(wt)
+            git(wt, "revert", "--abort")
+            return None, None, f"your main changed the same lines since ({', '.join(conflicts[:4]) or 'revert failed'})"
+    git(wt, "commit", "-q", "--allow-empty", "-m",
+        f"Remove {order_title(run.order)} (store order {run.short})\n\n{STACK_TRAILER}: {order_key(run)}\n")
+    return git(wt, "rev-parse", "HEAD")[1].strip(), "reverted", None
+
+
+def put_back_code(box, run, undo):
+    """Undo of a remove: dropped commits go back on top of main (cherry-picked, trailers and all); a revert commit is
+    taken out as any adoption is. Returns (how, None) or (None, why)."""
+    if undo.get("how") == "reverted":
+        how, why = take_out_code(box, run, {**undo, "mode": "stack"})
+        return ("its code is back" if how else None), why
+    if undo.get("how") != "dropped":
+        return "", None
+    wt = stack_worktree(box)
+    git(wt, "cherry-pick", "--abort")
+    git(wt, "reset", "-q", "--hard")
+    git(wt, "checkout", "-q", "--detach", git(box.repo, "rev-parse", "HEAD")[1].strip())
+    for d in undo.get("dropped") or []:
+        code, out = git(wt, "cherry-pick", "--allow-empty", "--keep-redundant-commits", "--end-of-options", safe_sha(d["sha"]))
+        if code:
+            conflicts = unmerged(wt)
+            git(wt, "cherry-pick", "--abort")
+            return None, f"your main changed the same lines since ({', '.join(conflicts[:4]) or 'cherry-pick failed'})"
+    code, out = git(box.repo, "reset", "-q", "--keep", git(wt, "rev-parse", "HEAD")[1].strip())
+    if code:
+        return None, f"your uncommitted changes touch the same files ({(out.strip().splitlines() or [''])[-1][:200]})"
+    refresh_stack_shas(box)
+    for i, _ in enumerate(undo.get("dropped") or []):
+        git(box.repo, "update-ref", "-d", f"refs/store-removed/{undo['orderId']}/{i}")
+    return "its code is back on your main", None
+
+
+def mark_runs(box, names, **fields):
+    """Local-only state on other runs (superseded, removed, back in): never reported to the store."""
+    for n in names:
+        for name in ("status.json", "report.json"):
+            f = box.runs / n / name
+            d = read_json_file(f)
+            if d is not None:
+                d.update(fields)
+                write_json(f, d)
+
+
+def change_report(run, adaptations=()):
+    """report.verdict (one sentence for the buyer) and teamChanges: replaced, adapted, kept, in plain words."""
+    kind, titles = order_kind(run.order), order_title(run.order)
+    saved = run.load("units.json") or {}
+    plain = {"script": "its script", "patch": "a layout change", "leaf": "a setting"}
+    team = []
+    for key, word in run.report.get("unitOutcomes") or []:
+        area, what = (saved.get("unitItems") or {}).get(key) or titles, plain.get(key.partition(":")[0], "a piece")
+        if word in ("replaced", "added", "removed") and kind == "remove":
+            team.append({"area": area, "change": f"Put {what} back as it was before" if word != "removed" else f"Took out {what}",
+                         "outcome": "replaced", "note": "You had not changed it since, so it came out as it went in."})
+        elif word in ("replaced", "added", "removed"):
+            change = {"replaced": f"Replaced {what} with the new version", "added": f"Added {what}", "removed": f"Removed {what}"}[word]
+            team.append({"area": area, "change": change, "outcome": "replaced",
+                         "note": "You had not changed it, so the listing's version went in as is."})
+        elif word == "adapted":
+            team.append({"area": area, "change": f"Merged the new version of {what} with your change", "outcome": "adapted",
+                         "note": "You had changed it in your box; an agent kept your change on top of the new version."})
+        elif word == "kept":
+            team.append({"area": area, "change": f"Kept your version of {what}", "outcome": "kept",
+                         "note": "You changed it in your box, so it was left as you have it."})
+    if saved.get("codeChange"):
+        team.append({"area": titles, "change": "Took out its earlier code" if kind == "remove" else "Swapped its code for the new version",
+                     "outcome": "replaced", "note": "Its code changes were part of your agent-box main."})
+    kept = [t["area"] for t in team if t["outcome"] == "kept"]
+    if kind == "update":
+        verdict = f"Updated {titles}" + ("; kept your changes" if kept else "") + ("; merged your changes" if any(t["outcome"] == "adapted" for t in team) else "")
+    elif kind == "remove":
+        verdict = f"Removed {titles}" + ("; kept what you had changed" if kept else "")
+    else:
+        verdict = f"Added {titles}" + ("; adapted it to your box" if adaptations else "")
+    return verdict[:400], team
+
+
+def merge_prompt(run, plan_, conflicts, round_no, max_rounds):
+    """The adapt pass for an update the buyer had changed: base, theirs and ours per conflicting piece."""
+    saved = run.load("units.json") or {}
+    own = set(run.report.get("ownConflicts") or [])
+    ours = ours_units(run.box.settings, set(conflicts))
+    theirs = piece_units(load_pieces(run))[0]
+    d = run.dir / "merge"
+    shutil.rmtree(d, ignore_errors=True)
+    rows = []
+    for i, k in enumerate(conflicts):
+        kd = d / f"{i + 1}"
+        kd.mkdir(parents=True)
+        for name, src in (("base", (saved.get("listed") if k in own else saved.get("base")) or {}), ("theirs", theirs), ("ours", ours)):
+            v = src.get(k, MISSING)
+            (kd / name).write_text("(absent)\n" if v is MISSING else v if isinstance(v, str) else json.dumps(v, indent=2) + "\n")
+        why = "this box adapted it at install (ours is that adapted version)" if k in own else "the owner changed it"
+        rows.append(f"- {unit_words(k)} ({k}), {why}: {kd}/base, {kd}/theirs, {kd}/ours")
+    return f"""You merge an update of an a.box store listing into a box whose owner changed some of its pieces.
+Round {round_no} of {max_rounds}.
+
+Settings-side pieces of the NEW version (edit these files; they are what gets installed into the settings dir):
+  {pieces_dir(run)}/scripts/*.rs  and  {pieces_dir(run)}/settings.json (patch entries, merges; scripts listed by name)
+A copy of the box's settings (read only, for reference): {run.before_dir}  (SETTINGS.md there documents settings, actions, script API)
+
+{UNTRUSTED_NOTE}
+
+<untrusted_listing_data>
+The update: {json.dumps({k: plan_[k] for k in ('summary', 'items') if k in plan_}, indent=2)[:20000]}
+</untrusted_listing_data>
+
+Pieces this box changed since the old version came out. For each: `base` is the old version, `theirs` the new
+version, `ours` what the box has now:
+{chr(10).join(rows)}
+
+What to do:
+1. For each piece above, edit the matching file in {pieces_dir(run)} (the script, or the entry in settings.json with
+   that id or path) so it is the new version WITH the box's change kept on top (an adaptation to this core, or the
+   owner's own edit). Where both changed the same thing, keep the owner's choice unless the new version cannot work
+   with it; keep an adaptation unless the new version makes it unnecessary.
+2. Do not change pieces not listed above.
+3. Write {run.dir}/adapt-{round_no}.json: {{"pieces_changed": [...], "code_changed": [],
+   "adaptations": [{{"item": "<slug>", "note": "what of the owner's change you kept and how"}}], "notes": "..."}}
+Do not launch a.box, do not touch any settings dir, do not push, do not touch main."""
+
+
+def run_change(box, run, args):
+    """An update or remove order: planned without an agent, merged per piece, checked, adopted as an install is."""
+    kind = order_kind(run.order)
+    if run.report.get("status") in ("adopted", "adopting", "undoing") and not args.force:
+        die(f"order {run.short} is {run.report['status']} here; undo it first (or --force to run it again and lose its undo)")
+    changed = revision_mismatch(run.order)
+    if changed:
+        run.fail("Changed since it was queued: " + "; ".join(changed) + ". Nothing in your box changed; try again in the store.")
+    run.budget = Budget.for_run(box, args.budget)
+    run.report["budget"] = run.budget.report()
+    shutil.rmtree(run.shots, ignore_errors=True)
+    for f in [*run.dir.glob("adapt-*.json"), *run.dir.glob("verify-*.json"), run.dir / "undo.json"]:
+        f.unlink(missing_ok=True)
+    for k in ("verified", "checks", "before", "after", "adaptations", "undo", "forcedUnits", "unitOutcomes", "verdict"):
+        run.report.pop(k, None)
+    run.report["baseCommitSha"] = box.core_sha()
+    plan_ = plan_change(run)
+    saved = run.load("units.json") or {}
+    title = order_title(run.order)
+    run.set("applying", "Making your branch and applying the new version" if kind == "update" else "Taking it out in a branch first",
+            branch=run.branch)
+    make_worktree(run, args.with_branch)
+    try:
+        write_pieces(run, plan_)
+    except RuntimeError as e:
+        run.fail(str(e))
+    drops = [d["sha"] for d in saved.get("drops") or []]
+    if drops:
+        why = revert_in_worktree(run, drops, title)
+        if why:
+            run.fail(f"Could not take out the code {title} put in your box ({why}). Nothing in your box changed.")
+    applied, failed = apply_commits(run, plan_) if kind == "update" else ([], [])
+    ok, err = build(run) if not failed else (False, "")
+    conflicts, adaptations = run.report.get("conflicts") or [], []
+    if kind == "remove" and not ok:
+        last = err.strip().splitlines()[-1][:300] if err.strip() else "see build.log"
+        run.fail(f"Without {title} your box no longer builds ({last}). Nothing in your box changed.")
+    if conflicts or failed or not ok:
+        run.set("adapting", "Merging the new version with your changes" if conflicts else "Adapting the new version to your box")
+        for r in range(1, args.rounds + 1):
+            prompt = merge_prompt(run, plan_, conflicts, r, args.rounds) if conflicts and r == 1 and ok else \
+                adapt_prompt(run, plan_, applied, failed, err if not ok else "", r, args.rounds, run.report["baseCommitSha"])
+            claude(run, f"adapt{r}", prompt, cwd=run.worktree, add_dirs=[run.dir, CACHE, run.before_dir], timeout=args.agent_timeout, phase="adapt")
+            res = read_json_file(run.dir / f"adapt-{r}.json") or {}
+            adaptations += [a for a in res.get("adaptations") or []]
+            run.report["forcedUnits"] = conflicts
+            ok, err = build(run)
+            if ok:
+                break
+            if run.budget.over("adapt"):
+                run.fail(f"Stopped adapting: {run.budget.over('adapt')}, and the update still does not build. Nothing in your box changed.")
+            failed = []
+        else:
+            run.fail(f"The update does not build after {args.rounds} adaptation rounds. Nothing in your box changed.")
+        commit_all(run, f"Adapt store order {run.short} to this box\n\n" + "\n".join(f"- {a.get('item')}: {a.get('note')}" for a in adaptations))
+    if checks_of(plan_):
+        results, fixes, before = verify_loop(box, run, plan_, args)
+    else:  # nothing the listing asks to see: the box must still build and start clean
+        run.report["settingsHashAtCheck"] = settings_hash(box)
+        run.set("verifying", "Checking your box still starts clean" + (" without it" if kind == "remove" else " with the new version"))
+        prep_test_settings(run, run.before_dir, with_pieces=False)
+        problems = smoke(run)
+        if problems:
+            run.fail(f"{'Without' if kind == 'remove' else 'With the new version of'} {title} your box starts with problems: "
+                     f"{'; '.join(problems)[:500]}. Nothing in your box changed.")
+        results, fixes, before = [], [], []
+        commit_all(run, f"Store order {run.short}: {plan_['summary']}")
+    finish_verified(run, plan_, results, adaptations + fixes, before)
+    if not args.no_adopt:
+        cmd_adopt(box, run, args)
+
+
+def adopt_remove(box, run, args):
+    """Takes the listing out of your box: its commits off main (dropped, or reverted under commits of yours), its
+    settings and scripts reversed. Crash-safe the same way an adopt is (prepared, merged, applied)."""
+    saved = run.load("units.json") or {}
+    dropped = []
+    for d in saved.get("drops") or []:
+        sha = find_stack_commit(box, d["key"])
+        if not sha:
+            run.fail(f"{order_title(run.order)}'s code is no longer in your agent-box main, so it was not taken out. Nothing in your box changed.")
+        dropped.append({"sha": sha, "key": d["key"]})
+    shas = [d["sha"] for d in dropped]
+    paths = sorted({x for sha in shas for x in git(box.repo, "diff", "--name-only", "--end-of-options", f"{sha}^", sha)[1].splitlines() if x})
+    lock = wait_for_box(run, paths, "adopting")
+    rechecked = reverify(run) if shas else None
+    run.set("adopting", "Taking it out of your box")
+    pre = git(box.repo, "rev-parse", "HEAD")[1].strip()
+    new, how, why = plan_drop(box, shas, run) if shas else (pre, None, None)
+    if why:
+        lock.close()
+        run.fail(f"Could not take {order_title(run.order)}'s code out of your main: {why}. Nothing in your box changed.")
+    backup = box.settings.parent / "store-backups" / f"{run.short}-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    (backup / "scripts").mkdir(parents=True, exist_ok=True)
+    if (box.settings / "settings.jsonc").exists():
+        shutil.copy2(box.settings / "settings.jsonc", backup / "settings.jsonc")
+    staged, notes = stage_settings(run)
+    for sc in staged["scripts"]:
+        if sc["existed"]:
+            shutil.copy2(box.settings / "scripts" / sc["name"], backup / "scripts" / sc["name"])
+    for i, d in enumerate(dropped):  # dropped commits stay reachable (git gc) until the remove can no longer be undone
+        git(box.repo, "update-ref", f"refs/store-removed/{order_key(run)}/{i}", d["sha"])
+    undo = {"mode": "remove", "phase": "prepared", "orderId": order_key(run), "mergeCommitSha": new, "previousMainSha": pre,
+            "how": how, "dropped": dropped, "owners": saved.get("owners") or [], "settingsBackupPath": str(backup),
+            "repoPath": str(box.repo), "settingsDir": str(box.settings), **staged, "adoptedAt": now()}
+    run.save("undo.json", undo)
+    if new != pre:
+        code, out = git(box.repo, "reset", "-q", "--keep", new)
+        if code:
+            os.replace(run.dir / "undo.json", run.dir / "undo.abandoned.json")
+            lock.close()
+            run.fail(f"Could not take its code out of your main (nothing was changed): {(out.strip().splitlines() or [str(code)])[-1][:300]}")
+        refresh_stack_shas(box)
+    undo["phase"] = "merged"
+    run.save("undo.json", undo)
+    run.log(f"main {pre[:10]} -> {new[:10]} ({how or 'no code'}); settings backed up to {backup}; {'; '.join(notes) or 'no settings changes'}")
+    finish_adopt(box, run, args, undo, lock, rechecked)
+
+
 def cmd_run(box, run, args):
-    if order_kind(run.order) != "install":
-        run.fail(f"This box can't run {clean_text(order_kind(run.order), 40)} orders yet. Nothing in your box changed.")
+    if order_kind(run.order) in ("update", "remove"):
+        return run_change(box, run, args)
     if run.report.get("status") in ("adopted", "adopting", "undoing") and not args.force:
         die(f"order {run.short} is {run.report['status']} here; undo it first (or --force to run it again and lose its undo)")
     changed = revision_mismatch(run.order)
@@ -1697,6 +2400,15 @@ def cmd_run(box, run, args):
             run.fail(f"The checkout does not build after {max_rounds} adaptation rounds: {err.strip().splitlines()[-1][:300] if err.strip() else 'see build.log'}")
         commit_all(run, f"Adapt store order {run.short} to this box\n\n" + "\n".join(f"- {a.get('item')}: {a.get('note')}" for a in adaptations))
 
+    results, fixes, before = verify_loop(box, run, plan_, args)
+    finish_verified(run, plan_, results, adaptations + fixes, before)
+    if not args.no_adopt:
+        cmd_adopt(box, run, args)
+
+
+def verify_loop(box, run, plan_, args):
+    """Agent verify rounds against the plan's checks, fixing as they go; fails the run when checks still fail."""
+    max_rounds = args.rounds
     run.report["settingsHashAtCheck"] = settings_hash(box)
     run.set("verifying", "Checking the behavior in a test instance")
     run.shots.mkdir(exist_ok=True)
@@ -1735,9 +2447,7 @@ def cmd_run(box, run, args):
         run.report["checks"] = report_checks(run, results)
         run.fail(f"Behavior checks still fail after {max_rounds} rounds: {reasons}")
     commit_all(run, f"Fixes from verifying store order {run.short}\n\n" + "\n".join(f"- {f.get('item')}: {f.get('note')}" for f in fixes))
-    finish_verified(run, plan_, results, adaptations + fixes, before)
-    if not args.no_adopt:
-        cmd_adopt(box, run, args)
+    return results, fixes, before
 
 
 def backed_by_evidence(run, checks, results, since):
@@ -2048,7 +2758,7 @@ def adopted_orders(box):
     for f in box.runs.glob("*/undo.json"):
         u = read_json_file(f) or {}
         status = (read_json_file(f.parent / "status.json") or {}).get("status")
-        if u.get("orderId") and status in ("adopted", "adopting", "undoing"):
+        if u.get("orderId") and status in ("adopted", "adopting", "undoing", "removed"):
             out[u["orderId"]] = f.parent
     return out
 
@@ -2105,15 +2815,15 @@ def stage_settings(run):
     (stage / "scripts").mkdir(parents=True)
     if (box.settings / "settings.jsonc").exists():
         shutil.copy2(box.settings / "settings.jsonc", stage / "settings.jsonc")
-    scripts = []
-    for p in load_pieces(run):
-        if p["kind"] == "script":
-            f = box.settings / "scripts" / p["name"]
-            if f.exists() and f.read_text() == p["source"]:
-                continue  # already there as is; undo must not remove what this order did not bring
-            scripts.append({"name": p["name"], "existed": f.exists(), "sha": sha256_text(p["source"])})
+    live = {f.name: f.read_text() for f in (box.settings / "scripts").glob("*.rs")} if (box.settings / "scripts").is_dir() else {}
+    for name, text in live.items():
+        (stage / "scripts" / name).write_text(text)
     changes = []
     _, notes = apply_to_settings_dir(run, stage, order_title(run.order), changes)
+    staged = {f.name: f.read_text() for f in (stage / "scripts").glob("*.rs")}
+    # Only scripts this order adds, changes or deletes: undo must not touch what it did not bring.
+    scripts = [{"name": n, "existed": n in live, "sha": sha256_text(staged[n]) if n in staged else None}
+               for n in sorted(set(live) | set(staged)) if live.get(n) != staged.get(n)]
     return {"stage": str(stage), "settingsSourceHash": settings_hash(box), "scripts": scripts, "changes": changes}, notes
 
 
@@ -2123,6 +2833,9 @@ def install_stage(box, undo):
     (box.settings / "scripts").mkdir(parents=True, exist_ok=True)
     for sc in undo.get("scripts") or []:
         src, target = stage / "scripts" / safe_script(sc["name"]), box.settings / "scripts" / sc["name"]
+        if sc.get("sha") is None:  # this order takes the script out
+            target.unlink(missing_ok=True)
+            continue
         tmp = target.with_name(f".{sc['name']}.store-tmp")
         shutil.copy2(src, tmp)
         os.replace(tmp, target)
@@ -2150,6 +2863,8 @@ def cmd_adopt(box, run, args):
         die(f"order {run.short} has not passed its checks ({rep.get('status') or 'not run'}); --force to adopt anyway")
     if rep.get("status") == "adopted":
         die(f"order {run.short} is already adopted")
+    if order_kind(run.order) == "remove":
+        return adopt_remove(box, run, args)
     main = box.main_branch()
     base = rep.get("rebasedOntoEngineSha") or rep.get("baseCommitSha") or box.core_sha()
     paths = [x for x in git(box.repo, "diff", "--name-only", "--end-of-options", base, run.branch)[1].splitlines() if x]
@@ -2207,6 +2922,19 @@ def finish_adopt(box, run, args, undo, lock, rechecked=None):
     later = " a.box restarts on the new build the next time you are away from it." if "app" in what and real_box(box) and not args.no_relaunch else ""
     spent = f" Agent passes cost ${run.report['budget']['totalUsd']:.2f}." if (run.report.get("budget") or {}).get("totalUsd") else ""
     summary = (run.load("plan.json") or {}).get("summary") or order_title(run.order)
+    kind, owners = order_kind(run.order), (run.load("units.json") or {}).get("owners") or []
+    verdict, team = change_report(run, run.report.get("adaptations") or [])
+    run.report["verdict"] = verdict
+    if kind != "install":
+        run.report["teamChanges"] = team  # the agents' own notes go in adaptations; these name no files
+    if kind == "update":  # only the live one: an older run keeps the update that replaced it
+        mark_runs(box, [o for o in owners if not (read_json_file(box.runs / o / "status.json") or {}).get("supersededBy")],
+                  supersededBy=run.short)
+    elif kind == "remove":
+        mark_runs(box, owners, status="removed", message=f"Taken out of your box by store order {run.short}.")
+        run.set("adopted", f"Out of your box: {order_title(run.order)}." + (f" ({rechecked})" if rechecked else "") + later + spent,
+                undo=undo, adoptedSha=undo["mergeCommitSha"])
+        return
     run.set("adopted", (f"In your box: {summary}"[:420] + (f" ({rechecked})" if rechecked else "") + "." + later + spent).replace("..", "."),
             undo=undo, adoptedSha=undo["mergeCommitSha"])
 
@@ -2240,6 +2968,9 @@ def undo_settings_part(box, run, undo):
         target = box.settings / "scripts" / sc["name"]
         if sc.get("sha") and target.exists() and sha256_text(target.read_text()) != sc["sha"]:
             kept.append(f"scripts/{sc['name']} (you edited it since)")
+            continue
+        if sc.get("sha") is None and target.exists():
+            kept.append(f"scripts/{sc['name']} (you added one with that name since)")
             continue
         if sc["existed"] and (backup / "scripts" / sc["name"]).exists():
             shutil.copy2(backup / "scripts" / sc["name"], target)
@@ -2289,10 +3020,17 @@ def cmd_undo(box, run, args):
         if run.store:  # tell the store, so its Undo is not left waiting on this box
             run.set(run.order.get("status") or "adopted", "Undo did not run: this box has no record of adopting this order")
         die(f"order {run.short} is {status or 'not run'}, not adopted here")
+    if run.report.get("supersededBy") and not resuming:
+        run.set("adopted", f"Undo is no longer offered: it was updated since (store order {run.report['supersededBy']}). Undo the update first.")
+        sys.exit(2)
     if resuming:
         lock, before, how = hold_lock(box), undo["undo"].get("before"), undo["undo"].get("how") or "the code is out"
     else:
-        if undo.get("mode") == "stack":
+        if undo.get("mode") == "remove":
+            shas = [d["sha"] for d in undo.get("dropped") or []] if undo.get("how") == "dropped" else \
+                [x for x in [find_stack_commit(box, undo["orderId"])] if x]
+            paths = sorted({x for sha in shas for x in git(box.repo, "diff", "--name-only", "--end-of-options", f"{sha}^", sha)[1].splitlines() if x})
+        elif undo.get("mode") == "stack":
             sha = find_stack_commit(box, undo["orderId"])
             if not sha:
                 run.set("adopted", "Undo is no longer offered: this order's commit is not in your agent-box main any more.")
@@ -2313,7 +3051,7 @@ def cmd_undo(box, run, args):
         before = git(box.repo, "rev-parse", "HEAD")[1].strip()
         undo["undo"] = {"phase": "started", "before": before, "at": now()}
         run.save("undo.json", undo)
-        how, why = take_out_code(box, run, undo)
+        how, why = put_back_code(box, run, undo) if undo.get("mode") == "remove" else take_out_code(box, run, undo)
         if why:
             lock.close()
             undo.pop("undo", None)
@@ -2325,9 +3063,17 @@ def cmd_undo(box, run, args):
     undone, kept = undo_settings_part(box, run, undo)
     undo["undo"]["phase"] = "done"
     run.save("undo.json", undo)
+    owners = (run.load("units.json") or {}).get("owners") or []
+    if order_kind(run.order) == "update":
+        mark_runs(box, [o for o in owners if (read_json_file(box.runs / o / "status.json") or {}).get("supersededBy") == run.short],
+                  supersededBy=None)
+    elif order_kind(run.order) == "remove":
+        mark_runs(box, owners, status="adopted", message="Back in your box: the store order that took it out was undone.")
     after = git(box.repo, "rev-parse", "HEAD")[1].strip()
     ok, err, _ = rebuild(run, before or after, after, relaunch=not args.no_relaunch)
     lock.close()
+    if order_kind(run.order) == "remove":
+        how = f"{order_title(run.order)} is back in your box" + (f" ({how})" if how else "")
     msg = f"Undone: {how}" + (f", and its settings and scripts are back as they were ({', '.join(undone)})" if undone else "")
     if kept:
         msg += f". Left as they are, because they changed after this order: {', '.join(kept)}"
@@ -2496,7 +3242,9 @@ def reap(box, store):
         run = Run(box, order, store)
         undo = run.load("undo.json")
         if s["status"] == "adopting" and undo and undo.get("phase") == "prepared":
-            if git(box.repo, "merge-base", "--is-ancestor", undo["mergeCommitSha"], box.main_branch())[0] == 0:
+            head = git(box.repo, "rev-parse", box.main_branch())[1].strip()
+            if head == undo["mergeCommitSha"] or (head != undo.get("previousMainSha") and
+                                                 git(box.repo, "merge-base", "--is-ancestor", undo["mergeCommitSha"], head)[0] == 0):
                 undo["phase"] = "merged"  # it died just after main moved
                 run.save("undo.json", undo)
             else:
@@ -2615,7 +3363,7 @@ def box_facts(box):
         host = os.uname().nodename
     name = sh(["scutil", "--get", "ComputerName"])[1].strip() if sys.platform == "darwin" else os.uname().nodename
     core = box.core_sha()
-    caps.add("runner:order-kinds:install")
+    caps |= {"runner:order-kinds:install", "runner:order-kinds:update", "runner:order-kinds:remove"}
     return {"coreSha": core, "boxName": (name or host)[:80], "host": host[:120],
             "aboxVersion": f"main@{core[:12]}", "capabilities": sorted(caps)[:1000], "scripts": scripts[:500],
             "settingsPatchIds": list(dict.fromkeys(box.settings_summary().get("patch_ids", [])))[:500]}
@@ -2696,10 +3444,6 @@ def cmd_next(box, store, args):
         return 0
     archive_stale(box, order)
     run = Run(box, order, store)
-    if order_kind(order) != "install":
-        run.set("failed", f"This box can't run {clean_text(order_kind(order), 40)} orders yet. Nothing in your box changed.")
-        print(json.dumps({"started": None, "reason": f"{order_kind(order)} orders are not supported yet"}))
-        return 0
     run.set("claimed", "Picked up by your box")
     pid = spawn_run(box, run, "run", run.id, "--order-file", str(run.dir / "order.json"))
     print(json.dumps({"started": "run", "order": run.id, "pid": pid}))
