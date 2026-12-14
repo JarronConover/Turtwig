@@ -9,7 +9,7 @@ cmd=$2
 delay=2
 while true; do
   started=$(date +%s)
-  bash -c "$cmd"
+  bash -o pipefail -c "$cmd"
   code=$?
   ran=$(( $(date +%s) - started ))
   [ "$ran" -ge 300 ] && delay=2
