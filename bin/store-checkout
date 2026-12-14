@@ -1657,6 +1657,25 @@ def ensure_identity(repo):
         os.environ[f"GIT_CONFIG_KEY_{i}"], os.environ[f"GIT_CONFIG_VALUE_{i}"] = k, v
 
 
+def stub_agents(run, target):
+    """Every agent CLI the instance knows runs the stub instead: a test chat starts no real agent, needs no trust or
+    hooks in your home dir, and reads its transcript from the run folder (where a verify agent can write one)."""
+    names = set()
+    for f in (run.worktree / "rust/app/default-settings.jsonc", run.box.repo / "rust/app/default-settings.jsonc", target / "settings.jsonc"):
+        try:
+            names |= set(((jsonc_load(f.read_text()).get("daemon") or {}).get("agents") or {}).keys())
+        except (OSError, ValueError, AttributeError):
+            pass
+    out = {}
+    for n in sorted(names or {"claude"}):
+        root = run.dir / "transcripts" / n
+        root.mkdir(parents=True, exist_ok=True)
+        out[n] = {"bin": str(BIN / "store-checkout-stub-agent"), "remote_control": False, "stop_elsewhere": False,
+                  "trust": None, "hooks_file": None, "hooks_installer": None, "transcripts_root": str(root),
+                  "sessions_dir": str(root), "backup": False, "skip_permissions_args": [], "ask_permissions_args": []}
+    return out
+
+
 def prep_test_settings(run, target, with_pieces):
     """A copy of the box's settings for a test instance: no auto-update, no env push, no store polling, and no ssh to
     the box (whose daemon and inbox are the person's); with AGENT_BOX_HOME per run, its chats live only in the run."""
@@ -1669,7 +1688,8 @@ def prep_test_settings(run, target, with_pieces):
         f.write_text("{\n}\n")
     apply_settings_pieces(f, [{"kind": "settings_merge", "value": {
         "app": {"auto_update": False, "default_host": "mac"}, "connection": {"env_push_seconds": 0, "ssh_host": ""},
-        "window": {"activate_on_start": False, "remember_frame": False}, "store": {"orders": False}}}], "test instance")
+        "window": {"activate_on_start": False, "remember_frame": False}, "store": {"orders": False},
+        "daemon": {"agents": stub_agents(run, target)}}}], "test instance")
     if with_pieces:
         apply_to_settings_dir(run, target, order_title(run.order))
 
@@ -1701,7 +1721,11 @@ def start_instance(run, before=False):
     home = run.dir / ("daemon-before" if before else "daemon")
     home.mkdir(parents=True, exist_ok=True)
     # Its own agent-boxd (socket, db, inbox): the instance never reaches your chats or inbox.
-    env = child_env(AGENT_BOX_SETTINGS_DIR=settings, AGENT_BOX_SOURCE=run.worktree, GPUI_DRAW_OCCLUDED=1, AGENT_BOX_HOME=home)
+    # Its own tmux server too: the chats it opens (stub agents, see prep_test_settings) never join yours.
+    # AGENT_BOX_OPTIONS too: bin/chat in an a.box from before abxcfg honored AGENT_BOX_HOME reads ~/.agent-box.
+    env = child_env(AGENT_BOX_SETTINGS_DIR=settings, AGENT_BOX_SOURCE=run.worktree, GPUI_DRAW_OCCLUDED=1, AGENT_BOX_HOME=home,
+                    TMUX_TMPDIR=instance_tmux(run), AGENT_BOX_OPTIONS=json.dumps({"agents": stub_agents(run, settings)}))
+    env.pop("TMUX", None)
     log = open(run.dir / ("instance-before.log" if before else "instance.log"), "a")
     jail = ["/usr/bin/sandbox-exec", "-p", instance_profile(run)] if Path("/usr/bin/sandbox-exec").exists() else []
     p = subprocess.Popen([*jail, str(binary)], env=env, stdout=log, stderr=log, start_new_session=True)
@@ -1730,9 +1754,17 @@ def stop_test_daemon(run):
                         pass
 
 
+def instance_tmux(run):
+    d = run.dir / "tmux"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
 def stop_instance(run):
     stop_instance_only(run)
     stop_test_daemon(run)
+    for sock in (run.dir / "tmux").glob("tmux-*/*") if (run.dir / "tmux").is_dir() else []:
+        sh(["tmux", "-S", str(sock), "kill-server"])
 
 
 def stop_instance_only(run):
@@ -1818,10 +1850,14 @@ dir {run.test_dir} (a copy of the user's, with the pieces applied, GPUI_DRAW_OCC
 stop {run.sargs()}` ends it. Drive it with plain `abx ...` (abx state, abx layout, abx do, abx shot, abx clickable,
 abx click, abx problems): AGENT_BOX_SETTINGS_DIR is already set to {run.test_dir} for you. Never set it to anything
 else and never put it in front of a command (that needs approval nobody can give here). The instance has its own
-daemon, so it shows no chats until you make them. Run every `{INSTANCE}` command exactly as written, alone: with
+daemon and tmux, so it shows no chats until you make them. Its chats run a stub instead of any real agent
+(nothing answers; what you type is dropped), so to show a conversation, write its transcript: for a Claude chat,
+Claude Code JSONL at {run.dir}/transcripts/claude/<the chat folder's slug>/<chat id>.jsonl (read the daemon's
+transcript reader in {run.worktree}/rust/daemon for the exact path and record shape). A check that says to send
+a message means: make that conversation exist this way. Always give chat.new a `dir` inside {run.dir}/chats
+(make it first); without one it makes a worktree in one of your repos. Run every `{INSTANCE}` command exactly as written, alone: with
 a pipe, redirect, `;` or `&&` added it runs inside your sandbox, where it fails.
-Rules: never send a message into any chat (no `abx type --send`, no chat.send); selecting chats, scrolling and
-clicking UI are fine. Never launch or kill any other a.box. `abx do` can print "didn't pick up" even when the
+Rules: never start a real agent or chat outside the instance; selecting chats, scrolling and clicking UI are fine. Never launch or kill any other a.box. `abx do` can print "didn't pick up" even when the
 action ran: read state back (abx state / inspect.json in the test settings dir) instead of retrying blindly.
 Scripts compile a few seconds after the instance starts: before calling a script's action, wait until it is in
 `abx state scripts.actions`. A person sees "settings error" when problems.txt is not "No problems.", so a check

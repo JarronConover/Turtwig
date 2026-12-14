@@ -29,7 +29,8 @@ AGENT_HOME = HOME / ".agent-box"
 
 
 def agent_home():
-    return Path.home() / ".agent-box"
+    """The daemon's home, as agent-boxd finds it: AGENT_BOX_HOME (a test instance's own), else ~/.agent-box."""
+    return Path(os.environ["AGENT_BOX_HOME"]) if os.environ.get("AGENT_BOX_HOME") else Path.home() / ".agent-box"
 
 
 AGENT_BOX_DIR = Path(__file__).resolve().parent.parent
