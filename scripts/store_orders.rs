@@ -73,8 +73,19 @@ fn store_url() -> Option<String> {
     ab::read(&format!("{settings}/store.json")).and_then(|t| ab::serde_json::from_str::<Value>(&t).ok())?["url"].as_str().map(str::to_string)
 }
 
+/** Shown only while this order's build is the live one (`.data.store_orders.undoable`, the latest adopted order). */
 fn add_undo_command(short: &str, title: &str) {
-    ab::command(&format!("Undo store checkout: {}", short_title(title)), json!({ "do": "store.undo", "order": short }), json!({}));
+    ab::command(&format!("Undo store checkout: {}", short_title(title)), json!({ "do": "store.undo", "order": short }),
+        json!({ "if": format!(".data.store_orders.undoable == {}", Value::String(short.into())) }));
+}
+
+/** The adopted order whose build is live: the one adopted last. */
+fn undoable(runs: &[Value]) -> Value {
+    runs.iter()
+        .filter(|r| r["status"] == "adopted")
+        .max_by(|a, b| a["adoptedAt"].as_str().unwrap_or("").cmp(b["adoptedAt"].as_str().unwrap_or("")))
+        .map(|r| r["short"].clone())
+        .unwrap_or(Value::Null)
 }
 
 /** Reads every run's status.json and publishes them; says once when a run is adopted, fails, or is undone. */
@@ -131,7 +142,7 @@ fn refresh() {
         })
     });
     let settings = ST.with(|s| s.borrow().settings.clone());
-    let next = json!({ "runs": runs, "active": active, "booted": true,
+    let next = json!({ "runs": runs, "active": active, "booted": true, "undoable": undoable(&runs),
                        "connected": ab::fs::exists(&format!("{settings}/store.json")),
                        "restart_pending": ab::fs::exists(&format!("{dir}/restart-pending.json")) });
     if ab::context()["data"]["store_orders"] != next {
