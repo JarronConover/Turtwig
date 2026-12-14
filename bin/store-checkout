@@ -413,8 +413,9 @@ class Run:
                 self.log(f"could not report to the store: {e}")
                 gone = "for another box" in str(e) or "was cancelled" in str(e)
                 if gone and "HTTP 409" in str(e):
-                    self.stop_for_store("cancelled", "Cancelled in the store" if "cancelled" in str(e)
-                                        else "This checkout is for another box; this box left it alone")
+                    if "cancelled" in str(e):
+                        self.stop_for_store("cancelled", "Cancelled in the store")
+                    self.stop_for_store("skipped", "This checkout is for another box; this box left it alone")
 
     def stop_for_store(self, status, message):
         """The store says this order is not ours to run (cancelled, or another box's): stop without touching the box."""
@@ -1536,7 +1537,10 @@ def main():
     if args.cmd == "report-box":
         if not store.ok:
             die("no store.json")
-        print(json.dumps({"facts": box_facts(box) if args.force else None, "box": report_box(box, store, force=args.force)}, indent=2)[:4000])
+        facts = box_facts(box)
+        sent = report_box(box, store, force=args.force)
+        print(json.dumps({"box": sent, "coreSha": facts["coreSha"], "capabilities": len(facts["capabilities"]),
+                          "scripts": facts["scripts"], "settingsPatchIds": len(facts["settingsPatchIds"])}, indent=2))
         return 0
     if args.cmd in ("instance", "sync-pieces"):
         f = box.runs / args.order / "order.json"

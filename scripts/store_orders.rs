@@ -43,6 +43,7 @@ fn label(status: &str) -> &'static str {
         "undone" => "Undone",
         "failed" => "Failed",
         "cancelled" => "Cancelled",
+        "skipped" => "Left for another box",
         _ => "Queued",
     }
 }
