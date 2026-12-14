@@ -3766,6 +3766,8 @@ def cmd_listen(box, args):
     its state to store-checkouts/link.json (the app shows it and polls only while the link is down)."""
     import queue  # noqa: PLC0415
     import random  # noqa: PLC0415
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, signal.SIG_DFL)  # started by the app, it may inherit them ignored; `kill` must stop it
     box.runs.mkdir(parents=True, exist_ok=True)
     lock = open(box.runs / "link.lock", "a")
     try:
