@@ -85,18 +85,28 @@ class FactoryIngestTests(unittest.TestCase):
 
     def test_heal_dead_claims_releases_and_marks_drift(self):
         snap = {
-            "legs": [{
-                "id": "L-1",
-                "feature_id": "F-1",
-                "title": "Leg 1",
-                "claim_owner": "pid:999999@box",
-            }]
+            "legs": [
+                {
+                    "id": "L-1",
+                    "feature_id": "F-1",
+                    "title": "Leg 1",
+                    "claim_owner": "pid:999999@box",
+                },
+                {
+                    "id": "L-REMOTE",
+                    "feature_id": "F-1",
+                    "title": "Remote Leg",
+                    "claim_owner": "pid:12345@tj-MacBook-Pro",
+                },
+            ]
         }
         calls = []
-        with mock.patch.object(self.mod, "pid_alive", return_value=False), \
+        with mock.patch.object(self.mod, "local_host_tag", return_value="box"), \
+             mock.patch.object(self.mod, "pid_alive", return_value=False), \
              mock.patch.object(self.mod, "factory_cmd", side_effect=lambda *a: calls.append(a)), \
              mock.patch.object(self.mod.subprocess, "Popen"):
             self.mod.heal_dead_claims(snap)
+        self.assertEqual(len(calls), 2, "remote host claim must not be probed locally")
         self.assertEqual(calls[0], ("release", "L-1", "--owner", "pid:999999@box"))
         self.assertEqual(calls[1][:5], ("upsert-leg", "L-1", "F-1", "Leg 1", "--phase"))
         self.assertEqual(calls[1][5], "drift")

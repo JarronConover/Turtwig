@@ -237,8 +237,8 @@
                       "type": "row",
                       "style": {
                         "position": "relative", "height": 30, "padding": [0, 10, 0, 8], "gap": 8, "align": "center", "radius": 6, "border": 1, "cursor": "pointer",
-                        "border_color": "{{ if .mc.selected then \"@selection_border\" else \"transparent\" end }}",
-                        "background": "{{ if .mc.selected then \"@selection\" else \"transparent\" end }}",
+                        "border_color": "{{ .app.impact as $im | if $im.active and $im.key == .mc.feature_id then (if $im.flash then \"#ffffff\" else \"@accent\" end) elif .mc.selected then \"@selection_border\" else \"transparent\" end }}",
+                        "background": "{{ .app.impact as $im | if $im.active and $im.key == .mc.feature_id then (if $im.flash then \"#ffffff28\" else \"#6b9eff1a\" end) elif .mc.selected then \"@selection\" else \"transparent\" end }}",
                         "hover": { "background": "@hover" }
                       },
                       "drag": { "kind": "feature", "value": "{{ .mc.feature_id }}", "label": "{{ .mc.name }}" },
@@ -3159,8 +3159,10 @@
                   "key": ".f.id",
                   "type": "column",
                   "style": {
-                    "position": "relative", "padding": [10, 10], "gap": 8, "radius": 10, "background": "@card", "border": 1,
-                    "border_color": "{{ if .f.needs > 0 then \"#e5a94e45\" else \"@line\" end }}",
+                    "position": "relative", "padding": [10, 10], "gap": 8, "radius": 10,
+                    "background": "{{ .app.impact as $im | if $im.active and $im.key == .f.id then (if $im.flash then \"#ffffff24\" else \"#6b9eff18\" end) else \"@card\" end }}",
+                    "border": 1,
+                    "border_color": "{{ .app.impact as $im | if $im.active and $im.key == .f.id then (if $im.flash then \"#ffffff\" else \"@accent\" end) elif .f.needs > 0 then \"#e5a94e45\" else \"@line\" end }}",
                     "cursor": "pointer", "hover": { "border_color": "@selection_border" }
                   },
                   "drag": { "kind": "feature", "value": "{{ .f.id }}", "label": "{{ .f.name }}" },

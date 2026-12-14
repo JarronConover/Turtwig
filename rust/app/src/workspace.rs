@@ -4777,6 +4777,7 @@ impl Workspace {
         });
         self.merge_models();
         self.ctx_rev += 1;
+        self.pending_script.push(json!({"type": "event", "name": "model"}));
         serial
     }
 
@@ -4792,6 +4793,7 @@ impl Workspace {
         if self.pending_mutations.len() != before {
             self.merge_models();
             self.ctx_rev += 1;
+            self.pending_script.push(json!({"type": "event", "name": "model"}));
             cx.notify();
         }
     }

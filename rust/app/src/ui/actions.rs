@@ -836,8 +836,8 @@ impl Workspace {
                                 order.len()
                             };
                             order.insert(idx.min(order.len()), id.clone());
-                            let hs = (self.hitstop_ms() / 2).min(35);
-                            self.trigger_impact(format!("feat:{id}"), "accent".into(), "REORDERED".into(), hs, cx);
+                            let hs = (self.hitstop_ms() / 2).min(30);
+                            self.trigger_impact(id.clone(), "accent".into(), "REORDERED".into(), hs, cx);
                             self.mutate(
                                 Call::FactoryReorderFeatures { order: order.clone() },
                                 crate::optimistic::Mutation::FactoryReorderFeatures { order },
@@ -845,12 +845,14 @@ impl Workspace {
                                 15.0,
                                 cx,
                             );
+                            // Deliver immediately in the same frame so Quest Rail & Main Sessions re-sort at 0ms.
+                            self.script_deliver(json!({"type": "event", "name": "model"}), window, cx);
                         }
                     }
                 }
             }
             "factory.reset_order" => {
-                let hs = (self.hitstop_ms() / 2).min(35);
+                let hs = (self.hitstop_ms() / 2).min(30);
                 self.trigger_impact("factory:order".into(), "accent".into(), "URGENCY ORDER".into(), hs, cx);
                 self.mutate(
                     Call::FactoryReorderFeatures { order: vec![] },
@@ -859,6 +861,7 @@ impl Workspace {
                     15.0,
                     cx,
                 );
+                self.script_deliver(json!({"type": "event", "name": "model"}), window, cx);
             }
             "history.load" => {
                 let hosts = a.get("hosts").and_then(Value::as_array).map(|h| h.iter().filter_map(Value::as_str).map(str::to_string).collect());
