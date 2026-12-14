@@ -1765,7 +1765,7 @@ impl Workspace {
             }
             "open" => {
                 if let Some(u) = s("url") {
-                    cx.open_url(&u);
+                    open_web(&u, cx);
                 }
             }
             "app.open_url" => {
@@ -2064,4 +2064,17 @@ fn free_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
         _ => (name, String::new()),
     };
     (2..).map(|n| dir.join(format!("{stem} {n}{ext}"))).find(|p| !p.exists()).unwrap_or(first)
+}
+
+/** Opens a web page; `AGENT_BOX_BROWSER` (a command given the URL) replaces the system browser, so a test
+instance can send pages to a headless browser instead of the person's screen. */
+fn open_web(url: &str, cx: &mut App) {
+    match std::env::var("AGENT_BOX_BROWSER").ok().filter(|b| !b.trim().is_empty()) {
+        Some(cmd) => {
+            if let Ok(mut child) = std::process::Command::new("/bin/sh").arg("-c").arg(format!("{cmd} \"$1\"")).arg("sh").arg(url).spawn() {
+                std::thread::spawn(move || child.wait());
+            }
+        }
+        None => cx.open_url(url),
+    }
 }
