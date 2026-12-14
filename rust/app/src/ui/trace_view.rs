@@ -28,6 +28,8 @@ pub(crate) fn blocks_of(items: &[Item], working: bool) -> Vec<Block> {
     let mut blocks = steps_of(items, 0..items.len());
     if crate::transcript::options().fold_background {
         let mut folded: Vec<Block> = vec![];
+        // Images the agent sent stay out of the fold: drawn right after it, ahead of whatever ends it.
+        let mut held: Vec<usize> = vec![];
         for b in blocks {
             let at = |b: &Block| match b {
                 Block::One(i) => Some(*i),
@@ -43,15 +45,24 @@ pub(crate) fn blocks_of(items: &[Item], working: bool) -> Vec<Block> {
                     Some(next) => matches!(next, Item::Wake) || yours(next),
                 };
             let yours = yours(&items[first]);
+            let sent = matches!(&items[first], Item::Image { agent: true, .. });
             match (&items[first], folded.last_mut()) {
+                (_, Some(Block::Background(_))) if sent => held.push(first),
                 (_, Some(Block::Background(v))) if !yours && !reply => v.extend(match b {
                     Block::Steps(s) => s,
                     _ => vec![first],
                 }),
-                (Item::Wake, _) => folded.push(Block::Background(vec![first])),
-                _ => folded.push(b),
+                (Item::Wake, _) => {
+                    folded.extend(held.drain(..).map(Block::One));
+                    folded.push(Block::Background(vec![first]));
+                }
+                _ => {
+                    folded.extend(held.drain(..).map(Block::One));
+                    folded.push(b);
+                }
             }
         }
+        folded.extend(held.drain(..).map(Block::One));
         blocks = folded;
     }
     let last_is_steps = matches!(blocks.last(), Some(Block::Steps(_) | Block::Background(_)));
@@ -252,7 +263,8 @@ impl Workspace {
                 let icon = LineLook::of(&cs).icon("background", "bell");
                 let mut lines = vec![];
                 if open {
-                    let inner = steps_of(items, v[0]..v.last().map_or(v[0], |l| l + 1));
+                    let mut inner = steps_of(items, v[0]..v.last().map_or(v[0], |l| l + 1));
+                    inner.retain(|b| !matches!(b, Block::One(i) if matches!(items[*i], Item::Image { agent: true, .. })));
                     for j in 0..inner.len() {
                         lines.extend(self.render_block(chat_id, items, &inner, j, false, window, cx));
                     }
@@ -970,6 +982,31 @@ mod tests {
         crate::transcript::set_options(&json!({"fold_background": false}));
         assert!(!blocks_of(&t.items, false).iter().any(|b| matches!(b, Block::Background(_))));
         crate::transcript::set_options(&json!({}));
+    }
+
+    #[test]
+    fn images_the_agent_sends_in_a_background_turn_stay_visible() {
+        use serde_json::json;
+        let said = |role: &str, text: &str| json!({"type": role, "message": {"content": if role == "user" { json!(text) } else { json!([{"type": "text", "text": text}]) }}});
+        let send = |id: &str| json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": id, "name": "SendUserFile", "input": {"files": ["/x/a.png"], "_images": [{"media_type": "image/png", "name": "a.png", "data": "iVBORw=="}]}}]}});
+        let mut t = crate::transcript::Transcript::default();
+        t.append(0, &[
+            said("user", "get me screenshots"),
+            said("assistant", "On it."),
+            said("user", "<task-notification><summary>Agent finished</summary></task-notification>"),
+            send("s1"),
+            said("assistant", "Here they are."),
+            said("user", "<task-notification><summary>Wait finished</summary></task-notification>"),
+            send("s2"),
+            json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t3", "name": "Bash", "input": {"command": "ls"}}]}}),
+        ]);
+        let image = |i: &usize| matches!(t.items[*i], Item::Image { agent: true, .. });
+        let b = blocks_of(&t.items, false);
+        let shown: Vec<usize> = b.iter().filter_map(|b| match b { Block::One(i) if image(i) => Some(*i), _ => None }).collect();
+        assert_eq!(shown.len(), 2, "both sent images draw outside the fold: {:?}", b.iter().map(|b| match b { Block::One(i) => format!("One({i})"), Block::Steps(v) => format!("Steps{v:?}"), Block::Background(v) => format!("Bg{v:?}"), Block::Pending(p) => p.to_string() }).collect::<Vec<_>>());
+        assert!(matches!(b.as_slice(), [Block::One(_), Block::One(_), Block::Background(_), Block::One(i), Block::One(r), Block::Background(_), Block::One(j)]
+            if image(i) && image(j) && matches!(&t.items[*r], Item::Assistant { text } if text == "Here they are.")),
+            "an image comes right after its fold, ahead of the reply that ends it");
     }
 }
 
