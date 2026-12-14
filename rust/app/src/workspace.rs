@@ -3055,7 +3055,7 @@ impl Workspace {
                     "text": std::fs::read_to_string(settings::path()).unwrap_or_default(),
                     "error": self.settings_error,
                 })),
-                "dialog": self.dialog.as_ref().map(|d| json!({"title": d.title, "fields": d.labels, "view": d.view,
+                "dialog": self.dialog.as_ref().map(|d| json!({"title": d.title, "fields": d.labels, "view": d.view, "button": d.button,
                     "values": d.view.then(|| (0..d.labels.len()).map(|i| self.state.get(&format!("dialog_field:{i}")).map(crate::ui::render::value_text).unwrap_or_default()).collect::<Vec<_>>())})),
                 "palette_open": self.palette_open,
                 "focus_area": self.focus_now,
@@ -5005,7 +5005,20 @@ impl Workspace {
         cx: &mut Context<Self>,
         done: impl Fn(&mut Workspace, Vec<String>, &mut Context<Workspace>) + 'static,
     ) {
-        self.open_fields(title, fields, false, window, cx, done);
+        self.open_fields(title, fields, false, None, window, cx, done);
+    }
+
+    /** `fields_dialog` whose submit button says `button` instead of "Save". */
+    pub(crate) fn fields_dialog_button(
+        &mut self,
+        title: &str,
+        fields: Vec<(String, String)>,
+        button: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        done: impl Fn(&mut Workspace, Vec<String>, &mut Context<Workspace>) + 'static,
+    ) {
+        self.open_fields(title, fields, false, button, window, cx, done);
     }
 
     fn open_fields(
@@ -5013,6 +5026,7 @@ impl Workspace {
         title: &str,
         fields: Vec<(String, String)>,
         need_first: bool,
+        button_label: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
         done: impl Fn(&mut Workspace, Vec<String>, &mut Context<Workspace>) + 'static,
@@ -5026,7 +5040,7 @@ impl Workspace {
                 self.state.insert(format!("dialog_field:{i}"), Value::String(v.clone()));
             }
             let done: std::rc::Rc<dyn Fn(&mut Workspace, Vec<String>, &mut Context<Workspace>)> = std::rc::Rc::new(done);
-            self.dialog = Some(OpenDialog { title: title.to_string(), labels, inputs: vec![], need_first, done, view: true });
+            self.dialog = Some(OpenDialog { title: title.to_string(), labels, inputs: vec![], need_first, done, view: true, button: button_label });
             self.ctx_rev += 1;
             return;
         }
@@ -5059,7 +5073,7 @@ impl Workspace {
             }));
         }
         let focus = inputs.first().map(|i| i.1.clone());
-        let save: SharedString = self.tr("dialog_save", "Save", &[]).into();
+        let save: SharedString = button_label.clone().unwrap_or_else(|| self.tr("dialog_save", "Save", &[])).into();
         let shown = inputs.clone();
         let button = submit.clone();
         let single = inputs.len() == 1;
@@ -5077,7 +5091,7 @@ impl Workspace {
             )
         });
         let done: std::rc::Rc<dyn Fn(&mut Workspace, Vec<String>, &mut Context<Workspace>)> = done;
-        self.dialog = Some(OpenDialog { title: title_text, labels, inputs, need_first, done, view: false });
+        self.dialog = Some(OpenDialog { title: title_text, labels, inputs, need_first, done, view: false, button: button_label });
         if let Some(f) = focus {
             use gpui_kit::component::input::RopeExt as _;
             f.update(cx, |s, cx| {
@@ -5097,7 +5111,7 @@ impl Workspace {
         done: impl Fn(&mut Workspace, String, &mut Context<Workspace>) + 'static,
     ) {
         let label = self.tr("dialog_name", "Name", &[]);
-        self.open_fields(title, vec![(label, value.to_string())], true, window, cx, move |ws, mut vals, cx| done(ws, vals.remove(0), cx));
+        self.open_fields(title, vec![(label, value.to_string())], true, None, window, cx, move |ws, mut vals, cx| done(ws, vals.remove(0), cx));
     }
 
     /** `dialog.submit {values?}`: fill the open dialog's fields (in order) and save it. */
@@ -5210,6 +5224,7 @@ impl Workspace {
             };
             json!({
                 "title": d.title,
+                "button": d.button,
                 "fields": d.labels.iter().enumerate().map(|(i, l)| json!({"label": l, "value": value(i)})).collect::<Vec<_>>(),
             })
         }).unwrap_or(Value::Null)
@@ -6536,6 +6551,8 @@ pub(crate) struct OpenDialog {
     done: std::rc::Rc<dyn Fn(&mut Workspace, Vec<String>, &mut Context<Workspace>)>,
     /** Drawn by `views.dialog` from settings (its fields are state `dialog_field:N`). */
     pub(crate) view: bool,
+    /** The submit button's label, when not "Save". */
+    pub(crate) button: Option<String>,
 }
 
 pub(crate) struct TranscriptList {

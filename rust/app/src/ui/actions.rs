@@ -71,7 +71,7 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("worktree.label", "{path, label?}: rename a worktree in the sidebar; a leading emoji becomes its icon (asks when label is missing)"),
     ("worktree.test_local", "{branch}: check the branch out on the Mac with the box's latest work"),
     ("prompt", "{title, placeholder?, value?, then}: ask for text; `then` runs with it as `.input`"),
-    ("form", "{title, fields: [{label, value?} | label], then}: ask for several values at once; `then` runs with them as `.inputs` (in order) and the first as `.input`"),
+    ("form", "{title, fields: [{label, value?} | label], button?, then}: ask for several values at once; `then` runs with them as `.inputs` (in order) and the first as `.input`"),
     ("palette.open", "the command palette (drawn by `views.palette` when settings define one: `.app.palette`)"),
     ("palette.move / palette.confirm / palette.close", "{by?} / {index?}: for a palette drawn by `views.palette`: move the highlight, run an entry (default the highlighted one), close it. What's typed is state `palette_query`"),
     ("steps.expand_all / steps.collapse_all", "{chat?}: open or close every step line in a chat's transcript"),
@@ -1392,7 +1392,7 @@ impl Workspace {
                         o => (o.get("label").map(super::render::value_text).unwrap_or_default(), o.get("value").map(super::render::value_text).unwrap_or_default()),
                     }).collect())
                     .unwrap_or_default();
-                self.fields_dialog(&title, fields, window, cx, move |ws, vals, cx| {
+                self.fields_dialog_button(&title, fields, s("button"), window, cx, move |ws, vals, cx| {
                     let first = vals.first().cloned().unwrap_or_default();
                     let ctx = with(&ws.context(), vec![("inputs".into(), to_val(&json!(vals))), ("input".into(), to_val(&Value::String(first)))]);
                     let resolved = ws.exprs.resolve_action(&then, &ctx);
