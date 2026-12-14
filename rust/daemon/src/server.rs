@@ -29,6 +29,7 @@ impl Watch {
 struct Conn {
     tx: Sender<String>,
     subscribed: AtomicBool,
+    can_host_exec: AtomicBool,
     cursor: AtomicI64,
     watches: Mutex<HashMap<String, Watch>>,
     terms: Mutex<HashMap<u64, term::Term>>,
@@ -631,6 +632,7 @@ fn serve(shared: Arc<Shared>, stream: UnixStream) {
     let conn = Arc::new(Conn {
         tx,
         subscribed: AtomicBool::new(false),
+        can_host_exec: AtomicBool::new(false),
         cursor: AtomicI64::new(0),
         watches: Mutex::new(HashMap::new()),
         terms: Mutex::new(HashMap::new()),
@@ -1070,10 +1072,12 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, req_id: u64, call: Call) -> Re
             if target == here {
                 return run_local_exec(&cmd, cwd.as_deref(), timeout_secs, env.as_ref());
             }
-            // Prefer the live connected `a.box.app` bridge (handles box -> mac and mac -> box symmetrically).
+            // Prefer the live connected `a.box.app` bridge (identified by `can_host_exec`, set on `Configure { app: Some(_) }`,
+            // so non-app subscribers like `web` or `a.room` never hijack cross-host exec requests).
             let subscriber = lock_or_recover(&shared.conns)
                 .iter()
-                .find(|c| c.subscribed.load(Ordering::SeqCst))
+                .rev()
+                .find(|c| c.subscribed.load(Ordering::SeqCst) && c.can_host_exec.load(Ordering::SeqCst))
                 .cloned();
             if let Some(sub) = subscriber {
                 let seq = shared.next_host_exec.fetch_add(1, Ordering::SeqCst);
@@ -1364,6 +1368,9 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, req_id: u64, call: Call) -> Re
         Call::ProjectMove { repo, index } => sc_tool(&["project", "move", &repo, "--index", &index.to_string()], None),
         Call::WorktreeDiff { path, base } => crate::diff::worktree_diff(&path, base.as_deref()),
         Call::Configure { options, own, app } => {
+            if app.is_some() {
+                conn.can_host_exec.store(true, Ordering::SeqCst);
+            }
             match (own, app) {
                 (Some(own), Some(app)) => crate::config::configure(options, own, &app),
                 _ => crate::config::set(options),
@@ -1483,6 +1490,9 @@ fn run_local_exec(
         Some(p) => p.to_string(),
         None => home.to_string_lossy().into_owned(),
     };
+    if !std::path::Path::new(&dir).is_dir() {
+        return Err(format!("working directory does not exist on {}: {}", hosts::here(), dir));
+    }
     let env_bin = util::agent_box_dir().join("bin").join("agent-env");
     let timeout = timeout_secs.map(Duration::from_secs).unwrap_or_else(|| config::secs("exec_timeout_secs", 120));
     let pairs: Vec<(String, String)> = env_map
