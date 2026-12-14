@@ -1687,7 +1687,9 @@ def prep_test_settings(run, target, with_pieces):
         f.write_text("{\n}\n")
     apply_settings_pieces(f, [{"kind": "settings_merge", "value": {
         "app": {"auto_update": False, "default_host": "mac"}, "connection": {"env_push_seconds": 0, "ssh_host": ""},
-        "window": {"activate_on_start": False, "remember_frame": False}, "store": {"orders": False}}}], "test instance")
+        "window": {"activate_on_start": False, "remember_frame": True}, "store": {"orders": False}}}], "test instance")
+    # Far off every screen (GPUI_DRAW_OCCLUDED keeps it drawing): a test window never shows up in front of you.
+    write_json(target / "window.json", {"x": -12000, "y": 200, "width": 1500, "height": 940})
     if with_pieces:
         apply_to_settings_dir(run, target, order_title(run.order))
 
