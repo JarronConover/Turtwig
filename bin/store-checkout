@@ -13,6 +13,8 @@
                                      become a variant
   store-checkout next                start an undo the store asked for, else claim the oldest queued order and
                                      start `run`, in the background
+  store-checkout report-box [--force]   tell the store what this box has (core, capabilities, scripts, patch ids);
+                                     `next` does it when anything changed or every 5 minutes
   store-checkout status [ORDER]      what a run has done so far (status.json), or every run's
   store-checkout instance start|stop [--before] --order ORDER   the test instance an agent drives (abx)
 
@@ -399,13 +401,31 @@ class Run:
         self.save("report.json", self.report)
         self.save("status.json", {"order": self.id, "short": self.short, "status": status, "message": message,
                                   "at": now(), "pid": os.getpid(), "branch": self.report.get("branch"),
-                                  "worktree": str(self.worktree), "title": order_title(self.order)})
+                                  "worktree": str(self.worktree), "title": order_title(self.order),
+                                  "items": [{"itemType": i.get("itemType"), "slug": i.get("slug"), "title": i.get("title")}
+                                            for i in self.order.get("items") or []],
+                                  "storeUrl": self.store.url if self.store else None})
         self.log(f"[{status}] {message}")
         if self.store:
             try:
                 self.store.action("report_checkout", orderId=self.id, status=status, report=wire_report(self.report))
             except Exception as e:  # noqa: BLE001
                 self.log(f"could not report to the store: {e}")
+                gone = "for another box" in str(e) or "was cancelled" in str(e)
+                if gone and "HTTP 409" in str(e):
+                    self.stop_for_store("cancelled", "Cancelled in the store" if "cancelled" in str(e)
+                                        else "This checkout is for another box; this box left it alone")
+
+    def stop_for_store(self, status, message):
+        """The store says this order is not ours to run (cancelled, or another box's): stop without touching the box."""
+        self.store = None
+        self.report.update({"status": status, "message": message})
+        self.save("report.json", self.report)
+        self.save("status.json", {"order": self.id, "short": self.short, "status": status, "message": message, "at": now(),
+                                  "pid": os.getpid(), "title": order_title(self.order), "items": [], "storeUrl": None})
+        self.log(f"[{status}] {message}")
+        stop_instance(self)
+        sys.exit(3)
 
     def fail(self, reason):
         self.set("failed", reason)
@@ -549,8 +569,15 @@ def plan(run, force=False):
         items.append({"slug": it.get("slug"), "title": it.get("title"), "type": it.get("itemType"), "repoUrl": item_repo(it),
                       "ref": it.get("ref") or "main", "note": it.get("note") or "", "codeLocations": it.get("codeLocations") or [],
                       "package": pkg, "repo_mirrors": caches})
+    installed = []
+    if run.store:
+        try:
+            installed = run.store.action("list_installed").get("installed") or []
+        except Exception as e:  # noqa: BLE001
+            run.log(f"list_installed: {e}")
     facts = {"core_sha": core, "box_scripts": box.scripts(), "box_settings": box.settings_summary(),
-             "user_preferences": order.get("userPreferences") or ""}
+             "user_preferences": order.get("userPreferences") or "",
+             "already_installed_listings": [{k: i.get(k) for k in ("itemType", "slug", "title", "adoptedAt")} for i in installed]}
     out = run.dir / "plan.json"
     prompt = f"""You plan a checkout from the a.box store onto one person's box. Do not change any files except the
 plan file. Read the listing sources from the mirrors (for example `git -C <mirror> show <ref>:<path>`,
@@ -592,7 +619,9 @@ Rules:
 - Checks: keep the listing's behaviorChecks; when it has none, write checks that prove what the item does as a
   person sees it, honest about what it does not do. Every visible feature gets a screenshot check.
   Use the behavior the listing and the user describe, not just what the source code does today.
-- Do not invent pieces the item does not need."""
+- Do not invent pieces the item does not need.
+- `already_installed_listings` are in this box from earlier orders. Leave out pieces they already brought
+  (the same script, patch entry or commit), and say so in `dropped`."""
     for attempt in (1, 2):
         out.unlink(missing_ok=True)
         claude(run, f"plan{attempt}", prompt, cwd=box.repo, add_dirs=[CACHE, box.settings], timeout=1800)
@@ -658,10 +687,15 @@ def load_pieces(run):
 def apply_to_settings_dir(run, target, label):
     pieces = load_pieces(run)
     (target / "scripts").mkdir(parents=True, exist_ok=True)
+    notes = []
     for p in pieces:
         if p["kind"] == "script":
-            (target / "scripts" / p["name"]).write_text(p["source"])
-    notes = apply_settings_pieces(target / "settings.jsonc", [p for p in pieces if p["kind"] != "script"], label)
+            f = target / "scripts" / p["name"]
+            if f.exists() and f.read_text() == p["source"]:
+                notes.append(f"{p['name']} is already in the box as is")
+                continue
+            f.write_text(p["source"])
+    notes += apply_settings_pieces(target / "settings.jsonc", [p for p in pieces if p["kind"] != "script"], label)
     return pieces, notes
 
 
@@ -692,6 +726,15 @@ def exclude_paths(wt, patterns):
         git(wt, "clean", "-fdq", "--", pat)
 
 
+def already_in(wt, sha):
+    """The commit's change (against its first parent) is already on this branch: its diff reverse-applies cleanly.
+    Content, not ancestry, so a commit that was adopted and then undone counts as not in."""
+    code, diff = git(wt, "diff", "--binary", f"{sha}^1", sha)
+    if code or not diff.strip():
+        return False
+    return sh(["git", "-C", str(wt), "apply", "--check", "-R", "-"], input=diff + "\n")[0] == 0
+
+
 def unmerged(wt):
     return [x for x in git(wt, "diff", "--name-only", "--diff-filter=U")[1].splitlines() if x]
 
@@ -716,6 +759,11 @@ def apply_commits(run, plan_):
                     todo.append((sha, item["slug"], p))
     for n, (sha, slug, p) in enumerate(todo):
         rec = {"item": slug, "sha": sha}
+        if already_in(wt, sha):
+            rec["skipped"] = "already in this box"
+            applied.append(rec)
+            run.log(f"commit {sha[:10]} is already in this box; skipped")
+            continue
         parents = git(wt, "rev-list", "--parents", "-n", "1", sha)[1].split()
         cmd = ["cherry-pick", "--no-commit"] + (["-m", str(p.get("mainline") or 1)] if len(parents) > 2 else [])
         code, out = git(wt, *cmd, sha)
@@ -1272,12 +1320,129 @@ def busy(box):
     return None
 
 
+# ---------------------------------------------------------------- what this box has (report_box)
+
+INSPECT_FALLBACK = ["inspect.views.transcripts.*", "inspect.views.diff.*", "inspect.views.terminals.*", "inspect.transcripts.*",
+                    "inspect.layout", "inspect.context.*", "inspect.window*", "inspect.internal*", "inspect.dialog*",
+                    "inspect.palette*", "inspect.clickable*", "inspect.menus*", "inspect.ui*", "inspect.scripts*"]
+
+
+def _table_names(md, section, until):
+    """Names in the first column of a SETTINGS.md table (`a` / `b`, or `a / b` in one code span)."""
+    body = md.split(f"## {section}", 1)[-1].split(f"## {until}", 1)[0] if f"## {section}" in md else ""
+    out = []
+    for line in body.splitlines():
+        m = re.match(r"^\|\s*(`[^|]+)\|", line)
+        if m:
+            out += [t for t in (x.strip(" `") for x in m.group(1).replace("`", " ").split("/")) if re.match(r"^[a-z][\w.]*$", t)]
+    return out
+
+
+def _sdk_functions(src):
+    """`ab::` functions the script SDK offers, as `script:ab.<name>` (module ones as ab.<mod>.<name>)."""
+    out, mods, depth = [], [], 0
+    for line in src.splitlines():
+        m = re.match(r"\s*pub mod (\w+)\s*\{", line)
+        if m:
+            mods.append((m.group(1), depth))
+        f = re.match(r"\s*pub fn (\w+)", line)
+        if f and not f.group(1).startswith("_"):
+            out.append("script:ab." + ".".join([n for n, _ in mods] + [f.group(1)]))
+        depth += line.count("{") - line.count("}")
+        while mods and depth <= mods[-1][1]:
+            mods.pop()
+    return out
+
+
+def box_facts(box):
+    """What the store checks listings' `requires` against, in their vocabulary, read from this box itself."""
+    caps = set(INSPECT_FALLBACK)
+    try:
+        caps |= set(_sdk_functions((box.repo / "rust/script-sdk/src/lib.rs").read_text()))
+    except OSError:
+        pass
+    md = (box.settings / "SETTINGS.md").read_text() if (box.settings / "SETTINGS.md").exists() else ""
+    caps |= {f"action:{n}" for n in _table_names(md, "Actions", "Script calls")}
+    caps |= {f"event:{n}" for n in _table_names(md, "Events", "Node types")} | {"event:start"}
+    insp = read_json_file(box.settings / "inspect.json") or {}
+    for k, v in insp.items():
+        caps.add(f"inspect.{k}" + (".*" if isinstance(v, dict) else ""))
+    for k in (insp.get("views") or {}):
+        caps.add(f"inspect.views.{k}.*")
+    ctx_keys = list((insp.get("context") or {}).keys()) or re.findall(r"^\| `\.(\w+)", md, re.M)
+    caps |= {f"context.{k}*" for k in ctx_keys}
+    try:
+        user = jsonc_load((box.settings / "settings.jsonc").read_text())
+    except (OSError, ValueError):
+        user = {}
+    defaults_text = (box.repo / "rust/app/default-settings.jsonc").read_text() if (box.repo / "rust/app/default-settings.jsonc").exists() else "{}"
+    try:
+        defaults = jsonc_load(defaults_text)
+    except ValueError:
+        defaults = {}
+    caps |= {f"state.{k}" for k in [*(defaults.get("state") or {}), *(user.get("state") or {})]}
+    ids = set(re.findall(r'"id"\s*:\s*"([^"{}]+)"', defaults_text + json.dumps(user)))
+    caps |= {f"layout:node:{i}" for i in ids}
+    files = git(box.repo, "ls-files", "rust/app/src", "rust/script-sdk/src", "rust/protocol/src", "rust/daemon/src")[1].splitlines()
+    caps |= set(files)
+    scripts = sorted({*box.scripts(), *(user.get("scripts") or {}).keys()}
+                     | ({"quest_rail.rs"} if (user.get("factory") or {}).get("quest_rail") is not False else set())
+                     | ({"store_orders.rs"} if (user.get("store") or {}).get("orders") is not False else set()))
+    try:
+        sys.path.insert(0, str(BIN))
+        import abxcfg  # noqa: PLC0415
+        host = abxcfg.host_id()
+    except Exception:  # noqa: BLE001
+        host = os.uname().nodename
+    name = sh(["scutil", "--get", "ComputerName"])[1].strip() if sys.platform == "darwin" else os.uname().nodename
+    core = box.core_sha()
+    return {"coreSha": core, "boxName": (name or host)[:80], "host": host[:120],
+            "aboxVersion": f"main@{core[:12]}", "capabilities": sorted(caps)[:1000], "scripts": scripts[:500],
+            "settingsPatchIds": list(dict.fromkeys(box.settings_summary().get("patch_ids", [])))[:500]}
+
+
+def report_box(box, store, force=False):
+    """Sends this box's facts when they changed, or every 5 minutes; returns the store's box record or None."""
+    f = box.runs / "box-facts.json"
+    last = read_json_file(f) or {}
+    facts = box_facts(box)
+    digest = json.dumps(facts, sort_keys=True)
+    if not force and last.get("digest") == digest and time.time() - last.get("sentAt", 0) < 300:
+        return last.get("box")
+    r = store.action("report_box", facts=facts)
+    box.runs.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps({"digest": digest, "sentAt": time.time(), "box": r.get("box")}) + "\n")
+    return r.get("box")
+
+
+def archive_stale(box, order):
+    """A re-claimed or retried order starts clean: an old run folder of the same id is set aside, and the failed
+    order it retries gives up its worktree and branch."""
+    d = box.runs / short_id(str(order.get("id")))
+    s = read_json_file(d / "status.json") or {}
+    if d.exists() and s.get("status") not in ACTIVE:
+        d.rename(d.with_name(f"{d.name}-old-{datetime.now().strftime('%Y%m%d%H%M%S')}"))
+    old = ((order.get("report") or {}).get("retryOf") or order.get("retryOf") or "")
+    old_status = (read_json_file(box.runs / short_id(old) / "status.json") or {}).get("status") if old else None
+    if old and old_status not in ACTIVE and old_status != "adopted":
+        wt = box.repo.parent / "agent-box-worktrees" / f"checkout-{short_id(old)}"
+        if wt.exists():
+            git(box.repo, "worktree", "remove", "--force", str(wt))
+        git(box.repo, "worktree", "prune")
+        git(box.repo, "branch", "-D", f"store/checkout-{short_id(old)}")
+
+
 def cmd_next(box, store, args):
     """Starts an undo the store asked for, else claims and starts the next order. Prints what it did as JSON."""
     if not store.ok:
         print(json.dumps({"started": None, "reason": "no store.json"}))
         return 0
     common = [sys.executable, str(Path(__file__).resolve()), "--repo", str(box.repo), "--settings-dir", str(box.settings)]
+    try:
+        me = report_box(box, store) or {}
+    except Exception as e:  # noqa: BLE001
+        me = (read_json_file(box.runs / "box-facts.json") or {}).get("box") or {}
+        print(f"store-checkout: report_box: {e}", file=sys.stderr)
     reap(box, store)
     if busy(box):
         print(json.dumps({"started": None, "reason": "a checkout is already running"}))
@@ -1301,6 +1466,10 @@ def cmd_next(box, store, args):
     if not order:
         print(json.dumps({"started": None, "reason": "no queued orders"}))
         return 0
+    if order.get("targetBoxId") and me.get("id") and order["targetBoxId"] != me["id"]:
+        print(json.dumps({"started": None, "reason": f"order {order.get('id')} is for another box"}))
+        return 0
+    archive_stale(box, order)
     run = Run(box, order, store)
     run.set("claimed", "Picked up by your box")
     pid = spawn_detached(common + ["run", run.id, "--order-file", str(run.dir / "order.json")], run.dir / "runner.log")
@@ -1350,6 +1519,7 @@ def main():
         p.add_argument("--no-adopt", action="store_true", help="run: stop after the checks pass")
         p.add_argument("--force", action="store_true")
     sub.add_parser("next")
+    sub.add_parser("report-box").add_argument("--force", action="store_true")
     p = sub.add_parser("instance")
     p.add_argument("op", choices=["start", "stop"])
     p.add_argument("--before", action="store_true")
@@ -1363,6 +1533,11 @@ def main():
 
     if args.cmd == "next":
         return cmd_next(box, store, args)
+    if args.cmd == "report-box":
+        if not store.ok:
+            die("no store.json")
+        print(json.dumps({"facts": box_facts(box) if args.force else None, "box": report_box(box, store, force=args.force)}, indent=2)[:4000])
+        return 0
     if args.cmd in ("instance", "sync-pieces"):
         f = box.runs / args.order / "order.json"
         if not f.exists():
