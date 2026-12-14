@@ -3380,21 +3380,26 @@ class Publish:
 
 
 def publish_source(box, args):
-    """What to publish: a worktree (its files as they are, commits up to HEAD) or a branch of the box's checkout."""
+    """What to publish: a worktree (its files as they are, commits up to HEAD) or a branch of the box's checkout.
+    Raises Refused (with a name to report it under) when there is nothing a.box-shaped to publish there."""
     if args.branch:
         tip = git(box.repo, "rev-parse", "--verify", "-q", "--end-of-options", f"{safe_ref(args.branch)}^{{commit}}")[1].strip()
         if not SHA_RE.match(tip):
-            die(f"no branch {args.branch} in {box.repo}")
-        return {"repo": box.repo, "dir": None, "branch": args.branch, "tip": tip}
-    d = Path(args.worktree or os.getcwd()).expanduser().resolve()
-    code, top = git(d, "rev-parse", "--show-toplevel")
-    if code:
-        die(f"{d} is not a git checkout")
-    top = Path(top.strip())
-    branch = git(top, "rev-parse", "--abbrev-ref", "HEAD")[1].strip()
-    if branch == "HEAD":
-        branch = f"detached-{git(top, 'rev-parse', '--short', 'HEAD')[1].strip()}"
-    return {"repo": top, "dir": str(top), "branch": branch, "tip": git(top, "rev-parse", "HEAD")[1].strip()}
+            raise Refused(f"There is no branch {args.branch} in {box.repo}")
+        src = {"repo": box.repo, "dir": None, "branch": args.branch, "tip": tip}
+    else:
+        d = Path(args.worktree or os.getcwd()).expanduser().resolve()
+        code, top = git(d, "rev-parse", "--show-toplevel")
+        if code:
+            raise Refused(f"{d} is not a git checkout")
+        top = Path(top.strip())
+        branch = git(top, "rev-parse", "--abbrev-ref", "HEAD")[1].strip()
+        if branch == "HEAD":
+            branch = f"detached-{git(top, 'rev-parse', '--short', 'HEAD')[1].strip()}"
+        src = {"repo": top, "dir": str(top), "branch": branch, "tip": git(top, "rev-parse", "HEAD")[1].strip()}
+    if git(src["repo"], "cat-file", "-e", f"{src['tip']}:rust/app/default-settings.jsonc")[0]:
+        raise Refused(f"{src['dir'] or src['branch']} is not an a.box checkout; publish an agent-box worktree or branch")
+    return src
 
 
 def publish_base(box, src):
@@ -3527,9 +3532,10 @@ def package_changes(box, src, base, pub):
             if text is not None:
                 pieces += [check_piece(p) for p in settings_pieces(src_text(src, path, at=base), text, dropped)]
     dirty = git(src["repo"], "diff", "--name-only", "HEAD", "--")[1].splitlines() if src.get("dir") else []
+    dirty += git(src["repo"], "ls-files", "--others", "--exclude-standard")[1].splitlines() if src.get("dir") else []
     dirty_engine = [p for p in dirty if p.strip() and not settings_side(p, built_in)]
     if dirty_engine:
-        raise Refused(f"commit your engine changes first ({', '.join(dirty_engine[:4])}{' …' if len(dirty_engine) > 4 else ''}); "
+        raise Refused(f"Commit your engine changes first ({', '.join(dirty_engine[:4])}{' …' if len(dirty_engine) > 4 else ''}); "
                       "scripts and settings can stay uncommitted")
     shas = git(src["repo"], "rev-list", "--reverse", "--no-merges", f"{base}..{src['tip']}")[1].split()
     engine = []
@@ -3731,7 +3737,13 @@ def wait_turn(box, pub, limit=3 * 3600):
 
 
 def cmd_publish(box, store, args):
-    src = publish_source(box, args)
+    try:
+        src = publish_source(box, args)
+    except Refused as e:  # still a run the pill and inbox can show
+        name = Path(args.worktree or os.getcwd()).name if not args.branch else args.branch
+        pub = Publish(box, {"repo": box.repo, "dir": args.worktree, "branch": name, "tip": ""})
+        pub.store_url = store.url or None
+        pub.fail(f"{e}. Nothing was published.")
     pub = Publish(box, src)
     lock = open(pub.dir / "publish.lock", "a")
     try:
