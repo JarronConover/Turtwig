@@ -1,8 +1,10 @@
 /* Store orders for a.box (built in; settings `store.orders: false` turns it off).
-When `<settings dir>/store.json` exists, asks the store every 30s for work (`bin/store-checkout next`: an undo the
-store asked for, else the next order, started in the background so a script reload never stops it). Publishes
-every run's progress as `.data.store_orders`, posts an inbox note when an order is in your box or failed, offers
-Undo in the palette, and restarts the app on an adopted build once you have been away from the window a minute.
+Connects the box: `abox://store/connect` links from the store (a sheet asks first), or palette "Connect to store"
+(a code from the store page, or a code this box shows). When `<settings dir>/store.json` exists, keeps the live
+link running (`bin/store-checkout listen`: the store's stream, so orders, undos and updates are claimed within a
+second) and asks every 30s (`bin/store-checkout next`) only while that link is down. Publishes every run's
+progress as `.data.store_orders`, posts an inbox note when an order is in your box or failed, offers Undo in the
+palette, and restarts the app on an adopted build once you have been away from the window a minute.
 */
 
 use std::cell::RefCell;
@@ -17,6 +19,8 @@ struct St {
     primed: bool,
     polling: bool,
     away_ticks: u32, // refreshes (5s apart) since the window last lost focus
+    link_started: f64,
+    keepalive_at: f64,
 }
 
 thread_local! {
@@ -25,6 +29,8 @@ thread_local! {
 
 const ACTIVE: [&str; 9] = ["queued", "claimed", "planning", "plan_ready", "applying", "adapting", "verifying", "adopting", "undoing"];
 const QUIET_TICKS: u32 = 12; // a minute of refreshes
+const STORE_PROD: &str = "https://abox-store.redo.builders";
+const DEVICE_TITLE: &str = "Connect to the store";
 
 fn env(name: &str) -> String {
     ab::call_sync("env", json!({ "name": name })).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
@@ -163,13 +169,111 @@ fn refresh() {
         })
     });
     let settings = ST.with(|s| s.borrow().settings.clone());
+    let connected = ab::fs::exists(&format!("{settings}/store.json"));
+    let link = if connected { keep_link(&dir) } else { Value::Null };
     let next = json!({ "runs": runs, "active": active, "booted": true, "undoable": undoable(&runs),
-                       "connected": ab::fs::exists(&format!("{settings}/store.json")),
+                       "connected": connected, "link": link,
                        "restart_pending": ab::fs::exists(&format!("{dir}/restart-pending.json")) });
     if ab::context()["data"]["store_orders"] != next {
         ab::data("store_orders", next);
     }
     maybe_restart(&dir);
+}
+
+fn now() -> f64 {
+    ab::context()["now"].as_f64().unwrap_or(0.)
+}
+
+fn link_file(dir: &str) -> Value {
+    ab::read(&format!("{dir}/link.json")).and_then(|t| ab::serde_json::from_str::<Value>(&t).ok()).unwrap_or(Value::Null)
+}
+
+/** The live link while connected: tells the listener a.box is running, starts one when none is alive, and returns
+`{state, box, error}` (state: connecting, live, offline, unsupported, revoked) for `.data.store_orders.link`. */
+fn keep_link(dir: &str) -> Value {
+    let t = now();
+    if t - ST.with(|s| s.borrow().keepalive_at) >= 5. {
+        ST.with(|s| s.borrow_mut().keepalive_at = t);
+        ab::write(&format!("{dir}/link-keepalive"), &format!("{t}"), |_| {});
+    }
+    let link = link_file(dir);
+    let beat = link["beatAt"].as_f64().unwrap_or(0.);
+    let alive = t - beat < 30. && link["state"] != "stopped";
+    if !alive && t - ST.with(|s| s.borrow().link_started) > 30. {
+        ST.with(|s| s.borrow_mut().link_started = t);
+        ab::write(&format!("{dir}/link-keepalive"), &format!("{t}"), move |_| {
+            let log = format!("{}/link.log", ST.with(|s| s.borrow().runs_dir.clone()));
+            ab::shell(&format!("nohup {} >> '{log}' 2>&1 &", runner("listen")), json!({ "timeout": 10 }), |_, err| {
+                if let Some(e) = err {
+                    ab::log(format!("store_orders: could not start the live link: {e}"));
+                }
+            });
+        });
+    }
+    let state = if alive { link["state"].as_str().unwrap_or("connecting") } else { "connecting" };
+    json!({ "state": state, "box": link["box"]["label"], "error": link["lastError"] })
+}
+
+/** Whether the live link is up (or the store refused this box): then the 30s poll stays quiet. */
+fn link_holds() -> bool {
+    let dir = ST.with(|s| s.borrow().runs_dir.clone());
+    let link = link_file(&dir);
+    now() - link["beatAt"].as_f64().unwrap_or(0.) < 30. && (link["state"] == "live" || link["state"] == "revoked")
+}
+
+/** Runs `store-checkout connect ...` and acts on each line it prints ({confirm}, {device}, {connected}, {error}). */
+fn connect(args: &str, env: Value, link: Option<String>) {
+    let cmd = runner(&format!("connect {args}"));
+    let mut env = env;
+    if let Some(l) = &link {
+        env["ABOX_LINK"] = json!(l);
+    }
+    ab::spawn(json!(cmd), json!({ "env": env }), move |kind, line| match kind {
+        ab::Proc::Stdout => on_connect_line(line.as_str().unwrap_or(""), link.clone()),
+        ab::Proc::Stderr => ab::log(format!("store connect: {}", line.as_str().unwrap_or(""))),
+        _ => {}
+    });
+}
+
+fn on_connect_line(line: &str, link: Option<String>) {
+    let Ok(v) = ab::serde_json::from_str::<Value>(line.trim()) else { return };
+    let s = |x: &Value| x.as_str().unwrap_or("").to_string();
+    if let Some(c) = v.get("confirm") {
+        let who = if s(&c["email"]).is_empty() { String::new() } else { format!(" as {}", s(&c["email"])) };
+        let replacing = c["replacing"].as_str().map(|r| format!(" It replaces this box's connection to {}.", r.split("://").last().unwrap_or(r))).unwrap_or_default();
+        ab::run(json!({
+            "do": "confirm",
+            "title": format!("Connect this box to {} ({}){who}?", s(&c["storeName"]), s(&c["host"])),
+            "text": format!("Checkouts you start in that store will install on this Mac on their own.{replacing}"),
+            "confirm": "Connect",
+            "then": { "do": "store.connect_link", "url": link, "yes": true }
+        }));
+    } else if let Some(d) = v.get("device") {
+        let url = s(&d["verificationUrl"]);
+        ab::run(json!({ "do": "open", "url": url }));
+        ab::run(json!({
+            "do": "confirm",
+            "title": DEVICE_TITLE,
+            "text": format!("Your code is {}. Press Connect in the store page that just opened; this box connects on its own.", s(&d["userCode"])),
+            "confirm": "Open the store again", "cancel": "Close",
+            "then": { "do": "open", "url": url }
+        }));
+    } else if let Some(c) = v.get("connected") {
+        if ab::context()["app"]["confirm"]["title"] == DEVICE_TITLE {
+            ab::run(json!("confirm.cancel"));
+        }
+        let who = c["account"]["email"].as_str().filter(|e| !e.is_empty()).map(str::to_string)
+            .or_else(|| c["box"]["label"].as_str().map(str::to_string)).unwrap_or_default();
+        ab::notify(format!("Connected to {} as {who}", s(&c["storeName"])));
+        ab::run(json!({ "do": "ui.hitstop" }));
+        ST.with(|s| s.borrow_mut().link_started = 0.);
+        refresh();
+    } else if let Some(e) = v.get("error") {
+        if ab::context()["app"]["confirm"]["title"] == DEVICE_TITLE {
+            ab::run(json!("confirm.cancel"));
+        }
+        ab::notify(s(e));
+    }
 }
 
 /** An adopted order rebuilt the app: start the new build once you have been away from the window a minute. */
@@ -205,7 +309,7 @@ fn maybe_restart(dir: &str) {
 /** Asks the store for work; the runner claims it and starts in the background. */
 fn poll() {
     let (settings, polling) = ST.with(|s| (s.borrow().settings.clone(), s.borrow().polling));
-    if polling || !ab::fs::exists(&format!("{settings}/store.json")) {
+    if polling || !ab::fs::exists(&format!("{settings}/store.json")) || link_holds() {
         return;
     }
     ST.with(|s| s.borrow_mut().polling = true);
@@ -255,6 +359,58 @@ fn init() {
         poll();
         ab::every(5_000, refresh);
         ab::every(30_000, poll);
+        // A claim or a status change shows at once, not at the next refresh.
+        let dir = ST.with(|s| s.borrow().runs_dir.clone());
+        let _ = ab::fs::mkdir(&dir);
+        ab::fs::watch(&dir, |paths| {
+            let hit = paths.as_array().is_some_and(|p| p.iter().any(|p| {
+                let p = p.as_str().unwrap_or("");
+                p.ends_with("/status.json") || p.ends_with("/link.json")
+            }));
+            if hit {
+                refresh();
+            }
+        });
+    });
+    ab::on("url", |p, _| {
+        if p["host"] == "store" && p["path"].as_str().unwrap_or("").trim_end_matches('/') == "/connect" {
+            connect("--link \"$ABOX_LINK\"", json!({}), p["url"].as_str().map(str::to_string));
+        }
+    });
+    ab::action("store.connect_link", |a, _| {
+        let Some(url) = a["url"].as_str().map(str::to_string) else { return };
+        connect(if a["yes"] == true { "--link \"$ABOX_LINK\" --yes" } else { "--link \"$ABOX_LINK\"" }, json!({}), Some(url));
+    });
+    ab::command("Connect to store", json!({ "do": "store.connect" }), json!({}));
+    ab::action("store.connect", |_, _| {
+        let store = store_url().unwrap_or_else(|| STORE_PROD.into());
+        ab::run(json!({
+            "do": "form", "title": "Connect to store",
+            "fields": [{ "label": "Code from the store page (empty: get a code here)" }, { "label": "Store", "value": store }],
+            "then": { "do": "store.connect_code", "code": "{{ .inputs[0] }}", "store": "{{ .inputs[1] }}" }
+        }));
+    });
+    ab::action("store.connect_code", |a, _| {
+        let code = a["code"].as_str().unwrap_or("").trim().to_string();
+        let store = a["store"].as_str().unwrap_or("").trim().to_string();
+        let mut env = json!({ "ABOX_STORE": if store.is_empty() { STORE_PROD.to_string() } else { store } });
+        if code.is_empty() {
+            connect("--store \"$ABOX_STORE\"", env, None);
+        } else {
+            env["ABOX_CODE"] = json!(code);
+            connect("--store \"$ABOX_STORE\" --code \"$ABOX_CODE\"", env, None);
+        }
+    });
+    ab::command("Disconnect from store", json!({
+        "do": "confirm", "title": "Disconnect this box from the store?",
+        "text": "New checkouts stop arriving here. Anything already in your box stays, with its Undo.",
+        "confirm": "Disconnect", "then": { "do": "store.disconnect" }
+    }), json!({ "if": ".data.store_orders.connected == true" }));
+    ab::action("store.disconnect", |_, _| {
+        ab::shell(&runner("disconnect"), json!({ "timeout": 20 }), |_, err| {
+            ab::notify(err.map(|e| format!("Could not disconnect: {e}")).unwrap_or_else(|| "Disconnected from the store".into()));
+            refresh();
+        });
     });
     ab::action("store.poll", |_, _| poll());
     ab::action("store.undo", |args, _| {

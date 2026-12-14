@@ -142,7 +142,12 @@ fn main() {
             open_main(cx);
         }
     });
-    app.run(|cx: &mut App| {
+    // `abox://` links (bundle.sh registers the scheme) arrive here, also the one that launched the app.
+    let (url_tx, url_rx) = flume::unbounded::<Vec<String>>();
+    app.on_open_urls(move |urls| {
+        let _ = url_tx.send(urls);
+    });
+    app.run(move |cx: &mut App| {
         gpui_kit::init(cx);
         terminal::init(cx);
         // The component kit's light or dark look (the app's own colors are `theme`).
@@ -152,5 +157,24 @@ fn main() {
         cx.on_action(|_: &workspace::Quit, cx| cx.quit());
         workspace::set_menu_bar(&settings, cx);
         open_main(cx);
+        cx.spawn(async move |cx| {
+            while let Ok(urls) = url_rx.recv_async().await {
+                let _ = cx.update(|cx| urls.iter().for_each(|u| open_system_url(u, cx)));
+            }
+        })
+        .detach();
     });
+}
+
+/** Hands a URL the system opened in a.box to the main window's workspace (opening the window first if it was closed). */
+fn open_system_url(url: &str, cx: &mut App) {
+    if !cx.windows().iter().any(|w| w.downcast::<Shell>().is_some()) {
+        open_main(cx);
+    }
+    for w in cx.windows() {
+        if let Some(h) = w.downcast::<Shell>() {
+            let _ = h.update(cx, |shell, window, cx| shell.ws.clone().update(cx, |ws, cx| ws.open_system_url(url, window, cx)));
+            return;
+        }
+    }
 }

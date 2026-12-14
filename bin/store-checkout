@@ -23,6 +23,11 @@
                                      start `run`, in the background
   store-checkout report-box [--force]   tell the store what this box has (core, capabilities, scripts, patch ids);
                                      `next` does it when anything changed or every 5 minutes
+  store-checkout connect --link URL [--yes] | --code ABCD-EFGH | (device code)   connect this box to the store
+                                     (abox://store/connect links; a code from the store page; or a code this box
+                                     shows); writes store.json (mode 600). `disconnect` forgets it
+  store-checkout listen              the live link: holds the store's stream open and claims orders, undos and
+                                     updates within a second (a.box keeps it running; the 30s poll is the fallback)
   store-checkout status [ORDER]      what a run has done so far (status.json), or every run's
   store-checkout instance start|stop [--before] --order ORDER   the test instance an agent drives (abx)
 
@@ -959,6 +964,8 @@ class Run:
                     if "cancelled" in str(e):
                         self.stop_for_store("cancelled", "Cancelled in the store")
                     self.stop_for_store("skipped", "This checkout is for another box; this box left it alone")
+            if self.store:
+                report_activity(self.store, self, status)
 
     def stop_for_store(self, status, message):
         """The store says this order is not ours to run (cancelled, or another box's): stop without touching the box."""
@@ -3333,6 +3340,18 @@ def _sdk_functions(src):
     return out
 
 
+def box_names():
+    """This Mac's name as people know it (ComputerName) and its a.box host id."""
+    try:
+        sys.path.insert(0, str(BIN))
+        import abxcfg  # noqa: PLC0415
+        host = abxcfg.host_id()
+    except Exception:  # noqa: BLE001
+        host = os.uname().nodename
+    name = sh(["scutil", "--get", "ComputerName"])[1].strip() if sys.platform == "darwin" else os.uname().nodename
+    return (name or host)[:80], host[:120]
+
+
 def box_facts(box):
     """What the store checks listings' `requires` against, in their vocabulary, read from this box itself."""
     caps = set(INSPECT_FALLBACK)
@@ -3367,16 +3386,10 @@ def box_facts(box):
     scripts = sorted({*box.scripts(), *(user.get("scripts") or {}).keys()}
                      | ({"quest_rail.rs"} if (user.get("factory") or {}).get("quest_rail") is not False else set())
                      | ({"store_orders.rs"} if (user.get("store") or {}).get("orders") is not False else set()))
-    try:
-        sys.path.insert(0, str(BIN))
-        import abxcfg  # noqa: PLC0415
-        host = abxcfg.host_id()
-    except Exception:  # noqa: BLE001
-        host = os.uname().nodename
-    name = sh(["scutil", "--get", "ComputerName"])[1].strip() if sys.platform == "darwin" else os.uname().nodename
+    name, host = box_names()
     core = box.core_sha()
     caps |= {"runner:order-kinds:install", "runner:order-kinds:update", "runner:order-kinds:remove"}
-    return {"coreSha": core, "boxName": (name or host)[:80], "host": host[:120],
+    return {"coreSha": core, "boxName": name, "host": host,
             "aboxVersion": f"main@{core[:12]}", "capabilities": sorted(caps)[:1000], "scripts": scripts[:500],
             "settingsPatchIds": list(dict.fromkeys(box.settings_summary().get("patch_ids", [])))[:500]}
 
@@ -3414,52 +3427,481 @@ def archive_stale(box, order):
 
 def cmd_next(box, store, args):
     """Starts an undo the store asked for, else claims and starts the next order. Prints what it did as JSON."""
+    r = next_work(box, store)
+    print(json.dumps(r))
+    return 1 if r.get("error") else 0
+
+
+def next_work(box, store, facts=True):
+    """One claim-and-start: an undo the store asked for, else the next order. `facts` sends report_box first (the
+    live link sends it on connect instead, so a nudge claims at once)."""
     if not store.ok:
-        print(json.dumps({"started": None, "reason": "no store.json"}))
-        return 0
+        return {"started": None, "reason": "no store.json"}
     box.runs.mkdir(parents=True, exist_ok=True)
-    claim = open(box.runs / "next.lock", "a")
-    try:
-        fcntl.flock(claim, fcntl.LOCK_EX | fcntl.LOCK_NB)  # held until exit: one claim-and-start at a time
-    except OSError:
-        print(json.dumps({"started": None, "reason": "another poll is claiming"}))
-        return 0
-    try:
-        me = report_box(box, store) or {}
-    except Exception as e:  # noqa: BLE001
+    with open(box.runs / "next.lock", "a") as claim:
+        try:
+            fcntl.flock(claim, fcntl.LOCK_EX | fcntl.LOCK_NB)  # one claim-and-start at a time
+        except OSError:
+            return {"started": None, "reason": "another poll is claiming", "contended": True}
         me = (read_json_file(box.runs / "box-facts.json") or {}).get("box") or {}
-        print(f"store-checkout: report_box: {e}", file=sys.stderr)
-    reap(box, store)
-    if busy(box):
-        print(json.dumps({"started": None, "reason": "a checkout is already running"}))
-        return 0
-    try:
-        req = store.action("undo_requested") or {}
-    except Exception:  # noqa: BLE001
-        req = {}
-    order = req.get("order")
-    if order:
+        if facts:
+            try:
+                me = report_box(box, store) or me
+            except Exception as e:  # noqa: BLE001
+                print(f"store-checkout: report_box: {e}", file=sys.stderr)
+        reap(box, store)
+        if busy(box):
+            return {"started": None, "reason": "a checkout is already running", "busy": True}
+        try:
+            req = store.action("undo_requested") or {}
+        except Exception:  # noqa: BLE001
+            req = {}
+        order = req.get("order")
+        if order:
+            run = Run(box, order, store)
+            pid = spawn_run(box, run, "undo", run.id, "--order-file", str(run.dir / "order.json"))
+            return {"started": "undo", "order": run.id, "pid": pid}
+        try:
+            order = (store.action("next_order") or {}).get("order")
+        except Exception as e:  # noqa: BLE001
+            return {"started": None, "reason": str(e)[:300], "error": True}
+        if not order:
+            return {"started": None, "reason": "no queued orders"}
+        if order.get("targetBoxId") and me.get("id") and order["targetBoxId"] != me["id"]:
+            return {"started": None, "reason": f"order {order.get('id')} is for another box"}
+        archive_stale(box, order)
         run = Run(box, order, store)
-        pid = spawn_run(box, run, "undo", run.id, "--order-file", str(run.dir / "order.json"))
-        print(json.dumps({"started": "undo", "order": run.id, "pid": pid}))
-        return 0
+        try:
+            run.set("claimed", "Picked up by your box")
+        except SystemExit:
+            return {"started": None, "reason": f"order {run.id} was cancelled or is for another box"}
+        pid = spawn_run(box, run, "run", run.id, "--order-file", str(run.dir / "order.json"))
+        return {"started": "run", "order": run.id, "pid": pid}
+
+
+# ---------------------------------------------------------------- connecting to the store, and the live link
+
+STORE_PROD = "https://abox-store.redo.builders"
+STORE_NAME = "ade"
+CONNECT_CODE_RE = re.compile(r"^abxc_[A-Za-z0-9_-]{20,128}$")
+USER_CODE_RE = re.compile(r"^[A-Za-z]{4}-?[A-Za-z]{4}$")
+HOST_RE = re.compile(r"^(?=.{1,253}$)[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$")
+CONNECT_ERRORS = {
+    "CODE_EXPIRED": "That connect link expired. Press Connect your box in the store again.",
+    "CODE_USED": "That connect link was already used. Press Connect your box in the store again.",
+    "CODE_UNKNOWN": "The store doesn't know that code. Check it, or press Connect your box in the store again.",
+    "CODE_DENIED": "The store said this box isn't yours (Not mine was pressed).",
+    "TOO_MANY_TRIES": "Too many tries. Wait a few minutes, then connect again.",
+}
+
+
+def store_origin(v):
+    """A store origin this box will talk to: https, or http only on this Mac (localhost); nothing but scheme and host."""
+    from urllib.parse import urlsplit  # noqa: PLC0415
+    if not isinstance(v, str) or len(v) > 300 or CONTROL_RE.search(v) or " " in v:
+        raise Refused("that store address is not a URL")
+    u = urlsplit(v.strip())
+    host = (u.hostname or "").lower()
+    loopback = host in ("localhost", "127.0.0.1", "::1") or host.endswith(".localhost")
+    if u.username or u.password or u.query or u.fragment or u.path not in ("", "/"):
+        raise Refused(f"{v[:80]!r} is not a store origin (scheme and host only)")
+    if u.scheme == "https" and (HOST_RE.match(host) or host in ("127.0.0.1", "::1")):
+        pass
+    elif not (u.scheme == "http" and loopback):
+        raise Refused(f"{v[:80]!r} is not a store this box connects to (https, or http on localhost)")
     try:
-        order = (store.action("next_order") or {}).get("order")
-    except Exception as e:  # noqa: BLE001
-        print(json.dumps({"started": None, "reason": str(e)[:300]}))
+        port = u.port
+    except ValueError as e:
+        raise Refused(f"{v[:80]!r} has a bad port") from e
+    shown = f"[{host}]" if ":" in host else host
+    return f"{u.scheme}://{shown}" + (f":{port}" if port else "")
+
+
+def parse_connect_link(link):
+    """`abox://store/connect?v=1&store=<origin>&code=abxc_…` as (store origin, code)."""
+    from urllib.parse import parse_qs, urlsplit  # noqa: PLC0415
+    u = urlsplit(link or "")
+    if u.scheme != "abox" or u.netloc != "store" or u.path.rstrip("/") != "/connect":
+        raise Refused("that is not an a.box store connect link")
+    q = {k: v[-1] for k, v in parse_qs(u.query).items()}
+    if q.get("v", "1") != "1":
+        raise Refused("Update a.box to connect to this store")
+    code = q.get("code") or ""
+    if not CONNECT_CODE_RE.match(code):
+        raise Refused("the connect link has no valid code")
+    return store_origin(q.get("store") or ""), code
+
+
+def connect_call(origin, path, body, token=None, timeout=30):
+    """POST <store>/api/box/connect/<path>: (status, json)."""
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(f"{origin}/api/box/connect/{path}", data=json.dumps(body).encode(), method="POST", headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read().decode() or "{}")
+    except urllib.error.HTTPError as e:
+        try:
+            data = json.loads(e.read().decode() or "{}")
+        except ValueError:
+            data = {}
+        if e.code == 429:
+            data.setdefault("retryAfter", e.headers.get("Retry-After"))
+        return e.code, data if isinstance(data, dict) else {}
+    except (urllib.error.URLError, OSError) as e:
+        host = origin.split("://", 1)[-1]
+        raise Refused(f"Could not reach the store at {host} ({getattr(e, 'reason', e)})") from e
+
+
+def connect_error(status, data):
+    code = str(data.get("code") or "")
+    return CONNECT_ERRORS.get(code) or clean_text(data.get("error") or f"The store said HTTP {status}", 300)
+
+
+def current_store(box):
+    try:
+        return json.loads((box.settings / "store.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def write_store_json(box, data):
+    """store.json, mode 600 from the first byte, swapped in whole so a reader never sees half of it."""
+    box.settings.mkdir(parents=True, exist_ok=True)
+    tmp = box.settings / f".store.json.{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(json.dumps(data, indent=2) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, box.settings / "store.json")
+
+
+def finish_connect(box, origin, r):
+    """Writes store.json from an exchange/token answer (url is the origin this box called, never the answer's)."""
+    token = r.get("token") or ""
+    if not isinstance(token, str) or not token.startswith("abx_") or len(token) > 200 or CONTROL_RE.search(token):
+        raise Refused("the store's answer had no box token")
+    box_ = r.get("box") if isinstance(r.get("box"), dict) else {}
+    account = r.get("account") if isinstance(r.get("account"), dict) else {}
+    info = {"id": clean_text(box_.get("id"), 80), "label": clean_text(box_.get("label"), 80)}
+    who = {"email": clean_text(account.get("email"), 200), "name": clean_text(account.get("name"), 120)}
+    write_store_json(box, {"url": origin, "token": token, "box": info, "account": who, "connectedAt": now()})
+    try:
+        (box.runs / "box-facts.json").unlink()  # a new box id: the next report_box goes out whatever the digest
+    except OSError:
+        pass
+    return {"connected": {"store": origin, "host": origin.split("://", 1)[-1], "storeName": STORE_NAME, "box": info, "account": who}}
+
+
+def rotate_token(box, origin):
+    """The current token when it is for this same store: the store then keeps this box's id and rotates its secret."""
+    cur = current_store(box)
+    return cur.get("token") if (cur.get("url") or "").rstrip("/") == origin else None
+
+
+def cmd_connect(box, args):
+    """Connect this box to a store; prints one JSON line per step ({confirm}, {device}, {connected} or {error})."""
+    def out(obj):
+        print(json.dumps(obj), flush=True)
+
+    name, host = box_names()
+    try:
+        if args.link:
+            origin, code = parse_connect_link(args.link)
+            if not args.yes:
+                st, r = connect_call(origin, "preview", {"code": code})
+                if st != 200:
+                    raise Refused(connect_error(st, r))
+                acct = r.get("account") if isinstance(r.get("account"), dict) else {}
+                cur = (current_store(box).get("url") or "").rstrip("/")
+                out({"confirm": {"store": origin, "host": origin.split("://", 1)[-1], "storeName": STORE_NAME,
+                                 "email": clean_text(acct.get("email"), 200), "name": clean_text(acct.get("name"), 120),
+                                 "replacing": cur if cur and cur != origin else None}})
+                return 0
+            st, r = connect_call(origin, "exchange", {"code": code, "boxName": name, "host": host}, token=rotate_token(box, origin))
+            if st != 200:
+                raise Refused(connect_error(st, r))
+            out(finish_connect(box, origin, r))
+            return 0
+        origin = store_origin(args.store or current_store(box).get("url") or STORE_PROD)
+        if args.code:
+            code = re.sub(r"[\s-]", "", args.code).upper()
+            if not USER_CODE_RE.match(code):
+                raise Refused("A store code looks like ABCD-EFGH")
+            st, r = connect_call(origin, "exchange", {"userCode": code, "boxName": name, "host": host}, token=rotate_token(box, origin))
+            if st != 200:
+                raise Refused(connect_error(st, r))
+            out(finish_connect(box, origin, r))
+            return 0
+        st, r = connect_call(origin, "device", {"boxName": name, "host": host})
+        if st != 200 or not r.get("deviceCode"):
+            raise Refused(connect_error(st, r))
+        ver = r.get("verificationUrl") or ""
+        if not (isinstance(ver, str) and ver.startswith(origin + "/")):
+            ver = f"{origin}/?connect={r.get('userCode', '')}"
+        out({"device": {"userCode": clean_text(r.get("userCode"), 20), "verificationUrl": ver, "store": origin,
+                        "host": origin.split("://", 1)[-1], "expiresAt": r.get("expiresAt")}})
+        deadline = time.time() + 660
+        interval = float(r.get("interval") or 2)
+        while time.time() < deadline:
+            st, t = connect_call(origin, "token", {"deviceCode": r["deviceCode"], "waitSeconds": 25}, token=rotate_token(box, origin), timeout=40)
+            if st == 200 and t.get("status") == "approved":
+                out(finish_connect(box, origin, t))
+                return 0
+            if st == 200 and t.get("status") == "pending":
+                interval = float(t.get("interval") or interval)
+                time.sleep(min(max(interval, 0.5), 10) if st == 200 else interval)
+                continue
+            if st == 429:
+                time.sleep(min(float(t.get("retryAfter") or 10), 60))
+                continue
+            raise Refused(connect_error(st, t))
+        raise Refused(CONNECT_ERRORS["CODE_EXPIRED"])
+    except Refused as e:
+        out({"error": str(e)})
         return 1
-    if not order:
-        print(json.dumps({"started": None, "reason": "no queued orders"}))
-        return 0
-    if order.get("targetBoxId") and me.get("id") and order["targetBoxId"] != me["id"]:
-        print(json.dumps({"started": None, "reason": f"order {order.get('id')} is for another box"}))
-        return 0
-    archive_stale(box, order)
-    run = Run(box, order, store)
-    run.set("claimed", "Picked up by your box")
-    pid = spawn_run(box, run, "run", run.id, "--order-file", str(run.dir / "order.json"))
-    print(json.dumps({"started": "run", "order": run.id, "pid": pid}))
+
+
+def cmd_disconnect(box, args):
+    f = box.settings / "store.json"
+    cur = current_store(box)
+    if f.exists():
+        f.unlink()
+    print(json.dumps({"disconnected": bool(cur), "store": cur.get("url")}))
     return 0
+
+
+ACTIVITY_PHASE = {"claimed": "planning", "planning": "planning", "plan_ready": "planning", "applying": "applying",
+                  "adapting": "adapting", "verifying": "verifying", "adopting": "adopting", "undoing": "undoing"}
+ACTIVITY_LABEL = {"claimed": "Picked up", "planning": "Planning", "plan_ready": "Plan ready", "applying": "Applying",
+                  "adapting": "Adapting", "verifying": "Checking", "adopting": "Adding to your box", "undoing": "Taking out"}
+
+
+def report_activity(store, run, status):
+    """What this box is doing right now, for the person's open store tabs (best-effort; older stores lack it)."""
+    if not store or getattr(store, "no_activity", False):
+        return
+    act = None
+    if status in ACTIVITY_PHASE:
+        act = {"orderId": run.id, "label": clean_text(f"{ACTIVITY_LABEL[status]} {order_title(run.order)}", 160),
+               "phase": ACTIVITY_PHASE[status]}
+        checks = run.report.get("checks") or []
+        if status == "verifying" and checks:
+            act.update(done=sum(1 for c in checks if c.get("passed")), total=len(checks))
+    try:
+        store.api("report_activity", {"activity": act}, timeout=5)
+    except Exception as e:  # noqa: BLE001
+        if "HTTP 404" in str(e) or "HTTP 403" in str(e):
+            store.no_activity = True
+
+
+class LinkReader:
+    """Holds `GET <store>/api/box/stream` open on a thread and turns it into (gen, kind, value) on a queue."""
+
+    def __init__(self, url, token, q, gen, silence=45):
+        import threading  # noqa: PLC0415
+        self.url, self.token, self.q, self.gen, self.silence = url, token, q, gen, silence
+        self.resp = None
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def put(self, kind, value=None):
+        self.q.put((self.gen, kind, value))
+
+    def run(self):
+        req = urllib.request.Request(f"{self.url}/api/box/stream", headers={
+            "Authorization": f"Bearer {self.token}", "Accept": "text/event-stream", "Cache-Control": "no-cache"})
+        try:
+            self.resp = urllib.request.urlopen(req, timeout=self.silence)
+        except urllib.error.HTTPError as e:
+            self.put("http", {"status": e.code, "retry": e.headers.get("Retry-After")})
+            return
+        except Exception as e:  # noqa: BLE001
+            self.put("down", str(getattr(e, "reason", e))[:200])
+            return
+        self.put("open")
+        event, data = "message", []
+        try:
+            while True:
+                raw = self.resp.readline()
+                if not raw:
+                    break
+                line = raw.decode("utf-8", "replace").rstrip("\r\n")
+                if not line:
+                    if data or event != "message":
+                        self.put("event", (event, "\n".join(data)))
+                    event, data = "message", []
+                elif line.startswith(":"):
+                    self.put("ping")
+                else:
+                    field, _, value = line.partition(":")
+                    value = value[1:] if value.startswith(" ") else value
+                    if field == "event":
+                        event = value
+                    elif field == "data":
+                        data.append(value)
+                    elif field == "retry" and value.isdigit():
+                        self.put("retry", int(value) / 1000)
+        except Exception as e:  # noqa: BLE001  (a read timeout is 45 s of silence)
+            self.put("down", f"no word from the store for {self.silence}s" if "timed out" in str(e) else str(e)[:200])
+            return
+        self.put("down", "the store closed the stream")
+
+    def close(self):
+        try:
+            if self.resp is not None:
+                import socket  # noqa: PLC0415
+                self.resp.fp.raw._sock.shutdown(socket.SHUT_RDWR)  # wakes the reader thread now
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def cmd_listen(box, args):
+    """The live link: holds the store's stream open and claims within a second of an order, undo or update; writes
+    its state to store-checkouts/link.json (the app shows it and polls only while the link is down)."""
+    import queue  # noqa: PLC0415
+    import random  # noqa: PLC0415
+    box.runs.mkdir(parents=True, exist_ok=True)
+    lock = open(box.runs / "link.lock", "a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print(json.dumps({"listening": False, "reason": "already listening"}))
+        return 0
+    keepalive = box.runs / "link-keepalive"
+    q = queue.Queue()
+    st = {"pid": os.getpid(), "state": "connecting", "since": now(), "pickups": []}
+    gen, reader, cfg_key = 0, None, None
+    store = None
+    attempt, next_try, opened_at, last_word = 0, 0.0, 0.0, 0.0
+    pending, pending_why, pending_at, last_claim, last_beat = False, None, 0.0, 0.0, 0.0
+    retry_hint, waiting = None, False
+
+    def save(**kv):
+        nonlocal last_beat
+        st.update(kv)
+        st["beatAt"] = time.time()
+        last_beat = st["beatAt"]
+        write_json(box.runs / "link.json", st)
+
+    def log(msg):
+        print(f"{now()} {msg}", flush=True)
+
+    def drop(state, **kv):
+        nonlocal reader, gen
+        if reader:
+            reader.close()
+        reader, gen = None, gen + 1
+        save(state=state, since=now(), **kv)
+
+    save()
+    log(f"listening for {box.settings}")
+    while True:
+        t = time.time()
+        if not args.no_keepalive and (not keepalive.exists() or t - keepalive.stat().st_mtime > 90):
+            drop("stopped", lastError="a.box is not running")
+            log("a.box stopped refreshing the keepalive; exiting")
+            return 0
+        cfg = current_store(box)
+        key = (cfg.get("url"), cfg.get("token"))
+        if not cfg.get("url") or not cfg.get("token"):
+            drop("stopped", lastError="not connected")
+            log("store.json is gone; exiting")
+            return 0
+        if key != cfg_key:  # first run, or connected anew: fresh link, fresh backoff
+            cfg_key, attempt, next_try = key, 0, 0.0
+            store = Store(box)
+            drop("connecting", store=store.url, box=cfg.get("box"), lastError=None)
+        if st["state"] in ("connecting", "offline", "unsupported") and reader is None and t >= next_try:
+            gen += 1
+            reader = LinkReader(store.url, store.token, q, gen)
+            save(state="connecting", nextRetryAt=None)
+        try:
+            g, kind, value = q.get(timeout=0.25 if pending and not waiting else 1.0)
+        except queue.Empty:
+            g, kind, value = None, None, None
+        t = time.time()
+        if g is not None and g != gen:
+            continue  # an old stream
+        if kind in ("open", "ping", "event"):
+            last_word = t
+        if kind == "open":
+            opened_at = t
+            log("stream open")
+        elif kind == "event":
+            name, data = value
+            try:
+                payload = json.loads(data) if data else {}
+            except ValueError:
+                payload = {}
+            if name == "hello":
+                attempt, retry_hint = 0, None
+                save(state="live", since=now(), box=payload.get("box") or st.get("box"), lastError=None, nextRetryAt=None)
+                log(f"live as {(payload.get('box') or {}).get('label')}")
+                try:
+                    last = read_json_file(box.runs / "box-facts.json") or {}
+                    report_box(box, store, force=t - last.get("sentAt", 0) > 30)
+                except Exception as e:  # noqa: BLE001
+                    log(f"report_box: {e}")
+                pending, pending_why, pending_at = True, {"event": "hello"}, t
+            elif name in ("order", "undo", "update"):
+                pending, pending_why, pending_at = True, {"event": name, "orderId": payload.get("orderId")}, t
+                log(f"event {name} {payload.get('orderId') or ''}")
+                save(lastEventAt=now())
+            elif name == "revoked":
+                drop("revoked", lastError="Disconnected from store: this box's token was revoked")
+                log("token revoked")
+        elif kind == "retry":
+            retry_hint = value
+        elif kind in ("down", "http"):
+            status = (value or {}).get("status") if kind == "http" else None
+            if status in (401, 403):
+                drop("revoked", lastError="Disconnected from store: the store refused this box's token")
+                log(f"stream HTTP {status}: revoked")
+            else:
+                if opened_at and t - opened_at >= 60:
+                    attempt = 0
+                delay = 300 if status == 404 else min(30, 2 ** attempt) * (1 + random.random() * 0.3)
+                if retry_hint and status != 404:
+                    delay = max(delay, retry_hint)
+                attempt += 1
+                next_try = t + delay
+                why = f"HTTP {status}" if status else str(value)
+                drop("unsupported" if status == 404 else "offline", lastError=why, nextRetryAt=next_try)
+                log(f"stream down ({why}); again in {delay:.1f}s")
+            opened_at = 0.0
+        if st["state"] == "live" and last_word and t - last_word > 45:
+            drop("offline", lastError="no word from the store for 45s", nextRetryAt=t)
+            next_try = t
+        if st["state"] == "live" and not pending and t - last_claim > 300:
+            pending, pending_why, pending_at = True, {"event": "sweep"}, t  # a missed hint never waits long
+        if pending and store is not None and st["state"] != "revoked":
+            last_claim = t
+            try:
+                r = next_work(box, store, facts=False)
+            except SystemExit:
+                r = {"started": None, "reason": "stopped"}
+            except Exception as e:  # noqa: BLE001
+                r = {"started": None, "reason": str(e)[:200], "error": True}
+            waiting = bool(r.get("busy"))
+            if not (r.get("busy") or r.get("contended") or r.get("error")):
+                pending = bool(r.get("started"))  # once it ends, look again for what queued meanwhile
+                if pending_why and (r.get("started") or pending_why.get("event") not in ("sweep", "after-run")):
+                    done = time.time()
+                    pick = {**pending_why, "eventAt": pending_at, "doneAt": done, "ms": round((done - pending_at) * 1000),
+                            "started": r.get("started"), "order": r.get("order"), "reason": r.get("reason")}
+                    st["pickups"] = (st["pickups"] + [pick])[-10:]
+                    log(f"{pick['event']}: {r.get('started') or r.get('reason')} {r.get('order') or ''} in {pick['ms']} ms")
+                    save()
+                pending_why = {"event": "after-run"} if pending else None
+                pending_at = time.time()
+            elif r.get("error"):
+                log(f"claim: {r.get('reason')}")
+                pending = st["state"] == "live"
+        if time.time() - last_beat > 10:
+            save()
 
 
 def load_run(box, store, args):
@@ -3513,11 +3955,21 @@ def main():
     p.add_argument("--before", action="store_true")
     p.add_argument("--order", required=True)
     sub.add_parser("sync-pieces").add_argument("--order", required=True)
+    p = sub.add_parser("connect", help="connect this box to a store: --link ABOX_URL, --code ABCD-EFGH, or a device code")
+    p.add_argument("--link", help="an abox://store/connect link (prints {confirm} first; --yes connects)")
+    p.add_argument("--yes", action="store_true")
+    p.add_argument("--code", help="the code the store page shows (ABCD-EFGH)")
+    p.add_argument("--store", help=f"store origin for --code and the device code (default: the current one, else {STORE_PROD})")
+    sub.add_parser("disconnect", help="forget this box's store token (store.json)")
+    sub.add_parser("listen", help="hold the store's live stream open and claim work the moment it arrives").add_argument(
+        "--no-keepalive", action="store_true", help="keep running without a.box refreshing store-checkouts/link-keepalive")
     args = ap.parse_args()
     box = Box(args.repo, args.settings_dir)
     Run.sargs = lambda self: f"--repo {self.box.repo} --settings-dir {self.box.settings} --order {self.short}"
     if args.cmd in ("instance", "sync-pieces"):
         return cmd_instance(box, args)
+    if args.cmd in ("connect", "disconnect", "listen"):
+        return {"connect": cmd_connect, "disconnect": cmd_disconnect, "listen": cmd_listen}[args.cmd](box, args)
     ensure_identity(box.repo)
     store = Store(box, args.store_url)
     return cmd_main(box, store, args)
