@@ -680,6 +680,13 @@ def apply_ops(target, ops, label, changes, old_labels=()):
                 for k in reversed(path):
                     nested = {k: nested}
                 text = merge_leaves(text, [], nested, False, changes)
+        elif kind == "prune":
+            path = json.loads(rest)
+            span = value_span(text, path)
+            if span is not None and jsonc_load(text[span[0]:span[1]]) == {}:
+                changes.append({"kind": "leaf_remove", "path": path, "before": {}})
+                text = remove_span(text, *member_span(text, path))
+            continue
         notes.append(f"{'removed' if new is MISSING else 'set'} {unit_words(key)}")
     for old in old_labels:
         text = remove_label_comment(text, clean_text(old, 120))
@@ -1485,7 +1492,10 @@ def change_ops(run, target):
     forced = set(run.report.get("forcedUnits") or [])
     if removing:  # a remove takes the listing's patch entries out by id, changed or not (the contract)
         forced |= {k for k in keys if k.startswith("patch:") and ours.get(k) is not MISSING}
-    return merge3(base, theirs, ours, forced=forced, keep_on_conflict=keys)[:2]
+    ops, outcomes, _ = merge3(base, theirs, ours, forced=forced, keep_on_conflict=keys)
+    if removing:
+        ops += [("prune:" + json.dumps(p), MISSING) for p in sorted(saved.get("prune") or [], key=len, reverse=True)]
+    return ops, outcomes
 
 
 def apply_to_settings_dir(run, target, label, changes=None):
@@ -1981,7 +1991,7 @@ def plan_change(run):
     run.set("planning", "Working out what to update" if kind == "update" else "Working out what to take out")
     core = box.core_sha()
     base_all, theirs_all, listed_all, kinds, unit_items, restore, owners_all, items, refused = {}, {}, {}, {}, {}, {}, [], [], []
-    code_change, own_hard = False, []
+    code_change, own_hard, prune = False, [], []
     for it in order.get("items") or []:
         title = clean_text(it.get("title") or it.get("slug"), 120)
         owners = listing_runs(box, it, exclude=run.dir)
@@ -2016,6 +2026,8 @@ def plan_change(run):
                 # The oldest edit at or above this leaf says what was there before the listing (a merge may record a
                 # whole new object, one level up).
                 c = next((c for c in recorded if path[:len(c["path"])] == c["path"]), None)
+                if c and not c.get("had", c["kind"] == "leaf_remove") and len(c["path"]) < len(path) and c["path"] not in prune:
+                    prune.append(c["path"])  # an object the listing made: it goes too once empty
                 if c and c.get("had", c["kind"] == "leaf_remove"):
                     v = c.get("before")
                     for seg in path[len(c["path"]):]:
@@ -2049,7 +2061,7 @@ def plan_change(run):
     conflicts = []
     if kind == "update":
         _, _, conflicts = merge3(base_all, theirs_all, ours, keep_on_conflict={k for k in keys if kinds.get(k) == "state_defaults"})
-    run.save("units.json", {"base": base_all, "listed": listed_all, "kinds": kinds, "restore": restore, "unitItems": unit_items, "codeChange": code_change,
+    run.save("units.json", {"base": base_all, "listed": listed_all, "kinds": kinds, "prune": prune, "restore": restore, "unitItems": unit_items, "codeChange": code_change,
                             "owners": [d.name for d in owners_all], "drops": drops,
                             "ownerTitles": [(read_json_file(d / "status.json") or {}).get("title") or "" for d in owners_all]})
     if conflicts and order_automatic(order):
