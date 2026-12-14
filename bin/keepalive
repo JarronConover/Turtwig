@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# keepalive NAME CMD: run a box service's command forever, restarting it when it exits, with backoff
+# (2s doubling to 60s; a run that lasted 5 minutes resets it). boot wraps services marked "restart": true
+# in it, and boot --services (run by `chat supervise` every pass) recreates the tmux session if it's gone.
+set -u
+. "$(dirname "$0")/env.sh"
+name=$1
+cmd=$2
+delay=2
+while true; do
+  started=$(date +%s)
+  bash -c "$cmd"
+  code=$?
+  ran=$(( $(date +%s) - started ))
+  [ "$ran" -ge 300 ] && delay=2
+  log "service $name exited (code $code after ${ran}s); restarting in ${delay}s"
+  sleep "$delay"
+  delay=$(( delay * 2 > 60 ? 60 : delay * 2 ))
+done

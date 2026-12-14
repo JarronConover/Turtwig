@@ -2250,6 +2250,11 @@ def cmd_supervise(args):
     kept, and sending to it resumes it."""
     while True:
         pull_state()
+        # Services marked "restart": true (the factory sync) come back if their tmux session is gone.
+        try:
+            run([str(Path(__file__).resolve().parent / "boot"), "--services"], check=False, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as err:  # never let it stop the supervisor
+            print(f"{now()} service check failed: {one_line(err)}", flush=True)
         table = None
         for chat in all_chats():
             if chat["host"] != HOST or chat["status"] != "running":

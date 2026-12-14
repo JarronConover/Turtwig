@@ -589,10 +589,17 @@ pub fn set_reload(conn: &Connection, pending: bool, note: Option<&str>) -> rusql
     })
 }
 
+/** The ingester's heartbeat: set after every completed sync pass, so "synced N ago" is real. */
+pub fn mark_synced(conn: &Connection, now: f64) -> rusqlite::Result<i64> {
+    with_immediate_tx(conn, |conn| {
+        meta_set(conn, "last_sync_at", &format!("{now:.3}"))?;
+        bump_rev(conn)
+    })
+}
+
 pub fn request_refresh(conn: &Connection, clear_reload: bool, now: f64) -> rusqlite::Result<i64> {
     with_immediate_tx(conn, |conn| {
     meta_set(conn, "refresh_requested_at", &format!("{now:.3}"))?;
-    meta_set(conn, "last_sync_at", &format!("{now:.3}"))?;
     if clear_reload {
         meta_set(conn, "pending_reload", "0")?;
         meta_set(conn, "pending_reload_note", "")?;
@@ -1133,6 +1140,16 @@ pub fn cli(args: &[String]) -> i32 {
                 }
             }
         }
+        Some("synced") => match mark_synced(&conn, now) {
+            Ok(rev) => {
+                println!("{}", json!({"ok": true, "rev": rev}));
+                0
+            }
+            Err(e) => {
+                eprintln!("factory synced: {e}");
+                1
+            }
+        },
         Some("refresh") => {
             let clear = args.iter().any(|a| a == "--clear-reload");
             match request_refresh(&conn, clear, now) {

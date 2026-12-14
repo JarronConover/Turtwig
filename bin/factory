@@ -19,6 +19,7 @@ Commands:
   factory release LEG_ID [--owner OWNER]
   factory set-reload --pending | --clear [--note TEXT]
   factory refresh [--clear-reload]
+  factory synced
 """
 import argparse
 import json
@@ -156,6 +157,8 @@ def main():
     rf = sub.add_parser("refresh")
     rf.add_argument("--clear-reload", action="store_true")
 
+    sub.add_parser("synced")
+
     a = ap.parse_args()
     if a.cmd == "snapshot":
         return dispatch(["snapshot"])
@@ -207,6 +210,8 @@ def main():
         return dispatch(["set-reload"], {"pending": pending, "note": a.note})
     if a.cmd == "refresh":
         return dispatch(["refresh"] + (["--clear-reload"] if a.clear_reload else []))
+    if a.cmd == "synced":
+        return dispatch(["synced"])
     return 2
 
 

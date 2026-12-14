@@ -79,7 +79,9 @@ BOX_BOOT = {
                                         "--socket={agent_home}/ts/tailscaled.sock --port=0 2>&1 | tee -a {agent_home}/log/ts.log"},
         {"name": "agent-box-gc", "cmd": "{agent_box_dir}/bin/git-gc"},
         {"name": "agent-box-memguard", "cmd": "{agent_box_dir}/bin/memguard"},
-        {"name": "agent-box-factory", "cmd": "{agent_box_dir}/bin/factory-ingest --loop --webhook-port 8795 2>&1 | tee -a {agent_home}/log/factory-ingest.log"},
+        # The Quest Rail's deterministic sync: restarted on exit (bin/keepalive) and recreated by `chat supervise`.
+        {"name": "agent-box-factory", "restart": True,
+         "cmd": "{agent_box_dir}/bin/factory-ingest --loop --webhook-port 8795 2>&1 | tee -a {agent_home}/log/factory-ingest.log"},
     ],
 }
 

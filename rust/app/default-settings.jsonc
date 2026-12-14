@@ -3673,7 +3673,7 @@
                 { "type": "FactoryOrchBtn" },
                 { "type": "text", "props": { "text": "{{ if .data.quest.orch.live then \"orch live\" else \"orch dormant\" end }}" }, "style": { "font_size": 10.5, "color": "@text_faint" } },
                 { "type": "spacer" },
-                { "type": "text", "props": { "text": "synced {{ .data.quest.last_sync }}" }, "style": { "font_size": 10, "color": "@text_faint" } }
+                { "type": "text", "props": { "text": "{{ if .data.quest.sync_stale then \"sync stalled · last \" else \"synced \" end }}{{ .data.quest.last_sync }}" }, "style": { "font_size": 10, "color": "{{ if .data.quest.sync_stale then \"@warning\" else \"@text_faint\" end }}" }, "tooltip": "{{ if .data.quest.sync_stale then \"The factory sync service (factory-ingest on the box) hasn't finished a pass in over 5 minutes\" else \"Last completed factory sync pass\" end }}" }
               ]
             }
           ]

@@ -822,6 +822,7 @@ fn publish(ctx: &Value) {
             "pending_reload": pending_reload,
             "pending_reload_note": pending_reload_note,
             "last_sync": if last_sync_at > 0.0 { fmt_clock(now - last_sync_at) } else { "—".into() },
+            "sync_stale": last_sync_at <= 0.0 || now - last_sync_at > 300.0,
             "impact_global_flash": st.impact_global == 1,
             "impact_global_any": st.impact_global > 0,
             "impact_global_label": st.impact_global_label,
