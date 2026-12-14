@@ -3608,6 +3608,9 @@ def cmd_connect(box, args):
         print(json.dumps(obj), flush=True)
 
     name, host = box_names()
+    args.link = args.link or os.environ.get("ABOX_LINK")  # a.box passes the link and code in env, out of `ps`
+    args.code = args.code or os.environ.get("ABOX_CODE")
+    args.store = args.store or os.environ.get("ABOX_STORE")
     try:
         if args.link:
             origin, code = parse_connect_link(args.link)

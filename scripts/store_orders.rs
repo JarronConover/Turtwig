@@ -21,6 +21,7 @@ struct St {
     away_ticks: u32, // refreshes (5s apart) since the window last lost focus
     link_started: f64,
     keepalive_at: f64,
+    link_state: String,
 }
 
 thread_local! {
@@ -211,6 +212,10 @@ fn keep_link(dir: &str) -> Value {
         });
     }
     let state = if alive { link["state"].as_str().unwrap_or("connecting") } else { "connecting" };
+    let was = ST.with(|s| std::mem::replace(&mut s.borrow_mut().link_state, state.to_string()));
+    if state == "revoked" && was != "revoked" && !was.is_empty() {
+        ab::notify("Disconnected from store: it no longer accepts this box. Connect again from the store.");
+    }
     json!({ "state": state, "box": link["box"]["label"], "error": link["lastError"] })
 }
 
@@ -374,12 +379,12 @@ fn init() {
     });
     ab::on("url", |p, _| {
         if p["host"] == "store" && p["path"].as_str().unwrap_or("").trim_end_matches('/') == "/connect" {
-            connect("--link \"$ABOX_LINK\"", json!({}), p["url"].as_str().map(str::to_string));
+            connect("", json!({}), p["url"].as_str().map(str::to_string));
         }
     });
     ab::action("store.connect_link", |a, _| {
         let Some(url) = a["url"].as_str().map(str::to_string) else { return };
-        connect(if a["yes"] == true { "--link \"$ABOX_LINK\" --yes" } else { "--link \"$ABOX_LINK\"" }, json!({}), Some(url));
+        connect(if a["yes"] == true { "--yes" } else { "" }, json!({}), Some(url));
     });
     ab::command("Connect to store", json!({ "do": "store.connect" }), json!({}));
     ab::action("store.connect", |_, _| {
@@ -394,12 +399,10 @@ fn init() {
         let code = a["code"].as_str().unwrap_or("").trim().to_string();
         let store = a["store"].as_str().unwrap_or("").trim().to_string();
         let mut env = json!({ "ABOX_STORE": if store.is_empty() { STORE_PROD.to_string() } else { store } });
-        if code.is_empty() {
-            connect("--store \"$ABOX_STORE\"", env, None);
-        } else {
-            env["ABOX_CODE"] = json!(code);
-            connect("--store \"$ABOX_STORE\" --code \"$ABOX_CODE\"", env, None);
+        if !code.is_empty() {
+            env["ABOX_CODE"] = json!(code); // else the box shows a code to confirm in the store
         }
+        connect("", env, None);
     });
     ab::command("Disconnect from store", json!({
         "do": "confirm", "title": "Disconnect this box from the store?",
