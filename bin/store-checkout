@@ -327,6 +327,7 @@ def remove_label_comment(text, label):
 
 
 def apply_settings_pieces(path, pieces, label, changes=None):
+    label = clean_text(label, 120)
     """Applies settings_patch / settings_merge / state_defaults pieces to a settings.jsonc, keeping its comments
     except inside a top-level key that a merge rewrites. Returns notes about what it did or skipped; when given a
     `changes` list, records each edit there so undo can reverse exactly that edit."""
@@ -382,6 +383,7 @@ def apply_settings_pieces(path, pieces, label, changes=None):
 
 def undo_settings_changes(path, changes, label):
     """Reverses exactly the recorded edits, newest first; an edit changed since is kept. Returns (undone, kept)."""
+    label = clean_text(label, 120)
     text = path.read_text() if path.exists() else "{\n}\n"
     undone, kept = [], []
     for c in reversed(changes):
@@ -416,6 +418,120 @@ def undo_settings_changes(path, changes, label):
     jsonc_load(text)
     path.write_text(text)
     return undone, kept
+
+
+# ---------------------------------------------------------------- what the store sends, checked before use
+
+SHA_RE = re.compile(r"^[0-9a-f]{7,64}$")
+SCRIPT_RE = re.compile(r"^[A-Za-z0-9_-]+\.rs$")
+URL_RE = re.compile(r"^(https://[^\s]+|ssh://[^\s]+|git@[\w.-]+:[^\s]+|/[^\s]*)$")
+CONTROL_RE = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+# Settings a listing may never set: they run commands, reach the store or the daemon, or set the agents' budget.
+FORBIDDEN_SETTINGS = (("app", "restart_command"), ("app", "auto_update"), ("store",), ("connection",), ("daemon", "repos"))
+USER_LISTS = ("patch", "scripts", "keys", "commands")  # a merge would replace the user's whole list
+
+
+class Refused(ValueError):
+    """A store-provided value that is not safe to hand to git, the filesystem or a shell."""
+
+
+def clean_text(s, n=200):
+    return CONTROL_RE.sub(" ", str(s or "")).strip()[:n]
+
+
+def safe_sha(v):
+    if not isinstance(v, str) or not SHA_RE.match(v):
+        raise Refused(f"{str(v)[:80]!r} is not a commit sha")
+    return v
+
+
+def safe_ref(v):
+    if not isinstance(v, str) or not v or v.startswith("-") or ".." in v or CONTROL_RE.search(v) or " " in v or len(v) > 200:
+        raise Refused(f"{str(v)[:80]!r} is not a usable ref")
+    return v
+
+
+def safe_path(v):
+    if not isinstance(v, str) or not v or v.startswith("-") or v.startswith("/") or ".." in v or CONTROL_RE.search(v) or len(v) > 300:
+        raise Refused(f"{str(v)[:80]!r} is not a usable repo path")
+    return v
+
+
+def safe_url(v):
+    if not isinstance(v, str) or v.startswith("-") or not URL_RE.match(v) or len(v) > 500:
+        raise Refused(f"{str(v)[:80]!r} is not a repo URL this box fetches (https, ssh or a local path)")
+    return v
+
+
+def forbidden_setting(value):
+    """The first forbidden settings path a merge value would set (`app.restart_command`), or None."""
+    for path in FORBIDDEN_SETTINGS:
+        v = value
+        for k in path:
+            if not isinstance(v, dict) or k not in v:
+                break
+            v = v[k]
+        else:
+            return ".".join(path)
+    return None
+
+
+def check_piece(p):
+    """Returns the piece if its shape and every value in it are safe; raises Refused with the reason."""
+    if not isinstance(p, dict):
+        raise Refused("a piece is not an object")
+    kind = p.get("kind")
+    if kind == "script":
+        if not isinstance(p.get("name"), str) or not SCRIPT_RE.match(p["name"]):
+            raise Refused(f"script name {str(p.get('name'))[:80]!r} is not like name.rs")
+        if p.get("source") is None:
+            safe_url(p.get("repoUrl"))
+            safe_ref(p.get("ref") or "HEAD")
+            safe_path(p.get("path"))
+        elif not isinstance(p["source"], str):
+            raise Refused(f"script {p['name']} has no source text")
+    elif kind == "commits":
+        safe_url(p.get("repoUrl"))
+        shas = p.get("commitShas") or []
+        if not isinstance(shas, list) or not shas:
+            raise Refused("a commits piece has no commits")
+        for v in [*shas, *(p.get("dependsOn") or [])]:
+            safe_sha(v)
+        if p.get("mainline") is not None and (not isinstance(p["mainline"], int) or not 1 <= p["mainline"] <= 8):
+            raise Refused("mainline must be a number from 1 to 8")
+        for v in p.get("excludePaths") or []:
+            safe_path(v)
+    elif kind == "settings_patch":
+        if not isinstance(p.get("entries"), list) or not p["entries"] or not all(isinstance(e, dict) for e in p["entries"]):
+            raise Refused("a settings_patch piece needs a list of entries")
+    elif kind in ("settings_merge", "state_defaults"):
+        if not isinstance(p.get("value"), dict):
+            raise Refused(f"a {kind} piece needs an object value")
+        if kind == "settings_merge":
+            bad = forbidden_setting(p["value"])
+            if bad:
+                raise Refused(f"a listing may not set `{bad}`")
+            lists = [k for k in p["value"] if k in USER_LISTS]
+            if lists:
+                raise Refused(f"a merge would replace your whole `{lists[0]}` list (use settings_patch)")
+    else:
+        raise Refused(f"unknown piece kind {str(kind)[:40]!r}")
+    return p
+
+
+def checked_pieces(pieces, refused, where=""):
+    """The pieces that pass check_piece; a refused one is left out and its reason added to `refused`."""
+    out = []
+    for p in pieces or []:
+        try:
+            out.append(check_piece(p))
+        except Refused as e:
+            refused.append(f"{where}{e}")
+    return out
+
+
+def order_kind(order):
+    return str(order.get("kind") or "install")
 
 
 # ---------------------------------------------------------------- the box, the store, a run
@@ -506,6 +622,7 @@ class Run:
         self.test_dir = self.dir / "test-settings"
         self.before_dir = self.dir / "before-settings"
         self.shots = self.dir / "screenshots"
+        self.refused = list(self.report.get("refused") or [])
 
     def load(self, name):
         f = self.dir / name
@@ -538,7 +655,14 @@ class Run:
         self.log(f"[{status}] {message}")
         if self.store and not local:
             try:
-                self.store.action("report_checkout", orderId=self.id, status=status, report=wire_report(self.report))
+                try:
+                    self.store.action("report_checkout", orderId=self.id, status=status, report=wire_report(self.report))
+                except RuntimeError as e:
+                    if "HTTP 400" not in str(e):
+                        raise
+                    self.log(f"the store refused the full report ({str(e)[:200]}); sending status and message only")
+                    lean = {"message": _txt(message, 2000), **({"undo": wire_report(self.report)["undo"]} if self.report.get("undo") else {})}
+                    self.store.action("report_checkout", orderId=self.id, status=status, report=lean)
             except Exception as e:  # noqa: BLE001
                 self.log(f"could not report to the store: {e}")
                 gone = "for another box" in str(e) or "was cancelled" in str(e)
@@ -564,17 +688,51 @@ class Run:
         sys.exit(2)
 
 
+UNDO_WIRE_KEYS = ("mergeCommitSha", "previousMainSha", "settingsBackupPath", "repoPath", "settingsDir", "adoptedAt", "revisions")
+
+
+def _txt(v, n):
+    return str(v if v is not None else "")[:n]
+
+
 def wire_report(rep):
-    """The report as the store takes it: media as ids, bounded text, no local-only fields."""
-    out = {k: v for k, v in rep.items() if k not in ("verified", "adoptedSha", "undoneSha")}
-    out["message"] = str(out.get("message") or "")[:2000]
-    if "checks" in out:
-        out["checks"] = [{"item": str(c.get("item"))[:200], "id": str(c.get("id"))[:80], "passed": bool(c.get("passed")),
-                          "note": str(c.get("note") or "")[:2000], "mediaIds": [m for m in c.get("mediaIds") or [] if len(m) <= 120][:20]}
-                         for c in out["checks"]]
+    """The report as the store's schema takes it: every field bounded or dropped, media as ids, no local-only fields,
+    and the undo record as shas and paths only (never settings values)."""
+    out = {}
+    for k in ("branch", "baseCommitSha", "rebasedOntoEngineSha", "diffUrl", "retryOf", "retriedAs"):
+        if isinstance(rep.get(k), str):
+            out[k] = rep[k][:2000]
+    out["message"] = _txt(rep.get("message"), 2000)
+    if rep.get("diffStat"):
+        out["diffStat"] = _txt(rep["diffStat"], 20_000)
+    for k in ("appliedCommits", "appliedSettingsPatches", "appliedScripts", "conflictedPaths"):
+        if isinstance(rep.get(k), list):
+            out[k] = [_txt(x, 300) for x in rep[k]][:200]
+    plan_ = rep.get("plan")
+    if isinstance(plan_, dict):
+        out["plan"] = {"summary": _txt(plan_.get("summary"), 4000),
+                       "steps": [{"item": _txt(st.get("item"), 200), "action": _txt(st.get("action"), 1000), "why": _txt(st.get("why"), 1000)}
+                                 for st in plan_.get("steps") or [] if isinstance(st, dict)][:100]}
+    out["teamChanges"] = [{"area": _txt(t.get("area"), 160) or "store order", "change": _txt(t.get("change"), 400) or "Adapted to this box",
+                           "outcome": t.get("outcome") if t.get("outcome") in ("kept", "adapted", "replaced") else "adapted",
+                           **({"note": _txt(t["note"], 400)} if t.get("note") else {})}
+                          for t in rep.get("teamChanges") or [] if isinstance(t, dict)][:100]
+    if "checks" in rep:
+        out["checks"] = [{"item": _txt(c.get("item"), 200), "id": _txt(c.get("id"), 80), "passed": bool(c.get("passed")),
+                          "note": _txt(c.get("note"), 2000), "mediaIds": [m for m in c.get("mediaIds") or [] if isinstance(m, str) and len(m) <= 120][:20]}
+                         for c in rep["checks"] if isinstance(c, dict)][:100]
     for k in ("before", "after"):
-        if k in out:
-            out[k] = [m for m in out[k] if len(m) <= 120 and "/" not in m][:20]
+        if k in rep:
+            out[k] = [m for m in rep[k] if isinstance(m, str) and len(m) <= 120 and "/" not in m][:20]
+    if isinstance(rep.get("adaptations"), list):
+        out["adaptations"] = [{"item": _txt(a.get("item"), 200), "note": _txt(a.get("note"), 4000),
+                               "pieces": [{k: v for k, v in pc.items() if k != "item"} for pc in checked_pieces(a.get("pieces"), [])][:50]}
+                              for a in rep["adaptations"] if isinstance(a, dict)][:20]
+    if isinstance(rep.get("undo"), dict):
+        out["undo"] = {k: rep["undo"][k] for k in UNDO_WIRE_KEYS if k in rep["undo"]}
+    for k in ("budget",):
+        if k in rep:
+            out[k] = rep[k]
     return out
 
 
@@ -585,19 +743,21 @@ def short_id(order_id):
 
 def order_title(order):
     items = order.get("items") or []
-    return ", ".join(str(i.get("title") or i.get("slug")) for i in items)[:120] or "Store order"
+    return clean_text(", ".join(str(i.get("title") or i.get("slug")) for i in items), 120) or "Store order"
 
 
 # ---------------------------------------------------------------- source repos and listing pieces
 
 def repo_cache(url):
     """A mirror of a listing's repo (fetched again each call) so plans and agents can read any ref."""
+    safe_url(url)
     CACHE.mkdir(parents=True, exist_ok=True)
-    d = CACHE / (slugify(re.sub(r"^https?://", "", url).removesuffix(".git"), 80) + ".git")
+    norm = re.sub(r"^https?://", "", url.strip()).removesuffix("/").removesuffix(".git").lower()
+    d = CACHE / f"{slugify(norm, 60)}-{hashlib.sha256(norm.encode()).hexdigest()[:12]}.git"
     if d.exists():
         git(d, "fetch", "-q", "--prune", "origin", timeout=600)
     else:
-        code, out = sh(["git", "clone", "-q", "--mirror", url, str(d)], timeout=900)
+        code, out = sh(["git", "clone", "-q", "--mirror", "--", url, str(d)], timeout=900)
         if code:
             raise RuntimeError(f"could not fetch {url}: {out[-300:]}")
     return d
@@ -631,9 +791,15 @@ def infer_pieces(item):
 
 def item_package(item, core_sha):
     inst = item.get("install") or {}
-    variant = next((v for v in inst.get("variants") or [] if core_sha.startswith(v.get("coreSha", "~")[:12])), None)
+    variant = next((v for v in inst.get("variants") or [] if isinstance(v, dict) and v.get("status") == "accepted"
+                    and len(str(v.get("coreSha") or "")) >= 7 and core_sha.startswith(str(v["coreSha"])[:12])), None)
+    refused = []
+    pieces = checked_pieces(inst.get("pieces") or infer_pieces(item), refused)
+    if variant:
+        variant = {**variant, "pieces": checked_pieces(variant.get("pieces"), refused, "variant: ")}
     return {
-        "pieces": inst.get("pieces") or infer_pieces(item),
+        "refused": refused,
+        "pieces": pieces,
         "variant": variant,
         "requires": inst.get("requires") or {},
         "behaviorChecks": inst.get("behaviorChecks") or [],
@@ -671,10 +837,11 @@ def pin_refs(plan_, order):
             ref = p.get("ref") or "HEAD"
             if re.fullmatch(r"[0-9a-f]{40}", ref):
                 continue
-            if src.get("commitSha") and p["repoUrl"] == item_repo(src) and ref in (src.get("ref") or "main", "HEAD"):
+            if src.get("commitSha") and SHA_RE.match(str(src["commitSha"])) and p["repoUrl"] == item_repo(src) and ref in (src.get("ref") or "main", "HEAD"):
                 sha = src["commitSha"]
             else:
-                code, out = sh(["git", "-C", str(repo_cache(p["repoUrl"])), "rev-parse", f"{ref}^{{commit}}"])
+                code, out = sh(["git", "-C", str(repo_cache(safe_url(p["repoUrl"]))), "rev-parse", "--verify", "-q", "--end-of-options",
+                                f"{safe_ref(ref)}^{{commit}}"])
                 sha = out.strip() if code == 0 else None
             if sha:
                 p["pinnedFrom"], p["ref"] = ref, sha
@@ -875,6 +1042,18 @@ Rules:
         prompt += f"\n\nThe last attempt did not write a valid plan to {out}. Write it now."
     else:
         run.fail("The planning agent did not produce a plan")
+    for it in p["items"]:
+        keep = []
+        for pc in it.get("pieces") or []:
+            try:
+                keep.append(check_piece(pc))
+            except Refused as e:
+                it.setdefault("dropped", []).append({"what": f"a {pc.get('kind') if isinstance(pc, dict) else 'bad'} piece", "why": f"refused by this box: {e}"})
+                run.refused.append(f"{it.get('slug')}: {e}")
+        it["pieces"] = keep
+    run.report["refused"] = run.refused
+    if not checks_of(p):
+        run.fail("The plan has no behavior checks, so nothing could prove the order works. Nothing was installed.")
     pin_refs(p, order)
     p["coreSha"] = core
     run.save("plan.json", p)
@@ -887,8 +1066,9 @@ Rules:
 def resolve_source(piece):
     if piece.get("source") is not None:
         return piece["source"]
+    check_piece(piece)
     mirror = repo_cache(piece["repoUrl"])
-    code, out = sh(["git", "-C", str(mirror), "show", f"{piece.get('ref') or 'HEAD'}:{piece['path']}"])
+    code, out = sh(["git", "-C", str(mirror), "show", "--end-of-options", f"{piece.get('ref') or 'HEAD'}:{piece['path']}"])
     if code:
         raise RuntimeError(f"{piece['path']} is not in {piece['repoUrl']} at {piece.get('ref')}")
     return out + ("\n" if not out.endswith("\n") else "")
@@ -907,6 +1087,7 @@ def write_pieces(run, plan_):
     rest = []
     for item in plan_["items"]:
         for p in item.get("pieces") or []:
+            check_piece(p)
             if p.get("kind") == "script":
                 (d / "scripts" / p["name"]).write_text(resolve_source(p))
                 rest.append({"kind": "script", "name": p["name"], "item": item["slug"]})
@@ -918,14 +1099,17 @@ def write_pieces(run, plan_):
 def load_pieces(run):
     """The current settings-side pieces, scripts with their (maybe adapted) source inline."""
     d = pieces_dir(run)
-    out = []
+    out, refused = [], []
     for p in read_json_file(d / "settings.json") or []:
-        if p.get("kind") == "script":
+        if p.get("kind") == "script" and isinstance(p.get("name"), str) and SCRIPT_RE.match(p["name"]):
             f = d / "scripts" / p["name"]
             if f.exists():
-                out.append({**p, "source": f.read_text()})
-        else:
-            out.append(p)
+                p = {**p, "source": f.read_text()}
+        out += checked_pieces([p], refused, f"{p.get('item') or 'a piece'}: ")
+    for r in refused:
+        if r not in run.refused:
+            run.refused.append(r)
+            run.log(f"refused a piece: {r}")
     return out
 
 
@@ -974,7 +1158,7 @@ def exclude_paths(wt, patterns):
 def already_in(wt, sha):
     """The commit's change (against its first parent) is already on this branch: its diff reverse-applies cleanly.
     Content, not ancestry, so a commit that was adopted and then undone counts as not in."""
-    code, diff = git(wt, "diff", "--binary", f"{sha}^1", sha)
+    code, diff = git(wt, "diff", "--binary", "--end-of-options", f"{safe_sha(sha)}^1", sha, "--")
     if code or not diff.strip():
         return False
     return sh(["git", "-C", str(wt), "apply", "--check", "-R", "-"], input=diff + "\n")[0] == 0
@@ -992,6 +1176,7 @@ def apply_commits(run, plan_):
         for p in item.get("pieces") or []:
             if p.get("kind") != "commits":
                 continue
+            check_piece(p)
             remote = "store-" + slugify(item["slug"], 40)
             git(wt, "remote", "remove", remote)
             git(wt, "remote", "add", remote, str(repo_cache(p["repoUrl"])))
@@ -1009,9 +1194,9 @@ def apply_commits(run, plan_):
             applied.append(rec)
             run.log(f"commit {sha[:10]} is already in this box; skipped")
             continue
-        parents = git(wt, "rev-list", "--parents", "-n", "1", sha)[1].split()
-        cmd = ["cherry-pick", "--no-commit"] + (["-m", str(p.get("mainline") or 1)] if len(parents) > 2 else [])
-        code, out = git(wt, *cmd, sha)
+        parents = git(wt, "rev-list", "--parents", "-n", "1", "--end-of-options", sha)[1].split()
+        cmd = ["cherry-pick", "--no-commit"] + (["-m", str(int(p.get("mainline") or 1))] if len(parents) > 2 else [])
+        code, out = git(wt, *cmd, "--end-of-options", sha)
         exclude_paths(wt, p.get("excludePaths") or [])
         if code and unmerged(wt):
             rec["conflicts"], rec["error"] = unmerged(wt), out[-600:]
@@ -1226,6 +1411,10 @@ Keep {out} current: rewrite it after EVERY check (a round can be cut off; what i
 
 
 def cmd_run(box, run, args):
+    if order_kind(run.order) != "install":
+        run.fail(f"This box can't run {clean_text(order_kind(run.order), 40)} orders yet. Nothing in your box changed.")
+    if run.report.get("status") in ("adopted", "adopting", "undoing") and not args.force:
+        die(f"order {run.short} is {run.report['status']} here; undo it first (or --force to run it again and lose its undo)")
     changed = revision_mismatch(run.order)
     if changed:
         run.fail("Changed since you added it to your cart: " + "; ".join(changed) + ". Nothing was installed; check out again to get the new version.")
@@ -1852,6 +2041,7 @@ def box_facts(box):
         host = os.uname().nodename
     name = sh(["scutil", "--get", "ComputerName"])[1].strip() if sys.platform == "darwin" else os.uname().nodename
     core = box.core_sha()
+    caps.add("runner:order-kinds:install")
     return {"coreSha": core, "boxName": (name or host)[:80], "host": host[:120],
             "aboxVersion": f"main@{core[:12]}", "capabilities": sorted(caps)[:1000], "scripts": scripts[:500],
             "settingsPatchIds": list(dict.fromkeys(box.settings_summary().get("patch_ids", [])))[:500]}
@@ -1927,6 +2117,10 @@ def cmd_next(box, store, args):
         return 0
     archive_stale(box, order)
     run = Run(box, order, store)
+    if order_kind(order) != "install":
+        run.set("failed", f"This box can't run {clean_text(order_kind(order), 40)} orders yet. Nothing in your box changed.")
+        print(json.dumps({"started": None, "reason": f"{order_kind(order)} orders are not supported yet"}))
+        return 0
     run.set("claimed", "Picked up by your box")
     pid = spawn_detached(common + ["run", run.id, "--order-file", str(run.dir / "order.json")], run.dir / "runner.log")
     print(json.dumps({"started": "run", "order": run.id, "pid": pid}))
