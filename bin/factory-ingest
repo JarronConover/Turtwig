@@ -423,53 +423,6 @@ def sync_feature(fid, fmeta):
     return synced_legs
 
 
-def route_open_needs(snap):
-    """Single-owner idle Needs-you routing:
-    Every Main Session sees open needs in the Quest Rail; proactive in-chat raising fires ONLY
-    in the single most-specific active Main Session (leg > feature > Meta `*`) when that chat is idle."""
-    open_needs = [n for n in snap.get("needs") or [] if not n.get("raised_chat")]
-    if not open_needs:
-        return
-    chats = run_json([str(CHAT_BIN), "list", "--json"]) or []
-    alive_chats = [c for c in chats if c.get("alive") and c.get("scope")]
-
-    def matches(scope_str, leg_id, feat_id):
-        parts = [p.strip() for p in (scope_str or "").split(",") if p.strip()]
-        if f"leg:{leg_id}" in parts:
-            return 3
-        if f"feature:{feat_id}" in parts:
-            return 2
-        if "*" in parts:
-            return 1
-        return 0
-
-    for n in open_needs:
-        leg_id, feat_id = n["leg_id"], n["feature_id"]
-        ranked = sorted(
-            [(matches(c.get("scope"), leg_id, feat_id), c) for c in alive_chats],
-            key=lambda x: -x[0],
-        )
-        ranked = [(score, c) for score, c in ranked if score > 0]
-        if not ranked:
-            continue
-        _, owner = ranked[0]
-        # Only raise proactively when the owner Main Session is idle (never interrupt mid-conversation).
-        if owner.get("state") != "idle":
-            continue
-        opts = n.get("options") or []
-        opt_lines = " | ".join(f"{o.get('key')}) {o.get('label')}" for o in opts)
-        prompt = (
-            f"[Needs your call · {n['leg_id']}] {n['title']}"
-            + (f" — {n['problem']}" if n.get("problem") else "")
-            + (f" ({opt_lines})" if opt_lines else "")
-            + f". Reply here or resolve in the Quest Rail (need id: {n['id']})."
-        )
-        r = subprocess.run([str(CHAT_BIN), "send", owner["id"], prompt], capture_output=True, text=True, timeout=20)
-        if r.returncode == 0:
-            factory_cmd("need-raised", n["id"], owner["id"])
-            log(f"raised need {n['id']} in idle owner chat {owner['name']} ({owner['id'][:8]})")
-
-
 def heal_dead_claims(snap):
     """Self-heal dead worker claims immediately so a stuck leg never stalls."""
     for l in snap.get("legs") or []:
@@ -578,7 +531,6 @@ def run_pass(only_feature=None):
             self_heal_exception(traceback.format_exc(), state)
     snap2 = factory_snapshot()
     heal_dead_claims(snap2)
-    route_open_needs(snap2)
     cleanup_shipped_features(snap2)
     return any_active, snap2.get("refresh_requested_at", 0.0)
 

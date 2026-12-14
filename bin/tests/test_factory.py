@@ -40,49 +40,6 @@ class FactoryIngestTests(unittest.TestCase):
             self.assertIn("NEW-1", found)
             self.assertIn("OPT-1", found)
 
-    def test_route_open_needs_prefers_most_specific_and_waits_for_idle(self):
-        snap = {
-            "needs": [{
-                "id": "N-1",
-                "leg_id": "L-1",
-                "feature_id": "F-1",
-                "title": "Use feature flag?",
-                "problem": "Two rollout options.",
-                "options": [{"key": "a", "label": "Flag"}, {"key": "b", "label": "Direct"}],
-            }]
-        }
-        chats_busy_feature = [
-            {"id": "c-meta", "name": "Meta", "alive": True, "scope": "*", "state": "idle"},
-            {"id": "c-feat", "name": "Feat", "alive": True, "scope": "feature:F-1", "state": "working"},
-        ]
-        sent = []
-        marked = []
-
-        def fake_run(argv, **kw):
-            sent.append(argv)
-            return mock.Mock(returncode=0, stdout="", stderr="")
-
-        with mock.patch.object(self.mod, "run_json", return_value=chats_busy_feature), \
-             mock.patch.object(self.mod.subprocess, "run", side_effect=fake_run), \
-             mock.patch.object(self.mod, "factory_cmd", side_effect=lambda *a: marked.append(a)):
-            self.mod.route_open_needs(snap)
-        # Most specific owner (feature:F-1) is working -> must NOT fall back to Meta or interrupt!
-        self.assertEqual(sent, [])
-        self.assertEqual(marked, [])
-
-        # Once feature:F-1 goes idle, it receives the single raise and marks raised_chat.
-        chats_idle_feature = [
-            {"id": "c-meta", "name": "Meta", "alive": True, "scope": "*", "state": "idle"},
-            {"id": "c-feat", "name": "Feat", "alive": True, "scope": "feature:F-1", "state": "idle"},
-        ]
-        with mock.patch.object(self.mod, "run_json", return_value=chats_idle_feature), \
-             mock.patch.object(self.mod.subprocess, "run", side_effect=fake_run), \
-             mock.patch.object(self.mod, "factory_cmd", side_effect=lambda *a: marked.append(a)):
-            self.mod.route_open_needs(snap)
-        self.assertEqual(len(sent), 1)
-        self.assertEqual(sent[0][2], "c-feat")
-        self.assertEqual(marked, [("need-raised", "N-1", "c-feat")])
-
     def test_heal_dead_claims_releases_and_marks_drift(self):
         snap = {
             "legs": [
