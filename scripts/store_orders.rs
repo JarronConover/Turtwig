@@ -295,13 +295,14 @@ fn init() {
             },
             "after": "status-pill"
         }]));
+        // Commands only take once the app has started the script (like the Undo ones refresh adds).
+        ab::command("Publish to store", json!({ "do": "store.publish" }), json!({ "if": ".data.store_orders.connected == true" }));
         refresh();
         poll();
         ab::every(5_000, refresh);
         ab::every(30_000, poll);
     });
     ab::action("store.poll", |_, _| poll());
-    ab::command("Publish to store", json!({ "do": "store.publish" }), json!({ "if": ".data.store_orders.connected == true" }));
     ab::action("store.publish", |args, _| publish(args["worktree"].as_str().map(str::to_string)));
     ab::action("store.undo", |args, _| {
         let Some(order) = args["order"].as_str().map(str::to_string) else { return };
