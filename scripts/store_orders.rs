@@ -23,7 +23,7 @@ thread_local! {
     static ST: RefCell<St> = RefCell::new(St::default());
 }
 
-const ACTIVE: [&str; 8] = ["queued", "claimed", "planning", "plan_ready", "applying", "adapting", "verifying", "adopting"];
+const ACTIVE: [&str; 9] = ["queued", "claimed", "planning", "plan_ready", "applying", "adapting", "verifying", "adopting", "undoing"];
 const QUIET_TICKS: u32 = 12; // a minute of refreshes
 
 fn env(name: &str) -> String {
@@ -39,6 +39,7 @@ fn label(status: &str) -> &'static str {
         "adapting" => "Adapting",
         "verifying" => "Checking",
         "adopting" => "Adding to your box",
+        "undoing" => "Taking out of your box",
         "adopted" => "In your box",
         "undone" => "Undone",
         "failed" => "Failed",
@@ -73,19 +74,15 @@ fn store_url() -> Option<String> {
     ab::read(&format!("{settings}/store.json")).and_then(|t| ab::serde_json::from_str::<Value>(&t).ok())?["url"].as_str().map(str::to_string)
 }
 
-/** Shown only while this order's build is the live one (`.data.store_orders.undoable`, the latest adopted order). */
+/** Shown while the order is in your box (`.data.store_orders.undoable`); undo itself refuses one a later order built on. */
 fn add_undo_command(short: &str, title: &str) {
     ab::command(&format!("Undo store checkout: {}", short_title(title)), json!({ "do": "store.undo", "order": short }),
-        json!({ "if": format!(".data.store_orders.undoable == {}", Value::String(short.into())) }));
+        json!({ "if": format!("(.data.store_orders.undoable // []) | index({}) != null", Value::String(short.into())) }));
 }
 
-/** The adopted order whose build is live: the one adopted last. */
+/** Every order in your box now: each sits on main as its own commit, so any of them can be taken out. */
 fn undoable(runs: &[Value]) -> Value {
-    runs.iter()
-        .filter(|r| r["status"] == "adopted")
-        .max_by(|a, b| a["adoptedAt"].as_str().unwrap_or("").cmp(b["adoptedAt"].as_str().unwrap_or("")))
-        .map(|r| r["short"].clone())
-        .unwrap_or(Value::Null)
+    Value::Array(runs.iter().filter(|r| r["status"] == "adopted").map(|r| r["short"].clone()).collect())
 }
 
 /** Reads every run's status.json and publishes them; says once when a run is adopted, fails, or is undone. */
@@ -188,7 +185,7 @@ fn poll() {
         return;
     }
     ST.with(|s| s.borrow_mut().polling = true);
-    ab::shell(&runner("next"), json!({ "timeout": 60 }), |r, err| {
+    ab::shell(&runner("next"), json!({ "timeout": 120 }), |r, err| {
         ST.with(|s| s.borrow_mut().polling = false);
         let out = r["stdout"].as_str().unwrap_or("").trim().to_string();
         if let Some(e) = err {

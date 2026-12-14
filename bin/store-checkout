@@ -57,7 +57,7 @@ DEFAULT_SETTINGS = HOME / ".agent-box/state/settings"
 CLAUDE_ENV_DROP = ("CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT", "AI_AGENT", "CLAUDE_CODE_SESSION_ID",
                    "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_EXECPATH",
                    "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_SESSION_ATTENDED")
-ACTIVE = ("claimed", "planning", "plan_ready", "applying", "adapting", "verifying", "adopting")
+ACTIVE = ("claimed", "planning", "plan_ready", "applying", "adapting", "verifying", "adopting", "undoing")
 # Per agent pass, in dollars and turns; `store.budget` in settings.jsonc or --budget KEY=VALUE overrides any of it.
 BUDGET_DEFAULTS = {"plan": {"usd": 5, "turns": 120}, "adapt": {"usd": 10, "turns": 250}, "verify": {"usd": 20, "turns": 400},
                    "total_usd": 30, "daily_usd": 60}
@@ -162,9 +162,15 @@ def _skip(text, i):
     return i
 
 
+SCALAR_RE = re.compile(r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null")
+
+
 def _value_end(text, i):
     """End index of the JSON(C) value starting at i."""
     n, depth = len(text), 0
+    m = SCALAR_RE.match(text, i) if i < n and text[i] not in '"[{' else None
+    if m:
+        return m.end()  # a number or literal ends where it ends, not at the next comma or bracket
     while i < n:
         c = text[i]
         if c == '"':
@@ -285,6 +291,83 @@ def array_elements(text, start, stop):
         i = j
 
 
+def object_members(text, start, stop):
+    """{key: (key_start, value_start, value_end)} for the object text[start:stop] (text[start] is its `{`)."""
+    out, i = {}, start + 1
+    while True:
+        i = _skip(text, i)
+        if i >= stop - 1 or text[i] == "}":
+            return out
+        if text[i] == ",":
+            i += 1
+            continue
+        k_end = _value_end(text, i)
+        key = json.loads(text[i:k_end])
+        v = _skip(text, _skip(text, k_end) + 1)
+        v_end = _value_end(text, v)
+        out[key] = (i, v, v_end)
+        i = v_end
+
+
+def value_span(text, path):
+    """(start, end) of the value at a key path in a JSONC object, or None when a key on the way is missing."""
+    s = _skip(text, 0)
+    e = _value_end(text, s)
+    for k in path:
+        m = object_members(text, s, e).get(k) if text[s] == "{" else None
+        if not m:
+            return None
+        s, e = m[1], m[2]
+    return s, e
+
+
+def member_span(text, path):
+    """(key_start, value_end) of the member at a key path."""
+    m = object_members(text, *value_span(text, path[:-1]))[path[-1]]
+    return m[0], m[2]
+
+
+def line_pad(text, i):
+    """The indentation of the line holding text[i]."""
+    ls = text.rfind("\n", 0, i) + 1
+    return re.match(r"[ \t]*", text[ls:]).group(0)
+
+
+def insert_member(text, obj, key, value):
+    """Adds `"key": value` as the last member of the object spanning obj, indented like its members."""
+    s, e = obj
+    members = object_members(text, s, e)
+    first = min((m[0] for m in members.values()), default=None)
+    inline = first is None or "\n" not in text[s:first]
+    pad = line_pad(text, s) + "  " if inline else line_pad(text, first)
+    member = f"{json.dumps(key)}: {indent_json(value, pad)}"
+    if not members:
+        return text[:s + 1] + f"\n{pad}{member}\n{line_pad(text, s)}" + text[e - 1:]
+    at = max(m[2] for m in members.values())
+    j = _skip(text, at)
+    at, comma = (j + 1, False) if text[j] == "," else (at, True)
+    return text[:at] + ("," if comma else "") + f"\n{pad}{member}" + text[at:]
+
+
+def merge_leaves(text, path, value, only_unset, changes):
+    """Merges an object into the one at `path`, rewriting only the values it sets: comments and every other key stay."""
+    for k, v in value.items():
+        p = [*path, k]
+        obj = value_span(text, path)
+        m = object_members(text, *obj).get(k)
+        if m is None:
+            text = insert_member(text, obj, k, v)
+            changes.append({"kind": "leaf", "path": p, "had": False, "after": v})
+            continue
+        cur = jsonc_load(text[m[1]:m[2]])
+        if isinstance(v, dict) and isinstance(cur, dict):
+            text = merge_leaves(text, p, v, only_unset, changes)
+        elif not only_unset and cur != v:
+            text = text[:m[1]] + indent_json(v, line_pad(text, m[0])) + text[m[2]:]
+            changes.append({"kind": "leaf", "path": p, "had": True, "before": cur, "after": v})
+    return text
+
+
 def remove_span(text, s, e):
     """Removes a list element or object member text[s:e] with one adjoining comma, and its line when it had one."""
     j = e
@@ -332,9 +415,9 @@ def remove_label_comment(text, label):
 
 def apply_settings_pieces(path, pieces, label, changes=None):
     label = clean_text(label, 120)
-    """Applies settings_patch / settings_merge / state_defaults pieces to a settings.jsonc, keeping its comments
-    except inside a top-level key that a merge rewrites. Returns notes about what it did or skipped; when given a
-    `changes` list, records each edit there so undo can reverse exactly that edit."""
+    """Applies settings_patch / settings_merge / state_defaults pieces to a settings.jsonc, keeping its comments (a merge
+    rewrites only the values it sets). Returns notes about what it did or skipped; when given a `changes` list, records
+    each edit there so undo can reverse exactly that edit."""
     text = path.read_text() if path.exists() else "{\n}\n"
     notes = []
     changes = [] if changes is None else changes
@@ -366,20 +449,10 @@ def apply_settings_pieces(path, pieces, label, changes=None):
             value = p.get("value") or {}
             if kind == "state_defaults":
                 value = {"state": value}
-            for key, v in value.items():
-                spans, open_at = jsonc_top_spans(text)
-                data = jsonc_load(text)
-                if key in spans:
-                    merged = deep_merge(data[key], v, only_unset=kind == "state_defaults") if isinstance(v, dict) else v
-                    if merged == data[key]:
-                        continue
-                    s, e = spans[key]
-                    text = text[:s] + indent_json(merged, "  ") + text[e:]
-                    changes.append({"kind": "merge", "key": key, "had": True, "before": data[key], "after": merged})
-                else:
-                    text = top_insert(text, key, v)
-                    changes.append({"kind": "merge", "key": key, "had": False, "after": v})
-                notes.append(f"merged `{key}`")
+            first = len(changes)
+            text = merge_leaves(text, [], value, kind == "state_defaults", changes)
+            if len(changes) > first:
+                notes.append("merged " + ", ".join(f"`{'.'.join(c['path'])}`" for c in changes[first:])[:400])
     jsonc_load(text)  # still valid
     path.write_text(text)
     return notes
@@ -405,7 +478,20 @@ def undo_settings_changes(path, changes, label):
         elif c["kind"] == "created_key":
             if data.get(c["key"]) in ([], {}):
                 text = remove_span(text, *jsonc_top_members(text)[c["key"]])
-        elif c["kind"] == "merge":
+        elif c["kind"] == "leaf":
+            p, span = c["path"], value_span(text, c["path"])
+            name = ".".join(p)
+            if span is None:
+                continue
+            if jsonc_load(text[span[0]:span[1]]) != c["after"]:
+                kept.append(f"`{name}` (changed since)")
+                continue
+            if c.get("had"):
+                text = text[:span[0]] + indent_json(c["before"], line_pad(text, member_span(text, p)[0])) + text[span[1]:]
+            else:
+                text = remove_span(text, *member_span(text, p))
+            undone.append(f"`{name}`")
+        elif c["kind"] == "merge":  # key-level records from before leaf merges
             key = c["key"]
             if key not in data:
                 continue
@@ -458,6 +544,12 @@ def safe_ref(v):
 def safe_path(v):
     if not isinstance(v, str) or not v or v.startswith("-") or v.startswith("/") or ".." in v or CONTROL_RE.search(v) or len(v) > 300:
         raise Refused(f"{str(v)[:80]!r} is not a usable repo path")
+    return v
+
+
+def safe_script(v):
+    if not isinstance(v, str) or not SCRIPT_RE.match(v):
+        raise Refused(f"{str(v)[:80]!r} is not a script name")
     return v
 
 
@@ -592,7 +684,7 @@ class Store:
     def ok(self):
         return bool(self.url)
 
-    def api(self, op, body, timeout=30):
+    def api(self, op, body, timeout=20):
         if not self.url:
             raise RuntimeError("no store: write <settings dir>/store.json with {\"url\", \"token\"}")
         req = urllib.request.Request(f"{self.url}/api/box/{op}", data=json.dumps(body).encode(), method="POST",
@@ -675,7 +767,10 @@ class Run:
             except Exception as e:  # noqa: BLE001
                 self.log(f"could not report to the store: {e}")
                 gone = "for another box" in str(e) or "was cancelled" in str(e)
-                if gone and "HTTP 409" in str(e):
+                if gone and "HTTP 409" in str(e) and (self.dir / "undo.json").exists():
+                    self.log("the store no longer takes reports for this order, but it is already going into your box; finishing")
+                    self.store = None  # what is true on the box (in it, undo-able) beats a cancel that came too late
+                elif gone and "HTTP 409" in str(e):
                     if "cancelled" in str(e):
                         self.stop_for_store("cancelled", "Cancelled in the store")
                     self.stop_for_store("skipped", "This checkout is for another box; this box left it alone")
@@ -1374,6 +1469,16 @@ def instance_pidfile(run, before=False):
     return run.dir / ("instance-before.pid" if before else "instance.pid")
 
 
+def instance_profile(run):
+    """sandbox-exec rules for a test instance: the listing code under test (scripts, shell actions) runs as you, but
+    can't read your settings dir (store.json), backups or credentials, nor write your agent-box checkout."""
+    box, q = run.box, (lambda p: json.dumps(str(Path(p).resolve())))
+    hide = [box.settings, DEFAULT_SETTINGS, box.settings.parent / "store-backups", HOME / ".ssh", HOME / ".aws",
+            HOME / ".config/gh", HOME / ".config/glab-cli", HOME / ".gnupg"]
+    rules = " ".join([f"(subpath {q(p)})" for p in hide] + [f"(literal {q(HOME / f)})" for f in (".netrc", ".git-credentials")])
+    return f"(version 1)(allow default)(deny file-read* file-write* {rules})(deny file-write* (subpath {q(box.repo)}))"
+
+
 def start_instance(run, before=False):
     stop_instance(run)
     binary = (run.box.repo if before else run.worktree) / "rust/target/release/agent-box"
@@ -1387,7 +1492,8 @@ def start_instance(run, before=False):
     # Its own agent-boxd (socket, db, inbox): the instance never reaches your chats or inbox.
     env = child_env(AGENT_BOX_SETTINGS_DIR=settings, AGENT_BOX_SOURCE=run.worktree, GPUI_DRAW_OCCLUDED=1, AGENT_BOX_HOME=home)
     log = open(run.dir / ("instance-before.log" if before else "instance.log"), "a")
-    p = subprocess.Popen([str(binary)], env=env, stdout=log, stderr=log, start_new_session=True)
+    jail = ["/usr/bin/sandbox-exec", "-p", instance_profile(run)] if Path("/usr/bin/sandbox-exec").exists() else []
+    p = subprocess.Popen([*jail, str(binary)], env=env, stdout=log, stderr=log, start_new_session=True)
     instance_pidfile(run, before).write_text(str(p.pid))
     for _ in range(120):
         if insp.exists() and p.poll() is None:
@@ -1907,28 +2013,98 @@ def reverify(run):
     return f"checked again on today's main {head[:10]}" if main_moved else "checked again with today's settings"
 
 
-def cmd_adopt(box, run, args):
-    rep = run.report
-    if not rep.get("verified") and not args.force:
-        die(f"order {run.short} has not passed its checks ({rep.get('status') or 'not run'}); --force to adopt anyway")
-    if rep.get("status") == "adopted":
-        die(f"order {run.short} is already adopted")
-    main = box.main_branch()
-    base = rep.get("rebasedOntoEngineSha") or rep.get("baseCommitSha") or box.core_sha()
-    paths = [x for x in git(box.repo, "diff", "--name-only", base, run.branch)[1].splitlines() if x]
-    lock = wait_for_box(run, paths, "adopting")
-    rechecked = reverify(run)
-    run.set("adopting", "Putting it in your box")
-    pre = git(box.repo, "rev-parse", "HEAD")[1].strip()
-    code, out = git(box.repo, "merge", "--no-ff", "--no-edit", "-m", f"Adopt store order {run.short}: {order_title(run.order)}", run.branch)
+# Store adoptions sit on main as a patch stack: one commit per order, each carrying this trailer, above origin/main.
+STACK_TRAILER = "Store-Order"
+
+
+def order_key(run):
+    """The order id as it goes in a commit trailer and undo record."""
+    return re.sub(r"[^\w-]", "", run.id)[:80] or run.short
+
+
+def stack_base(box):
+    """origin's main, which store adoptions sit on top of (None when the checkout has no origin)."""
+    code, out = git(box.repo, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{box.main_branch()}")
+    return out.strip() if code == 0 and SHA_RE.match(out.strip()) else None
+
+
+def commit_order(box, sha):
+    """The store order a commit on main carries in its trailer, or None for any other commit."""
+    m = re.search(rf"^{STACK_TRAILER}: ([\w-]+)\s*$", git(box.repo, "log", "-1", "--format=%B", "--end-of-options", sha)[1], re.M)
+    return m.group(1) if m else None
+
+
+def find_stack_commit(box, key):
+    """The commit on main that adopted this order, found by its trailer (shas change when the stack is replayed)."""
+    base = stack_base(box)
+    rng = f"{base}..{box.main_branch()}" if base else box.main_branch()
+    out = git(box.repo, "rev-list", "-n", "1", "-E", f"--grep=^{STACK_TRAILER}: {key}$", "--end-of-options", rng)[1].strip()
+    return out if SHA_RE.match(out) else None
+
+
+def adopted_orders(box):
+    """{order key: run dir} for orders in the box now, by their undo records."""
+    out = {}
+    for f in box.runs.glob("*/undo.json"):
+        u = read_json_file(f) or {}
+        status = (read_json_file(f.parent / "status.json") or {}).get("status")
+        if u.get("orderId") and status in ("adopted", "adopting", "undoing"):
+            out[u["orderId"]] = f.parent
+    return out
+
+
+def order_title_of(box, key):
+    """The title of an order in the box, by its key, for messages."""
+    d = adopted_orders(box).get(key or "")
+    return (read_json_file(d / "status.json") or {}).get("title") if d else None
+
+
+def refresh_stack_shas(box):
+    """After the stack is replayed or a commit dropped, every adopted order's record points at its commit again."""
+    for key, d in adopted_orders(box).items():
+        u = read_json_file(d / "undo.json") or {}
+        sha = find_stack_commit(box, key)
+        if u.get("mode") == "stack" and sha and sha != u.get("mergeCommitSha"):
+            u["mergeCommitSha"] = sha
+            write_json(d / "undo.json", u)
+
+
+def stack_worktree(box):
+    """A detached worktree of the box's checkout where the stack is replayed, so a conflict never touches your main."""
+    wt = box.repo.parent / "agent-box-worktrees" / "store-restack"
+    if not (wt / ".git").exists():
+        git(box.repo, "worktree", "prune")
+        wt.parent.mkdir(parents=True, exist_ok=True)
+        git(box.repo, "worktree", "add", "--detach", str(wt), box.main_branch())
+        no_push(box.repo, wt, "origin")
+    return wt
+
+
+def replay(box, onto, upstream, tip):
+    """Replays the commits in upstream..tip onto `onto` in the stack worktree: (new tip, None) or (None, why)."""
+    wt = stack_worktree(box)
+    git(wt, "rebase", "--abort")
+    git(wt, "reset", "-q", "--hard")
+    code, out = git(wt, "checkout", "-q", "--detach", "--end-of-options", tip)
     if code:
-        git(box.repo, "merge", "--abort")
-        run.fail(f"Checks passed, but the branch could not be merged into your {main} (nothing was changed): {out.strip().splitlines()[-1][:300] if out.strip() else code}")
-    merge = git(box.repo, "rev-parse", "HEAD")[1].strip()
-    backup = box.settings.parent / "store-backups" / f"{run.short}-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
-    (backup / "scripts").mkdir(parents=True, exist_ok=True)
+        return None, (out.strip().splitlines() or ["checkout failed"])[-1][:200]
+    code, out = git(wt, "rebase", "-q", "--onto", onto, upstream)
+    if code:
+        conflicts, stopped = unmerged(wt), git(wt, "rev-parse", "-q", "--verify", "REBASE_HEAD")[1].strip()
+        git(wt, "rebase", "--abort")
+        title = order_title_of(box, commit_order(box, stopped)) if SHA_RE.match(stopped) else None
+        where = f"conflicts in {', '.join(conflicts[:4])}" if conflicts else (out.strip().splitlines() or ["rebase failed"])[-1][:200]
+        return None, f"{title}: {where}" if title else where
+    return git(wt, "rev-parse", "HEAD")[1].strip(), None
+
+
+def stage_settings(run):
+    """The box's settings.jsonc and this order's scripts as they will be once adopted, built in the run folder first."""
+    box, stage = run.box, run.dir / "adopt-stage"
+    shutil.rmtree(stage, ignore_errors=True)
+    (stage / "scripts").mkdir(parents=True)
     if (box.settings / "settings.jsonc").exists():
-        shutil.copy2(box.settings / "settings.jsonc", backup / "settings.jsonc")
+        shutil.copy2(box.settings / "settings.jsonc", stage / "settings.jsonc")
     scripts = []
     for p in load_pieces(run):
         if p["kind"] == "script":
@@ -1936,26 +2112,103 @@ def cmd_adopt(box, run, args):
             if f.exists() and f.read_text() == p["source"]:
                 continue  # already there as is; undo must not remove what this order did not bring
             scripts.append({"name": p["name"], "existed": f.exists(), "sha": sha256_text(p["source"])})
-            if f.exists():
-                shutil.copy2(f, backup / "scripts" / p["name"])
     changes = []
-    _, notes = apply_to_settings_dir(run, box.settings, order_title(run.order), changes)
-    undo = {"mergeCommitSha": merge, "previousMainSha": pre, "settingsBackupPath": str(backup), "repoPath": str(box.repo),
-            "settingsDir": str(box.settings), "settingsAfterHash": settings_hash(box), "scripts": scripts, "changes": changes,
+    _, notes = apply_to_settings_dir(run, stage, order_title(run.order), changes)
+    return {"stage": str(stage), "settingsSourceHash": settings_hash(box), "scripts": scripts, "changes": changes}, notes
+
+
+def install_stage(box, undo):
+    """Puts the staged files in the settings dir, each by rename (safe to run again after a crash)."""
+    stage = Path(undo["stage"])
+    (box.settings / "scripts").mkdir(parents=True, exist_ok=True)
+    for sc in undo.get("scripts") or []:
+        src, target = stage / "scripts" / safe_script(sc["name"]), box.settings / "scripts" / sc["name"]
+        tmp = target.with_name(f".{sc['name']}.store-tmp")
+        shutil.copy2(src, tmp)
+        os.replace(tmp, target)
+    if (stage / "settings.jsonc").exists():
+        tmp = box.settings / ".settings.jsonc.store-tmp"
+        shutil.copy2(stage / "settings.jsonc", tmp)
+        os.replace(tmp, box.settings / "settings.jsonc")
+
+
+def hold_lock(box):
+    """The adopt lock, waiting for it (a resumed adopt or undo must not give up)."""
+    while True:
+        lock = take_lock(box)
+        if lock:
+            return lock
+        time.sleep(5)
+
+
+def cmd_adopt(box, run, args):
+    rep = run.report
+    undo = run.load("undo.json")
+    if rep.get("status") == "adopting" and undo and undo.get("phase") in ("merged", "applied"):
+        return finish_adopt(box, run, args, undo, hold_lock(box), "finished after an interruption")
+    if not rep.get("verified") and not args.force:
+        die(f"order {run.short} has not passed its checks ({rep.get('status') or 'not run'}); --force to adopt anyway")
+    if rep.get("status") == "adopted":
+        die(f"order {run.short} is already adopted")
+    main = box.main_branch()
+    base = rep.get("rebasedOntoEngineSha") or rep.get("baseCommitSha") or box.core_sha()
+    paths = [x for x in git(box.repo, "diff", "--name-only", "--end-of-options", base, run.branch)[1].splitlines() if x]
+    lock = wait_for_box(run, paths, "adopting")
+    rechecked = reverify(run)
+    run.set("adopting", "Putting it in your box")
+    pre = git(box.repo, "rev-parse", "HEAD")[1].strip()
+    if git(box.repo, "merge-base", "--is-ancestor", pre, run.branch)[0]:
+        run.fail(f"Checks passed, but your {main} moved while it was going in. Nothing was adopted; Try again in the store.")
+    summary = (run.load("plan.json") or {}).get("summary") or ""
+    msg = f"Store order {run.short}: {order_title(run.order)}\n\n{clean_text(summary, 1000)}\n\n{STACK_TRAILER}: {order_key(run)}\n"
+    tree = git(run.worktree, "rev-parse", "HEAD^{tree}")[1].strip()
+    commit = git(box.repo, "commit-tree", tree, "-p", pre, "-m", msg)[1].strip().splitlines()[0]
+    if not SHA_RE.match(commit):
+        run.fail(f"Checks passed, but its commit could not be made: {commit[:200]}. Nothing was adopted.")
+    backup = box.settings.parent / "store-backups" / f"{run.short}-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    (backup / "scripts").mkdir(parents=True, exist_ok=True)
+    if (box.settings / "settings.jsonc").exists():
+        shutil.copy2(box.settings / "settings.jsonc", backup / "settings.jsonc")
+    staged, notes = stage_settings(run)
+    for sc in staged["scripts"]:
+        if sc["existed"]:
+            shutil.copy2(box.settings / "scripts" / sc["name"], backup / "scripts" / sc["name"])
+    # Written before main moves: a run that dies from here on is finished or rolled back by the next poll (reap).
+    undo = {"mode": "stack", "phase": "prepared", "orderId": order_key(run), "mergeCommitSha": commit, "previousMainSha": pre,
+            "settingsBackupPath": str(backup), "repoPath": str(box.repo), "settingsDir": str(box.settings), **staged,
             "revisions": {i.get("slug"): item_revision(i) for i in run.order.get("items") or [] if item_revision(i) is not None},
             "adoptedAt": now()}
     run.save("undo.json", undo)
-    run.log(f"merged {merge[:10]}; settings backed up to {backup}; {'; '.join(notes) or 'no settings changes'}")
-    ok, err, what = rebuild(run, pre, merge, relaunch=not args.no_relaunch)
+    code, out = git(box.repo, "merge", "-q", "--ff-only", commit)
+    if code:
+        os.replace(run.dir / "undo.json", run.dir / "undo.abandoned.json")
+        run.fail(f"Checks passed, but it could not go on top of your {main} (nothing was changed): {(out.strip().splitlines() or [str(code)])[-1][:300]}")
+    undo["phase"] = "merged"
+    run.save("undo.json", undo)
+    run.log(f"{commit[:10]} is on top of {main}; settings backed up to {backup}; {'; '.join(notes) or 'no settings changes'}")
+    finish_adopt(box, run, args, undo, lock, rechecked)
+
+
+def finish_adopt(box, run, args, undo, lock, rechecked=None):
+    """From the commit being on main: settings in, rebuild, report. Picks up wherever a crashed run stopped."""
+    if undo["phase"] == "merged":
+        if settings_hash(box) != undo.get("settingsSourceHash"):  # you changed settings since it was staged: stage on today's
+            staged, _ = stage_settings(run)
+            undo.update(staged)
+            run.save("undo.json", undo)
+        install_stage(box, undo)
+        undo.update(phase="applied", settingsAfterHash=settings_hash(box))
+        run.save("undo.json", undo)
+    ok, err, what = rebuild(run, undo["previousMainSha"], undo["mergeCommitSha"], relaunch=not args.no_relaunch)
     lock.close()
     if not ok:
-        run.set("adopted", f"In your box, but the rebuild failed; undo puts it back: {err.strip().splitlines()[-1][:300] if err.strip() else ''}", undo=undo)
+        run.set("adopted", f"In your box, but the rebuild failed; undo takes it out: {err.strip().splitlines()[-1][:300] if err.strip() else ''}", undo=undo)
         sys.exit(2)
     later = " a.box restarts on the new build the next time you are away from it." if "app" in what and real_box(box) and not args.no_relaunch else ""
     spent = f" Agent passes cost ${run.report['budget']['totalUsd']:.2f}." if (run.report.get("budget") or {}).get("totalUsd") else ""
     summary = (run.load("plan.json") or {}).get("summary") or order_title(run.order)
     run.set("adopted", (f"In your box: {summary}"[:420] + (f" ({rechecked})" if rechecked else "") + "." + later + spent).replace("..", "."),
-            undo=undo, adoptedSha=merge)
+            undo=undo, adoptedSha=undo["mergeCommitSha"])
 
 
 def later_adoption(box, run):
@@ -1971,31 +2224,8 @@ def later_adoption(box, run):
     return None
 
 
-def cmd_undo(box, run, args):
-    undo = run.load("undo.json")
-    if run.report.get("status") != "adopted" or not undo:
-        if run.store:  # tell the store, so its Undo is not left waiting on this box
-            run.set(run.order.get("status") or "adopted", "Undo did not run: this box has no record of adopting this order")
-        die(f"order {run.short} is {run.report.get('status') or 'not run'}, not adopted here")
-    merge = undo.get("mergeCommitSha") or undo.get("mergeCommit")
-    later = later_adoption(box, run)
-    if later:
-        run.set("adopted", f"Undo is no longer offered: {later.get('title') or 'a later order'} was put in your box after this one. Undo that first.")
-        sys.exit(2)
-    if git(box.repo, "merge-base", "--is-ancestor", merge, box.main_branch())[0]:
-        run.set("adopted", "Undo is no longer offered: this adoption is not in your agent-box main any more.")
-        sys.exit(2)
-    paths = [x for x in git(box.repo, "diff", "--name-only", f"{merge}^1", merge)[1].splitlines() if x]
-    lock = wait_for_box(run, paths, "adopted", local=True)
-    run.log("undoing")
-    before = git(box.repo, "rev-parse", "HEAD")[1].strip()
-    code, out = git(box.repo, "revert", "-m", "1", "--no-edit", merge)
-    if code:
-        conflicts = unmerged(box.repo)
-        git(box.repo, "revert", "--abort")
-        why = f"main changed the same lines since: {', '.join(conflicts[:4])}" if conflicts else (out.strip().splitlines() or [str(code)])[-1][:300]
-        run.set("adopted", f"Undo could not revert the code ({why}). Nothing was changed.")
-        sys.exit(2)
+def undo_settings_part(box, run, undo):
+    """Takes back this order's settings edits and scripts, leaving anything changed since. Returns (undone, kept)."""
     backup, kept, undone = Path(undo.get("settingsBackupPath") or undo.get("settingsBackup")), [], []
     f = box.settings / "settings.jsonc"
     if undo.get("changes") is not None:
@@ -2017,15 +2247,155 @@ def cmd_undo(box, run, args):
         elif not sc["existed"] and target.exists():
             target.unlink()
             undone.append(f"scripts/{sc['name']} (removed)")
+    return undone, kept
+
+
+def take_out_code(box, run, undo):
+    """Drops this order's commit from the stack (or, under commits of yours, reverts it). Returns (how, None) or (None, why)."""
+    if undo.get("mode") != "stack":
+        merge = undo.get("mergeCommitSha") or undo.get("mergeCommit")
+        code, out = git(box.repo, "revert", "-m", "1", "--no-edit", "--end-of-options", merge)
+        if code:
+            conflicts = unmerged(box.repo)
+            git(box.repo, "revert", "--abort")
+            return None, (f"main changed the same lines since: {', '.join(conflicts[:4])}" if conflicts else (out.strip().splitlines() or [str(code)])[-1][:300])
+        return "the code is reverted", None
+    sha = find_stack_commit(box, undo["orderId"])
+    tip = git(box.repo, "rev-parse", "HEAD")[1].strip()
+    above = git(box.repo, "rev-list", "--reverse", "--end-of-options", f"{sha}..{tip}")[1].split()
+    ours = adopted_orders(box)
+    if all(commit_order(box, c) in ours for c in above):
+        new, why = (git(box.repo, "rev-parse", f"{sha}^")[1].strip(), None) if not above else replay(box, f"{sha}^", sha, tip)
+        if why:
+            return None, f"an order put in after it changed the same lines ({why}); undo that one first"
+        code, out = git(box.repo, "reset", "-q", "--keep", new)
+        if code:
+            return None, f"your uncommitted changes touch the same files ({(out.strip().splitlines() or [''])[-1][:200]})"
+        refresh_stack_shas(box)
+        return "its commit is gone from your main", None
+    code, out = git(box.repo, "revert", "--no-edit", "--end-of-options", sha)
+    if code:
+        conflicts = unmerged(box.repo)
+        git(box.repo, "revert", "--abort")
+        return None, (f"main changed the same lines since: {', '.join(conflicts[:4])}" if conflicts else (out.strip().splitlines() or [str(code)])[-1][:300])
+    return "the code is reverted (commits of yours sit on top of it)", None
+
+
+def cmd_undo(box, run, args):
+    undo = run.load("undo.json")
+    status = run.report.get("status")
+    resuming = status == "undoing" and undo and (undo.get("undo") or {}).get("phase") == "code"
+    if status not in ("adopted", "undoing") or not undo:
+        if run.store:  # tell the store, so its Undo is not left waiting on this box
+            run.set(run.order.get("status") or "adopted", "Undo did not run: this box has no record of adopting this order")
+        die(f"order {run.short} is {status or 'not run'}, not adopted here")
+    if resuming:
+        lock, before, how = hold_lock(box), undo["undo"].get("before"), undo["undo"].get("how") or "the code is out"
+    else:
+        if undo.get("mode") == "stack":
+            sha = find_stack_commit(box, undo["orderId"])
+            if not sha:
+                run.set("adopted", "Undo is no longer offered: this order's commit is not in your agent-box main any more.")
+                sys.exit(2)
+            paths = [x for x in git(box.repo, "diff", "--name-only", "--end-of-options", f"{sha}^", sha)[1].splitlines() if x]
+        else:  # merge records from before the patch stack: only the latest can go, by revert
+            merge = undo.get("mergeCommitSha") or undo.get("mergeCommit")
+            later = later_adoption(box, run)
+            if later:
+                run.set("adopted", f"Undo is no longer offered: {later.get('title') or 'a later order'} was put in your box after this one. Undo that first.")
+                sys.exit(2)
+            if git(box.repo, "merge-base", "--is-ancestor", merge, box.main_branch())[0]:
+                run.set("adopted", "Undo is no longer offered: this adoption is not in your agent-box main any more.")
+                sys.exit(2)
+            paths = [x for x in git(box.repo, "diff", "--name-only", f"{merge}^1", merge)[1].splitlines() if x]
+        lock = wait_for_box(run, paths, "adopted", local=True)
+        run.set("undoing", "Taking it out of your box", local=True)
+        before = git(box.repo, "rev-parse", "HEAD")[1].strip()
+        undo["undo"] = {"phase": "started", "before": before, "at": now()}
+        run.save("undo.json", undo)
+        how, why = take_out_code(box, run, undo)
+        if why:
+            lock.close()
+            undo.pop("undo", None)
+            run.save("undo.json", undo)
+            run.set("adopted", f"Undo could not take it out: {why}. Nothing was changed.")
+            sys.exit(2)
+        undo["undo"].update(phase="code", how=how)
+        run.save("undo.json", undo)
+    undone, kept = undo_settings_part(box, run, undo)
+    undo["undo"]["phase"] = "done"
+    run.save("undo.json", undo)
     after = git(box.repo, "rev-parse", "HEAD")[1].strip()
-    ok, err, _ = rebuild(run, before, after, relaunch=not args.no_relaunch)
+    ok, err, _ = rebuild(run, before or after, after, relaunch=not args.no_relaunch)
     lock.close()
-    msg = "Undone: the code is reverted" + (f", and its settings and scripts are back as they were ({', '.join(undone)})" if undone else "")
+    msg = f"Undone: {how}" + (f", and its settings and scripts are back as they were ({', '.join(undone)})" if undone else "")
     if kept:
         msg += f". Left as they are, because they changed after this order: {', '.join(kept)}"
     if not ok:
         msg += f". The rebuild failed: {err.strip().splitlines()[-1][:200] if err.strip() else ''}"
     run.set("undone", msg[:1900], undoneSha=after, undoKept=kept or None)
+
+
+class StackRun:
+    """What build() and smoke() need to check the replayed stack in its own worktree (no order, no store)."""
+    short = "restack"
+    store = None
+
+    def __init__(self, box, wt):
+        self.box, self.worktree, self.dir, self.order, self.refused = box, wt, box.runs / "restack", {"items": []}, []
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.test_dir, self.before_dir, self.shots = self.dir / "test-settings", self.dir / "before-settings", self.dir / "screenshots"
+
+    def log(self, msg):
+        with open(self.dir / "run.log", "a") as f:
+            f.write(f"{now()} {msg}\n")
+
+
+def post_note(box, title, text, key):
+    """An inbox note: in a.box for the real box, and always in the box's notes.jsonl."""
+    box.runs.mkdir(parents=True, exist_ok=True)
+    with open(box.runs / "notes.jsonl", "a") as f:
+        f.write(json.dumps({"at": now(), "title": title, "text": text, "key": key}) + "\n")
+    if real_box(box):
+        sh([sys.executable, str(BIN / "abx"), "do", json.dumps({"do": "inbox.post", "title": title, "text": text, "source": "store", "key": key})],
+           env={**os.environ, "AGENT_BOX_SETTINGS_DIR": str(box.settings)}, timeout=30)
+
+
+def cmd_restack(box, args):
+    """a.box's updater calls this when origin's main moved and your main is origin plus store adoptions only: replays
+    them on the new origin main, builds and loads it, then moves main. Exit 0 only when main moved."""
+    main, onto = box.main_branch(), stack_base(box)
+    tip = git(box.repo, "rev-parse", main)[1].strip()
+    if not onto or not git(box.repo, "merge-base", "--is-ancestor", onto, tip)[0]:
+        return 1  # no origin, or already on top of it
+    fork = git(box.repo, "merge-base", onto, tip)[1].strip()
+    stack = [(c, commit_order(box, c)) for c in git(box.repo, "rev-list", "--reverse", "--end-of-options", f"{fork}..{tip}")[1].split()]
+    ours = adopted_orders(box)
+    if not stack or any(k not in ours for _, k in stack):
+        return 1  # commits that are not store adoptions: the box's main is yours to update
+    lock = take_lock(box)
+    if not lock or box_blockers(box, []):
+        return 1
+    new, why = replay(box, onto, fork, tip)
+    title = "Store adoptions kept on your current build"
+    if why:
+        post_note(box, title, f"a.box's main moved, and your {len(stack)} store adoption(s) no longer apply on top of it ({why}). "
+                  "Your box keeps its current build; undo the order that conflicts to take the update.", "store-restack")
+        return 1
+    check = StackRun(box, stack_worktree(box))
+    ok, err = build(check)
+    problems = [] if not ok else smoke(check)
+    if not ok or problems:
+        why = (err.strip().splitlines() or ["see build.log"])[-1][:200] if not ok else "; ".join(problems)[:300]
+        post_note(box, title, f"a.box's main moved, and with your store adoptions on top it {'does not build' if not ok else 'loads with problems'} "
+                  f"({why}). Your box keeps its current build.", "store-restack")
+        return 1
+    code, out = git(box.repo, "reset", "-q", "--keep", new)
+    if code:
+        return 1
+    refresh_stack_shas(box)
+    print(f"restacked {len(stack)} store adoption(s) onto {onto[:10]}")
+    return 0
 
 
 def cmd_install_check(box, store, args):
@@ -2085,32 +2455,87 @@ def spawn_detached(argv, log):
     return p.pid
 
 
+def runner_argv(box):
+    return [sys.executable, str(Path(__file__).resolve()), "--repo", str(box.repo), "--settings-dir", str(box.settings)]
+
+
+def spawn_run(box, run, *argv):
+    """Starts a detached runner for this run; its pid goes in status.json at once, so a poll never reaps it early."""
+    pid = spawn_detached(runner_argv(box) + list(argv), run.dir / "runner.log")
+    s = run.load("status.json") or {}
+    if s:
+        s["pid"] = pid
+        run.save("status.json", s)
+    return pid
+
+
+def alive(pid):
+    """Whether a runner pid is still running (a missing pid is not: kill(0) would signal our own group)."""
+    try:
+        pid = int(pid or 0)
+        if pid <= 0:
+            return False
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except (ProcessLookupError, ValueError, TypeError):
+        return False
+
+
 def reap(box, store):
-    """Runs whose runner died without finishing are failed, so nothing waits on them forever."""
+    """Runs whose runner died: an adopt or undo that already changed the box is finished (at most twice), one that
+    had not is rolled back, and anything else is failed, so the reported state is the real one."""
     for f in box.runs.glob("*/status.json"):
         s = read_json_file(f) or {}
-        if s.get("status") not in ACTIVE:
+        if s.get("status") not in ACTIVE or alive(s.get("pid")):
             continue
-        try:
-            os.kill(int(s.get("pid") or 0), 0)
-        except (ProcessLookupError, ValueError):
-            order = read_json_file(f.parent / "order.json")
-            if order:
-                Run(box, order, store).set("failed", "The checkout stopped before it finished (its runner exited)")
-        except PermissionError:
-            pass
+        order = read_json_file(f.parent / "order.json")
+        if not order:
+            continue
+        run = Run(box, order, store)
+        undo = run.load("undo.json")
+        if s["status"] == "adopting" and undo and undo.get("phase") == "prepared":
+            if git(box.repo, "merge-base", "--is-ancestor", undo["mergeCommitSha"], box.main_branch())[0] == 0:
+                undo["phase"] = "merged"  # it died just after main moved
+                run.save("undo.json", undo)
+            else:
+                os.replace(run.dir / "undo.json", run.dir / "undo.abandoned.json")
+                run.set("failed", "The checkout stopped while it was going into your box, before anything changed. Nothing in your box changed.")
+                continue
+        if s["status"] in ("adopting", "undoing") and undo and (s["status"] == "undoing" or undo.get("phase") in ("merged", "applied")):
+            resume(box, run, "adopt" if s["status"] == "adopting" else "undo", undo)
+            continue
+        run.set("failed", "The checkout stopped before it finished (its runner exited)")
+
+
+def resume(box, run, what, undo):
+    tries = int(undo.get("resumes") or 0)
+    if tries >= 2:
+        if what == "adopt":
+            run.set("adopted", "In your box, but finishing it stopped twice (see its run log); undo takes it out.", undo=undo)
+        elif find_stack_commit(box, undo.get("orderId") or "") or (undo.get("undo") or {}).get("phase") != "code":
+            undo.pop("undo", None)
+            run.save("undo.json", undo)
+            run.set("adopted", "Undo stopped twice before it finished; it is still in your box. Undo again to retry.")
+        else:
+            run.set("undone", f"Its code is out of your box, but putting its settings back stopped twice; see {run.dir}.")
+        return
+    undo["resumes"] = tries + 1
+    run.save("undo.json", undo)
+    if what == "undo" and (undo.get("undo") or {}).get("phase") != "code":
+        undo.pop("undo", None)  # died before the code moved: start the undo over
+        run.save("undo.json", undo)
+        run.set("adopted", "Undo was interrupted before it changed anything; starting it again", local=True)
+    spawn_run(box, run, what, run.short)
 
 
 def busy(box):
     """A run still going on this box (one at a time)."""
     for f in box.runs.glob("*/status.json"):
         s = read_json_file(f) or {}
-        if s.get("status") in ACTIVE:
-            try:
-                os.kill(int(s.get("pid") or 0), 0)
-                return s
-            except (ProcessLookupError, ValueError, PermissionError):
-                continue
+        if s.get("status") in ACTIVE and alive(s.get("pid")):
+            return s
     return None
 
 
@@ -2232,7 +2657,13 @@ def cmd_next(box, store, args):
     if not store.ok:
         print(json.dumps({"started": None, "reason": "no store.json"}))
         return 0
-    common = [sys.executable, str(Path(__file__).resolve()), "--repo", str(box.repo), "--settings-dir", str(box.settings)]
+    box.runs.mkdir(parents=True, exist_ok=True)
+    claim = open(box.runs / "next.lock", "a")
+    try:
+        fcntl.flock(claim, fcntl.LOCK_EX | fcntl.LOCK_NB)  # held until exit: one claim-and-start at a time
+    except OSError:
+        print(json.dumps({"started": None, "reason": "another poll is claiming"}))
+        return 0
     try:
         me = report_box(box, store) or {}
     except Exception as e:  # noqa: BLE001
@@ -2249,8 +2680,7 @@ def cmd_next(box, store, args):
     order = req.get("order")
     if order:
         run = Run(box, order, store)
-        local = run.dir / "order.json"
-        pid = spawn_detached(common + ["undo", run.id, "--order-file", str(local)], run.dir / "runner.log")
+        pid = spawn_run(box, run, "undo", run.id, "--order-file", str(run.dir / "order.json"))
         print(json.dumps({"started": "undo", "order": run.id, "pid": pid}))
         return 0
     try:
@@ -2271,7 +2701,7 @@ def cmd_next(box, store, args):
         print(json.dumps({"started": None, "reason": f"{order_kind(order)} orders are not supported yet"}))
         return 0
     run.set("claimed", "Picked up by your box")
-    pid = spawn_detached(common + ["run", run.id, "--order-file", str(run.dir / "order.json")], run.dir / "runner.log")
+    pid = spawn_run(box, run, "run", run.id, "--order-file", str(run.dir / "order.json"))
     print(json.dumps({"started": "run", "order": run.id, "pid": pid}))
     return 0
 
@@ -2320,6 +2750,7 @@ def main():
         p.add_argument("--no-adopt", action="store_true", help="run: stop after the checks pass")
         p.add_argument("--force", action="store_true")
     sub.add_parser("next")
+    sub.add_parser("restack", help="replay store adoptions on a moved origin main (a.box's updater runs this)")
     sub.add_parser("report-box").add_argument("--force", action="store_true")
     p = sub.add_parser("instance")
     p.add_argument("op", choices=["start", "stop"])
@@ -2356,6 +2787,8 @@ def cmd_instance(box, args):
 
 
 def cmd_main(box, store, args):
+    if args.cmd == "restack":
+        return cmd_restack(box, args)
     if args.cmd == "next":
         return cmd_next(box, store, args)
     if args.cmd == "report-box":

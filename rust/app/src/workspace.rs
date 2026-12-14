@@ -6836,9 +6836,16 @@ git fetch -q origin main 2>/dev/null || exit 0
 [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] && exit 0
 [ "$(git branch --show-current)" = main ] || exit 0
 [ -z "$(git status --porcelain --untracked-files=no)" ] || exit 0
-git merge-base --is-ancestor HEAD origin/main || exit 0
-changed=$(git diff --name-only HEAD origin/main)
-git merge -q --ff-only origin/main || exit 0
+old=$(git rev-parse HEAD)
+if git merge-base --is-ancestor HEAD origin/main; then
+  git merge -q --ff-only origin/main || exit 0
+else
+  # Store adoptions sit on top of origin/main as a patch stack: store-checkout replays them on the new origin/main
+  # (and checks the result) or leaves main alone; any other local commit keeps main yours to update.
+  git merge-base --is-ancestor origin/main HEAD && exit 0
+  [ -x bin/store-checkout ] && bin/store-checkout --repo "$PWD" restack >/dev/null 2>&1 || exit 0
+fi
+changed=$(git diff --name-only "$old" HEAD)
 what=""
 if printf '%s\n' "$changed" | grep -q '^rust/daemon/\|^rust/protocol/'; then
   (cd rust && cargo build --release -q -p agent-boxd) >/dev/null 2>&1 && pkill -f '[a]gent-boxd run' && what="$what daemon"
