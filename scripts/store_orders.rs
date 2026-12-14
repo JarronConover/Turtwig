@@ -3,8 +3,9 @@ When `<settings dir>/store.json` exists, asks the store every 30s for work (`bin
 store asked for, else the next order, started in the background so a script reload never stops it). Publishes
 every run's progress as `.data.store_orders`, posts an inbox note when an order is in your box or failed, offers
 Undo in the palette, and restarts the app on an adopted build once you have been away from the window a minute.
-Palette "Publish to store" runs `bin/store-checkout publish` on the selected worktree; its progress shows in the same
-pill and the inbox note links the listing.
+Palette "Publish this to the store" (the selected worktree) and "Publish my settings changes to the store" run
+`bin/store-checkout publish`: it packages the change, checks it on core and sends the store a draft; the pill shows its
+progress and the inbox note links the draft to confirm.
 */
 
 use std::cell::RefCell;
@@ -45,6 +46,7 @@ fn label(status: &str, kind: &str) -> &'static str {
         ("publishing", _) => "Publishing",
         ("claimed" | "planning" | "plan_ready" | "applying" | "adapting" | "verifying", "install_check") => "Checking on core",
         ("published", _) => "In the store",
+        ("ready", "publish") => "Ready to confirm",
         ("failed", "publish") => "Publish failed",
         _ => label_of(status),
     }
@@ -163,6 +165,7 @@ fn refresh() {
             ("failed", k) if k != "publish" => Some((format!("Checkout failed: {title}"), format!("{message}{unchanged}{all}"))),
             ("undone", _) => Some((format!("Undone: {title}"), format!("{message}{all}"))),
             ("published", _) => Some((format!("{title} is in the store"), format!("{message}{all}"))),
+            ("ready", "publish") => Some((format!("Confirm {title} in the store"), format!("{message}{all}"))),
             ("failed", "publish") => Some((format!("Publish failed: {title}"), format!("{message}{all}"))),
             _ => None,
         };
@@ -245,8 +248,21 @@ fn poll() {
     });
 }
 
-/** Publishes a worktree (the selected one unless given): the runner packages, checks on core and lists it. */
-fn publish(worktree: Option<String>) {
+/** Publishes a worktree (the selected one unless given), or what you tried in your settings dir: the runner packages
+it, checks it on core and sends the store a draft to confirm. */
+fn publish(worktree: Option<String>, settings: bool) {
+    let dir = ST.with(|s| s.borrow().runs_dir.clone());
+    if settings {
+        let cmd = format!("mkdir -p '{dir}' && nohup {} >> '{dir}/publish.log' 2>&1 &", runner("publish --settings"));
+        ab::shell(&cmd, json!({ "timeout": 10 }), |_, err| match err {
+            Some(e) => ab::notify(format!("Could not start the publish: {e}")),
+            None => {
+                ab::notify("Publishing your settings changes to the store");
+                refresh();
+            }
+        });
+        return;
+    }
     let ctx = ab::context();
     let Some(path) = worktree.or_else(|| ctx["selected"]["worktree"]["path"].as_str().map(str::to_string)).filter(|p| !p.is_empty()) else {
         ab::notify("Select the worktree to publish first");
@@ -256,7 +272,6 @@ fn publish(worktree: Option<String>) {
         ab::notify(format!("{path} is not on this Mac; publish from the box that has it"));
         return;
     }
-    let dir = ST.with(|s| s.borrow().runs_dir.clone());
     let quoted = path.replace('\'', "'\\''");
     let cmd = format!("mkdir -p '{dir}' && nohup {} >> '{dir}/publish.log' 2>&1 &", runner(&format!("publish --worktree '{quoted}'")));
     let name = path.rsplit('/').next().unwrap_or("worktree").to_string();
@@ -296,14 +311,16 @@ fn init() {
             "after": "status-pill"
         }]));
         // Commands only take once the app has started the script (like the Undo ones refresh adds).
-        ab::command("Publish to store", json!({ "do": "store.publish" }), json!({ "if": ".data.store_orders.connected == true" }));
+        let connected = json!({ "if": ".data.store_orders.connected == true" });
+        ab::command("Publish this to the store", json!({ "do": "store.publish" }), connected.clone());
+        ab::command("Publish my settings changes to the store", json!({ "do": "store.publish", "settings": true }), connected);
         refresh();
         poll();
         ab::every(5_000, refresh);
         ab::every(30_000, poll);
     });
     ab::action("store.poll", |_, _| poll());
-    ab::action("store.publish", |args, _| publish(args["worktree"].as_str().map(str::to_string)));
+    ab::action("store.publish", |args, _| publish(args["worktree"].as_str().map(str::to_string), args["settings"].as_bool() == Some(true)));
     ab::action("store.undo", |args, _| {
         let Some(order) = args["order"].as_str().map(str::to_string) else { return };
         let log = format!("{}/{order}/runner.log", ST.with(|s| s.borrow().runs_dir.clone()));

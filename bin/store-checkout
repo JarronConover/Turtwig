@@ -44,6 +44,7 @@ never). A run's files live in `<settings dir>/../store-checkouts/<short id>/`.
 import argparse
 import base64
 import copy
+import difflib
 import fcntl
 import hashlib
 import json
@@ -2413,7 +2414,10 @@ def cmd_run(box, run, args):
     has_scripts = any(p.get("kind") == "script" for it in plan_["items"] for p in it.get("pieces") or [])
     ok, err = build(run) if not failed else (False, "")
     adaptations = []
-    if failed or not ok or has_scripts:
+    same_core = has_scripts and written_on_core(plan_, run.order, box.core_sha())
+    if same_core and ok and not failed:
+        run.log(f"skipping adaptation: the scripts were written on this core ({box.core_sha()[:12]}) and it builds")
+    if failed or not ok or (has_scripts and not same_core):
         run.set("adapting", "Adapting the pieces to your box" + (f" ({len(failed)} commit(s) did not apply cleanly)" if failed else ""))
         for r in range(1, max_rounds + 1):
             claude(run, f"adapt{r}", adapt_prompt(run, plan_, applied, failed, err if not ok else "", r, max_rounds, base),
@@ -2438,6 +2442,21 @@ def cmd_run(box, run, args):
         cmd_adopt(box, run, args)
     else:
         run.set("verified", "Every behavior check passed; nothing went into your box", local=True)
+
+
+def written_on_core(plan_, order, core):
+    """True when every item with scripts was written (or verified as a variant) on exactly this core."""
+    by_slug = {it.get("slug"): it for it in order.get("items") or []}
+    for it in plan_["items"]:
+        if not any(p.get("kind") == "script" for p in it.get("pieces") or []):
+            continue
+        src = by_slug.get(it.get("slug")) or {}
+        variant = next((v for v in (src.get("install") or {}).get("variants") or [] if isinstance(v, dict)
+                        and v.get("status") == "accepted"), {})
+        shas = [str(x or "") for x in (it.get("writtenOn"), src.get("writtenOn"), variant.get("coreSha"))]
+        if not any(len(s) >= 7 and core.startswith(s) or s == core for s in shas):
+            return False
+    return True
 
 
 def verify_loop(box, run, plan_, args):
@@ -3404,6 +3423,89 @@ def publish_source(box, args):
     return src
 
 
+SESSION_GAP_MS = 2 * 3600 * 1000
+
+
+def settings_baseline(sdir, since):
+    """(text, ms) of the settings as they were before what the person tried: a designer history snapshot (`since`, else
+    the first of the latest session: snapshots with no gap over two hours)."""
+    snaps = sorted((int(p.stem), p) for p in (sdir / "history").glob("*.jsonc") if p.stem.isdigit())
+    if since:
+        p = Path(since).expanduser()
+        hit = next((s for s in snaps if s[1] == p.resolve() or str(s[0]) == since), None) or (
+            (int(p.stem) if p.stem.isdigit() else 0, p) if p.is_file() else None)
+        if not hit:
+            raise Refused(f"There is no settings snapshot {since} in {sdir / 'history'}")
+    elif not snaps:
+        raise Refused("Nothing marks what you tried in your settings (no design history yet); pass --since a snapshot")
+    else:
+        i = len(snaps) - 1
+        while i > 0 and snaps[i][0] - snaps[i - 1][0] <= SESSION_GAP_MS:
+            i -= 1
+        hit = snaps[i]
+    return hit[1].read_text(), hit[0]
+
+
+def store_installed(box):
+    """Script names and patch entry ids this box got from store checkouts (never republished as the person's own)."""
+    scripts, entries = set(), set()
+    for f in box.runs.glob("*/pieces.final.json"):
+        if (read_json_file(f.parent / "status.json") or {}).get("status") not in ("adopted", "updated"):
+            continue
+        for p in read_json_file(f) or []:
+            if p.get("kind") == "script":
+                scripts.add(p.get("name"))
+            for e in p.get("entries") or []:
+                if isinstance(e, dict) and entry_id(e):
+                    entries.add(entry_id(e))
+    return scripts, entries
+
+
+def settings_source(box, args):
+    sdir = Path(args.settings).expanduser().resolve() if args.settings else box.settings
+    if not (sdir / "settings.jsonc").is_file():
+        raise Refused(f"{sdir} has no settings.jsonc")
+    return {"repo": box.repo, "dir": None, "branch": "settings", "tip": box.core_sha(), "settingsDir": str(sdir), "kind": "settings"}
+
+
+def package_settings(box, src, args):
+    """Pieces for what the person tried in their own settings dir since the baseline: settings pieces from the
+    settings.jsonc diff, and the scripts they added or changed since then (not built-in, not from the store)."""
+    sdir = Path(src["settingsDir"])
+    old, since_ms = settings_baseline(sdir, args.since)
+    new = (sdir / "settings.jsonc").read_text()
+    dropped = []
+    got_scripts, got_entries = store_installed(box)
+    pieces = []
+    for p in settings_pieces(old, new, dropped, personal=True):
+        if p["kind"] == "settings_patch":
+            mine = [e for e in p["entries"] if entry_id(e) not in got_entries]
+            if len(mine) < len(p["entries"]):
+                dropped.append({"what": f"{len(p['entries']) - len(mine)} patch entr{'y' if len(p['entries']) - len(mine) == 1 else 'ies'}",
+                                "why": "it came from a store checkout"})
+            if not mine:
+                continue
+            p = {**p, "entries": mine}
+        pieces.append(check_piece(p))
+    built_in = built_in_scripts(src)
+    for f in sorted((sdir / "scripts").glob("*.rs")):
+        if f.stat().st_mtime * 1000 <= since_ms:
+            continue
+        if f.name in built_in or f.name in got_scripts:
+            dropped.append({"what": f"scripts/{f.name}", "why": "it overrides a built-in script" if f.name in built_in else "it came from a store checkout"})
+            continue
+        if SCRIPT_RE.match(f.name):
+            pieces.append(check_piece({"kind": "script", "name": f.name, "source": f.read_text()}))
+    diff = "".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True), "settings.jsonc (before)", "settings.jsonc (now)"))
+    for p in pieces:
+        if p["kind"] == "script":
+            diff += f"\n--- new or changed script scripts/{p['name']} ---\n{p['source']}"
+    side = ["settings.jsonc"] + [f"scripts/{p['name']}" for p in pieces if p["kind"] == "script"]
+    return {"pieces": pieces, "dropped": dropped, "engineFiles": [], "sidePaths": side, "commits": [], "unpushed": [],
+            "remote": None, "diff": diff, "diffStat": f"settings.jsonc and {len(side) - 1} script(s), since snapshot {since_ms}",
+            "since": since_ms}
+
+
 def publish_base(box, src):
     """The commit the branch left core main at (the box's main; the source's own main when it is a separate clone)."""
     for ref in (box.core_sha(), "main", "origin/main", "master"):
@@ -3457,7 +3559,11 @@ def nest(path, value):
     return out
 
 
-def settings_pieces(old_text, new_text, dropped):
+PERSONAL_SETTINGS = ("repos", "hosts", "window", "local", "app", "setup", "usage", "uploads", "dictation", "daemon", "accounts")
+HOME_PATH_RE = re.compile(r"(^|[\s\"'=])(/Users/|/home/|~/)")
+
+
+def settings_pieces(old_text, new_text, dropped, personal=False):
     """Settings-side pieces for what a settings.jsonc gained: new or changed patch entries, state defaults, and merges of
     the other leaves it set (never what a listing may not set)."""
     try:
@@ -3488,6 +3594,9 @@ def settings_pieces(old_text, new_text, dropped):
         what = ".".join(map(str, p))
         if p[0] in USER_LISTS or forbidden_setting(nest(p, v)):
             dropped.append({"what": f"`{what}`", "why": "a listing may not set it (it holds your own list, runs a command, or reaches the store)"})
+            continue
+        if personal and (p[0] in PERSONAL_SETTINGS or (isinstance(v, str) and HOME_PATH_RE.search(v))):
+            dropped.append({"what": f"`{what}`", "why": "it is about your own machine (repos, hosts, window, paths)"})
             continue
         merge = deep_merge(merge, nest(p, v))
     if merge:
@@ -3604,9 +3713,7 @@ def draft_prompt(src, base, pkg, requires, missing, out, args):
     return f"""You write the store listing for one change to a.box (an agent workspace app), so other people can
 find it and check it out. Do not change any files except {out}.
 
-The change: branch `{src['branch']}` of {src['repo']}, compared with core main {base[:12]}. Read it with
-`git -C {src['repo']} diff {base} {'' if src.get('dir') else src['tip']}`, `git -C {src['repo']} log {base}..{src['tip']}`
-and the files themselves. Its diff stat:
+{change_where(src, base, out)} Its diff stat:
 {pkg['diffStat']}
 
 What a buyer's box installs (already decided, do not change): {json.dumps(pkg['pieces'], indent=2)[:30000]}
@@ -3637,6 +3744,15 @@ Rules:
 - One to four behavior checks that prove what a person gets. Every visible change gets a screenshot check. A
   check must pass on a fresh test instance with no chats; its setup makes what it needs (never send a message).
 {('- The person titled it: ' + json.dumps(args.title) + '. Use that title.') if args.title else ''}"""
+
+
+def change_where(src, base, out):
+    if src.get("kind") == "settings":
+        return (f"The change: what the person tried in their own a.box settings (core {base[:12]}). The whole of it is in "
+                f"{out.parent / 'change.diff'}: the settings.jsonc diff and every new or changed script.")
+    return (f"The change: branch `{src['branch']}` of {src['repo']}, compared with core main {base[:12]}. Read it with "
+            f"`git -C {src['repo']} diff {base} {'' if src.get('dir') else src['tip']}`, `git -C {src['repo']} log {base}..{src['tip']}` "
+            f"and the files themselves (also in {out.parent / 'change.diff'}).")
 
 
 def clean_draft(d, pieces, requires, args):
@@ -3680,6 +3796,8 @@ def listing_slug(title, box, src, args):
 
 
 def origin_url(src):
+    if src.get("kind") == "settings":
+        return None
     url = git(src["repo"], "remote", "get-url", "origin")[1].strip()
     try:
         return safe_url(url)
@@ -3688,19 +3806,22 @@ def origin_url(src):
 
 
 def publish_key(src):
+    if src.get("kind") == "settings":
+        return f"settings#{src['settingsDir']}"
     common = git(src["repo"], "rev-parse", "--path-format=absolute", "--git-common-dir")[1].strip()
     return f"{common}#{src['branch']}"
 
 
-def seed_plan(run, item, pieces, checks, why):
+def seed_plan(run, item, pieces, checks, why, written_on=None):
     """A plan written without the plan agent: the listing's own pieces and checks, as they are."""
     run.save("plan.json", {"summary": f"Check {item['title']} on core {why}",
                            "steps": [{"item": item["slug"], "action": "apply its pieces to core main and run its checks", "why": why}],
-                           "items": [{"slug": item["slug"], "pieces": pieces, "checks": checks, "dropped": [], "risks": []}],
+                           "items": [{"slug": item["slug"], "pieces": pieces, "checks": checks, "dropped": [], "risks": [],
+                                      **({"writtenOn": written_on} if written_on else {})}],
                            "coreSha": run.box.core_sha()})
 
 
-def publish_check(box, pub, item, pieces, checks, args):
+def publish_check(box, pub, item, pieces, checks, args, written_on=None):
     """The runner's install check on core main (test instance, behavior checks, bounded fix rounds), run here as a
     local order the store never hears of. Returns its report."""
     oid = f"{pub.short}-check"
@@ -3708,7 +3829,7 @@ def publish_check(box, pub, item, pieces, checks, args):
     order = {"id": oid, "items": [{**item, "install": {"version": 1, "pieces": pieces, "behaviorChecks": checks}}],
              "userPreferences": "", "localOnly": True, "partOf": pub.short}
     run = Run(box, order, store=None)
-    seed_plan(run, item, pieces, checks, "before it is listed")
+    seed_plan(run, item, pieces, checks, "before it is listed", written_on)
     ns = argparse.Namespace(replan=False, rounds=args.rounds, budget=args.budget, with_branch=args.with_branch,
                             no_adopt=True, force=True, agent_timeout=args.agent_timeout, no_relaunch=True)
     try:
@@ -3740,9 +3861,9 @@ def wait_turn(box, pub, limit=3 * 3600):
 
 def cmd_publish(box, store, args):
     try:
-        src = publish_source(box, args)
+        src = settings_source(box, args) if args.settings is not None else publish_source(box, args)
     except Refused as e:  # still a run the pill and inbox can show
-        name = Path(args.worktree or os.getcwd()).name if not args.branch else args.branch
+        name = "settings" if args.settings is not None else Path(args.worktree or os.getcwd()).name if not args.branch else args.branch
         pub = Publish(box, {"repo": box.repo, "dir": args.worktree, "branch": name, "tip": ""})
         pub.store_url = store.url or None
         pub.fail(f"{e}. Nothing was published.")
@@ -3758,14 +3879,15 @@ def cmd_publish(box, store, args):
     pub.store_url = store.url or None
     if not store.ok and not args.dry_run:
         pub.fail("Connect this box to the store first (palette: Connect to store). Nothing was published.")
-    pub.set("drafting", f"Reading what {src['branch']} changes")
-    base = publish_base(box, src)
+    pub.set("drafting", "Reading what you tried in your settings" if src.get("kind") == "settings" else f"Reading what {src['branch']} changes")
+    base = src["tip"] if src.get("kind") == "settings" else publish_base(box, src)
     try:
-        pkg = package_changes(box, src, base, pub)
+        pkg = package_settings(box, src, args) if src.get("kind") == "settings" else package_changes(box, src, base, pub)
     except Refused as e:
         pub.fail(f"{e}. Nothing was published.")
     if not pkg["pieces"]:
-        pub.fail(f"{src['branch']} changes nothing a box can install vs core main"
+        pub.fail(("Your settings changed nothing a box can install since that snapshot" if src.get("kind") == "settings"
+                  else f"{src['branch']} changes nothing a box can install vs core main")
                  + (f" (left out: {'; '.join(d['what'] + ': ' + d['why'] for d in pkg['dropped'])})" if pkg["dropped"] else "")
                  + ". Nothing was published.")
     leak = leaked_secret(piece_text(pkg["pieces"]), store)
@@ -3774,13 +3896,14 @@ def cmd_publish(box, store, args):
     requires, missing = derived_requires(box, pkg["pieces"])
     pub.save("package.json", {k: pkg[k] for k in ("pieces", "dropped", "engineFiles", "sidePaths", "commits", "remote", "diffStat")}
              | {"requires": requires, "missing": missing, "base": base, "tip": src["tip"], "branch": src["branch"]})
+    (pub.dir / "change.diff").write_text(pkg["diff"][:400000])
     pub.budget = Budget.for_run(box, args.budget)
     out = pub.dir / "draft.json"
     pub.set("drafting", "Writing the listing from the code")
     for attempt in (1, 2):
         out.unlink(missing_ok=True)
         claude(pub, f"draft{attempt}", draft_prompt(src, base, pkg, requires, missing, out, args), cwd=pub.dir,
-               add_dirs=[src["repo"]], timeout=args.agent_timeout, phase="publish")
+               add_dirs=[] if src.get("kind") == "settings" else [src["repo"]], timeout=args.agent_timeout, phase="publish")
         try:
             draft = clean_draft(read_json_file(out), pkg["pieces"], requires, args)
             break
@@ -3804,7 +3927,7 @@ def cmd_publish(box, store, args):
         return 0
     wait_turn(box, pub)
     pub.set("verifying", f"Checking {draft['title']} on core in a test instance")
-    rep = publish_check(box, pub, item, pkg["pieces"], draft["behaviorChecks"], args)
+    rep = publish_check(box, pub, item, pkg["pieces"], draft["behaviorChecks"], args, written_on=base)
     checks = rep.get("checks") or []
     if not rep.get("verified") or rep.get("status") == "failed":
         bad = "; ".join(f"{c.get('id')}: {c.get('note')}" for c in checks if not c.get("passed"))[:600]
@@ -3844,7 +3967,7 @@ def cmd_publish(box, store, args):
                          **({"mediaId": check_media[c.get("id")]} if c.get("id") in check_media else {})} for c in checks]}
     pub.save("listing.json", {"listing": listing, "installCheck": check, "base": base, "tip": src["tip"]})
     try:
-        resp = store.action("publish_listing", listing=listing, installCheck=check)
+        resp = store.action("publish_listing", listing=listing, installCheck=check, **({} if args.publish_now else {"draft": True}))
     except RuntimeError as e:
         msg = str(e)
         if "HTTP 404" in msg:
@@ -3866,6 +3989,12 @@ def cmd_publish(box, store, args):
     book[publish_key(src)] = {"itemType": item_type, "slug": slug, "revision": revision, "at": now(), "tip": src["tip"]}
     write_json(box.runs / "published.json", book)
     url = got.get("url") or f"{store.url}/l/{item_type}/{slug}"
+    if resp.get("action") == "drafted":  # the store fills the listing out; the person confirms it there once
+        confirm = resp.get("confirmUrl") or url
+        pub.set("ready", f"{got.get('title') or draft['title']} passed on core {core[:12]}; confirm it in the store to list it",
+                url=confirm, revision=revision)
+        print(json.dumps({"drafted": slug, "itemType": item_type, "confirmUrl": confirm, "revision": revision}, indent=2))
+        return 0
     verb = ("is in the store" if resp.get("action") != "updated" else
             "is updated in the store" if resp.get("revisionChanged", True) else "was already in the store as is")
     pub.set("published", f"{draft['title']} {verb}, checked on core {core[:12]}", url=url, revision=revision)
@@ -4097,6 +4226,11 @@ def main():
     p = sub.add_parser("publish", help="package what a worktree or branch changes vs core main, check it on core, list it")
     p.add_argument("--worktree", help="the checkout to publish (default: the current directory)")
     p.add_argument("--branch", help="a branch of --repo to publish instead of a worktree")
+    p.add_argument("--settings", nargs="?", const="", metavar="DIR",
+                   help="publish what you tried in a.box's settings dir (default: --settings-dir) since --since")
+    p.add_argument("--since", help="with --settings: the history snapshot (file or its ms stamp) to compare with "
+                   "(default: the start of your latest design session)")
+    p.add_argument("--publish-now", action="store_true", help="list it at once instead of sending the store a draft to confirm")
     p.add_argument("--title")
     p.add_argument("--slug", help="the listing's slug (default: the one this branch was published as, else from the title)")
     g = p.add_mutually_exclusive_group()
