@@ -60,7 +60,7 @@ full at the end of this file. Change anything by overriding it in your settings 
 | `events_options` | `transitions`: which chat state changes are which events, `[{from: state \| [states] \| "*", to, event}]` (default: anything to waiting is `chat.waiting`, working to idle `chat.finished`, working/waiting/idle to stopped `chat.stopped`). |
 | `dock` | `badge`: a template for the Dock icon's badge (empty or 0 hides it; re-evaluated whenever the context changes); `menu`: items for the Dock icon's right-click menu, like `menu_bar` items. |
 | `hosts` | Where things run, by host (`box`, `mac`, or any name): `label`, `icon`, `color`, and `connection` `{ssh_host, daemon, ssh_options?, retry_seconds?, watch_ms?, enabled?}` (no ssh_host: run the daemon here). Without its own `connection`, `app.default_host` uses `connection` and `app.local_host` uses `local`. Read as `.hosts`; every chat has `.host` and every worktree `.host`. |
-| `app` | `local_host` ("mac": the machine the app runs on), `default_host` ("box": where things go when nothing says), `source_dir` (a.box's checkout, ~/dev/agent-box), `bin_dir` (its scripts; default `bin` there), `path` (PATH for everything the app runs), `auto_update`, `update_check_secs`, `update_off_check_secs`, `min_update_check_secs`, `update_command` / `restart_command` (null: the built-in ones). |
+| `app` | `local_host` ("mac": the machine the app runs on), `default_host` ("box": where things go when nothing says), `source_dir` (a.box's checkout, ~/dev/agent-box), `bin_dir` (its scripts; default `bin` there), `path` (PATH for everything the app runs), `auto_update`, `update_restart` ("idle": restart into a new build once no message box holds unsent text and typing paused `update_idle_secs` (120); "manual": wait for `app.restart`; "now"), `update_idle_secs`, `update_check_secs`, `update_off_check_secs`, `min_update_check_secs`, `update_command` / `restart_command` (null: the built-in ones). |
 | `window` | `title`, `width`, `height`, `traffic_lights`, `appearance` (dark, light, system: follows macOS live), `native_titlebar`, `remember_frame` (reopen where it was), `activate_on_start`, `on_close` (close: the window closes and the app keeps running; hide; quit; keep: the window stays). Title and appearance re-apply on save. |
 | `menu_bar` | `app_menu`: the a.box menu's items (default Settings, Command Palette, `{"splice": "app"}` for `app`'s items, Quit); `app`: items added to it; `menus`: menus of their own `{name, items}`. Items: `{label, do, if, checked, disabled, shortcut, items (a submenu), id}` or `{separator: true}`; label/if/checked are jq against the context and the menus rebuild when they change. |
 | `uploads` | `dir` (where pasted and dropped files are copied, ~/.agent-box/uploads) and `remote_dir` (the same on the other machine). |
@@ -265,7 +265,7 @@ Examples:
 | --- | --- | --- |
 | `app.start` | the window opened | |
 | `app.focus` / `app.blur` | the window came to the front / went behind | |
-| `app.updated` | auto-update pulled a new build | `.what`, `.restarting` |
+| `app.updated` | auto-update pulled a new build | `.what`, `.restarting` (an app build: it restarts once nothing would be lost; `.app.update_ready` says one waits) |
 | `app.snapshot_done` | `app.snapshot` finished | `.path`, `.ok` |
 | `settings.reloaded` | settings saved and applied | |
 | `model` | a host sent its new state | `.host` |
