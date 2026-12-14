@@ -56,6 +56,22 @@ fn runner(cmd: &str) -> String {
     format!("'{source}/bin/store-checkout' --repo '{source}' --settings-dir '{settings}' {cmd}")
 }
 
+/** Each listing of a run as `<store url>/l/<type>/<slug>` (the store opens its detail there). */
+fn listing_links(r: &Value) -> Vec<String> {
+    let url = r["storeUrl"].as_str().map(str::to_string).or_else(store_url).unwrap_or_default();
+    if url.is_empty() {
+        return vec![];
+    }
+    r["items"].as_array().cloned().unwrap_or_default().iter()
+        .filter_map(|i| Some(format!("{}/l/{}/{}", url.trim_end_matches('/'), i["itemType"].as_str()?, i["slug"].as_str()?)))
+        .collect()
+}
+
+fn store_url() -> Option<String> {
+    let settings = ST.with(|s| s.borrow().settings.clone());
+    ab::read(&format!("{settings}/store.json")).and_then(|t| ab::serde_json::from_str::<Value>(&t).ok())?["url"].as_str().map(str::to_string)
+}
+
 fn add_undo_command(short: &str, title: &str) {
     ab::command(&format!("Undo store checkout: {}", short_title(title)), json!({ "do": "store.undo", "order": short }), json!({}));
 }
@@ -89,15 +105,18 @@ fn refresh() {
             continue;
         }
         let message = r["message"].as_str().unwrap_or("");
+        let links = listing_links(r);
+        let first = links.first().map(|l| format!(" · {l}")).unwrap_or_default();
+        let all = if links.is_empty() { String::new() } else { format!("\n{}", links.join("\n")) };
         let note = match status.as_str() {
-            "adopted" => Some((format!("In your box: {title}"),
-                format!("{message} To undo it, use Undo on the order in the store, or \"Undo store checkout\" in the palette."))),
-            "failed" => Some((format!("Checkout failed: {title}"), format!("{message} Nothing in your box changed."))),
-            "undone" => Some((format!("Undone: {title}"), message.to_string())),
+            "adopted" => Some((format!("{title} is in your box"),
+                format!("{message} To undo it, use Undo on the order in the store, or \"Undo store checkout\" in the palette.{all}"))),
+            "failed" => Some((format!("Checkout failed: {title}"), format!("{message} Nothing in your box changed.{all}"))),
+            "undone" => Some((format!("Undone: {title}"), format!("{message}{all}"))),
             _ => None,
         };
         if let Some((head, text)) = note {
-            ab::notify(&head);
+            ab::notify(format!("{head}{first}"));
             ab::run(json!({ "do": "inbox.post", "title": head, "text": text, "source": "store", "key": format!("store-{id}") }));
         }
     }
