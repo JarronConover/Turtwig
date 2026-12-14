@@ -40,6 +40,57 @@ class FactoryIngestTests(unittest.TestCase):
             self.assertIn("NEW-1", found)
             self.assertIn("OPT-1", found)
 
+    def test_sync_feature_includes_queued_legs_and_preserves_live_worker_claim(self):
+        with tempfile.TemporaryDirectory() as td:
+            ledger = Path(td)
+            (ledger / "F-9.feature.json").write_text(json.dumps({
+                "name": "Past Answers", "slug": "past", "engine": "v2",
+                "short": {"L-1": "index", "L-2": "search", "L-3": "compare"},
+            }))
+            (ledger / "F-9.snapshot.json").write_text(json.dumps({
+                "parent": "F-9",
+                "issues": [
+                    {"id": "L-1", "title": "Index", "status": "Done"},
+                    {"id": "L-2", "title": "Search", "status": "Todo"},
+                    {"id": "L-3", "title": "Compare", "status": "Todo"},
+                    {"id": "F-9", "title": "Parent", "status": "Todo"},
+                ],
+            }))
+            status_rows = {
+                "L-1": {"leg": "L-1", "stage": "merged: deploying & testing", "status": "Done"},
+                "L-2": {"leg": "L-2", "stage": "parked: fix cap (3 sends)", "status": "Todo"},
+                "L-3": {"leg": "L-3", "stage": "todo (stacks on L-2)", "status": "Todo"},
+                "F-9": {"leg": "F-9", "stage": "todo", "status": "Todo"},
+            }
+            labels_out = json.dumps([{
+                "plan": [
+                    {"leg": "L-1", "label": "🚀 index", "stage": "merged: deploying & testing"},
+                    {"leg": "L-2", "label": "🛠️ search", "stage": "parked: fix cap (3 sends)"},
+                ],
+                "watch": {
+                    "L-1": {"stage": "merged: deploying & testing"},
+                    "L-2": {"stage": "parked: fix cap (3 sends)"},
+                },
+            }])
+            existing_legs = {
+                "L-2": {"id": "L-2", "phase": "verifying", "detail": "worker running", "claim_owner": "pid:4242@box", "claim_kind": "fix", "claim_at": time.time()},
+            }
+            calls = []
+            with mock.patch.object(self.mod, "LEDGER_DIR", ledger), \
+                 mock.patch.object(self.mod, "SHIP_PY", ledger / "F-9.feature.json"), \
+                 mock.patch.object(self.mod, "load_status_rows", return_value=(status_rows, "https://linear.app/redo/issue/F-9")), \
+                 mock.patch.object(self.mod, "local_host_tag", return_value="box"), \
+                 mock.patch.object(self.mod, "pid_alive", return_value=True), \
+                 mock.patch.object(self.mod, "find_leg_worktree", return_value=None), \
+                 mock.patch.object(self.mod.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=labels_out, stderr="")), \
+                 mock.patch.object(self.mod, "factory_cmd", side_effect=lambda *a: calls.append(a)):
+                legs = self.mod.sync_feature("F-9", {}, existing_legs=existing_legs, open_needs=[])
+            self.assertEqual([lid for lid, _ in legs], ["L-1", "L-2", "L-3"])
+            by_leg = dict(legs)
+            self.assertEqual(by_leg["L-2"], "verifying", "live worker claim must not be stomped to needs_you")
+            self.assertEqual(by_leg["L-3"], "queued", "queued snapshot legs beyond plan must be synced")
+            self.assertFalse(any(c[0] == "need-post" for c in calls), "active worker leg must not auto-post a need")
+
     def test_heal_dead_claims_releases_and_marks_drift(self):
         snap = {
             "legs": [

@@ -38,6 +38,7 @@ REVIEWS_DIR = Path.home() / ".factory/reviews"
 STATE_FILE = Path.home() / ".local/state/redo/factory-ingest/state.json"
 
 TICKET_RE = re.compile(r"^[A-Z][A-Z0-9]*-\d+$")
+AM_TASK_RE = re.compile(r"^After Merge \d+ \(")
 _STATUS_MOD = None
 
 WAKE_EVENT = threading.Event()
@@ -104,6 +105,34 @@ def owner_is_local(owner):
     if "@" not in rest:
         return True
     return rest.split("@", 1)[1].split(".")[0] == local_host_tag()
+
+
+def leg_claim_alive(leg_rec):
+    """True when a leg has an active worker claim whose process is still running."""
+    if not isinstance(leg_rec, dict):
+        return False
+    owner = (leg_rec.get("claim_owner") or "").strip()
+    if not owner:
+        return False
+    if owner.startswith("pid:") and owner_is_local(owner):
+        pid_str = owner.split(":", 1)[1].split("@", 1)[0]
+        return pid_alive(pid_str)
+    claim_at = leg_rec.get("claim_at") or 0
+    return (time.time() - float(claim_at)) < 4 * 3600
+
+
+def find_leg_worktree(leg_id, slug=None):
+    """Best-effort worktree lookup for queued/unplanned legs already checked out on disk."""
+    wt_root = Path.home() / "dev/redo-worktrees"
+    if not wt_root.is_dir():
+        return None
+    needle = leg_id.lower()
+    matches = [p for p in sorted(wt_root.iterdir()) if p.is_dir() and f"-{needle}-" in p.name.lower()]
+    if slug:
+        slug_matches = [p for p in matches if slug.lower() in p.name.lower()]
+        if slug_matches:
+            return str(slug_matches[0])
+    return str(matches[0]) if len(matches) == 1 else None
 
 
 def active_label_features():
@@ -303,13 +332,20 @@ def build_leg_notes(stage_str, srow, handoff):
     return notes[:8]
 
 
-def sync_feature(fid, fmeta):
+def sync_feature(fid, fmeta, existing_legs=None, open_needs=None):
     """Pull live ground-truth state for one v2 feature via ship.py + status.py and upsert into boxd."""
     feat_rec = load_json(LEDGER_DIR / f"{fid}.feature.json", {}) or {}
+    snap_doc = load_json(LEDGER_DIR / f"{fid}.snapshot.json", {}) or {}
     name = feat_rec.get("name") or fmeta.get("name") or fid
     slug = feat_rec.get("slug") or fmeta.get("slug")
     section_id = feat_rec.get("section_id") or fmeta.get("section_id")
     orch_chat_id = feat_rec.get("orch_chat_id") or fmeta.get("orch_chat_id")
+    short_titles = feat_rec.get("short") if isinstance(feat_rec.get("short"), dict) else {}
+    snap_titles = {
+        iss.get("id"): iss.get("title")
+        for iss in (snap_doc.get("issues") or [])
+        if isinstance(iss, dict) and iss.get("id") and iss.get("title")
+    }
 
     status_rows, parent_url = load_status_rows(fid)
 
@@ -329,14 +365,24 @@ def sync_feature(fid, fmeta):
 
     r = subprocess.run([sys.executable, str(SHIP_PY), "labels", fid, "--json", "--dry-run"],
                        capture_output=True, text=True, timeout=60)
-    if r.returncode != 0 or not r.stdout.lstrip().startswith("["):
-        return []
-    blocks = json.loads(r.stdout)
-    if not blocks:
-        return []
-    blk = blocks[0]
-    watch = blk.get("watch") or {}
-    plan = {p["leg"]: p for p in blk.get("plan") or [] if p.get("leg")}
+    watch = {}
+    plan = {}
+    if r.returncode == 0 and r.stdout.lstrip().startswith("["):
+        blocks = json.loads(r.stdout)
+        if blocks:
+            blk = blocks[0]
+            watch = blk.get("watch") or {}
+            plan = {p["leg"]: p for p in blk.get("plan") or [] if p.get("leg")}
+
+    # Sync ALL feature legs: active plan legs plus queued/todo/held child legs from snapshot/status_rows.
+    all_leg_ids = list(plan.keys())
+    for lid, sr in status_rows.items():
+        if lid in plan or lid == fid:
+            continue
+        raw_t = str(sr.get("title") or snap_titles.get(lid) or "")
+        if AM_TASK_RE.match(raw_t):
+            continue
+        all_leg_ids.append(lid)
 
     # Map redo branches to ticket IDs for stacked base display ("stacked: AIOPSUP-941").
     by_branch = {}
@@ -344,8 +390,11 @@ def sync_feature(fid, fmeta):
         if sr.get("branch") and sr.get("repo") == "redo":
             by_branch[sr["branch"]] = sr.get("ticket") or sr.get("leg")
 
+    existing_legs = existing_legs or {}
+    open_needs = open_needs or []
     synced_legs = []
-    for leg_id, p in plan.items():
+    for leg_id in all_leg_ids:
+        p = plan.get(leg_id) or {}
         w = watch.get(leg_id) or {}
         srow = status_rows.get(leg_id) or {}
         stage_str = w.get("stage") or srow.get("stage") or p.get("stage") or ""
@@ -357,10 +406,16 @@ def sync_feature(fid, fmeta):
             m = re.search(r"/merge_requests/(\d+)", mr_url)
             if m:
                 mr_num = int(m.group(1))
-        title = re.sub(r"^[^\w]+", "", p.get("label") or leg_id).strip() or leg_id
+        plan_title = re.sub(r"^[^\w]+", "", p.get("label") or "").strip() if p.get("label") else ""
+        title = short_titles.get(leg_id) or plan_title or snap_titles.get(leg_id) or leg_id
         agent_id = srow.get("agent") or (handoff.get("agent") if isinstance(handoff, dict) else None)
         sc_done, sc_tot = parse_scenarios_from_cursor(agent_id)
-        wt_path = p.get("path") or (handoff.get("worktree") if isinstance(handoff, dict) else None)
+        wt_path = (
+            p.get("path")
+            or srow.get("worktree")
+            or (handoff.get("worktree") if isinstance(handoff, dict) else None)
+            or find_leg_worktree(leg_id, slug=slug)
+        )
         branch = srow.get("branch") or (handoff.get("branch") if isinstance(handoff, dict) else None)
         repo = w.get("repo") or srow.get("repo") or (handoff.get("repo") if isinstance(handoff, dict) else "redo")
         ci_val = srow.get("ci")
@@ -382,6 +437,22 @@ def sync_feature(fid, fmeta):
             am_open = sum(1 for a in am_list if isinstance(a, dict) and not a.get("done"))
 
         notes = build_leg_notes(stage_str, srow, handoff)
+        if phase == "queued":
+            leg_ev = (load_json(LEDGER_DIR / f"{leg_id}.json", {}) or {}).get("events") or {}
+            hold_why = (leg_ev.get("hold") or {}).get("why")
+            if hold_why:
+                hold_note = f"on hold: {hold_why}"
+                if hold_note not in notes:
+                    notes.insert(0, hold_note)
+
+        # Never let stale ship.py stage (e.g. legacy parked fixcap) stomp over a live running worker's phase.
+        cur_leg = existing_legs.get(leg_id)
+        worker_active = leg_claim_alive(cur_leg)
+        effective_detail = stage_str
+        if worker_active and cur_leg.get("phase") in ("building", "fixing", "verifying", "in_review", "ci", "deploying"):
+            phase = cur_leg["phase"]
+            effective_detail = cur_leg.get("detail") or f"worker active ({cur_leg.get('claim_kind') or 'running'})"
+
         meta = {
             "lgtm_url": lgtm_url(mr_url),
             "linear_url": linear_ticket_url(leg_id, srow.get("url")),
@@ -413,12 +484,30 @@ def sync_feature(fid, fmeta):
             ul_args += ["--mr-url", str(mr_url)]
         if ci_val:
             ul_args += ["--ci", str(ci_val)]
-        if stage_str:
-            ul_args += ["--detail", str(stage_str)]
+        if effective_detail:
+            ul_args += ["--detail", str(effective_detail)]
         if sc_done is not None and sc_tot:
             ul_args += ["--scenarios", f"{sc_done}/{sc_tot}"]
         ul_args += ["--meta", json.dumps(meta)]
         factory_cmd(*ul_args)
+
+        # Keep factory_needs in sync for un-claimed needs_you legs so the Quest Rail shows them (never posted into chats).
+        auto_need_id = f"ingest-{leg_id}"
+        leg_open_needs = [n for n in open_needs if n.get("leg_id") == leg_id]
+        if phase == "needs_you" and not worker_active:
+            if not leg_open_needs:
+                problem_notes = [n for n in notes if not n.startswith("After Merge:")]
+                problem = "; ".join(problem_notes[:3]) or stage_str or "Leg is blocked and needs your call."
+                need_title = stage_str[:90] if stage_str else "Needs your call"
+                opts = json.dumps([
+                    {"key": "unblock", "label": "Unblock & continue"},
+                    {"key": "hold", "label": "Keep parked"},
+                ])
+                factory_cmd("need-post", auto_need_id, leg_id, fid, need_title, "--problem", problem, "--options", opts)
+        else:
+            if any(n.get("id") == auto_need_id for n in leg_open_needs):
+                factory_cmd("need-resolve", auto_need_id, f"auto-cleared ({phase})")
+
         synced_legs.append((leg_id, phase))
     return synced_legs
 
@@ -519,11 +608,13 @@ def cleanup_shipped_features(snap):
 def run_pass(only_feature=None):
     state = load_json(STATE_FILE, {}) or {}
     snap = factory_snapshot()
+    existing_legs = {l["id"]: l for l in (snap.get("legs") or []) if l.get("id")}
+    open_needs = snap.get("needs") or []
     features = discover_v2_features(snap, only_feature=only_feature)
     any_active = False
     for fid, fmeta in features.items():
         try:
-            legs = sync_feature(fid, fmeta)
+            legs = sync_feature(fid, fmeta, existing_legs=existing_legs, open_needs=open_needs)
             if any(p in ("building", "fixing", "verifying", "in_review", "ci", "deploying", "drift") for _, p in legs):
                 any_active = True
         except Exception as e:
@@ -532,6 +623,8 @@ def run_pass(only_feature=None):
     snap2 = factory_snapshot()
     heal_dead_claims(snap2)
     cleanup_shipped_features(snap2)
+    # Heartbeat: the Quest Rail's "synced N ago" reads this, and shows the sync as stalled when it ages.
+    factory_cmd("synced")
     return any_active, snap2.get("refresh_requested_at", 0.0)
 
 
