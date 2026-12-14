@@ -1493,7 +1493,8 @@ def change_ops(run, target):
     if removing:  # a remove takes the listing's patch entries out by id, changed or not (the contract)
         forced |= {k for k in keys if k.startswith("patch:") and ours.get(k) is not MISSING}
     ops, outcomes, _ = merge3(base, theirs, ours, forced=forced, keep_on_conflict=keys)
-    if removing:
+    if removing:  # a patch entry forced out by id was removed, not merged
+        outcomes = [(k, "removed" if w == "adapted" and k.startswith("patch:") else w) for k, w in outcomes]
         ops += [("prune:" + json.dumps(p), MISSING) for p in sorted(saved.get("prune") or [], key=len, reverse=True)]
     return ops, outcomes
 
@@ -2027,7 +2028,7 @@ def plan_change(run):
     run.set("planning", "Working out what to update" if kind == "update" else "Working out what to take out")
     core = box.core_sha()
     base_all, theirs_all, listed_all, kinds, unit_items, restore, owners_all, items, refused = {}, {}, {}, {}, {}, {}, [], [], []
-    code_change, own_hard, prune = False, [], []
+    code_change, own_hard, prune, carried = False, [], [], []
     for it in order.get("items") or []:
         title = clean_text(it.get("title") or it.get("slug"), 120)
         owners = listing_runs(box, it, exclude=run.dir)
@@ -2046,8 +2047,10 @@ def plan_change(run):
                 theirs = with_sources((pkg["variant"] or {}).get("pieces") or pkg["pieces"])
             except RuntimeError as e:
                 run.fail(f"Could not read the new version of {title}: {e}. Nothing in your box changed.")
-            target, hard = carry_adaptations(bu, piece_units(listed)[0] if listed is not None else bu, piece_units(theirs)[0])
+            old_units, new_units = piece_units(listed)[0] if listed is not None else bu, piece_units(theirs)[0]
+            target, hard = carry_adaptations(bu, old_units, new_units)
             own_hard += hard
+            carried += [k for k in target if k not in hard and target[k] != new_units.get(k, MISSING)]
             listed_all.update(piece_units(listed)[0] if listed is not None else bu)
             theirs = pieces_from_units(theirs, target)
             tu, tk = piece_units(theirs)
@@ -2097,7 +2100,7 @@ def plan_change(run):
     conflicts = []
     if kind == "update":
         _, _, conflicts = merge3(base_all, theirs_all, ours, keep_on_conflict={k for k in keys if kinds.get(k) == "state_defaults"})
-    run.save("units.json", {"base": base_all, "listed": listed_all, "kinds": kinds, "prune": prune, "restore": restore, "unitItems": unit_items, "codeChange": code_change,
+    run.save("units.json", {"base": base_all, "listed": listed_all, "kinds": kinds, "prune": prune, "carried": carried, "restore": restore, "unitItems": unit_items, "codeChange": code_change,
                             "owners": [d.name for d in owners_all], "drops": drops,
                             "ownerTitles": [(read_json_file(d / "status.json") or {}).get("title") or "" for d in owners_all]})
     if conflicts and order_automatic(order):
@@ -2212,10 +2215,16 @@ def change_report(run, adaptations=()):
         if word in ("replaced", "added", "removed") and kind == "remove":
             team.append({"area": area, "change": f"Put {what} back as it was before" if word != "removed" else f"Took out {what}",
                          "outcome": "replaced", "note": "You had not changed it since, so it came out as it went in."})
+        elif word == "replaced" and key in (saved.get("carried") or []):
+            team.append({"area": area, "change": f"Updated {what}, keeping this box's adaptation of it", "outcome": "replaced",
+                         "note": "You had not changed it; the new version and this box's adaptation merged cleanly."})
         elif word in ("replaced", "added", "removed"):
             change = {"replaced": f"Replaced {what} with the new version", "added": f"Added {what}", "removed": f"Removed {what}"}[word]
             team.append({"area": area, "change": change, "outcome": "replaced",
                          "note": "You had not changed it, so the listing's version went in as is."})
+        elif word == "adapted" and key in (run.report.get("ownConflicts") or []):
+            team.append({"area": area, "change": f"Carried this box's adaptation of {what} into the new version", "outcome": "adapted",
+                         "note": "It was adapted to this box when it went in; an agent brought that adaptation over."})
         elif word == "adapted":
             team.append({"area": area, "change": f"Merged the new version of {what} with your change", "outcome": "adapted",
                          "note": "You had changed it in your box; an agent kept your change on top of the new version."})
@@ -2227,7 +2236,8 @@ def change_report(run, adaptations=()):
                      "outcome": "replaced", "note": "Its code changes were part of your agent-box main."})
     kept = [t["area"] for t in team if t["outcome"] == "kept"]
     if kind == "update":
-        verdict = f"Updated {titles}" + ("; kept your changes" if kept else "") + ("; merged your changes" if any(t["outcome"] == "adapted" for t in team) else "")
+        merged = any(t["outcome"] == "adapted" and "your change" in t["change"] for t in team)
+        verdict = f"Updated {titles}" + ("; kept your changes" if kept else "") + ("; merged your changes" if merged else "")
     elif kind == "remove":
         verdict = f"Removed {titles}" + ("; kept what you had changed" if kept else "")
     else:
@@ -2318,7 +2328,9 @@ def run_change(box, run, args):
         last = err.strip().splitlines()[-1][:300] if err.strip() else "see build.log"
         run.fail(f"Without {title} your box no longer builds ({last}). Nothing in your box changed.")
     if conflicts or failed or not ok:
-        run.set("adapting", "Merging the new version with your changes" if conflicts else "Adapting the new version to your box")
+        mine = [k for k in conflicts if k not in (run.report.get("ownConflicts") or [])]
+        run.set("adapting", "Merging the new version with your changes" if mine else
+                "Carrying this box's adaptation into the new version" if conflicts else "Adapting the new version to your box")
         for r in range(1, args.rounds + 1):
             prompt = merge_prompt(run, plan_, conflicts, r, args.rounds) if conflicts and r == 1 and ok else \
                 adapt_prompt(run, plan_, applied, failed, err if not ok else "", r, args.rounds, run.report["baseCommitSha"])
