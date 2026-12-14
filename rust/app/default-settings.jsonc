@@ -236,14 +236,32 @@
                       "key": ".mc.id",
                       "type": "row",
                       "style": {
-                        "height": 30, "padding": [0, 10, 0, 8], "gap": 8, "align": "center", "radius": 6, "border": 1, "cursor": "pointer",
+                        "position": "relative", "height": 30, "padding": [0, 10, 0, 8], "gap": 8, "align": "center", "radius": 6, "border": 1, "cursor": "pointer",
                         "border_color": "{{ if .mc.selected then \"@selection_border\" else \"transparent\" end }}",
                         "background": "{{ if .mc.selected then \"@selection\" else \"transparent\" end }}",
                         "hover": { "background": "@hover" }
                       },
-                      "tooltip": "{{ .mc.name }} ({{ .mc.feature_name }})",
-                      "on": { "click": { "do": "quest.open_main", "id": "{{ .mc.feature_id }}" } },
+                      "drag": { "kind": "feature", "value": "{{ .mc.feature_id }}", "label": "{{ .mc.name }}" },
+                      "drop_key": "main_feat:{{ .mc.feature_id }}",
+                      "drop_zones": "edges",
+                      "tooltip": "{{ .mc.name }} ({{ .mc.feature_name }}) · drag to reorder",
+                      "on": {
+                        "click": { "do": "quest.open_main", "id": "{{ .mc.feature_id }}" },
+                        "drop_item": {
+                          "accept": "feature",
+                          "valid": ".dragged != .mc.feature_id",
+                          "do": { "do": "factory.move_feature", "target": "{{ .mc.feature_id }}" }
+                        }
+                      },
+                      "menu": [
+                        { "label": "Move to top", "icon": "arrow-up", "do": { "do": "factory.move_feature", "id": "{{ .mc.feature_id }}", "index": 0 } },
+                        { "label": "Move up", "icon": "arrow-up", "do": { "do": "factory.move_feature", "id": "{{ .mc.feature_id }}", "delta": -1 } },
+                        { "label": "Move down", "icon": "arrow-down", "do": { "do": "factory.move_feature", "id": "{{ .mc.feature_id }}", "delta": 1 } },
+                        { "if": ".data.quest.has_custom_order", "separator": true },
+                        { "if": ".data.quest.has_custom_order", "label": "Reset to urgency order", "icon": "rotate-ccw-clock", "do": "factory.reset_order" }
+                      ],
                       "children": [
+                        { "type": "DropLine", "props": { "key": "main_feat:{{ .mc.feature_id }}" } },
                         { "type": "icon", "props": { "name": "message-square", "size": 12.5, "color": "{{ if .mc.needs > 0 then \"@warning\" elif .mc.alive then \"@accent\" else \"@text_faint\" end }}" } },
                         { "type": "text", "props": { "text": "{{ .mc.name }}" }, "style": { "font_size": 12.5, "color": "@text", "grow": 1, "min_width": 0, "truncate": true } },
                         { "if": ".mc.state == \"working\"", "type": "spinner", "props": { "size": "xsmall", "color": "@accent" } },
@@ -1305,6 +1323,7 @@
                 { "if": ".selected.move.scope != \"chat\"", "label": "Move only this chat to {{ if .c.host == \"box\" then \"the Mac\" else \"the cloud\" end }}", "do": { "do": "chat.move", "chat": "{{ .c.id }}", "scope": "chat", "to": "{{ if .c.host == \"box\" then \"mac\" else \"box\" end }}" } },
                 { "if": ".c.alive | not", "label": "Start", "do": { "do": "chat.start", "chat": "{{ .c.id }}" } },
                 { "label": "Fork chat", "do": { "do": "chat.fork", "chat": "{{ .c.id }}" } },
+                { "if": "(.agents[.c.agent].skip_permissions_args // [] | length) > 0", "label": "Skip permissions (turbo)", "checked": ".c.skip_permissions == true", "do": { "do": "chat.skip_permissions", "chat": "{{ .c.id }}" } },
                 { "if": ".c.id | startswith(\"sub:\") | not", "label": "Rename…", "do": { "do": "chat.rename", "chat": "{{ .c.id }}" } },
                 { "separator": true },
                 { "label": "Close tab", "do": { "do": "if", "cond": "{{ .c.state == \"working\" or .c.state == \"waiting\" }}", "then": { "do": "confirm", "title": "Stop “{{ .c.name }}”?", "text": "It's still working. Closing the tab stops its {{ .agents[.c.agent].name // \"agent\" }} process; the chat stays under the clock to reopen later.", "confirm": "Stop and close", "cancel": "Keep it running", "then": { "do": "chat.close", "chat": "{{ .c.id }}" } }, "else": { "do": "chat.close", "chat": "{{ .c.id }}" } } },
@@ -2939,6 +2958,139 @@
       ]
     },
 
+    "LegActionBar": {
+      "about": "Compact visual strip of clickable link buttons and status badges for a factory leg (LGTM MR, Linear, Cursor, CI, Review, Stacked Base, After Merge, Notes). props: leg.",
+      "if": ".props.leg.has_action_bar",
+      "type": "row",
+      "style": { "gap": 4, "align": "center", "wrap": true, "padding": [1, 0, 0, 0] },
+      "children": [
+        {
+          "if": ".props.leg.has_lgtm",
+          "type": "row",
+          "style": {
+            "height": 20, "padding": [0, 6], "gap": 4, "align": "center", "radius": 5, "shrink": 0,
+            "background": "{{ if .props.leg.mr_approved then \"#5ec28b1a\" else \"@pill\" end }}",
+            "border": 1,
+            "border_color": "{{ if .props.leg.mr_approved then \"#5ec28b55\" else \"@line\" end }}",
+            "cursor": "pointer", "hover": { "background": "@pill_hover", "border_color": "@selection_border" }
+          },
+          "tooltip": "{{ .props.leg.mr_tooltip }}",
+          "on": { "click": { "do": "open", "url": "{{ .props.leg.lgtm_url }}" } },
+          "children": [
+            { "type": "icon", "props": { "name": "git-pull-request", "size": 10.5, "color": "{{ if .props.leg.mr_approved then \"@success\" elif .props.leg.mr_draft then \"@text_faint\" else \"@accent\" end }}" } },
+            { "type": "text", "props": { "text": "{{ .props.leg.mr }}" }, "style": { "font_size": 10, "font_weight": "semibold", "color": "{{ if .props.leg.mr_approved then \"@success\" elif .props.leg.mr_draft then \"@text_muted\" else \"@text\" end }}" } },
+            { "if": ".props.leg.mr_approved", "type": "icon", "props": { "name": "check", "size": 9.5, "color": "@success" } }
+          ]
+        },
+        {
+          "if": ".props.leg.has_linear",
+          "type": "row",
+          "style": {
+            "width": 22, "height": 20, "align": "center", "justify": "center", "radius": 5, "shrink": 0,
+            "background": "@pill", "border": 1, "border_color": "@line",
+            "cursor": "pointer", "hover": { "background": "@pill_hover", "border_color": "@selection_border" }
+          },
+          "tooltip": "{{ .props.leg.linear_tooltip }}",
+          "on": { "click": { "do": "open", "url": "{{ .props.leg.linear_url }}" } },
+          "children": [
+            { "type": "icon", "props": { "name": "layers", "size": 10.5, "color": "@text_muted" } }
+          ]
+        },
+        {
+          "if": ".props.leg.has_cursor",
+          "type": "row",
+          "style": {
+            "width": 22, "height": 20, "align": "center", "justify": "center", "radius": 5, "shrink": 0,
+            "background": "@pill", "border": 1, "border_color": "@line",
+            "cursor": "pointer", "hover": { "background": "@pill_hover", "border_color": "@selection_border" }
+          },
+          "tooltip": "Open Cursor Cloud Agent",
+          "on": { "click": { "do": "open", "url": "{{ .props.leg.cursor_url }}" } },
+          "children": [
+            { "type": "icon", "props": { "name": "bot", "size": 10.5, "color": "@accent" } }
+          ]
+        },
+        {
+          "if": ".props.leg.has_ci",
+          "type": "row",
+          "style": {
+            "width": 22, "height": 20, "align": "center", "justify": "center", "radius": 5, "shrink": 0,
+            "background": "@pill", "border": 1, "border_color": "@line",
+            "cursor": "{{ if .props.leg.has_ci_url then \"pointer\" else \"default\" end }}",
+            "hover": "{{ if .props.leg.has_ci_url then {\"background\": \"@pill_hover\", \"border_color\": \"@selection_border\"} else {} end }}"
+          },
+          "tooltip": "{{ .props.leg.ci_tooltip }}",
+          "on": { "click": { "do": "if", "cond": "{{ .props.leg.has_ci_url }}", "then": { "do": "open", "url": "{{ .props.leg.ci_url }}" } } },
+          "children": [
+            { "type": "icon", "props": { "name": "{{ .props.leg.ci_icon }}", "size": 10.5, "color": "{{ .props.leg.ci_color }}" } }
+          ]
+        },
+        {
+          "if": ".props.leg.has_review",
+          "type": "row",
+          "style": {
+            "height": 20, "padding": [0, 5], "gap": 3, "align": "center", "radius": 5, "shrink": 0,
+            "background": "@pill", "border": 1, "border_color": "@line"
+          },
+          "tooltip": "{{ .props.leg.review_tooltip }}",
+          "children": [
+            { "type": "icon", "props": { "name": "eye", "size": 10, "color": "{{ .props.leg.review_color }}" } },
+            { "type": "text", "props": { "text": "{{ .props.leg.review_badge }}" }, "style": { "font_size": 9.5, "font_weight": "semibold", "color": "{{ .props.leg.review_color }}" } }
+          ]
+        },
+        {
+          "if": ".props.leg.is_stacked",
+          "type": "row",
+          "style": {
+            "width": 20, "height": 20, "align": "center", "justify": "center", "radius": 5, "shrink": 0,
+            "background": "@pill", "border": 1, "border_color": "@line"
+          },
+          "tooltip": "{{ .props.leg.base_tooltip }}",
+          "children": [
+            { "type": "icon", "props": { "name": "git-branch", "size": 10, "color": "@warning" } }
+          ]
+        },
+        {
+          "if": ".props.leg.has_after_merge",
+          "type": "row",
+          "style": {
+            "height": 20, "padding": [0, 5], "gap": 3, "align": "center", "radius": 5, "shrink": 0,
+            "background": "@pill", "border": 1, "border_color": "@line"
+          },
+          "tooltip": "{{ .props.leg.am_tooltip }}",
+          "children": [
+            { "type": "icon", "props": { "name": "circle-check", "size": 9.5, "color": "{{ .props.leg.am_color }}" } },
+            { "type": "text", "props": { "text": "{{ .props.leg.am_label }}" }, "style": { "font_size": 9.5, "color": "{{ .props.leg.am_color }}" } }
+          ]
+        },
+        {
+          "if": ".props.leg.has_notes",
+          "type": "row",
+          "style": {
+            "height": 20, "padding": [0, 5], "gap": 3, "align": "center", "radius": 5, "shrink": 0,
+            "background": "#e5a94e1c", "border": 1, "border_color": "#e5a94e50"
+          },
+          "tooltip": "{{ .props.leg.notes_tooltip }}",
+          "children": [
+            { "type": "icon", "props": { "name": "message-square-quote", "size": 10, "color": "@warning" } },
+            { "type": "text", "props": { "text": "{{ .props.leg.notes_count }}" }, "style": { "font_size": 9.5, "font_weight": "semibold", "color": "@warning" } }
+          ]
+        },
+        {
+          "if": ".props.leg.is_other_repo",
+          "type": "row",
+          "style": {
+            "height": 20, "padding": [0, 5], "align": "center", "radius": 5, "shrink": 0,
+            "background": "@pill", "border": 1, "border_color": "@line"
+          },
+          "tooltip": "Repo leg: {{ .props.leg.repo_short }}",
+          "children": [
+            { "type": "text", "props": { "text": "{{ .props.leg.repo_short }}" }, "style": { "font_size": 9.5, "color": "@text_muted" } }
+          ]
+        }
+      ]
+    },
+
     "FactoryQuestRail": {
       "about": "Tactical Quest Rail (upper-stage right sidebar beside Chat/Tiles, hidden when no factory features exist).",
       "if": ".data.quest.has_data and (.state.quest_rail_hidden | not)",
@@ -3007,12 +3159,30 @@
                   "key": ".f.id",
                   "type": "column",
                   "style": {
-                    "padding": [10, 10], "gap": 8, "radius": 10, "background": "@card", "border": 1,
+                    "position": "relative", "padding": [10, 10], "gap": 8, "radius": 10, "background": "@card", "border": 1,
                     "border_color": "{{ if .f.needs > 0 then \"#e5a94e45\" else \"@line\" end }}",
                     "cursor": "pointer", "hover": { "border_color": "@selection_border" }
                   },
-                  "on": { "click": { "do": "quest.go_feature", "id": "{{ .f.id }}" } },
+                  "drag": { "kind": "feature", "value": "{{ .f.id }}", "label": "{{ .f.name }}" },
+                  "drop_key": "feat:{{ .f.id }}",
+                  "drop_zones": "edges",
+                  "on": {
+                    "click": { "do": "quest.go_feature", "id": "{{ .f.id }}" },
+                    "drop_item": {
+                      "accept": "feature",
+                      "valid": ".dragged != .f.id",
+                      "do": { "do": "factory.move_feature", "target": "{{ .f.id }}" }
+                    }
+                  },
+                  "menu": [
+                    { "label": "Move to top", "icon": "arrow-up", "do": { "do": "factory.move_feature", "id": "{{ .f.id }}", "index": 0 } },
+                    { "label": "Move up", "icon": "arrow-up", "do": { "do": "factory.move_feature", "id": "{{ .f.id }}", "delta": -1 } },
+                    { "label": "Move down", "icon": "arrow-down", "do": { "do": "factory.move_feature", "id": "{{ .f.id }}", "delta": 1 } },
+                    { "if": ".data.quest.has_custom_order", "separator": true },
+                    { "if": ".data.quest.has_custom_order", "label": "Reset to urgency order", "icon": "rotate-ccw-clock", "do": "factory.reset_order" }
+                  ],
                   "children": [
+                    { "type": "DropLine", "props": { "key": "feat:{{ .f.id }}" } },
                     {
                       "type": "row",
                       "style": { "align": "center", "gap": 8 },
@@ -3039,7 +3209,7 @@
                     { "type": "FeatureNodeChain", "props": { "nodes": "{{ .f.leg_nodes }}" } },
                     {
                       "type": "row",
-                      "style": { "align": "center", "gap": 6, "padding": [2, 0, 0, 0] },
+                      "style": { "align": "center", "gap": 5, "padding": [2, 0, 0, 0] },
                       "children": [
                         {
                           "type": "row",
@@ -3057,8 +3227,22 @@
                             { "if": ".f.main_chat_alive", "type": "box", "style": { "width": 5, "height": 5, "radius": 3, "background": "@accent" } }
                           ]
                         },
+                        {
+                          "if": ".f.has_linear",
+                          "type": "row",
+                          "style": {
+                            "width": 22, "height": 22, "align": "center", "justify": "center", "radius": 6,
+                            "background": "@pill", "border": 1, "border_color": "@line",
+                            "cursor": "pointer", "hover": { "background": "@pill_hover", "border_color": "@selection_border" }
+                          },
+                          "tooltip": "Open {{ .f.id }} in Linear",
+                          "on": { "click": { "do": "open", "url": "{{ .f.linear_url }}" } },
+                          "children": [
+                            { "type": "icon", "props": { "name": "layers", "size": 11, "color": "@text_muted" } }
+                          ]
+                        },
                         { "type": "spacer" },
-                        { "type": "text", "props": { "text": "{{ .f.total }} legs" }, "style": { "font_size": 10, "color": "@text_faint" } }
+                        { "type": "text", "props": { "text": "{{ .f.legs_label }}" }, "style": { "font_size": 10, "color": "@text_faint" } }
                       ]
                     }
                   ]
@@ -3085,6 +3269,20 @@
                           "children": [
                             { "type": "text", "props": { "text": "{{ .data.quest.feature.feature_status }}" }, "style": { "font_size": 12, "font_weight": "semibold", "color": "{{ .data.quest.feature.color }}" } },
                             { "type": "text", "props": { "text": "ready to ship · {{ .data.quest.feature.elapsed }}" }, "style": { "font_size": 10.5, "color": "@text_faint" } }
+                          ]
+                        },
+                        {
+                          "if": ".data.quest.feature.has_linear",
+                          "type": "row",
+                          "style": {
+                            "width": 24, "height": 24, "align": "center", "justify": "center", "radius": 6, "shrink": 0,
+                            "background": "@pill", "border": 1, "border_color": "@line",
+                            "cursor": "pointer", "hover": { "background": "@pill_hover", "border_color": "@selection_border" }
+                          },
+                          "tooltip": "Open {{ .data.quest.feature.id }} in Linear",
+                          "on": { "click": { "do": "open", "url": "{{ .data.quest.feature.linear_url }}" } },
+                          "children": [
+                            { "type": "icon", "props": { "name": "layers", "size": 11.5, "color": "@text_muted" } }
                           ]
                         },
                         {
@@ -3151,7 +3349,7 @@
                           "tooltip": "{{ .l.meta }}",
                           "children": [
                             { "type": "text", "props": { "text": "{{ .l.elapsed }}" }, "style": { "font_size": 12, "font_weight": "semibold", "color": "{{ if .l.impact_flash then \"#111214\" elif .l.tone == \"needs\" then \"@warning\" else \"@text\" end }}" } },
-                            { "type": "text", "props": { "text": "{{ .l.mr }}" }, "style": { "font_size": 10, "color": "{{ if .l.impact_flash then \"#111214\" else \"@text_faint\" end }}" } }
+                            { "if": "(.l.linear_status | length) > 0", "type": "text", "props": { "text": "{{ .l.linear_status }}" }, "style": { "font_size": 9.5, "color": "{{ if .l.impact_flash then \"#111214\" else \"@text_faint\" end }}" } }
                           ]
                         }
                       ]
@@ -3172,6 +3370,7 @@
                         }
                       ]
                     },
+                    { "type": "LegActionBar", "props": { "leg": "{{ .l }}" } },
                     {
                       "if": ".l.has_need",
                       "type": "column",
@@ -3266,7 +3465,25 @@
                         }
                       ]
                     },
-                    { "type": "text", "props": { "text": "{{ .data.quest.leg.detail }} · {{ .data.quest.leg.mr }} · {{ .data.quest.leg.ci }}" }, "style": { "font_size": 11, "color": "{{ if .data.quest.leg.impact_flash then \"#111214\" else \"@text_muted\" end }}" } },
+                    { "type": "LegActionBar", "props": { "leg": "{{ .data.quest.leg }}" } },
+                    { "if": "(.data.quest.leg.detail | length) > 0", "type": "text", "props": { "text": "{{ .data.quest.leg.detail }}" }, "style": { "font_size": 11, "color": "{{ if .data.quest.leg.impact_flash then \"#111214\" else \"@text_muted\" end }}" } },
+                    {
+                      "if": ".data.quest.leg.has_notes",
+                      "type": "column",
+                      "style": { "gap": 4, "padding": [6, 8], "radius": 7, "background": "#e5a94e14", "border": 1, "border_color": "#e5a94e40" },
+                      "children": [
+                        {
+                          "for": ".data.quest.leg.notes // []",
+                          "as": "nt",
+                          "type": "row",
+                          "style": { "gap": 5, "align": "start" },
+                          "children": [
+                            { "type": "icon", "props": { "name": "message-square-quote", "size": 10, "color": "@warning" } },
+                            { "type": "text", "props": { "text": "{{ .nt }}" }, "style": { "font_size": 10.5, "color": "@text", "grow": 1, "min_width": 0 } }
+                          ]
+                        }
+                      ]
+                    },
                     {
                       "type": "column",
                       "style": { "gap": 6, "padding": [4, 0, 0, 0], "border_top": 1, "border_color": "@line" },
@@ -3626,6 +3843,7 @@
     { "label": "Move {{ .selected.move.scope }} to the cloud (the box)", "if": ".selected.chat.host == \"mac\"", "do": { "do": "chat.move", "to": "box" } },
     { "label": "Move only this chat to the Mac", "if": ".selected.chat.host == \"box\" and .selected.move.scope != \"chat\"", "do": { "do": "chat.move", "to": "mac", "scope": "chat" } },
     { "label": "Move only this chat to the cloud (the box)", "if": ".selected.chat.host == \"mac\" and .selected.move.scope != \"chat\"", "do": { "do": "chat.move", "to": "box", "scope": "chat" } },
+    { "label": "Toggle skip permissions (turbo)", "if": ".selected.chat and ((.agents[.selected.chat.agent].skip_permissions_args // [] | length) > 0)", "do": { "do": "chat.skip_permissions", "chat": "{{ .selected.chat.id }}" } },
     { "label": "Stop chat", "if": ".selected.chat.alive", "do": "chat.stop" },
     { "label": "Start chat", "if": ".selected.chat and (.selected.chat.alive | not)", "do": "chat.start" },
     { "label": "Archive chat", "if": ".selected.chat", "do": "chat.archive" },
@@ -4354,8 +4572,10 @@
     // Orchestrators keep theirs (auto_title_keep: these kinds, or a name or folder matching).
     "auto_title": true, "default_chat_name": "New chat",
     "auto_title_keep": { "kinds": ["orchestrator"], "match": "(?i)ship.feature|orchestrat" },
-    // The agent a new chat runs when chat.new names none.
+    // The agent a new chat runs when chat.new names none, and whether new chats skip tool permission prompts
+    // by default for every agent that defines skip_permissions_args (override per agent with skip_permissions_default).
     "default_agent": "claude",
+    "skip_permissions_default": true,
     // A new Codex chat's session id: bin/chat watches for its rollout this long after launch or a send.
     "session_wait_secs": 180, "session_poll_secs": 1,
     "codex_state_tail_kb": 512,          // how much of a rollout's end is read for its newest turn event
@@ -4463,8 +4683,9 @@
     // top-level keys above. The app presses interrupt_keys to stop a turn and cancel_keys to cancel a question
     // (default ["Escape"]), answer_key ("{n}") to pick option n, and background_keys to move a running shell
     // command to the background (none: the agent can't). skip_permissions_args / ask_permissions_args are
-    // inserted right after {bin} when a chat's skip_permissions is on/off (box chats default to on when
-    // skip_permissions_args is set; override with skip_permissions_default).
+    // inserted right after {bin} when a chat's skip_permissions is on/off (new chats default to
+    // daemon.skip_permissions_default, true whenever skip_permissions_args is set; override per agent with
+    // skip_permissions_default).
     "agents": {
       "claude": {
         // --settings showThinkingSummaries: without it Claude Code logs thinking as empty blocks.

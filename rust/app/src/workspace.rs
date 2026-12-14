@@ -2532,6 +2532,7 @@ impl Workspace {
             | Call::FactoryClaimLeg { .. }
             | Call::FactoryReleaseLeg { .. }
             | Call::FactorySetReload { .. }
+            | Call::FactoryReorderFeatures { .. }
             | Call::FactoryRefresh { .. } => self.factory_host(),
             Call::TranscriptRead { chat_id, .. }
             | Call::TranscriptUnwatch { chat_id }

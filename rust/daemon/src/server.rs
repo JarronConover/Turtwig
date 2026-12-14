@@ -1126,7 +1126,7 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, req_id: u64, call: Call) -> Re
             let db = db::open().map_err(|e| e.to_string())?;
             return Ok(serde_json::to_value(factory::snapshot(&db, util::now())).unwrap_or(Value::Null));
         }
-        Call::FactoryUpsertFeature { id, name, slug, section_id, orch_chat_id, orch_state, orch_log_entry } => {
+        Call::FactoryUpsertFeature { id, name, slug, section_id, orch_chat_id, orch_state, orch_log_entry, meta } => {
             let db = db::open().map_err(|e| e.to_string())?;
             let rev = factory::upsert_feature(
                 &db,
@@ -1138,6 +1138,7 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, req_id: u64, call: Call) -> Re
                     orch_chat_id: orch_chat_id.as_deref(),
                     orch_state: orch_state.as_deref(),
                     orch_log_entry: orch_log_entry.as_deref(),
+                    meta: meta.as_ref(),
                 },
                 util::now(),
             )
@@ -1147,7 +1148,7 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, req_id: u64, call: Call) -> Re
         }
         Call::FactoryUpsertLeg {
             id, feature_id, title, worktree_path, branch, repo, phase, round,
-            mr_number, mr_url, ci, worker, detail, scenarios_done, scenarios_total, note,
+            mr_number, mr_url, ci, worker, detail, scenarios_done, scenarios_total, note, meta,
         } => {
             let db = db::open().map_err(|e| e.to_string())?;
             let (changed, rev) = factory::upsert_leg(
@@ -1169,12 +1170,19 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, req_id: u64, call: Call) -> Re
                     scenarios_done,
                     scenarios_total,
                     note: note.as_deref(),
+                    meta: meta.as_ref(),
                 },
                 util::now(),
             )
             .map_err(|e| e.to_string())?;
             shared.poke_now();
             return Ok(json!({ "ok": true, "phase_changed": changed, "rev": rev }));
+        }
+        Call::FactoryReorderFeatures { order } => {
+            let db = db::open().map_err(|e| e.to_string())?;
+            let rev = factory::reorder_features(&db, &order).map_err(|e| e.to_string())?;
+            shared.poke_now();
+            return Ok(json!({ "ok": true, "rev": rev }));
         }
         Call::FactoryDeleteLeg { id } => {
             let db = db::open().map_err(|e| e.to_string())?;

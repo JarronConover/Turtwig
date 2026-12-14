@@ -51,6 +51,7 @@ def cmd_launch(args):
         "cwd": args.cwd or args.worktree or os.getcwd(),
         "prompt": args.prompt,
         "prompt_file": args.prompt_file,
+        "agent": args.agent,
         "model": args.model,
         "cmd": args.cmd,
         "log_path": str(log_path),
@@ -115,14 +116,25 @@ def cmd_run(args):
             if not prompt:
                 print("factory-worker: neither --cmd nor --prompt provided", flush=True)
                 return 2
-            claude = os.environ.get("CLAUDE_BIN") or "claude"
-            argv = [claude, "-p", "--permission-mode", "bypassPermissions"]
-            if spec.get("model"):
-                argv += ["--model", spec["model"]]
-            argv.append(prompt)
-            print(f"factory-worker: launching headless {kind} agent in {cwd}", flush=True)
-            proc = subprocess.run(argv, cwd=cwd)
-            exit_code = proc.returncode
+            agent_name = (spec.get("agent") or "claude").strip().lower()
+            bridge_path = BIN_DIR / "agent-bridge"
+            if bridge_path.exists() and agent_name != "claude" or os.environ.get("AGENT_BRIDGE_WORKERS") == "1":
+                argv = [sys.executable, str(bridge_path), "run", "--agent", agent_name]
+                if spec.get("model"):
+                    argv += ["--model", spec["model"]]
+                argv += ["--cwd", cwd, prompt]
+                print(f"factory-worker: launching headless {kind} ({agent_name}) worker in {cwd}", flush=True)
+                proc = subprocess.run(argv, cwd=cwd)
+                exit_code = proc.returncode
+            else:
+                claude = os.environ.get("CLAUDE_BIN") or "claude"
+                argv = [claude, "-p", "--permission-mode", "bypassPermissions"]
+                if spec.get("model"):
+                    argv += ["--model", spec["model"]]
+                argv.append(prompt)
+                print(f"factory-worker: launching headless {kind} agent in {cwd}", flush=True)
+                proc = subprocess.run(argv, cwd=cwd)
+                exit_code = proc.returncode
 
         if exit_code != 0:
             factory_cmd(
@@ -160,6 +172,7 @@ def main():
     la.add_argument("--cwd")
     la.add_argument("--prompt")
     la.add_argument("--prompt-file")
+    la.add_argument("--agent", default="claude", help="Agent CLI / subscription: claude | opus | neon | agy | codex")
     la.add_argument("--model")
     la.add_argument("--no-wake", action="store_true")
     la.add_argument("--cmd", nargs=argparse.REMAINDER, help="Explicit command argv instead of headless claude")

@@ -249,5 +249,75 @@ class FactoryWorkerAndOrchEndToEndTests(unittest.TestCase):
             self.assertIsNone(snap["legs"][0]["claim_owner"], "claim should be released on exit")
 
 
+class FactoryDetailAndBridgeTests(unittest.TestCase):
+    def test_lgtm_linear_blocked_mapping_and_notes(self):
+        ingest = load_script("factory-ingest")
+        self.assertEqual(
+            ingest.lgtm_url("https://gitlab.com/redo/redoapp/product/redo/-/merge_requests/88635"),
+            "https://lgtm.redo.builders/open?url=https%3A%2F%2Fgitlab.com%2Fredo%2Fredoapp%2Fproduct%2Fredo%2F-%2Fmerge_requests%2F88635",
+        )
+        self.assertEqual(ingest.linear_ticket_url("AIOPSUP-943@internal-tools"), "https://linear.app/redo/issue/AIOPSUP-943")
+        self.assertEqual(ingest.map_ship_stage("blocked (fix, cached): findings: F3 not_fixed"), "needs_you")
+        self.assertEqual(ingest.map_ship_stage("ready: approval requested"), "needs_you")
+        self.assertEqual(ingest.map_ship_stage("ready: approved"), "ready_to_merge")
+        notes = ingest.build_leg_notes(
+            "blocked (fix, cached): findings: F3 not_fixed",
+            {"notes": ["Linear 'Reviewing' mismatch"], "fix_findings": {"F3": "not_fixed"}, "proxies_open": ["s1"],
+             "after_merge": [{"check": "Check Datadog logs", "done": False}]},
+            {},
+        )
+        self.assertIn("blocked (fix, cached): findings: F3 not_fixed", notes)
+        self.assertIn("Linear 'Reviewing' mismatch", notes)
+        self.assertIn("fix: 1 not fixed", notes)
+        self.assertIn("proxies to accept: 1", notes)
+        self.assertTrue(any("Check Datadog logs" in n for n in notes))
+
+    def test_agent_bridge_resolution_env_and_mcp_protocol(self):
+        bridge = load_script("agent-bridge")
+        self.assertEqual(bridge.resolve_target("opus"), ("claude", "opus"))
+        self.assertEqual(bridge.resolve_target("neon"), ("agy", "gemini-4-neon-high"))
+        self.assertEqual(bridge.resolve_target("agy", "neon-xhigh"), ("agy", "gemini-4-neon-xhigh"))
+
+        with mock.patch.dict(os.environ, {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "abc", "ANTIGRAVITY_FOO": "bar"}):
+            env = bridge.clean_env(1)
+            self.assertNotIn("CLAUDECODE", env)
+            self.assertNotIn("CLAUDE_CODE_SESSION_ID", env)
+            self.assertNotIn("ANTIGRAVITY_FOO", env)
+            self.assertEqual(env["ABOX_BRIDGE_DEPTH"], "1")
+
+        argv_claude = bridge.build_argv("claude", "/bin/claude", "hello", model="opus", session_id="s1", read_only=True, effort="high")
+        self.assertIn("--permission-mode", argv_claude)
+        self.assertIn("plan", argv_claude)
+        self.assertIn("--resume", argv_claude)
+        self.assertIn("opus", argv_claude)
+
+        argv_agy = bridge.build_argv("agy", "/bin/agy", "hello", model="gemini-4-neon-high", session_id="c1", read_only=False)
+        self.assertIn("--dangerously-skip-permissions", argv_agy)
+        self.assertIn("--conversation", argv_agy)
+
+        # Depth guard stops infinite Neon <-> Opus recursion
+        with mock.patch.dict(os.environ, {"ABOX_BRIDGE_DEPTH": "2"}):
+            res = bridge.run_sync("opus", "loop")
+            self.assertFalse(res["ok"])
+            self.assertIn("depth limit", res["error"])
+
+        # MCP JSON-RPC initialize + tools/list + list_subscription_agents over stdio
+        mcp = load_script("abox-bridge-mcp")
+        init_resp = mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        self.assertEqual(init_resp["result"]["serverInfo"]["name"], "a-box-bridge")
+        list_resp = mcp.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        names = {t["name"] for t in list_resp["result"]["tools"]}
+        self.assertTrue({"ask_opus", "ask_claude", "ask_neon", "delegate_start", "delegate_status", "delegate_wait", "list_subscription_agents"} <= names)
+        with mock.patch.object(mcp.BRIDGE, "run_sync", return_value={"ok": True, "agent": "claude", "model": "opus", "session_id": "sess-9", "result": "Opus did it", "duration_ms": 42}):
+            call_resp = mcp.handle_request({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "ask_opus", "arguments": {"prompt": "fix it"}},
+            })
+            self.assertFalse(call_resp["result"]["isError"])
+            self.assertIn("Opus did it", call_resp["result"]["content"][0]["text"])
+            self.assertIn("session_id=sess-9", call_resp["result"]["content"][0]["text"])
+
+
+
 if __name__ == "__main__":
     unittest.main()

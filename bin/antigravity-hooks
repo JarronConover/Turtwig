@@ -37,3 +37,4 @@ mkdir -p "$(dirname "$file")"
 tmp=$(mktemp)
 printf '%s\n' "$merged" > "$tmp" && cat "$tmp" > "$file"
 rm -f "$tmp"
+[ -x "$AGENT_BOX_DIR/bin/abox-bridge-mcp" ] && "$AGENT_BOX_DIR/bin/abox-bridge-mcp" --install > /dev/null 2>&1 || true

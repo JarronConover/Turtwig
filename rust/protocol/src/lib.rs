@@ -270,6 +270,8 @@ pub enum Call {
         orch_state: Option<String>,
         #[serde(default)]
         orch_log_entry: Option<String>,
+        #[serde(default)]
+        meta: Option<Value>,
     },
     /** Create or update a ticket leg; stamps `phase_since` automatically when `phase` changes. */
     FactoryUpsertLeg {
@@ -301,6 +303,13 @@ pub enum Call {
         scenarios_total: Option<u32>,
         #[serde(default)]
         note: Option<String>,
+        #[serde(default)]
+        meta: Option<Value>,
+    },
+    /** Persist TJ's custom feature card order in the Quest Rail (empty vec resets to urgency order). */
+    FactoryReorderFeatures {
+        #[serde(default)]
+        order: Vec<String>,
     },
     /** Remove a leg from active factory tracking. */
     FactoryDeleteLeg { id: String },
@@ -441,6 +450,8 @@ pub struct FactorySnapshot {
     #[serde(default)]
     pub refresh_requested_at: f64,
     #[serde(default)]
+    pub feature_order: Vec<String>,
+    #[serde(default)]
     pub rev: i64,
 }
 
@@ -464,6 +475,8 @@ pub struct FactoryFeature {
     pub slug: Option<String>,
     #[serde(default)]
     pub section_id: Option<String>,
+    #[serde(default)]
+    pub linear_url: Option<String>,
     #[serde(default)]
     pub orch_chat_id: Option<String>,
     #[serde(default)]
@@ -535,7 +548,37 @@ pub struct FactoryLeg {
     #[serde(default)]
     pub mr_url: Option<String>,
     #[serde(default)]
+    pub lgtm_url: Option<String>,
+    #[serde(default)]
+    pub linear_url: Option<String>,
+    #[serde(default)]
+    pub linear_status: Option<String>,
+    #[serde(default)]
+    pub cursor_url: Option<String>,
+    #[serde(default)]
     pub ci: Option<String>,
+    #[serde(default)]
+    pub ci_url: Option<String>,
+    #[serde(default)]
+    pub base_branch: Option<String>,
+    #[serde(default)]
+    pub mr_draft: bool,
+    #[serde(default)]
+    pub mr_approved: bool,
+    #[serde(default)]
+    pub review_verdict: Option<String>,
+    #[serde(default)]
+    pub review_stale: bool,
+    #[serde(default)]
+    pub open_decides: u32,
+    #[serde(default)]
+    pub proxies_open: u32,
+    #[serde(default)]
+    pub after_merge_open: u32,
+    #[serde(default)]
+    pub after_merge_total: u32,
+    #[serde(default)]
+    pub notes: Vec<String>,
     #[serde(default)]
     pub worker: Option<String>,
     #[serde(default)]

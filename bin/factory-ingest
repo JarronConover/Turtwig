@@ -13,6 +13,7 @@ Usage:
 """
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -20,6 +21,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -27,11 +29,15 @@ BIN_DIR = Path(__file__).resolve().parent
 FACTORY_BIN = BIN_DIR / "factory"
 CHAT_BIN = BIN_DIR / "chat"
 SHIP_PY = Path.home() / ".claude/skills/ship-feature/ship.py"
+STATUS_PY = Path.home() / ".claude/skills/feature-status/status.py"
 LEDGER_DIR = Path.home() / ".local/state/redo/ship-feature"
 HANDOFFS_DIR = Path.home() / ".local/state/redo/handoffs"
 CH_STATE_DIR = Path.home() / ".local/state/redo/cursor-handoff"
 REVIEWS_DIR = Path.home() / ".factory/reviews"
 STATE_FILE = Path.home() / ".local/state/redo/factory-ingest/state.json"
+
+TICKET_RE = re.compile(r"^[A-Z][A-Z0-9]*-\d+$")
+_STATUS_MOD = None
 
 WAKE_EVENT = threading.Event()
 
@@ -144,36 +150,152 @@ def parse_scenarios_from_cursor(agent_id):
     return None, None
 
 
+def lgtm_url(url):
+    """Wrap GitLab URLs through LGTM (TJ's rule: GitLab links he opens go through LGTM)."""
+    if isinstance(url, str) and url.startswith("https://gitlab.com/"):
+        return "https://lgtm.redo.builders/open?url=" + urllib.parse.quote(url, safe="")
+    return url if isinstance(url, str) and url else None
+
+
+def linear_ticket_url(tid, explicit=None):
+    if isinstance(explicit, str) and explicit.startswith("http"):
+        return explicit
+    base_tid = (tid or "").split("@", 1)[0]
+    if TICKET_RE.match(base_tid):
+        return f"https://linear.app/redo/issue/{base_tid}"
+    return None
+
+
+def _get_status_mod():
+    global _STATUS_MOD
+    if _STATUS_MOD is not None:
+        return _STATUS_MOD if _STATUS_MOD is not False else None
+    if not STATUS_PY.exists():
+        _STATUS_MOD = False
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location("_abx_feature_status", str(STATUS_PY))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _STATUS_MOD = mod
+        return mod
+    except Exception:
+        _STATUS_MOD = False
+        return None
+
+
+def load_status_rows(fid):
+    """Build full /feature-status parity rows keyed by leg id (using status.py + glabc cache when available)."""
+    snap_doc = load_json(LEDGER_DIR / f"{fid}.snapshot.json")
+    if not isinstance(snap_doc, dict) or not isinstance(snap_doc.get("issues"), list):
+        return {}, None
+    parent_raw = snap_doc.get("parent")
+    parent_obj = parent_raw if isinstance(parent_raw, dict) else None
+    parent_url = linear_ticket_url(
+        parent_obj.get("id") if parent_obj else (parent_raw if isinstance(parent_raw, str) else fid),
+        parent_obj.get("url") if parent_obj else None,
+    )
+    mod = _get_status_mod()
+    if mod is not None:
+        try:
+            # Clear cached deploy SHAs between passes so deploy state stays fresh.
+            if hasattr(mod, "_deployed") and isinstance(mod._deployed, dict):
+                mod._deployed.clear()
+            rows, _ = mod.build(snap_doc["issues"], parent_obj)
+            return {r["leg"]: r for r in rows if r.get("leg")}, parent_url
+        except Exception:
+            pass
+    # Fallback without status.py: extract Linear metadata directly from snapshot.json
+    fallback = {}
+    for iss in snap_doc["issues"]:
+        tid = iss.get("id")
+        if tid:
+            fallback[tid] = {
+                "ticket": tid,
+                "leg": tid,
+                "url": linear_ticket_url(tid, iss.get("url")),
+                "status": iss.get("status"),
+                "notes": [],
+                "after_merge": [],
+            }
+    return fallback, parent_url
+
+
 def map_ship_stage(stage):
-    s = (stage or "").lower()
-    if s.startswith("parked") or "needs you" in s or "for your review" in s or "awaiting approval" in s:
+    s = (stage or "").lower().strip()
+    if (
+        s.startswith("parked")
+        or s.startswith("blocked")
+        or s.startswith("mr closed")
+        or s.startswith("merged into")
+        or "needs you" in s
+        or "for your review" in s
+        or "awaiting approval" in s
+        or "approval requested" in s
+    ):
         return "needs_you"
     if "approved" in s or "ready to merge" in s:
         return "ready_to_merge"
-    if "ci failed" in s or "fixing" in s:
+    if "ci failed" in s or "ci canceled" in s or "ci fixing" in s or "conflicts" in s or "fixing" in s or s.startswith("fix "):
         return "fixing"
     if "ci " in s or s == "ready":
         return "ci"
-    if "review" in s or "bot comments" in s:
+    if "review" in s or "bot comments" in s or "threads open" in s or s.startswith("awaiting"):
         return "in_review"
-    if "verif" in s or "cursor" in s or "handed" in s:
+    if "verif" in s or "readying" in s or "cursor" in s or "handed" in s:
         return "verifying"
     if "implement" in s or "build" in s:
         return "building"
-    if "merged" in s or "deploy" in s:
+    if s.startswith("merged:") or "deploy" in s:
         return "deploying"
-    if "done" in s:
+    if s == "done" or s.startswith("done"):
         return "done"
     return "queued"
 
 
+def build_leg_notes(stage_str, srow, handoff):
+    """Synthesize concise, high-signal notes matching /feature-status (blockers, fix findings,
+    proxies, Linear/MR mismatches, and open After Merge checks)."""
+    notes = []
+    st = (stage_str or "").strip()
+    if st.lower().startswith(("blocked", "parked", "mr closed", "merged into", "mr unreadable")):
+        notes.append(st)
+    for n in (srow.get("notes") or []):
+        if isinstance(n, str) and n.strip() and n.strip() not in notes:
+            notes.append(n.strip())
+    ff = srow.get("fix_findings") or {}
+    if isinstance(ff, dict) and ff:
+        counts = {}
+        for v in ff.values():
+            counts[v] = counts.get(v, 0) + 1
+        summary = "fix: " + ", ".join(f"{n} {k.replace('_', ' ')}" for k, n in sorted(counts.items()))
+        if summary not in notes:
+            notes.append(summary)
+    proxies = srow.get("proxies_open") or []
+    if proxies:
+        notes.append(f"proxies to accept: {len(proxies)}")
+    am_list = srow.get("after_merge") if isinstance(srow.get("after_merge"), list) else (
+        handoff.get("after_merge") if isinstance(handoff, dict) and isinstance(handoff.get("after_merge"), list) else []
+    )
+    open_am = [a.get("check") for a in am_list if isinstance(a, dict) and not a.get("done") and a.get("check")]
+    for chk in open_am[:3]:
+        line = f"After Merge: {chk[:110]}"
+        if line not in notes:
+            notes.append(line)
+    if len(open_am) > 3:
+        notes.append(f"After Merge: +{len(open_am) - 3} more open")
+    return notes[:8]
+
+
 def sync_feature(fid, fmeta):
-    """Pull live ground-truth state for one v2 feature via ship.py labels --json --dry-run and upsert into boxd."""
+    """Pull live ground-truth state for one v2 feature via ship.py + status.py and upsert into boxd."""
     feat_rec = load_json(LEDGER_DIR / f"{fid}.feature.json", {}) or {}
     name = feat_rec.get("name") or fmeta.get("name") or fid
     slug = feat_rec.get("slug") or fmeta.get("slug")
     section_id = feat_rec.get("section_id") or fmeta.get("section_id")
     orch_chat_id = feat_rec.get("orch_chat_id") or fmeta.get("orch_chat_id")
+
+    status_rows, parent_url = load_status_rows(fid)
 
     uf_args = ["upsert-feature", fid, name]
     if slug:
@@ -182,6 +304,8 @@ def sync_feature(fid, fmeta):
         uf_args += ["--section", section_id]
     if orch_chat_id:
         uf_args += ["--orch-chat", orch_chat_id]
+    if parent_url:
+        uf_args += ["--meta", json.dumps({"linear_url": parent_url})]
     factory_cmd(*uf_args)
 
     if not SHIP_PY.exists() or not (LEDGER_DIR / f"{fid}.snapshot.json").exists():
@@ -198,37 +322,86 @@ def sync_feature(fid, fmeta):
     watch = blk.get("watch") or {}
     plan = {p["leg"]: p for p in blk.get("plan") or [] if p.get("leg")}
 
+    # Map redo branches to ticket IDs for stacked base display ("stacked: AIOPSUP-941").
+    by_branch = {}
+    for sr in status_rows.values():
+        if sr.get("branch") and sr.get("repo") == "redo":
+            by_branch[sr["branch"]] = sr.get("ticket") or sr.get("leg")
+
     synced_legs = []
     for leg_id, p in plan.items():
         w = watch.get(leg_id) or {}
-        phase = map_ship_stage(w.get("stage") or p.get("stage"))
+        srow = status_rows.get(leg_id) or {}
+        stage_str = w.get("stage") or srow.get("stage") or p.get("stage") or ""
+        phase = map_ship_stage(stage_str)
         handoff = load_json(HANDOFFS_DIR / leg_id / "handoff.json", {}) or {}
-        mr_url = handoff.get("mr") if isinstance(handoff, dict) else None
-        mr_num = w.get("iid")
+        mr_url = srow.get("mr") or (handoff.get("mr") if isinstance(handoff, dict) else None)
+        mr_num = w.get("iid") or srow.get("mr_iid")
         if not mr_num and isinstance(mr_url, str) and "/merge_requests/" in mr_url:
             m = re.search(r"/merge_requests/(\d+)", mr_url)
             if m:
                 mr_num = int(m.group(1))
         title = re.sub(r"^[^\w]+", "", p.get("label") or leg_id).strip() or leg_id
-        agent_id = handoff.get("agent") if isinstance(handoff, dict) else None
+        agent_id = srow.get("agent") or (handoff.get("agent") if isinstance(handoff, dict) else None)
         sc_done, sc_tot = parse_scenarios_from_cursor(agent_id)
         wt_path = p.get("path") or (handoff.get("worktree") if isinstance(handoff, dict) else None)
-        branch = handoff.get("branch") if isinstance(handoff, dict) else None
-        repo = w.get("repo") or (handoff.get("repo") if isinstance(handoff, dict) else "redo")
+        branch = srow.get("branch") or (handoff.get("branch") if isinstance(handoff, dict) else None)
+        repo = w.get("repo") or srow.get("repo") or (handoff.get("repo") if isinstance(handoff, dict) else "redo")
+        ci_val = srow.get("ci")
+        rnd = srow.get("review_round")
+
+        base = srow.get("base") or (handoff.get("base") if isinstance(handoff, dict) else None)
+        if base and base != "main":
+            owner = by_branch.get(base)
+            base_display = f"stacked: {owner or base}"
+        else:
+            base_display = base
+
+        am_list = srow.get("after_merge") if isinstance(srow.get("after_merge"), list) else (
+            handoff.get("after_merge") if isinstance(handoff, dict) and isinstance(handoff.get("after_merge"), list) else []
+        )
+        am_total = len(am_list)
+        am_open = srow.get("after_merge_open")
+        if am_open is None:
+            am_open = sum(1 for a in am_list if isinstance(a, dict) and not a.get("done"))
+
+        notes = build_leg_notes(stage_str, srow, handoff)
+        meta = {
+            "lgtm_url": lgtm_url(mr_url),
+            "linear_url": linear_ticket_url(leg_id, srow.get("url")),
+            "linear_status": srow.get("status"),
+            "cursor_url": f"https://cursor.com/agents/{agent_id}" if agent_id else None,
+            "ci_url": lgtm_url(srow.get("ci_url")),
+            "base_branch": base_display,
+            "mr_draft": bool(srow.get("draft")),
+            "mr_approved": "approved" in stage_str.lower() and "approval requested" not in stage_str.lower(),
+            "review_verdict": srow.get("review_verdict"),
+            "review_stale": bool(srow.get("review_stale")),
+            "open_decides": int(srow.get("decide_open") or w.get("decide_open") or 0),
+            "proxies_open": len(srow.get("proxies_open") or []),
+            "after_merge_open": int(am_open or 0),
+            "after_merge_total": int(am_total or 0),
+            "notes": notes,
+        }
 
         ul_args = ["upsert-leg", leg_id, fid, title, "--phase", phase, "--repo", str(repo)]
         if wt_path:
             ul_args += ["--worktree", str(wt_path)]
         if branch:
             ul_args += ["--branch", str(branch)]
+        if rnd:
+            ul_args += ["--round", str(rnd)]
         if mr_num:
             ul_args += ["--mr", str(mr_num)]
         if mr_url:
             ul_args += ["--mr-url", str(mr_url)]
-        if w.get("stage"):
-            ul_args += ["--detail", str(w["stage"])]
+        if ci_val:
+            ul_args += ["--ci", str(ci_val)]
+        if stage_str:
+            ul_args += ["--detail", str(stage_str)]
         if sc_done is not None and sc_tot:
             ul_args += ["--scenarios", f"{sc_done}/{sc_tot}"]
+        ul_args += ["--meta", json.dumps(meta)]
         factory_cmd(*ul_args)
         synced_legs.append((leg_id, phase))
     return synced_legs

@@ -79,6 +79,9 @@ pub(crate) enum Mutation {
         orch_state: String,
         orch_chat_id: Option<String>,
     },
+    FactoryReorderFeatures {
+        order: Vec<String>,
+    },
     ChatScope {
         chat_id: String,
         scope: Option<String>,
@@ -283,6 +286,11 @@ impl Mutation {
                     }
                 }
             }
+            Mutation::FactoryReorderFeatures { order } => {
+                if let Some(f) = model.factory.as_mut() {
+                    f.feature_order = order.clone();
+                }
+            }
             Mutation::ChatScope { chat_id, scope } => {
                 if let Some(c) = model.chats.iter_mut().find(|c| c.id == *chat_id) {
                     c.scope = scope.clone().filter(|s| !s.is_empty());
@@ -366,6 +374,9 @@ impl Mutation {
                 .as_ref()
                 .and_then(|f| f.features.iter().find(|x| x.id == *feature_id))
                 .is_none_or(|feat| feat.orch_state == *orch_state),
+            Mutation::FactoryReorderFeatures { order } => {
+                m.factory.as_ref().is_none_or(|f| f.feature_order == *order)
+            }
             Mutation::ChatScope { chat_id, scope } => {
                 let want = scope.as_deref().filter(|s| !s.is_empty());
                 m.chats.iter().find(|c| c.id == *chat_id).is_none_or(|c| c.scope.as_deref() == want)
@@ -593,6 +604,7 @@ mod tests {
             pending_reload_note: Some("Updated quest_rail.rs".into()),
             last_sync_at: 100.0,
             refresh_requested_at: 0.0,
+            feature_order: vec![],
             features: vec![agent_box_protocol::FactoryFeature {
                 id: "F-1".into(),
                 name: "Ask Redo".into(),

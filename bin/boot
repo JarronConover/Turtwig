@@ -39,6 +39,7 @@ while IFS=$'\t' read -r root dest; do
 done < <(python3 "$AGENT_BOX_DIR/bin/chat" _backup_roots 2>> "$AGENT_LOG")
 
 "$AGENT_BOX_DIR/bin/claude-hooks"
+[ -x "$AGENT_BOX_DIR/bin/abox-bridge-mcp" ] && "$AGENT_BOX_DIR/bin/abox-bridge-mcp" --install >> "$AGENT_LOG" 2>&1 || true
 
 if [ "$(b '.claude_onboarding // false')" = true ]; then
   # A startup claude otherwise sits on the first-run theme picker (and, without

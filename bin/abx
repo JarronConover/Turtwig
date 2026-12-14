@@ -14,6 +14,7 @@
   abx log [N]             the last N actions run (default 30), by you or anyone
   abx problems            settings problems, or "No problems."
   abx settings            print the user settings file path; abx defaults: the live defaults file
+  abx opus|claude|neon|ask [ARGS...]   delegate across subscriptions via bin/agent-bridge (Opus <-> Neon)
 
 Off the Mac, the sidebar works without the app: `abx state context.worktrees|sections|chats` read this
 machine's daemon, and the actions it carries out here (worktree.new/label/delete, section.new/assign/rename/
@@ -334,6 +335,19 @@ def main(argv):
         print(DIR / "settings.jsonc")
     elif cmd == "defaults":
         print(os.environ.get("AGENT_BOX_DEFAULTS", Path.home() / "dev/agent-box/rust/app/default-settings.jsonc"))
+    elif cmd in ("opus", "claude", "neon", "ask", "bridge"):
+        import subprocess
+        bridge = Path(__file__).resolve().parent / "agent-bridge"
+        if cmd == "bridge":
+            argv = [sys.executable, str(bridge), *rest]
+        elif cmd == "ask":
+            if rest and rest[0] in ("run", "start", "status", "wait", "list", "agents"):
+                argv = [sys.executable, str(bridge), *rest]
+            else:
+                argv = [sys.executable, str(bridge), "run", *rest]
+        else:
+            argv = [sys.executable, str(bridge), "run", "--agent", cmd, *rest]
+        return subprocess.run(argv).returncode
     else:
         print(__doc__, file=sys.stderr)
         return 2

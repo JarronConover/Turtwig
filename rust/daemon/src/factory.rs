@@ -64,6 +64,7 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
             orch_passes INTEGER NOT NULL DEFAULT 0,
             orch_last_at REAL,
             orch_log_json TEXT NOT NULL DEFAULT '[]',
+            meta_json TEXT NOT NULL DEFAULT '{}',
             updated_at REAL NOT NULL
         );
         CREATE TABLE IF NOT EXISTS factory_legs (
@@ -85,6 +86,7 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
             detail TEXT,
             scenarios_done INTEGER NOT NULL DEFAULT 0,
             scenarios_total INTEGER NOT NULL DEFAULT 0,
+            meta_json TEXT NOT NULL DEFAULT '{}',
             updated_at REAL NOT NULL
         );
         CREATE INDEX IF NOT EXISTS factory_legs_feature ON factory_legs(feature_id, updated_at);
@@ -124,7 +126,25 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );",
-    )
+    )?;
+    // Additive migrations for existing boxd.db files.
+    let _ = conn.execute("ALTER TABLE factory_features ADD COLUMN meta_json TEXT NOT NULL DEFAULT '{}'", []);
+    let _ = conn.execute("ALTER TABLE factory_legs ADD COLUMN meta_json TEXT NOT NULL DEFAULT '{}'", []);
+    Ok(())
+}
+
+fn merge_meta(old_json: &str, patch: Option<&Value>) -> String {
+    let mut base: serde_json::Map<String, Value> = serde_json::from_str(old_json).unwrap_or_default();
+    if let Some(Value::Object(m)) = patch {
+        for (k, v) in m {
+            if v.is_null() {
+                base.remove(k);
+            } else {
+                base.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    serde_json::to_string(&Value::Object(base)).unwrap_or_else(|_| "{}".into())
 }
 
 fn meta_get(conn: &Connection, key: &str) -> Option<String> {
@@ -161,6 +181,7 @@ pub struct FeatureUpsert<'a> {
     pub orch_chat_id: Option<&'a str>,
     pub orch_state: Option<&'a str>,
     pub orch_log_entry: Option<&'a str>,
+    pub meta: Option<&'a Value>,
 }
 
 /** Execute a write closure inside a `BEGIN IMMEDIATE` transaction (or reuse an enclosing transaction).
@@ -188,14 +209,15 @@ where
 
 pub fn upsert_feature(conn: &Connection, f: &FeatureUpsert, now: f64) -> rusqlite::Result<i64> {
     with_immediate_tx(conn, |conn| {
-    let existing: Option<(String, u32, Option<f64>, String)> = conn
+    let existing: Option<(String, u32, Option<f64>, String, String)> = conn
         .query_row(
-            "SELECT orch_state, orch_passes, orch_last_at, orch_log_json FROM factory_features WHERE id = ?1",
+            "SELECT orch_state, orch_passes, orch_last_at, orch_log_json, meta_json FROM factory_features WHERE id = ?1",
             params![f.id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
-    let (old_state, mut passes, mut last_at, old_log) = existing.unwrap_or_else(|| ("dormant".into(), 0, None, "[]".into()));
+    let (old_state, mut passes, mut last_at, old_log, old_meta) =
+        existing.unwrap_or_else(|| ("dormant".into(), 0, None, "[]".into(), "{}".into()));
     let mut log: Vec<String> = serde_json::from_str(&old_log).unwrap_or_default();
     if let Some(entry) = f.orch_log_entry.filter(|s| !s.is_empty()) {
         log.push(entry.to_string());
@@ -208,9 +230,10 @@ pub fn upsert_feature(conn: &Connection, f: &FeatureUpsert, now: f64) -> rusqlit
     }
     let state = f.orch_state.unwrap_or(old_state.as_str());
     let log_json = serde_json::to_string(&log).unwrap_or_else(|_| "[]".into());
+    let meta_json = merge_meta(&old_meta, f.meta);
     conn.execute(
-        "INSERT INTO factory_features (id, name, slug, section_id, orch_chat_id, orch_state, orch_passes, orch_last_at, orch_log_json, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+        "INSERT INTO factory_features (id, name, slug, section_id, orch_chat_id, orch_state, orch_passes, orch_last_at, orch_log_json, meta_json, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
          ON CONFLICT(id) DO UPDATE SET
            name = excluded.name,
            slug = COALESCE(excluded.slug, factory_features.slug),
@@ -220,8 +243,9 @@ pub fn upsert_feature(conn: &Connection, f: &FeatureUpsert, now: f64) -> rusqlit
            orch_passes = excluded.orch_passes,
            orch_last_at = COALESCE(excluded.orch_last_at, factory_features.orch_last_at),
            orch_log_json = excluded.orch_log_json,
+           meta_json = excluded.meta_json,
            updated_at = excluded.updated_at",
-        params![f.id, f.name, f.slug, f.section_id, f.orch_chat_id, state, passes, last_at, log_json, now],
+        params![f.id, f.name, f.slug, f.section_id, f.orch_chat_id, state, passes, last_at, log_json, meta_json, now],
     )?;
     bump_rev(conn)
     })
@@ -244,6 +268,7 @@ pub struct LegUpsert<'a> {
     pub scenarios_done: Option<u32>,
     pub scenarios_total: Option<u32>,
     pub note: Option<&'a str>,
+    pub meta: Option<&'a Value>,
 }
 
 /** Upsert a leg. When `phase` changes, records the completed phase in `factory_transitions` with its exact
@@ -259,33 +284,34 @@ pub fn upsert_leg(conn: &Connection, l: &LegUpsert, now: f64) -> rusqlite::Resul
         params![l.feature_id, now],
     )?;
 
-    let existing: Option<(String, f64, u8)> = conn
+    let existing: Option<(String, f64, u8, String)> = conn
         .query_row(
-            "SELECT phase, phase_since, step FROM factory_legs WHERE id = ?1",
+            "SELECT phase, phase_since, step, meta_json FROM factory_legs WHERE id = ?1",
             params![l.id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
 
-    let (phase_changed, phase_since) = match existing {
-        Some((ref old_phase, old_since, old_step)) if old_phase != phase => {
+    let (phase_changed, phase_since, old_meta) = match existing {
+        Some((ref old_phase, old_since, old_step, ref meta)) if old_phase != phase => {
             let dur = (now - old_since).max(0.0);
             conn.execute(
                 "INSERT INTO factory_transitions (leg_id, step, phase, at, duration_secs, note)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![l.id, old_step, old_phase, now, dur, l.note],
             )?;
-            (true, now)
+            (true, now, meta.clone())
         }
-        Some((_, old_since, _)) => (false, old_since),
-        None => (true, now),
+        Some((_, old_since, _, ref meta)) => (false, old_since, meta.clone()),
+        None => (true, now, "{}".into()),
     };
+    let meta_json = merge_meta(&old_meta, l.meta);
 
     conn.execute(
         "INSERT INTO factory_legs (
             id, feature_id, title, worktree_path, branch, repo, phase, phase_since, created_at,
-            step, round, mr_number, mr_url, ci, worker, detail, scenarios_done, scenarios_total, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?9)
+            step, round, mr_number, mr_url, ci, worker, detail, scenarios_done, scenarios_total, meta_json, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?9)
          ON CONFLICT(id) DO UPDATE SET
             feature_id = excluded.feature_id,
             title = excluded.title,
@@ -303,6 +329,7 @@ pub fn upsert_leg(conn: &Connection, l: &LegUpsert, now: f64) -> rusqlite::Resul
             detail = COALESCE(excluded.detail, factory_legs.detail),
             scenarios_done = COALESCE(?17, factory_legs.scenarios_done),
             scenarios_total = COALESCE(?18, factory_legs.scenarios_total),
+            meta_json = excluded.meta_json,
             updated_at = excluded.updated_at",
         params![
             l.id,
@@ -323,6 +350,7 @@ pub fn upsert_leg(conn: &Connection, l: &LegUpsert, now: f64) -> rusqlite::Resul
             l.detail,
             l.scenarios_done.unwrap_or(0),
             l.scenarios_total.unwrap_or(0),
+            meta_json,
         ],
     )?;
     // Preserve explicit COALESCE behavior for round/scenarios on existing rows when caller passed None.
@@ -366,8 +394,31 @@ pub fn delete_feature(conn: &Connection, id: &str) -> rusqlite::Result<(usize, i
     let _ = conn.execute("DELETE FROM factory_needs WHERE feature_id = ?1", params![id]);
     let _ = conn.execute("DELETE FROM factory_legs WHERE feature_id = ?1", params![id]);
     let n = conn.execute("DELETE FROM factory_features WHERE id = ?1", params![id])?;
+    if let Some(raw) = meta_get(conn, "feature_order") {
+        if let Ok(mut ord) = serde_json::from_str::<Vec<String>>(&raw) {
+            let before = ord.len();
+            ord.retain(|x| x != id);
+            if ord.len() != before {
+                let _ = meta_set(conn, "feature_order", &serde_json::to_string(&ord).unwrap_or_else(|_| "[]".into()));
+            }
+        }
+    }
     let rev = bump_rev(conn)?;
     Ok((n, rev))
+    })
+}
+
+pub fn reorder_features(conn: &Connection, order: &[String]) -> rusqlite::Result<i64> {
+    with_immediate_tx(conn, |conn| {
+    let mut dedup: Vec<String> = Vec::with_capacity(order.len());
+    for id in order {
+        if !id.is_empty() && !dedup.contains(id) {
+            dedup.push(id.clone());
+        }
+    }
+    let raw = serde_json::to_string(&dedup).unwrap_or_else(|_| "[]".into());
+    meta_set(conn, "feature_order", &raw)?;
+    bump_rev(conn)
     })
 }
 
@@ -460,6 +511,7 @@ pub fn need_resolve(
                 scenarios_done: None,
                 scenarios_total: None,
                 note: Some(&detail),
+                meta: None,
             },
             now,
         );
@@ -551,6 +603,9 @@ pub fn snapshot(conn: &Connection, now: f64) -> FactorySnapshot {
     let pending_reload_note = meta_get(conn, "pending_reload_note").filter(|s| !s.is_empty());
     let last_sync_at = meta_get(conn, "last_sync_at").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
     let refresh_requested_at = meta_get(conn, "refresh_requested_at").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+    let feature_order: Vec<String> = meta_get(conn, "feature_order")
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
 
     // Active unexpired claims
     let mut claims: HashMap<String, (String, String, f64)> = HashMap::new();
@@ -621,7 +676,7 @@ pub fn snapshot(conn: &Connection, now: f64) -> FactorySnapshot {
     let mut legs: Vec<FactoryLeg> = vec![];
     if let Ok(mut st) = conn.prepare(
         "SELECT id, feature_id, title, worktree_path, branch, repo, phase, phase_since, created_at,
-                step, round, mr_number, mr_url, ci, worker, detail, scenarios_done, scenarios_total, updated_at
+                step, round, mr_number, mr_url, ci, worker, detail, scenarios_done, scenarios_total, updated_at, meta_json
          FROM factory_legs ORDER BY created_at ASC, id ASC",
     ) {
         if let Ok(rows) = st.query_map([], |r| {
@@ -630,6 +685,16 @@ pub fn snapshot(conn: &Connection, now: f64) -> FactorySnapshot {
             let (meta_step, phase_label, icon, tone) = phase_meta(&phase);
             let step: u8 = r.get::<_, u8>(9).unwrap_or(meta_step);
             let claim = claims.get(&id);
+            let meta_raw: String = r.get::<_, String>(19).unwrap_or_else(|_| "{}".into());
+            let meta: Value = serde_json::from_str(&meta_raw).unwrap_or(Value::Null);
+            let ms = |k: &str| meta.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+            let mb = |k: &str| meta.get(k).and_then(Value::as_bool).unwrap_or(false);
+            let mu = |k: &str| meta.get(k).and_then(Value::as_u64).unwrap_or(0) as u32;
+            let notes: Vec<String> = meta
+                .get("notes")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string).collect())
+                .unwrap_or_default();
             Ok(FactoryLeg {
                 id: id.clone(),
                 feature_id: r.get(1)?,
@@ -647,7 +712,22 @@ pub fn snapshot(conn: &Connection, now: f64) -> FactorySnapshot {
                 round: r.get(10)?,
                 mr_number: r.get::<_, Option<i64>>(11)?.map(|n| n as u64),
                 mr_url: r.get(12)?,
+                lgtm_url: ms("lgtm_url"),
+                linear_url: ms("linear_url"),
+                linear_status: ms("linear_status"),
+                cursor_url: ms("cursor_url"),
                 ci: r.get(13)?,
+                ci_url: ms("ci_url"),
+                base_branch: ms("base_branch"),
+                mr_draft: mb("mr_draft"),
+                mr_approved: mb("mr_approved"),
+                review_verdict: ms("review_verdict"),
+                review_stale: mb("review_stale"),
+                open_decides: mu("open_decides"),
+                proxies_open: mu("proxies_open"),
+                after_merge_open: mu("after_merge_open"),
+                after_merge_total: mu("after_merge_total"),
+                notes,
                 worker: r.get(14)?,
                 detail: r.get(15)?,
                 scenarios_done: r.get(16)?,
@@ -675,17 +755,21 @@ pub fn snapshot(conn: &Connection, now: f64) -> FactorySnapshot {
     // Features with deterministically derived aggregate health & leg nodes
     let mut features: Vec<FactoryFeature> = vec![];
     if let Ok(mut st) = conn.prepare(
-        "SELECT id, name, slug, section_id, orch_chat_id, orch_state, orch_passes, orch_last_at, orch_log_json
+        "SELECT id, name, slug, section_id, orch_chat_id, orch_state, orch_passes, orch_last_at, orch_log_json, meta_json
          FROM factory_features ORDER BY updated_at DESC, id ASC",
     ) {
         if let Ok(rows) = st.query_map([], |r| {
             let log_raw: String = r.get(8)?;
             let orch_log: Vec<String> = serde_json::from_str(&log_raw).unwrap_or_default();
+            let meta_raw: String = r.get::<_, String>(9).unwrap_or_else(|_| "{}".into());
+            let meta: Value = serde_json::from_str(&meta_raw).unwrap_or(Value::Null);
+            let linear_url = meta.get("linear_url").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
             Ok(FactoryFeature {
                 id: r.get(0)?,
                 name: r.get(1)?,
                 slug: r.get(2)?,
                 section_id: r.get(3)?,
+                linear_url,
                 orch_chat_id: r.get(4)?,
                 orch_state: r.get(5)?,
                 orch_passes: r.get(6)?,
@@ -764,6 +848,7 @@ pub fn snapshot(conn: &Connection, now: f64) -> FactorySnapshot {
         pending_reload_note,
         last_sync_at,
         refresh_requested_at,
+        feature_order,
         rev,
     }
 }
@@ -805,6 +890,7 @@ pub fn cli(args: &[String]) -> i32 {
                     orch_chat_id: s("orch_chat_id"),
                     orch_state: s("orch_state"),
                     orch_log_entry: s("orch_log_entry"),
+                    meta: v.get("meta"),
                 },
                 now,
             ) {
@@ -847,6 +933,7 @@ pub fn cli(args: &[String]) -> i32 {
                     scenarios_done: u("scenarios_done").map(|n| n as u32),
                     scenarios_total: u("scenarios_total").map(|n| n as u32),
                     note: s("note"),
+                    meta: v.get("meta"),
                 },
                 now,
             ) {
@@ -1017,6 +1104,24 @@ pub fn cli(args: &[String]) -> i32 {
                 }
             }
         }
+        Some("reorder-features") => {
+            let v = read_stdin();
+            let order: Vec<String> = v
+                .get("order")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default();
+            match reorder_features(&conn, &order) {
+                Ok(rev) => {
+                    println!("{}", json!({"ok": true, "rev": rev}));
+                    0
+                }
+                Err(e) => {
+                    eprintln!("factory reorder-features: {e}");
+                    1
+                }
+            }
+        }
         _ => {
             eprintln!("usage: agent-boxd factory snapshot | upsert-feature | upsert-leg | delete-leg | delete-feature | need-post | need-resolve | need-raised | claim | release | set-reload | refresh");
             2
@@ -1037,12 +1142,12 @@ mod tests {
     #[test]
     fn phase_since_preserves_same_phase_and_records_transition_on_change() {
         let c = mem_db();
-        upsert_feature(&c, &FeatureUpsert { id: "f1", name: "Email Routing", slug: Some("email"), section_id: None, orch_chat_id: None, orch_state: None, orch_log_entry: None }, 100.0).unwrap();
+        upsert_feature(&c, &FeatureUpsert { id: "f1", name: "Email Routing", slug: Some("email"), section_id: None, orch_chat_id: None, orch_state: None, orch_log_entry: None, meta: None }, 100.0).unwrap();
         let (changed1, _) = upsert_leg(&c, &LegUpsert {
             id: "leg-1", feature_id: "f1", title: "sign-in hold", worktree_path: Some("/wt/1"),
             branch: Some("tj/email/1"), repo: Some("redo"), phase: "building", round: Some(1),
             mr_number: None, mr_url: None, ci: None, worker: Some("impl"), detail: Some("coding"),
-            scenarios_done: None, scenarios_total: None, note: None,
+            scenarios_done: None, scenarios_total: None, note: None, meta: None,
         }, 100.0).unwrap();
         assert!(changed1);
 
@@ -1051,7 +1156,7 @@ mod tests {
             id: "leg-1", feature_id: "f1", title: "sign-in hold", worktree_path: None,
             branch: None, repo: None, phase: "building", round: None,
             mr_number: Some(42), mr_url: None, ci: None, worker: None, detail: Some("pushing"),
-            scenarios_done: None, scenarios_total: None, note: None,
+            scenarios_done: None, scenarios_total: None, note: None, meta: None,
         }, 160.0).unwrap();
         assert!(!changed2);
         let snap = snapshot(&c, 160.0);
@@ -1064,7 +1169,7 @@ mod tests {
             id: "leg-1", feature_id: "f1", title: "sign-in hold", worktree_path: None,
             branch: None, repo: None, phase: "verifying", round: None,
             mr_number: None, mr_url: None, ci: None, worker: Some("cursor:1"), detail: Some("2/3"),
-            scenarios_done: Some(2), scenarios_total: Some(3), note: Some("handed off"),
+            scenarios_done: Some(2), scenarios_total: Some(3), note: Some("handed off"), meta: None,
         }, 220.0).unwrap();
         assert!(changed3);
         let snap = snapshot(&c, 225.0);
@@ -1080,16 +1185,16 @@ mod tests {
     #[test]
     fn feature_status_derives_from_legs_and_needs_resolution() {
         let c = mem_db();
-        upsert_feature(&c, &FeatureUpsert { id: "f1", name: "Email", slug: None, section_id: None, orch_chat_id: None, orch_state: None, orch_log_entry: None }, 10.0).unwrap();
+        upsert_feature(&c, &FeatureUpsert { id: "f1", name: "Email", slug: None, section_id: None, orch_chat_id: None, orch_state: None, orch_log_entry: None, meta: None }, 10.0).unwrap();
         upsert_leg(&c, &LegUpsert {
             id: "l1", feature_id: "f1", title: "approvals", worktree_path: None, branch: None, repo: None,
             phase: "needs_you", round: Some(1), mr_number: None, mr_url: None, ci: None, worker: None,
-            detail: None, scenarios_done: None, scenarios_total: None, note: None,
+            detail: None, scenarios_done: None, scenarios_total: None, note: None, meta: None,
         }, 10.0).unwrap();
         upsert_leg(&c, &LegUpsert {
             id: "l2", feature_id: "f1", title: "metrics", worktree_path: None, branch: None, repo: None,
             phase: "ready_to_merge", round: Some(1), mr_number: None, mr_url: None, ci: None, worker: None,
-            detail: None, scenarios_done: None, scenarios_total: None, note: None,
+            detail: None, scenarios_done: None, scenarios_total: None, note: None, meta: None,
         }, 12.0).unwrap();
         need_post(&c, "n1", "l1", "f1", "Require magic link?", None, &[FactoryNeedOption { key: "a".into(), label: "Yes".into() }], Some("a"), 15.0).unwrap();
 
@@ -1153,5 +1258,59 @@ mod tests {
         }
         assert_eq!(wins.load(std::sync::atomic::Ordering::SeqCst), 1, "exactly one concurrent worker wins atomic claim");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rich_meta_fields_and_feature_order_persist_and_migrate() {
+        let c = mem_db();
+        let fmeta = json!({ "linear_url": "https://linear.app/redo/issue/AIOPSUP-927" });
+        upsert_feature(&c, &FeatureUpsert {
+            id: "AIOPSUP-927", name: "Ask Redo Past Answers", slug: Some("past-answers"),
+            section_id: None, orch_chat_id: None, orch_state: None, orch_log_entry: None, meta: Some(&fmeta),
+        }, 10.0).unwrap();
+        let lmeta = json!({
+            "lgtm_url": "https://lgtm.redo.builders/open?url=https%3A%2F%2Fgitlab.com%2Fredo%2F-%2Fmerge_requests%2F88635",
+            "linear_url": "https://linear.app/redo/issue/AIOPSUP-942",
+            "linear_status": "Reviewing",
+            "cursor_url": "https://cursor.com/agents/bc-123",
+            "ci_url": "https://lgtm.redo.builders/open?url=https%3A%2F%2Fgitlab.com%2Fredo%2F-%2Fpipelines%2F99",
+            "base_branch": "stacked: AIOPSUP-941",
+            "mr_draft": false,
+            "mr_approved": true,
+            "review_verdict": "clean",
+            "review_stale": false,
+            "open_decides": 0,
+            "after_merge_open": 2,
+            "after_merge_total": 3,
+            "notes": ["Linear 'Reviewing' matches MR", "F3 not_fixed"]
+        });
+        upsert_leg(&c, &LegUpsert {
+            id: "AIOPSUP-942", feature_id: "AIOPSUP-927", title: "anonymized past ticket index",
+            worktree_path: None, branch: Some("tj/past/1"), repo: Some("redo"), phase: "ready_to_merge",
+            round: Some(2), mr_number: Some(88635), mr_url: Some("https://gitlab.com/redo/-/merge_requests/88635"),
+            ci: Some("success"), worker: None, detail: Some("ready: approved"),
+            scenarios_done: None, scenarios_total: None, note: None, meta: Some(&lmeta),
+        }, 20.0).unwrap();
+        reorder_features(&c, &["AIOPSUP-927".into(), "AIOPSUP-500".into()]).unwrap();
+
+        let snap = snapshot(&c, 30.0);
+        assert_eq!(snap.feature_order, vec!["AIOPSUP-927", "AIOPSUP-500"]);
+        assert_eq!(snap.features[0].linear_url.as_deref(), Some("https://linear.app/redo/issue/AIOPSUP-927"));
+        let leg = &snap.legs[0];
+        assert!(leg.lgtm_url.as_deref().unwrap().starts_with("https://lgtm.redo.builders/open?url="));
+        assert_eq!(leg.linear_url.as_deref(), Some("https://linear.app/redo/issue/AIOPSUP-942"));
+        assert_eq!(leg.linear_status.as_deref(), Some("Reviewing"));
+        assert_eq!(leg.cursor_url.as_deref(), Some("https://cursor.com/agents/bc-123"));
+        assert_eq!(leg.base_branch.as_deref(), Some("stacked: AIOPSUP-941"));
+        assert!(leg.mr_approved);
+        assert_eq!(leg.review_verdict.as_deref(), Some("clean"));
+        assert_eq!(leg.after_merge_open, 2);
+        assert_eq!(leg.after_merge_total, 3);
+        assert_eq!(leg.notes.len(), 2);
+
+        // Delete feature prunes feature_order too
+        delete_feature(&c, "AIOPSUP-927").unwrap();
+        let snap2 = snapshot(&c, 40.0);
+        assert_eq!(snap2.feature_order, vec!["AIOPSUP-500"]);
     }
 }
