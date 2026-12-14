@@ -982,6 +982,8 @@ class Run:
                     self.stop_for_store("skipped", "This checkout is for another box; this box left it alone")
             if self.store:
                 report_activity(self.store, self, status)
+        elif getattr(self, "activity_store", None):  # a local-only run the store still shows in its box pill
+            report_activity(self.activity_store, self, status)
 
     def stop_for_store(self, status, message):
         """The store says this order is not ours to run (cancelled, or another box's): stop without touching the box."""
@@ -3257,6 +3259,7 @@ def cmd_install_check(box, store, args):
     order = {"id": f"install-check-{slugify(slug, 30)}", "items": [item], "userPreferences": "", "localOnly": True, "kind": "install_check"}
     shutil.rmtree(box.runs / short_id(order["id"]), ignore_errors=True)
     run = Run(box, order, store=None)
+    run.activity_store = store if store.ok else None
     inst = item.get("install") or {}
     refused = []
     pieces = checked_pieces(inst.get("pieces"), refused)
@@ -4327,7 +4330,9 @@ def report_activity(store, run, status):
     if not store or getattr(store, "no_activity", False):
         return
     act = None
-    if status in ACTIVITY_PHASE:
+    if status in ACTIVITY_PHASE and order_kind(run.order) == "install_check":
+        act = {"label": clean_text(f"Checking {order_title(run.order)} on core", 160), "phase": ACTIVITY_PHASE[status]}
+    elif status in ACTIVITY_PHASE:
         act = {"orderId": run.id, "label": clean_text(f"{ACTIVITY_LABEL[status]} {order_title(run.order)}", 160),
                "phase": ACTIVITY_PHASE[status]}
         checks = run.report.get("checks") or []
