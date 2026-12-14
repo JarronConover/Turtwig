@@ -105,6 +105,12 @@ FACTS = """Facts about this a.box core that fork code often gets wrong:
   in the settings dir is the reference for settings, patch ops, actions and the script API (`ab::`)."""
 
 
+def cargo(*args):
+    """A cargo command, behind `ABOX_CARGO_WRAP` (a command that queues builds, like a shared build slot) when set."""
+    wrap = os.environ.get("ABOX_CARGO_WRAP", "")
+    return ([wrap] if wrap and os.access(wrap, os.X_OK) else []) + ["cargo", *args]
+
+
 def now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -1658,7 +1664,7 @@ def build(run):
             sh(["cp", "-cR", str(src), str(rel)], timeout=1800)
     env = child_env()
     run.log("building (cargo build --release -p agent-box-app)")
-    code, out = sh(["cargo", "build", "--release", "-p", "agent-box-app", "--message-format", "short"], cwd=wt / "rust",
+    code, out = sh(cargo("build", "--release", "-p", "agent-box-app", "--message-format", "short"), cwd=wt / "rust",
                    env=env, timeout=3600)
     (run.dir / "build.log").write_text(out)
     errors = "\n".join(l for l in out.splitlines() if "error" in l)[-6000:] or out[-4000:]
@@ -2624,7 +2630,7 @@ def rebuild(run, old, new, relaunch):
     env = {**os.environ, "PATH": f"{HOME}/.cargo/bin:{os.environ.get('PATH', '')}"}
     out_all, what = [], []
     if daemon:
-        code, out = sh(["cargo", "build", "--release", "-p", "agent-boxd"], cwd=box.repo / "rust", env=env, timeout=3600)
+        code, out = sh(cargo("build", "--release", "-p", "agent-boxd"), cwd=box.repo / "rust", env=env, timeout=3600)
         out_all.append(out)
         if code:
             return False, out, what
@@ -2632,7 +2638,7 @@ def rebuild(run, old, new, relaunch):
         if relaunch:
             sh(["pkill", "-f", "[a]gent-boxd run"])
     if app:
-        cmd = [str(box.repo / "rust/app/bundle.sh")] if relaunch else ["cargo", "build", "--release", "-p", "agent-box-app"]
+        cmd = [str(box.repo / "rust/app/bundle.sh")] if relaunch else cargo("build", "--release", "-p", "agent-box-app")
         code, out = sh(cmd, cwd=box.repo / ("rust" if not relaunch else "."), env=env, timeout=3600)
         out_all.append(out)
         if code:
