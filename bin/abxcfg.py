@@ -67,7 +67,7 @@ BOX_BOOT = {
     "bashrc_hook": True,
     "tmux_status_off": True,
     "services": [
-        {"name": "agent-box", "cmd": "{agent_box_dir}/bin/chat supervise 2>&1 | tee -a {agent_home}/log/supervisor.log"},
+        {"name": "agent-box", "restart": True, "cmd": "{agent_box_dir}/bin/chat supervise 2>&1 | tee -a {agent_home}/log/supervisor.log"},
         {"name": "agent-box-web", "cmd": "{agent_box_dir}/bin/dashboard --port 8790 2>&1 | tee -a {agent_home}/log/dashboard.log"},
         {"name": "agent-box-tty", "cmd": "ttyd -i 127.0.0.1 -p 8791 -W -a -t fontSize=13 -t 'fontFamily=ui-monospace,SF Mono,Menlo,monospace' "
                                          "-t 'theme={\"background\":\"#1e1e1f\",\"foreground\":\"#d6d6d8\",\"cursor\":\"#d6d6d8\",\"selectionBackground\":\"#3a4252\"}' "
