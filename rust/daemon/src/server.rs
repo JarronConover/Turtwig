@@ -9,7 +9,7 @@ use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use crate::{agents, config, db, factory, hosts, model, term, util};
+use crate::{agents, bridge, config, db, factory, hosts, model, term, util};
 
 struct Watch {
     path: PathBuf,
@@ -30,6 +30,9 @@ struct Conn {
     tx: Sender<String>,
     subscribed: AtomicBool,
     can_host_exec: AtomicBool,
+    host_exec_acks: AtomicBool,
+    host_exec_ok_at: AtomicU64,
+    host_exec_struck_at: AtomicU64,
     cursor: AtomicI64,
     watches: Mutex<HashMap<String, Watch>>,
     terms: Mutex<HashMap<u64, term::Term>>,
@@ -81,8 +84,9 @@ struct Shared {
     wake: (Mutex<(bool, bool)>, Condvar),
     caches: Arc<model::Caches>,
     next_term: AtomicU64,
-    host_exec_waiters: Mutex<HashMap<String, Sender<Value>>>,
+    host_exec_waiters: Mutex<HashMap<String, Sender<bridge::Msg>>>,
     next_host_exec: AtomicU64,
+    bridge: bridge::Health,
 }
 
 impl Shared {
@@ -129,6 +133,7 @@ pub fn run() -> anyhow::Result<()> {
         next_term: AtomicU64::new(1),
         host_exec_waiters: Mutex::new(HashMap::new()),
         next_host_exec: AtomicU64::new(1),
+        bridge: bridge::Health::default(),
     });
     for e in db::latest_per_session(&conn) {
         shared.apply_event(&e);
@@ -633,6 +638,9 @@ fn serve(shared: Arc<Shared>, stream: UnixStream) {
         tx,
         subscribed: AtomicBool::new(false),
         can_host_exec: AtomicBool::new(false),
+        host_exec_acks: AtomicBool::new(false),
+        host_exec_ok_at: AtomicU64::new(0),
+        host_exec_struck_at: AtomicU64::new(0),
         cursor: AtomicI64::new(0),
         watches: Mutex::new(HashMap::new()),
         terms: Mutex::new(HashMap::new()),
@@ -742,6 +750,121 @@ fn current_model(shared: &Arc<Shared>) -> Model {
     let m = model::build(&shared.caches, &states, shared.last_seq.load(Ordering::SeqCst));
     *shared.model.lock().unwrap() = Some(m.clone());
     m
+}
+
+enum Attempt {
+    Reply(Value),
+    /** An acking app didn't ack in time, or its connection closed first: the request likely never ran. */
+    Skipped(&'static str),
+    /** Taken (or from an app that can't ack) but never answered. */
+    Unanswered(&'static str),
+}
+
+/** Relays a `host_exec` through a connected app, trying the next one when an acking app doesn't ack within
+`ack_wait` (a strike sends an app back for `strike`). None when no app can relay. */
+#[allow(clippy::too_many_arguments)]
+fn relay_host_exec(
+    shared: &Arc<Shared>,
+    here: &str,
+    target: &str,
+    cmd: &str,
+    cwd: Option<&str>,
+    timeout_secs: Option<u64>,
+    env: Option<&HashMap<String, String>>,
+    ack_wait: Duration,
+    strike: Duration,
+) -> Option<Result<Value, String>> {
+    let apps: Vec<Arc<Conn>> = lock_or_recover(&shared.conns)
+        .iter()
+        .filter(|c| c.subscribed.load(Ordering::SeqCst) && c.can_host_exec.load(Ordering::SeqCst))
+        .cloned()
+        .collect();
+    if apps.is_empty() {
+        return None;
+    }
+    let cands: Vec<bridge::Candidate> = apps
+        .iter()
+        .map(|c| bridge::Candidate {
+            acks: c.host_exec_acks.load(Ordering::SeqCst),
+            ok_at: c.host_exec_ok_at.load(Ordering::SeqCst),
+            struck_at: c.host_exec_struck_at.load(Ordering::SeqCst),
+        })
+        .collect();
+    let order = bridge::order(&cands, util::now() as u64, strike.as_secs());
+    let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs.unwrap_or(120).saturating_add(20));
+    let mut why = "no app answered";
+    for (n, &i) in order.iter().enumerate() {
+        let conn = &apps[i];
+        let last = n + 1 == order.len();
+        let req_id = format!("hx-{here}-{}", shared.next_host_exec.fetch_add(1, Ordering::SeqCst));
+        let (tx, rx) = channel::<bridge::Msg>();
+        lock_or_recover(&shared.host_exec_waiters).insert(req_id.clone(), tx);
+        conn.event(Event::HostExecRequest {
+            req_id: req_id.clone(),
+            target_host: target.to_string(),
+            cmd: cmd.to_string(),
+            cwd: cwd.map(str::to_string),
+            timeout_secs,
+            env: env.cloned(),
+        });
+        let attempt = await_relay(shared, conn, &rx, cands[i].acks, cands[i].acks && !last, ack_wait, deadline);
+        lock_or_recover(&shared.host_exec_waiters).remove(&req_id);
+        let now = util::now() as u64;
+        match attempt {
+            Attempt::Reply(v) => {
+                conn.host_exec_ok_at.store(now, Ordering::SeqCst);
+                conn.host_exec_struck_at.store(0, Ordering::SeqCst);
+                shared.bridge.ok(target, now);
+                return Some(Ok(v));
+            }
+            Attempt::Skipped(w) => {
+                conn.host_exec_struck_at.store(now, Ordering::SeqCst);
+                why = w;
+            }
+            Attempt::Unanswered(w) => {
+                conn.host_exec_struck_at.store(now, Ordering::SeqCst);
+                why = w;
+                break;
+            }
+        }
+    }
+    let since = shared.bridge.failed(target, why, util::now() as u64);
+    Some(Err(format!("host_exec to '{target}' timed out waiting for a.box bridge: {why}{since}")))
+}
+
+/** Waits for one app's answer to a relayed request until `deadline`, or only `ack_wait` for its ack when
+`may_skip`. */
+fn await_relay(
+    shared: &Arc<Shared>,
+    conn: &Arc<Conn>,
+    rx: &std::sync::mpsc::Receiver<bridge::Msg>,
+    acks: bool,
+    may_skip: bool,
+    ack_wait: Duration,
+    deadline: std::time::Instant,
+) -> Attempt {
+    let ack_by = std::time::Instant::now() + ack_wait;
+    let mut acked = false;
+    loop {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Attempt::Unanswered(if acked || !acks { "the app took the request and never answered" } else { "the app never acknowledged the request" });
+        }
+        if may_skip && !acked && now >= ack_by {
+            return Attempt::Skipped("an app didn't acknowledge the request");
+        }
+        match rx.recv_timeout(deadline.saturating_duration_since(now).min(Duration::from_millis(250))) {
+            Ok(bridge::Msg::Reply(v)) => return Attempt::Reply(v),
+            Ok(bridge::Msg::Ack) => acked = true,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Attempt::Unanswered("the request was dropped"),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if !lock_or_recover(&shared.conns).iter().any(|c| Arc::ptr_eq(c, conn)) {
+                    // An app that can't ack may have run it already, so only an unacked request moves on.
+                    return if acked || !acks { Attempt::Unanswered("the app's connection closed mid-request") } else { Attempt::Skipped("an app's connection closed") };
+                }
+            }
+        }
+    }
 }
 
 fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, req_id: u64, call: Call) -> Result<Value, String> {
@@ -1072,33 +1195,9 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, req_id: u64, call: Call) -> Re
             if target == here {
                 return run_local_exec(&cmd, cwd.as_deref(), timeout_secs, env.as_ref());
             }
-            // Prefer the live connected `a.box.app` bridge (identified by `can_host_exec`, set on `Configure { app: Some(_) }`,
-            // so non-app subscribers like `web` or `a.room` never hijack cross-host exec requests).
-            let subscriber = lock_or_recover(&shared.conns)
-                .iter()
-                .rev()
-                .find(|c| c.subscribed.load(Ordering::SeqCst) && c.can_host_exec.load(Ordering::SeqCst))
-                .cloned();
-            if let Some(sub) = subscriber {
-                let seq = shared.next_host_exec.fetch_add(1, Ordering::SeqCst);
-                let req_id = format!("hx-{here}-{seq}");
-                let (tx, rx) = channel::<Value>();
-                lock_or_recover(&shared.host_exec_waiters).insert(req_id.clone(), tx);
-                sub.event(Event::HostExecRequest {
-                    req_id: req_id.clone(),
-                    target_host: target.clone(),
-                    cmd,
-                    cwd,
-                    timeout_secs,
-                    env,
-                });
-                let wait = Duration::from_secs(timeout_secs.unwrap_or(120).saturating_add(20));
-                let res = rx.recv_timeout(wait);
-                lock_or_recover(&shared.host_exec_waiters).remove(&req_id);
-                return match res {
-                    Ok(v) => Ok(v),
-                    Err(_) => Err(format!("host_exec to '{target}' timed out waiting for a.box bridge")),
-                };
+            let (ack_wait, strike) = (config::ms("host_exec_ack_ms", 5000), config::secs("host_exec_strike_secs", 300));
+            if let Some(res) = relay_host_exec(shared, &here, &target, &cmd, cwd.as_deref(), timeout_secs, env.as_ref(), ack_wait, strike) {
+                return res;
             }
             // Fallback when no app is subscribed (e.g. CLI on Mac calling box while a.box.app is closed):
             // use direct SSH if configured for `target`.
@@ -1151,7 +1250,14 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, req_id: u64, call: Call) -> Re
                     "duration_ms": duration_ms,
                 }));
             }
-            return Err(format!("host '{target}' is not reachable (open a.box.app on your Mac to bridge box <-> mac)"));
+            let since = shared.bridge.failed(&target, "no a.box app connected", util::now() as u64);
+            return Err(format!("host '{target}' is not reachable (open a.box.app on your Mac to bridge box <-> mac){since}"));
+        }
+        Call::HostExecAck { req_id } => {
+            if let Some(tx) = lock_or_recover(&shared.host_exec_waiters).get(&req_id).cloned() {
+                let _ = tx.send(bridge::Msg::Ack);
+            }
+            return Ok(json!({ "ok": true }));
         }
         Call::HostExecReply { req_id, ok, code, stdout, stderr, duration_ms, error } => {
             if let Some(tx) = lock_or_recover(&shared.host_exec_waiters).remove(&req_id) {
@@ -1165,7 +1271,7 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, req_id: u64, call: Call) -> Re
                 if let Some(err) = error {
                     payload["error"] = Value::String(err);
                 }
-                let _ = tx.send(payload);
+                let _ = tx.send(bridge::Msg::Reply(payload));
             }
             return Ok(json!({ "ok": true }));
         }
@@ -1367,9 +1473,10 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, req_id: u64, call: Call) -> Re
         Call::SectionMove { id, index } => sc_tool(&["section", "move", &id, "--index", &index.to_string()], None),
         Call::ProjectMove { repo, index } => sc_tool(&["project", "move", &repo, "--index", &index.to_string()], None),
         Call::WorktreeDiff { path, base } => crate::diff::worktree_diff(&path, base.as_deref()),
-        Call::Configure { options, own, app } => {
+        Call::Configure { options, own, app, host_exec } => {
             if app.is_some() {
                 conn.can_host_exec.store(true, Ordering::SeqCst);
+                conn.host_exec_acks.store(host_exec >= agent_box_protocol::HOST_EXEC_ACKS, Ordering::SeqCst);
             }
             match (own, app) {
                 (Some(own), Some(app)) => crate::config::configure(options, own, &app),
@@ -1620,6 +1727,104 @@ fn start_detached() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /** A fake app on `shared`: answers relayed requests as `kind` says ("silent", "legacy" or "acks"). */
+    fn fake_app(shared: &std::sync::Arc<super::Shared>, kind: &'static str) -> std::sync::Arc<super::Conn> {
+        use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let conn = std::sync::Arc::new(super::Conn {
+            tx,
+            subscribed: AtomicBool::new(true),
+            can_host_exec: AtomicBool::new(true),
+            host_exec_acks: AtomicBool::new(kind != "legacy"),
+            host_exec_ok_at: AtomicU64::new(0),
+            host_exec_struck_at: AtomicU64::new(0),
+            cursor: AtomicI64::new(0),
+            watches: Default::default(),
+            terms: Default::default(),
+            applied_req_ids: Default::default(),
+            dirty_acks: AtomicBool::new(false),
+        });
+        shared.conns.lock().unwrap().push(conn.clone());
+        let (s, c) = (shared.clone(), conn.clone());
+        std::thread::spawn(move || {
+            for line in rx {
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+                let Some(req_id) = v.pointer("/data/req_id").and_then(|r| r.as_str()).map(str::to_string) else { continue };
+                if kind == "silent" {
+                    continue;
+                }
+                if kind == "acks" {
+                    let _ = super::handle(&s, &c, 0, agent_box_protocol::Call::HostExecAck { req_id: req_id.clone() });
+                }
+                let reply = agent_box_protocol::Call::HostExecReply {
+                    req_id, ok: true, code: 0, stdout: kind.into(), stderr: String::new(), duration_ms: 1, error: None,
+                };
+                let _ = super::handle(&s, &c, 0, reply);
+            }
+        });
+        conn
+    }
+
+    fn relay(shared: &std::sync::Arc<super::Shared>) -> Result<String, String> {
+        let ms = std::time::Duration::from_millis;
+        super::relay_host_exec(shared, "box", "mac", "true", None, Some(1), None, ms(200), ms(300_000))
+            .expect("an app to relay through")
+            .map(|v| v["stdout"].as_str().unwrap_or("").to_string())
+    }
+
+    fn shared() -> std::sync::Arc<super::Shared> {
+        std::sync::Arc::new(super::Shared {
+            conns: Default::default(),
+            model: Default::default(),
+            states: Default::default(),
+            last_seq: Default::default(),
+            model_rev: Default::default(),
+            wake: Default::default(),
+            caches: Default::default(),
+            next_term: Default::default(),
+            host_exec_waiters: Default::default(),
+            next_host_exec: Default::default(),
+            bridge: Default::default(),
+        })
+    }
+
+    #[test]
+    fn host_exec_skips_an_app_that_never_answers() {
+        // An app that answered, then a newer one that drops requests (a build from before the bridge).
+        let s = shared();
+        let live = fake_app(&s, "legacy");
+        live.host_exec_ok_at.store(1, std::sync::atomic::Ordering::SeqCst);
+        fake_app(&s, "silent").host_exec_acks.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(relay(&s).as_deref(), Ok("legacy"));
+        // An acking app goes first; when the newest of them doesn't ack, the next one runs it.
+        fake_app(&s, "acks");
+        fake_app(&s, "silent");
+        let t0 = std::time::Instant::now();
+        assert_eq!(relay(&s).as_deref(), Ok("acks"));
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+        // Struck, the silent app now goes after the one that answered.
+        assert_eq!(relay(&s).as_deref(), Ok("acks"));
+    }
+
+    #[test]
+    fn host_exec_says_since_when_the_bridge_is_down() {
+        // The only app quits before it acks: the error comes as soon as its connection is gone.
+        let s = shared();
+        let quit = |s: &std::sync::Arc<super::Shared>| {
+            let app = fake_app(s, "silent");
+            let s = s.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                s.conns.lock().unwrap().retain(|c| !std::sync::Arc::ptr_eq(c, &app));
+            });
+        };
+        quit(&s);
+        let first = relay(&s).unwrap_err();
+        assert!(first.contains("connection closed") && first.contains("down since") && first.contains("1 failed"), "{first}");
+        quit(&s);
+        assert!(relay(&s).unwrap_err().contains("2 failed"));
+    }
+
     #[test]
     fn a_sent_image_rides_along_with_its_call() {
         let dir = std::env::temp_dir().join(format!("abx-sent-{}", std::process::id()));

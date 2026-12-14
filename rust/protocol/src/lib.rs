@@ -7,6 +7,9 @@ use std::collections::HashMap;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/** `Configure.host_exec` from an app that sends `Call::HostExecAck`. */
+pub const HOST_EXEC_ACKS: u32 = 1;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {
     pub id: u64,
@@ -100,6 +103,8 @@ pub enum Call {
         #[serde(default)]
         env: Option<HashMap<String, String>>,
     },
+    /** An app got `Event::HostExecRequest` `req_id` and is running it; the reply follows. */
+    HostExecAck { req_id: String },
     /** Reply from `a.box.app` carrying the completed result of an `Event::HostExecRequest`. */
     HostExecReply {
         req_id: String,
@@ -137,6 +142,9 @@ pub enum Call {
         own: Option<Value>,
         #[serde(default)]
         app: Option<String>,
+        /** `HOST_EXEC_ACKS` from an app that acks each `Event::HostExecRequest` on arrival; 0 from older apps. */
+        #[serde(default)]
+        host_exec: u32,
     },
     /** Scrolls a terminal's tmux history without tmux mouse mode: positive lines go back (entering copy
     mode), negative come forward; 0 leaves copy mode. */
