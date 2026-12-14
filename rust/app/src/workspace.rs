@@ -4725,8 +4725,8 @@ impl Workspace {
     }
 
     /** Queued messages survive a restart: kept in `queued.json` in the settings folder. */
-    /** Unsent text in each message box survives a restart: `drafts.json` in the settings folder. */
-    /** Called on every edit and once a second, so a draft is on disk within a second of typing it. */
+    /** Unsent text in each message box survives a restart: `drafts.json` in the settings folder, written on
+    every edit and checked once a second (for text set without an edit), so a draft is on disk within a second. */
     fn save_drafts(&mut self, cx: &mut Context<Self>) {
         let mut drafts: std::collections::BTreeMap<String, String> = self.drafts_loaded.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         for (id, c) in &self.composers {
