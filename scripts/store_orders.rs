@@ -360,6 +360,13 @@ fn init() {
             },
             "after": "status-pill"
         }]));
+        // Palette entries are settings overlay, which a script can only add once it has started.
+        ab::command("Connect to store", json!({ "do": "store.connect" }), json!({}));
+        ab::command("Disconnect from store", json!({
+            "do": "confirm", "title": "Disconnect this box from the store?",
+            "text": "New checkouts stop arriving here. Anything already in your box stays, with its Undo.",
+            "confirm": "Disconnect", "then": { "do": "store.disconnect" }
+        }), json!({ "if": ".data.store_orders.connected == true" }));
         refresh();
         poll();
         ab::every(5_000, refresh);
@@ -386,7 +393,6 @@ fn init() {
         let Some(url) = a["url"].as_str().map(str::to_string) else { return };
         connect(if a["yes"] == true { "--yes" } else { "" }, json!({}), Some(url));
     });
-    ab::command("Connect to store", json!({ "do": "store.connect" }), json!({}));
     ab::action("store.connect", |_, _| {
         let store = store_url().unwrap_or_else(|| STORE_PROD.into());
         ab::run(json!({
@@ -404,11 +410,6 @@ fn init() {
         }
         connect("", env, None);
     });
-    ab::command("Disconnect from store", json!({
-        "do": "confirm", "title": "Disconnect this box from the store?",
-        "text": "New checkouts stop arriving here. Anything already in your box stays, with its Undo.",
-        "confirm": "Disconnect", "then": { "do": "store.disconnect" }
-    }), json!({ "if": ".data.store_orders.connected == true" }));
     ab::action("store.disconnect", |_, _| {
         ab::shell(&runner("disconnect"), json!({ "timeout": 20 }), |_, err| {
             ab::notify(err.map(|e| format!("Could not disconnect: {e}")).unwrap_or_else(|| "Disconnected from the store".into()));
