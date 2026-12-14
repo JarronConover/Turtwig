@@ -3384,6 +3384,10 @@ def busy(box, besides=None):
         s = read_json_file(f) or {}
         if s.get("status") in ACTIVE and alive(s.get("pid")) and (besides is None or int(s.get("pid") or 0) != besides):
             return s
+    # An install check spawned a moment ago has no status.json yet; its runner pid holds the box meanwhile.
+    s = read_json_file(box.runs / "spawned.json") or {}
+    if alive(s.get("pid")) and (besides is None or int(s.get("pid") or 0) != besides):
+        return {**s, "status": "claimed"}
     return None
 
 
@@ -4099,6 +4103,7 @@ def next_work(box, store, facts=True):
                 rev = ["--revision", check["revision"]] if re.match(r"^[0-9a-f]{6,64}$", str(check.get("revision"))) else []
                 pid = spawn_detached(runner_argv(box) + ["install-check", slug, "--check-id", check["id"], *rev],
                                      box.runs / short / "runner.log")
+                write_json(box.runs / "spawned.json", {"pid": pid, "order": short, "kind": "install_check", "at": now()})
                 return {"started": "install-check", "listing": slug, "pid": pid}
             return {"started": None, "reason": "no queued orders"}
         if order.get("targetBoxId") and me.get("id") and order["targetBoxId"] != me["id"]:
