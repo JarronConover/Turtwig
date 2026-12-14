@@ -53,6 +53,7 @@ import re
 import shutil
 import signal
 import tempfile
+import threading
 import subprocess
 import sys
 import time
@@ -2459,6 +2460,76 @@ def written_on_core(plan_, order, core):
     return True
 
 
+CLIP_FRAMES, CLIP_FPS, CLIP_EVERY = 40, 4, 3
+
+
+def clip_start(run):
+    """A short clip of the test instance while the checks run (publishes and install checks only): a frame of its
+    window every few seconds (screencapture -l reads the window itself, so it works off screen), unchanged frames
+    skipped. Nothing on a machine without swiftc."""
+    if sys.platform != "darwin" or not shutil.which("swiftc") or not (run.order.get("partOf") or order_kind(run.order) == "install_check"):
+        return None
+    frames = run.dir / "clip-frames"
+    shutil.rmtree(frames, ignore_errors=True)
+    frames.mkdir()
+    stop = threading.Event()
+
+    def grab():
+        last, n = None, 0
+        while not stop.wait(CLIP_EVERY):
+            num = ((read_json_file(run.test_dir / "inspect.json") or {}).get("window") or {}).get("number")
+            if not isinstance(num, int):
+                continue
+            f = frames / f"{n:05d}.png"
+            if subprocess.run(["/usr/sbin/screencapture", "-x", "-o", f"-l{num}", str(f)], capture_output=True, timeout=20).returncode or not f.exists():
+                continue
+            digest = hashlib.sha256(f.read_bytes()).hexdigest()
+            if digest == last:
+                f.unlink()
+                continue
+            last, n = digest, n + 1
+
+    t = threading.Thread(target=grab, daemon=True)
+    t.start()
+    return stop, t, frames
+
+
+def clip_finish(run, clip):
+    """Encodes the frames into <run>/clip.mov (at most CLIP_FRAMES / CLIP_FPS seconds); returns its path or None."""
+    if not clip:
+        return None
+    stop, t, frames = clip
+    stop.set()
+    t.join(30)
+    pngs = sorted(frames.glob("*.png"))
+    out = run.dir / "clip.mov"
+    out.unlink(missing_ok=True)
+    try:
+        if len(pngs) < 2:
+            return None
+        if len(pngs) > CLIP_FRAMES:
+            pngs = [pngs[round(i * (len(pngs) - 1) / (CLIP_FRAMES - 1))] for i in range(CLIP_FRAMES)]
+        src = BIN / "frames-to-movie.swift"
+        enc = CACHE / "frames-to-movie"
+        if not enc.exists() or enc.stat().st_mtime < src.stat().st_mtime:
+            CACHE.mkdir(parents=True, exist_ok=True)
+            r = subprocess.run(["swiftc", "-O", "-o", str(enc), str(src)], capture_output=True, text=True, timeout=600)
+            if r.returncode:
+                run.log(f"clip: could not build the encoder: {r.stderr[-300:]}")
+                return None
+        r = subprocess.run([str(enc), str(out), str(CLIP_FPS), "1280", *map(str, pngs)], capture_output=True, text=True, timeout=300)
+        if r.returncode or not out.exists():
+            run.log(f"clip: encoding failed ({r.returncode}) {r.stderr[-300:]}")
+            return None
+        run.log(f"clip: {len(pngs)} frames, {len(pngs) / CLIP_FPS:.0f}s, {out.stat().st_size // 1024} KB")
+        return out
+    except (OSError, subprocess.SubprocessError) as e:
+        run.log(f"clip: {e}")
+        return None
+    finally:
+        shutil.rmtree(frames, ignore_errors=True)
+
+
 def verify_loop(box, run, plan_, args):
     """Agent verify rounds against the plan's checks, fixing as they go; fails the run when checks still fail."""
     max_rounds = args.rounds
@@ -2469,6 +2540,7 @@ def verify_loop(box, run, plan_, args):
     prep_test_settings(run, run.test_dir, with_pieces=True)
     checks = checks_of(plan_)
     results, prior, fixes, before = [], [], [], []
+    clip = clip_start(run)
     for r in range(1, max_rounds + 1):
         round_started = time.time()
         claude(run, f"verify{r}", verify_prompt(run, plan_, r, max_rounds, prior), cwd=run.worktree,
@@ -2500,6 +2572,9 @@ def verify_loop(box, run, plan_, args):
         run.report["checks"] = report_checks(run, results)
         run.fail(f"Behavior checks still fail after {max_rounds} rounds: {reasons}")
     commit_all(run, f"Fixes from verifying store order {run.short}\n\n" + "\n".join(f"- {f.get('item')}: {f.get('note')}" for f in fixes))
+    out = clip_finish(run, clip)
+    if out:
+        run.report["clip"] = str(out)
     return results, fixes, before
 
 
@@ -3949,6 +4024,14 @@ def cmd_publish(box, store, args):
             if m and m.get("id"):
                 media_ids.append(m["id"])
                 check_media.setdefault(c.get("id"), m["id"])
+    clip = Path(rep.get("clip") or "/nonexistent")
+    if clip.is_file() and clip.stat().st_size < 8_000_000:
+        try:
+            m = store.upload_media(clip, f"The install check on core, sped up ({clip.stat().st_size // 1024} KB)")
+            if m and m.get("id"):
+                media_ids.insert(min(1, len(media_ids)), m["id"])  # after the cover screenshot
+        except Exception as e:  # noqa: BLE001
+            pub.log(f"could not upload the clip: {e}")
     core = rep.get("baseCommitSha") or box.core_sha()
     install = {"pieces": pieces, "requires": draft["requires"], "behaviorChecks": draft["behaviorChecks"],
                "behaviorSummary": draft["behaviorSummary"], **({"whatsNew": draft["whatsNew"]} if draft["whatsNew"] else {})}
