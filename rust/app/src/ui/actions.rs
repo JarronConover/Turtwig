@@ -71,7 +71,7 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("worktree.label", "{path, label?}: rename a worktree in the sidebar; a leading emoji becomes its icon (asks when label is missing)"),
     ("worktree.test_local", "{branch}: check the branch out on the Mac with the box's latest work"),
     ("prompt", "{title, placeholder?, value?, then}: ask for text; `then` runs with it as `.input`"),
-    ("form", "{title, fields: [{label, value?} | label], then}: ask for several values at once; `then` runs with them as `.inputs` (in order) and the first as `.input`"),
+    ("form", "{title, fields: [{label, value?} | label], button?, then}: ask for several values at once; `then` runs with them as `.inputs` (in order) and the first as `.input`"),
     ("palette.open", "the command palette (drawn by `views.palette` when settings define one: `.app.palette`)"),
     ("palette.move / palette.confirm / palette.close", "{by?} / {index?}: for a palette drawn by `views.palette`: move the highlight, run an entry (default the highlighted one), close it. What's typed is state `palette_query`"),
     ("steps.expand_all / steps.collapse_all", "{chat?}: open or close every step line in a chat's transcript"),
@@ -1392,7 +1392,7 @@ impl Workspace {
                         o => (o.get("label").map(super::render::value_text).unwrap_or_default(), o.get("value").map(super::render::value_text).unwrap_or_default()),
                     }).collect())
                     .unwrap_or_default();
-                self.fields_dialog(&title, fields, window, cx, move |ws, vals, cx| {
+                self.fields_dialog_button(&title, fields, s("button"), window, cx, move |ws, vals, cx| {
                     let first = vals.first().cloned().unwrap_or_default();
                     let ctx = with(&ws.context(), vec![("inputs".into(), to_val(&json!(vals))), ("input".into(), to_val(&Value::String(first)))]);
                     let resolved = ws.exprs.resolve_action(&then, &ctx);
@@ -1765,7 +1765,7 @@ impl Workspace {
             }
             "open" => {
                 if let Some(u) = s("url") {
-                    cx.open_url(&u);
+                    open_web(&u, cx);
                 }
             }
             "app.open_url" => {
@@ -2064,4 +2064,17 @@ fn free_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
         _ => (name, String::new()),
     };
     (2..).map(|n| dir.join(format!("{stem} {n}{ext}"))).find(|p| !p.exists()).unwrap_or(first)
+}
+
+/** Opens a web page; `AGENT_BOX_BROWSER` (a command given the URL) replaces the system browser, so a test
+instance can send pages to a headless browser instead of the person's screen. */
+fn open_web(url: &str, cx: &mut App) {
+    match std::env::var("AGENT_BOX_BROWSER").ok().filter(|b| !b.trim().is_empty()) {
+        Some(cmd) => {
+            if let Ok(mut child) = std::process::Command::new("/bin/sh").arg("-c").arg(format!("{cmd} \"$1\"")).arg("sh").arg(url).spawn() {
+                std::thread::spawn(move || child.wait());
+            }
+        }
+        None => cx.open_url(url),
+    }
 }

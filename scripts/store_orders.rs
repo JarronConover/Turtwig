@@ -458,7 +458,7 @@ fn init() {
     ab::action("store.connect", |_, _| {
         let store = store_url().unwrap_or_else(|| STORE_PROD.into());
         ab::run(json!({
-            "do": "form", "title": "Connect to store",
+            "do": "form", "title": "Connect to store", "button": "Connect",
             "fields": [{ "label": "Code from the store page (empty: get a code here)" }, { "label": "Store", "value": store }],
             "then": { "do": "store.connect_code", "code": "{{ .inputs[0] }}", "store": "{{ .inputs[1] }}" }
         }));
