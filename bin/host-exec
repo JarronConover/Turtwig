@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+"""host-exec: seamless bidirectional Mac <-> Coder Box command & file execution built into a.box.
+
+Calls this machine's `agent-boxd` over `boxd.sock` with `host_exec`.
+- Local host: executes directly in `bin/agent-env`.
+- Remote host: relays transparently through the connected `a.box.app` bridge (box -> mac or mac -> box),
+  falling back to direct SSH when configured (mac -> box even if a.box.app is closed).
+
+Usage:
+  host-exec run --host mac|box [--cwd DIR] [--timeout 120] [--json] CMD...
+  host-exec start --host mac|box [--cwd DIR] [--timeout 600] CMD...
+  host-exec status JOB_ID
+  host-exec wait JOB_ID [--timeout 300]
+  host-exec read --host mac|box PATH [--start-line N] [--end-line N]
+  host-exec write --host mac|box PATH [--content TEXT]   (or reads stdin)
+  host-exec hosts
+"""
+import argparse
+import base64
+import json
+import os
+import shlex
+import socket
+import subprocess
+import sys
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+BIN_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(BIN_DIR))
+import abxcfg  # noqa: E402
+
+JOBS_DIR = Path.home() / ".local/state/agent-box/bridge/host-jobs"
+
+
+def normalize_host(host):
+    h = (host or "local").strip().lower()
+    if h in ("local", "here", "self", ""):
+        return abxcfg.host_id()
+    if h in ("laptop", "darwin", "osx", "macos"):
+        return "mac"
+    if h in ("cloud", "coder", "remote", "linux"):
+        return "box"
+    return h
+
+
+def boxd_call(method, params, timeout=150):
+    sock_path = str(abxcfg.agent_home() / "boxd.sock")
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(timeout)
+    try:
+        s.connect(sock_path)
+    except OSError as e:
+        raise RuntimeError(f"agent-boxd is not reachable at {sock_path}: {e}")
+    try:
+        io = s.makefile("rwb")
+        req = {"id": 1, "method": method, "params": params}
+        io.write(json.dumps(req).encode("utf-8") + b"\n")
+        io.flush()
+        while True:
+            line = io.readline()
+            if not line:
+                raise RuntimeError("agent-boxd closed connection")
+            msg = json.loads(line.decode("utf-8", "replace"))
+            if "event" not in msg and msg.get("id") == 1:
+                if msg.get("error"):
+                    raise RuntimeError(msg["error"])
+                return msg.get("result") or {}
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+def exec_on_host(host, cmd, cwd=None, timeout_secs=120, env=None):
+    target = normalize_host(host)
+    t_secs = max(1, int(timeout_secs or 120))
+    params = {"host": target, "cmd": cmd, "timeout_secs": t_secs}
+    if cwd:
+        params["cwd"] = cwd
+    if env:
+        params["env"] = env
+    t0 = time.time()
+    try:
+        res = boxd_call("host_exec", params, timeout=t_secs + 30)
+        res.setdefault("host", target)
+        res.setdefault("ok", res.get("code") == 0)
+        res.setdefault("duration_ms", int((time.time() - t0) * 1000))
+        return res
+    except Exception as e:
+        return {
+            "ok": False,
+            "host": target,
+            "code": 1,
+            "stdout": "",
+            "stderr": str(e),
+            "error": str(e),
+            "duration_ms": int((time.time() - t0) * 1000),
+        }
+
+
+def read_host_file(host, path, start_line=None, end_line=None, timeout_secs=30):
+    py = (
+        "import json, os, sys; "
+        "p = os.path.expanduser(sys.argv[1]); "
+        "s = int(sys.argv[2]) if sys.argv[2] else None; "
+        "e = int(sys.argv[3]) if sys.argv[3] else None; "
+        "data = open(p, 'r', encoding='utf-8', errors='replace').readlines(); "
+        "tot = len(data); "
+        "lo = max(1, s or 1); hi = min(tot, e or tot); "
+        "slice_ = data[lo-1:hi]; "
+        "print(json.dumps({'path': p, 'total_lines': tot, 'start_line': lo, 'end_line': hi, 'content': ''.join(slice_)}))"
+    )
+    cmd = f"python3 -c {shlex.quote(py)} {shlex.quote(path)} {shlex.quote(str(start_line or ''))} {shlex.quote(str(end_line or ''))}"
+    res = exec_on_host(host, cmd, timeout_secs=timeout_secs)
+    if not res.get("ok"):
+        return res
+    try:
+        doc = json.loads(res.get("stdout") or "{}")
+        doc["ok"] = True
+        doc["host"] = res.get("host")
+        return doc
+    except ValueError as e:
+        return {"ok": False, "host": res.get("host"), "error": f"bad read response: {e}", "stderr": res.get("stderr", "")}
+
+
+def write_host_file(host, path, content, timeout_secs=30):
+    b64 = base64.b64encode(content.encode("utf-8")).decode("ascii")
+    py = (
+        "import base64, json, os, pathlib, sys; "
+        "p = pathlib.Path(os.path.expanduser(sys.argv[1])); "
+        "data = base64.b64decode(sys.argv[2]); "
+        "p.parent.mkdir(parents=True, exist_ok=True); "
+        "p.write_bytes(data); "
+        "print(json.dumps({'ok': True, 'path': str(p), 'bytes': len(data)}))"
+    )
+    cmd = f"python3 -c {shlex.quote(py)} {shlex.quote(path)} {shlex.quote(b64)}"
+    res = exec_on_host(host, cmd, timeout_secs=timeout_secs)
+    if not res.get("ok"):
+        return res
+    try:
+        doc = json.loads(res.get("stdout") or "{}")
+        doc["host"] = res.get("host")
+        return doc
+    except ValueError:
+        return res
+
+
+def probe_hosts():
+    here = abxcfg.host_id()
+    known = list(dict.fromkeys([here, "mac", "box", *abxcfg.hosts().keys()]))
+
+    def check(h):
+        t0 = time.time()
+        r = exec_on_host(h, "uname -s -n", timeout_secs=10)
+        return {
+            "host": h,
+            "is_local": h == here,
+            "reachable": bool(r.get("ok")),
+            "uname": (r.get("stdout") or "").strip() if r.get("ok") else None,
+            "error": r.get("error") if not r.get("ok") else None,
+            "latency_ms": int((time.time() - t0) * 1000),
+        }
+
+    with ThreadPoolExecutor(max_workers=len(known)) as ex:
+        results = list(ex.map(check, known))
+    return {"here": here, "hosts": results}
+
+
+def save_job(job_id, data):
+    JOBS_DIR.mkdir(parents=True, exist_ok=True)
+    p = JOBS_DIR / f"{job_id}.json"
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2))
+    tmp.replace(p)
+
+
+def load_job(job_id):
+    p = JOBS_DIR / f"{job_id}.json"
+    if not p.exists():
+        return None
+    try:
+        return json.loads(p.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def start_async(host, cmd, cwd=None, timeout_secs=600, env=None):
+    target = normalize_host(host)
+    JOBS_DIR.mkdir(parents=True, exist_ok=True)
+    job_id = f"hx-{target}-{uuid.uuid4().hex[:8]}"
+    spec_path = JOBS_DIR / f"{job_id}.spec.json"
+    log_path = JOBS_DIR / f"{job_id}.log"
+    spec = {
+        "job_id": job_id,
+        "host": target,
+        "cmd": cmd,
+        "cwd": cwd,
+        "timeout_secs": timeout_secs,
+        "env": env,
+    }
+    spec_path.write_text(json.dumps(spec, indent=2))
+    save_job(job_id, {
+        "job_id": job_id,
+        "status": "running",
+        "host": target,
+        "cmd": cmd,
+        "cwd": cwd,
+        "started_at": time.time(),
+        "log": str(log_path),
+    })
+    with open(log_path, "ab") as lf:
+        proc = subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "_job", str(spec_path)],
+            stdin=subprocess.DEVNULL,
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    rec = load_job(job_id) or {}
+    rec["pid"] = proc.pid
+    save_job(job_id, rec)
+    return {"ok": True, "job_id": job_id, "status": "running", "host": target, "pid": proc.pid, "log": str(log_path)}
+
+
+def wait_job(job_id, timeout_secs=300):
+    deadline = time.time() + max(1, timeout_secs)
+    while True:
+        rec = load_job(job_id)
+        if not rec:
+            return {"ok": False, "error": f"Unknown job_id: {job_id}"}
+        if rec.get("status") != "running":
+            return rec
+        if time.time() >= deadline:
+            return {**rec, "timed_out": True}
+        time.sleep(0.5)
+
+
+def run_job_worker(spec_path):
+    spec = json.loads(Path(spec_path).read_text())
+    job_id = spec["job_id"]
+    rec = load_job(job_id) or {"job_id": job_id, "started_at": time.time()}
+    res = exec_on_host(
+        spec["host"],
+        spec["cmd"],
+        cwd=spec.get("cwd"),
+        timeout_secs=spec.get("timeout_secs", 600),
+        env=spec.get("env"),
+    )
+    rec.update(res)
+    rec["status"] = "completed" if res.get("ok") else "failed"
+    rec["finished_at"] = time.time()
+    save_job(job_id, rec)
+    return 0 if res.get("ok") else 1
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="host-exec")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    for cname in ("run", "start"):
+        p = sub.add_parser(cname)
+        p.add_argument("--host", "-H", required=True, help="mac | box | local")
+        p.add_argument("--cwd", "-C")
+        p.add_argument("--timeout", type=int, default=120 if cname == "run" else 600)
+        p.add_argument("--json", action="store_true")
+        p.add_argument("command", nargs="+")
+
+    rd = sub.add_parser("read")
+    rd.add_argument("--host", "-H", required=True)
+    rd.add_argument("path")
+    rd.add_argument("--start-line", type=int)
+    rd.add_argument("--end-line", type=int)
+
+    wr = sub.add_parser("write")
+    wr.add_argument("--host", "-H", required=True)
+    wr.add_argument("path")
+    wr.add_argument("--content")
+
+    st = sub.add_parser("status")
+    st.add_argument("job_id")
+
+    wt = sub.add_parser("wait")
+    wt.add_argument("job_id")
+    wt.add_argument("--timeout", type=int, default=300)
+
+    sub.add_parser("hosts")
+
+    jb = sub.add_parser("_job")
+    jb.add_argument("spec")
+
+    a = ap.parse_args()
+    if a.cmd == "_job":
+        return run_job_worker(a.spec)
+    if a.cmd == "hosts":
+        print(json.dumps(probe_hosts(), indent=2))
+        return 0
+    if a.cmd == "status":
+        rec = load_job(a.job_id) or {"ok": False, "error": f"Unknown job_id: {a.job_id}"}
+        print(json.dumps(rec, indent=2))
+        return 0 if rec.get("job_id") else 1
+    if a.cmd == "wait":
+        rec = wait_job(a.job_id, a.timeout)
+        print(json.dumps(rec, indent=2))
+        return 0 if rec.get("ok") else 1
+    if a.cmd == "read":
+        res = read_host_file(a.host, a.path, a.start_line, a.end_line)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if a.cmd == "write":
+        content = a.content if a.content is not None else sys.stdin.read()
+        res = write_host_file(a.host, a.path, content)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+
+    command = " ".join(a.command)
+    if a.cmd == "start":
+        res = start_async(a.host, command, cwd=a.cwd, timeout_secs=a.timeout)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+
+    res = exec_on_host(a.host, command, cwd=a.cwd, timeout_secs=a.timeout)
+    if a.json:
+        print(json.dumps(res, indent=2))
+    else:
+        if res.get("stdout"):
+            sys.stdout.write(res["stdout"])
+            if not res["stdout"].endswith("\n"):
+                sys.stdout.write("\n")
+        if res.get("stderr"):
+            sys.stderr.write(res["stderr"])
+            if not res["stderr"].endswith("\n"):
+                sys.stderr.write("\n")
+    return 0 if res.get("ok") else (int(res.get("code") or 1))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

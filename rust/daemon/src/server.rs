@@ -80,6 +80,8 @@ struct Shared {
     wake: (Mutex<(bool, bool)>, Condvar),
     caches: Arc<model::Caches>,
     next_term: AtomicU64,
+    host_exec_waiters: Mutex<HashMap<String, Sender<Value>>>,
+    next_host_exec: AtomicU64,
 }
 
 impl Shared {
@@ -124,6 +126,8 @@ pub fn run() -> anyhow::Result<()> {
         wake: (Mutex::new((true, false)), Condvar::new()),
         caches: Arc::new(model::Caches::default()),
         next_term: AtomicU64::new(1),
+        host_exec_waiters: Mutex::new(HashMap::new()),
+        next_host_exec: AtomicU64::new(1),
     });
     for e in db::latest_per_session(&conn) {
         shared.apply_event(&e);
@@ -1058,15 +1062,108 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, req_id: u64, call: Call) -> Re
         Call::WorktreeRenameBranch { path, branch } => sc_tool(&["worktree", "rename-branch", &branch], Some(&path)),
         Call::WorktreeCreate { repo, branch } => sc_tool(&["worktree", "create", "--project", &repo, "--branch", &branch], None),
         Call::Exec { cmd, cwd, timeout_secs } => {
-            if !config::flag("exec_allowed", true) {
-                return Err("exec is off on this host (option exec_allowed)".into());
+            return run_local_exec(&cmd, cwd.as_deref(), timeout_secs, None);
+        }
+        Call::HostExec { host, cmd, cwd, timeout_secs, env } => {
+            let here = hosts::here();
+            let target = if host.is_empty() || host == "local" { here.clone() } else { host };
+            if target == here {
+                return run_local_exec(&cmd, cwd.as_deref(), timeout_secs, env.as_ref());
             }
-            let home = util::home();
-            let cwd = cwd.unwrap_or_else(|| home.to_string_lossy().into_owned());
-            let env = util::agent_box_dir().join("bin").join("agent-env");
-            let timeout = timeout_secs.map(Duration::from_secs).unwrap_or_else(|| config::secs("exec_timeout_secs", 120));
-            let o = util::run(&env.to_string_lossy(), &["bash", "-lc", &cmd], &[], Some(&cwd), timeout);
-            Ok(json!({ "code": if o.ok { 0 } else { 1 }, "stdout": o.stdout, "stderr": o.stderr }))
+            // Prefer the live connected `a.box.app` bridge (handles box -> mac and mac -> box symmetrically).
+            let subscriber = lock_or_recover(&shared.conns)
+                .iter()
+                .find(|c| c.subscribed.load(Ordering::SeqCst))
+                .cloned();
+            if let Some(sub) = subscriber {
+                let seq = shared.next_host_exec.fetch_add(1, Ordering::SeqCst);
+                let req_id = format!("hx-{here}-{seq}");
+                let (tx, rx) = channel::<Value>();
+                lock_or_recover(&shared.host_exec_waiters).insert(req_id.clone(), tx);
+                sub.event(Event::HostExecRequest {
+                    req_id: req_id.clone(),
+                    target_host: target.clone(),
+                    cmd,
+                    cwd,
+                    timeout_secs,
+                    env,
+                });
+                let wait = Duration::from_secs(timeout_secs.unwrap_or(120).saturating_add(20));
+                let res = rx.recv_timeout(wait);
+                lock_or_recover(&shared.host_exec_waiters).remove(&req_id);
+                return match res {
+                    Ok(v) => Ok(v),
+                    Err(_) => Err(format!("host_exec to '{target}' timed out waiting for a.box bridge")),
+                };
+            }
+            // Fallback when no app is subscribed (e.g. CLI on Mac calling box while a.box.app is closed):
+            // use direct SSH if configured for `target`.
+            let ssh_target = hosts::resolved()
+                .get("hosts")
+                .and_then(|h| h.get(&target))
+                .and_then(|h| h.get("ssh"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if let Some(ssh_host) = ssh_target {
+                let t0 = std::time::Instant::now();
+                let mut exports = String::new();
+                if let Some(map) = env.as_ref() {
+                    for (k, v) in map {
+                        if !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                            exports.push_str(&format!("export {k}='{}'; ", v.replace('\'', "'\\''")));
+                        }
+                    }
+                }
+                let cd_prefix = match cwd.as_deref() {
+                    Some(d) if !d.is_empty() => {
+                        let expanded = if let Some(rest) = d.strip_prefix("~/") {
+                            format!("$HOME/'{}'", rest.replace('\'', "'\\''"))
+                        } else if d == "~" {
+                            "$HOME".into()
+                        } else {
+                            format!("'{}'", d.replace('\'', "'\\''"))
+                        };
+                        format!("cd {expanded} && ")
+                    }
+                    _ => String::new(),
+                };
+                let remote_cmd = format!("{exports}{cd_prefix}{cmd}");
+                let timeout = Duration::from_secs(timeout_secs.unwrap_or(120));
+                let o = util::run(
+                    "ssh",
+                    &["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", &ssh_host, "bash", "-lc", &remote_cmd],
+                    &[],
+                    None,
+                    timeout,
+                );
+                let duration_ms = t0.elapsed().as_millis() as u64;
+                return Ok(json!({
+                    "ok": o.ok,
+                    "host": target,
+                    "code": o.code,
+                    "stdout": o.stdout,
+                    "stderr": o.stderr,
+                    "duration_ms": duration_ms,
+                }));
+            }
+            return Err(format!("host '{target}' is not reachable (open a.box.app on your Mac to bridge box <-> mac)"));
+        }
+        Call::HostExecReply { req_id, ok, code, stdout, stderr, duration_ms, error } => {
+            if let Some(tx) = lock_or_recover(&shared.host_exec_waiters).remove(&req_id) {
+                let mut payload = json!({
+                    "ok": ok,
+                    "code": code,
+                    "stdout": stdout,
+                    "stderr": stderr,
+                    "duration_ms": duration_ms,
+                });
+                if let Some(err) = error {
+                    payload["error"] = Value::String(err);
+                }
+                let _ = tx.send(payload);
+            }
+            return Ok(json!({ "ok": true }));
         }
         Call::HooksInstall { agent } => bin_tool("agent-hooks", &[&agent], "hooks_timeout_secs", 60),
         Call::EnvPush { host } => {
@@ -1368,6 +1465,41 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, req_id: u64, call: Call) -> Re
         shared.poke_now();
     }
     result
+}
+
+fn run_local_exec(
+    cmd: &str,
+    cwd: Option<&str>,
+    timeout_secs: Option<u64>,
+    env_map: Option<&HashMap<String, String>>,
+) -> Result<Value, String> {
+    if !config::flag("exec_allowed", true) {
+        return Err("exec is off on this host (option exec_allowed)".into());
+    }
+    let home = util::home();
+    let dir = match cwd.filter(|s| !s.is_empty()) {
+        Some("~") => home.to_string_lossy().into_owned(),
+        Some(p) if p.starts_with("~/") => home.join(&p[2..]).to_string_lossy().into_owned(),
+        Some(p) => p.to_string(),
+        None => home.to_string_lossy().into_owned(),
+    };
+    let env_bin = util::agent_box_dir().join("bin").join("agent-env");
+    let timeout = timeout_secs.map(Duration::from_secs).unwrap_or_else(|| config::secs("exec_timeout_secs", 120));
+    let pairs: Vec<(String, String)> = env_map
+        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default();
+    let refs: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let t0 = std::time::Instant::now();
+    let o = util::run_with(&env_bin.to_string_lossy(), &["bash", "-lc", cmd], &refs, &[], Some(&dir), None, timeout);
+    let duration_ms = t0.elapsed().as_millis() as u64;
+    Ok(json!({
+        "ok": o.ok,
+        "host": hosts::here(),
+        "code": o.code,
+        "stdout": o.stdout,
+        "stderr": o.stderr,
+        "duration_ms": duration_ms,
+    }))
 }
 
 /** Registry chats of `host` (None: this one; "*": every host), archived ones too, newest first. Another host's

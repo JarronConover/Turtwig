@@ -3,6 +3,7 @@ Requests get a `Response` with the same `id`; the daemon pushes `Event`s at any 
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
@@ -87,6 +88,30 @@ pub enum Call {
     /** Run a shell command on this host (bash -lc, in bin/agent-env): `{code, stdout, stderr}`. For scripts that
     add host-side abilities; off when the `exec_allowed` option is false. */
     Exec { cmd: String, cwd: Option<String>, timeout_secs: Option<u64> },
+    /** Run a shell command on ANY connected host (`mac`, `box`, or local host id). When targeting a remote
+    host without direct SSH (e.g. box -> mac), relays seamlessly over the live `a.box` app connection. */
+    HostExec {
+        host: String,
+        cmd: String,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+        #[serde(default)]
+        env: Option<HashMap<String, String>>,
+    },
+    /** Reply from `a.box.app` carrying the completed result of an `Event::HostExecRequest`. */
+    HostExecReply {
+        req_id: String,
+        ok: bool,
+        code: i32,
+        stdout: String,
+        stderr: String,
+        #[serde(default)]
+        duration_ms: u64,
+        #[serde(default)]
+        error: Option<String>,
+    },
     ProjectMove { repo: String, index: usize },
     /** `{diff, base, from, truncated}`: unified diff text; `base` "uncommitted" (default) or "branch". */
     WorktreeDiff { path: String, base: Option<String> },
@@ -403,6 +428,18 @@ pub enum Event {
     TermExit { term_id: u64 },
     /** An action an agent on this machine asked the app to run (its settings folder's run.json). */
     AppAction { action: Value },
+    /** Cross-host command execution request relayed through the connected `a.box` app. */
+    HostExecRequest {
+        req_id: String,
+        target_host: String,
+        cmd: String,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+        #[serde(default)]
+        env: Option<HashMap<String, String>>,
+    },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

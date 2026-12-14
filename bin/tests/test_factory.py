@@ -330,6 +330,46 @@ class FactoryDetailAndBridgeTests(unittest.TestCase):
             self.assertIn("Opus did it", call_resp["result"]["content"][0]["text"])
             self.assertIn("session_id=sess-9", call_resp["result"]["content"][0]["text"])
 
+    def test_host_exec_and_cross_host_mcp_tools(self):
+        hexec = load_script("host-exec")
+        self.assertEqual(hexec.normalize_host("laptop"), "mac")
+        self.assertEqual(hexec.normalize_host("cloud"), "box")
+        self.assertEqual(hexec.normalize_host("mac"), "mac")
+        self.assertEqual(hexec.normalize_host("box"), "box")
+
+        mcp = load_script("abox-bridge-mcp")
+        list_resp = mcp.handle_request({"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}})
+        names = {t["name"] for t in list_resp["result"]["tools"]}
+        self.assertTrue({
+            "run_on_host", "run_on_host_start", "host_job_status",
+            "host_job_wait", "read_host_file", "write_host_file", "list_hosts",
+        } <= names)
+
+        with mock.patch.object(
+            mcp.HOST_EXEC, "exec_on_host",
+            return_value={"ok": True, "host": "mac", "code": 0, "stdout": "Darwin\n", "stderr": "", "duration_ms": 12},
+        ) as m_exec:
+            resp = mcp.handle_request({
+                "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                "params": {"name": "run_on_host", "arguments": {"host": "mac", "command": "uname"}},
+            })
+            self.assertFalse(resp["result"]["isError"])
+            self.assertIn("Darwin", resp["result"]["content"][0]["text"])
+            m_exec.assert_called_once()
+
+        # ask_opus with remote host routes through HOST_EXEC.exec_on_host
+        remote_json = json.dumps({"ok": True, "agent": "claude", "model": "opus", "session_id": "s-mac", "result": "Built on Mac", "duration_ms": 99})
+        with mock.patch.object(mcp.HOST_EXEC.abxcfg, "host_id", return_value="box"), \
+             mock.patch.object(mcp.HOST_EXEC, "exec_on_host", return_value={"ok": True, "host": "mac", "code": 0, "stdout": remote_json, "stderr": ""}) as m_rem:
+            resp = mcp.handle_request({
+                "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                "params": {"name": "ask_opus", "arguments": {"host": "mac", "prompt": "build app"}},
+            })
+            self.assertFalse(resp["result"]["isError"])
+            self.assertIn("Built on Mac", resp["result"]["content"][0]["text"])
+            self.assertEqual(m_rem.call_args[0][0], "mac")
+
+
 
 
 if __name__ == "__main__":

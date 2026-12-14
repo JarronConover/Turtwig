@@ -19,16 +19,17 @@ SERVER_NAME = "a-box-bridge"
 PROTOCOL_VERSION = "2024-11-05"
 
 
-def _load_bridge():
-    path = str(BIN_DIR / "agent-bridge")
-    loader = importlib.machinery.SourceFileLoader("_abx_agent_bridge", path)
-    spec = importlib.util.spec_from_loader("_abx_agent_bridge", loader)
+def _load_mod(name, filename):
+    path = str(BIN_DIR / filename)
+    loader = importlib.machinery.SourceFileLoader(name, path)
+    spec = importlib.util.spec_from_loader(name, loader)
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
     return mod
 
 
-BRIDGE = _load_bridge()
+BRIDGE = _load_mod("_abx_agent_bridge", "agent-bridge")
+HOST_EXEC = _load_mod("_abx_host_exec", "host-exec")
 
 TOOLS = [
     {
@@ -42,6 +43,7 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "prompt": {"type": "string", "description": "Clear task or question for Claude Opus."},
+                "host": {"type": "string", "description": "Optional machine to run on: 'local' (default), 'mac', or 'box'."},
                 "cwd": {"type": "string", "description": "Absolute working directory (defaults to current repo/dir)."},
                 "session_id": {"type": "string", "description": "Optional session_id from a prior ask_opus call to continue the same conversation."},
                 "read_only": {"type": "boolean", "description": "If true, runs Opus in read-only plan mode without editing files.", "default": False},
@@ -61,6 +63,7 @@ TOOLS = [
             "properties": {
                 "prompt": {"type": "string", "description": "Task or question for Claude."},
                 "model": {"type": "string", "description": "Model alias or full ID (default: opus).", "default": "opus"},
+                "host": {"type": "string", "description": "Optional machine to run on: 'local' (default), 'mac', or 'box'."},
                 "cwd": {"type": "string", "description": "Absolute working directory."},
                 "session_id": {"type": "string", "description": "Optional session_id to continue a previous turn."},
                 "read_only": {"type": "boolean", "default": False},
@@ -81,6 +84,7 @@ TOOLS = [
             "properties": {
                 "prompt": {"type": "string", "description": "Task or question for Neon."},
                 "model": {"type": "string", "description": "Model alias or ID (neon, neon-xhigh, carbon; default: gemini-4-neon-high).", "default": "neon"},
+                "host": {"type": "string", "description": "Optional machine to run on: 'local' (default), 'mac', or 'box'."},
                 "cwd": {"type": "string", "description": "Absolute working directory."},
                 "session_id": {"type": "string", "description": "Optional conversation ID to resume."},
                 "read_only": {"type": "boolean", "default": False},
@@ -139,6 +143,93 @@ TOOLS = [
         "description": "List cross-subscription agent CLIs (Claude/Anthropic, Neon/Antigravity, Codex) installed on this host.",
         "inputSchema": {"type": "object", "properties": {}},
     },
+    {
+        "name": "run_on_host",
+        "description": (
+            "Run any terminal command directly on TJ's Mac ('mac') or Coder Box ('box') over the live a.box bridge. "
+            "Full shell capability (wt, don, cargo, bazel, git, glab, Playwright, builds, local stacks) across devices."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "host": {"type": "string", "description": "Target machine: 'mac' or 'box'."},
+                "command": {"type": "string", "description": "Shell command to execute (runs in bash -lc with full host env)."},
+                "cwd": {"type": "string", "description": "Optional working directory on the target host (supports ~/...)."},
+                "timeout_secs": {"type": "integer", "description": "Timeout in seconds (default 120).", "default": 120},
+            },
+            "required": ["host", "command"],
+        },
+    },
+    {
+        "name": "run_on_host_start",
+        "description": (
+            "Start a non-blocking background terminal command on 'mac' or 'box' (e.g. long build, test suite, or deploy). "
+            "Returns a job_id for host_job_status / host_job_wait."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "host": {"type": "string", "description": "Target machine: 'mac' or 'box'."},
+                "command": {"type": "string", "description": "Shell command to execute."},
+                "cwd": {"type": "string", "description": "Optional working directory on the target host."},
+                "timeout_secs": {"type": "integer", "default": 600},
+            },
+            "required": ["host", "command"],
+        },
+    },
+    {
+        "name": "host_job_status",
+        "description": "Check the status and output of a background cross-host command started with run_on_host_start.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"job_id": {"type": "string"}},
+            "required": ["job_id"],
+        },
+    },
+    {
+        "name": "host_job_wait",
+        "description": "Wait for a background cross-host command to complete and return its stdout/stderr/exit code.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string"},
+                "timeout_secs": {"type": "integer", "default": 300},
+            },
+            "required": ["job_id"],
+        },
+    },
+    {
+        "name": "read_host_file",
+        "description": "Read a text file directly from TJ's Mac ('mac') or Coder Box ('box').",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "host": {"type": "string", "description": "'mac' or 'box'."},
+                "path": {"type": "string", "description": "File path on the target host (supports ~/...)."},
+                "start_line": {"type": "integer", "description": "Optional 1-indexed start line."},
+                "end_line": {"type": "integer", "description": "Optional 1-indexed end line."},
+            },
+            "required": ["host", "path"],
+        },
+    },
+    {
+        "name": "write_host_file",
+        "description": "Write or update a file directly on TJ's Mac ('mac') or Coder Box ('box').",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "host": {"type": "string", "description": "'mac' or 'box'."},
+                "path": {"type": "string", "description": "File path on the target host (supports ~/...)."},
+                "content": {"type": "string", "description": "Full UTF-8 file contents to write."},
+            },
+            "required": ["host", "path", "content"],
+        },
+    },
+    {
+        "name": "list_hosts",
+        "description": "Check live reachability and latency of TJ's Mac ('mac') and Coder Box ('box') over the a.box bridge.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
 ]
 
 
@@ -162,27 +253,62 @@ def format_result(res):
     return {"content": [{"type": "text", "text": text}], "isError": False}
 
 
+def _run_agent_maybe_remote(agent, prompt, model=None, host=None, cwd=None, session_id=None,
+                            read_only=False, effort=None, timeout_secs=600):
+    target_host = HOST_EXEC.normalize_host(host) if host else HOST_EXEC.abxcfg.host_id()
+    if target_host == HOST_EXEC.abxcfg.host_id():
+        return BRIDGE.run_sync(
+            agent, prompt, model=model, cwd=cwd, session_id=session_id,
+            read_only=read_only, effort=effort, timeout_secs=timeout_secs,
+        )
+    # Invoke agent-bridge on the remote host via a.box's HostExec bridge!
+    import shlex
+    remote_dir = HOST_EXEC.abxcfg.agent_box_dir(target_host)
+    argv = [f"{remote_dir}/bin/agent-bridge", "run", "--agent", agent, "--json", "--timeout", str(timeout_secs)]
+    if model:
+        argv += ["--model", model]
+    if cwd:
+        argv += ["--cwd", cwd]
+    if session_id:
+        argv += ["--session", session_id]
+    if read_only:
+        argv += ["--read-only"]
+    if effort:
+        argv += ["--effort", effort]
+    argv.append(prompt)
+    cmd = " ".join(shlex.quote(x) for x in argv)
+    r = HOST_EXEC.exec_on_host(target_host, cmd, timeout_secs=timeout_secs + 15)
+    try:
+        parsed = json.loads(r.get("stdout") or "{}")
+        if isinstance(parsed, dict) and ("result" in parsed or "error" in parsed):
+            parsed["host"] = target_host
+            return parsed
+    except ValueError:
+        pass
+    return r
+
+
 def call_tool(name, args):
     args = args or {}
     if name == "ask_opus":
-        return format_result(BRIDGE.run_sync(
-            "claude", args["prompt"], model="opus",
+        return format_result(_run_agent_maybe_remote(
+            "claude", args["prompt"], model="opus", host=args.get("host"),
             cwd=args.get("cwd"), session_id=args.get("session_id"),
             read_only=bool(args.get("read_only", False)),
             effort=args.get("effort"),
             timeout_secs=int(args.get("timeout_secs") or 600),
         ))
     if name == "ask_claude":
-        return format_result(BRIDGE.run_sync(
-            "claude", args["prompt"], model=args.get("model") or "opus",
+        return format_result(_run_agent_maybe_remote(
+            "claude", args["prompt"], model=args.get("model") or "opus", host=args.get("host"),
             cwd=args.get("cwd"), session_id=args.get("session_id"),
             read_only=bool(args.get("read_only", False)),
             effort=args.get("effort"),
             timeout_secs=int(args.get("timeout_secs") or 600),
         ))
     if name == "ask_neon":
-        return format_result(BRIDGE.run_sync(
-            "agy", args["prompt"], model=args.get("model") or "neon",
+        return format_result(_run_agent_maybe_remote(
+            "agy", args["prompt"], model=args.get("model") or "neon", host=args.get("host"),
             cwd=args.get("cwd"), session_id=args.get("session_id"),
             read_only=bool(args.get("read_only", False)),
             effort=args.get("effort"),
@@ -207,6 +333,34 @@ def call_tool(name, args):
         }
     if name == "list_subscription_agents":
         return {"content": [{"type": "text", "text": json.dumps({"agents": BRIDGE.list_agents()}, indent=2)}], "isError": False}
+    if name == "run_on_host":
+        res = HOST_EXEC.exec_on_host(
+            args["host"], args["command"], cwd=args.get("cwd"),
+            timeout_secs=int(args.get("timeout_secs") or 120),
+        )
+        return {"content": [{"type": "text", "text": json.dumps(res, indent=2)}], "isError": not res.get("ok")}
+    if name == "run_on_host_start":
+        res = HOST_EXEC.start_async(
+            args["host"], args["command"], cwd=args.get("cwd"),
+            timeout_secs=int(args.get("timeout_secs") or 600),
+        )
+        return {"content": [{"type": "text", "text": json.dumps(res, indent=2)}], "isError": not res.get("ok")}
+    if name == "host_job_status":
+        rec = HOST_EXEC.load_job(args["job_id"]) or {"ok": False, "error": f"Unknown job_id: {args['job_id']}"}
+        return {"content": [{"type": "text", "text": json.dumps(rec, indent=2)}], "isError": not rec.get("job_id")}
+    if name == "host_job_wait":
+        rec = HOST_EXEC.wait_job(args["job_id"], int(args.get("timeout_secs") or 300))
+        return {"content": [{"type": "text", "text": json.dumps(rec, indent=2)}], "isError": not rec.get("ok")}
+    if name == "read_host_file":
+        res = HOST_EXEC.read_host_file(
+            args["host"], args["path"], args.get("start_line"), args.get("end_line"),
+        )
+        return {"content": [{"type": "text", "text": json.dumps(res, indent=2)}], "isError": not res.get("ok")}
+    if name == "write_host_file":
+        res = HOST_EXEC.write_host_file(args["host"], args["path"], args["content"])
+        return {"content": [{"type": "text", "text": json.dumps(res, indent=2)}], "isError": not res.get("ok")}
+    if name == "list_hosts":
+        return {"content": [{"type": "text", "text": json.dumps(HOST_EXEC.probe_hosts(), indent=2)}], "isError": False}
     return {"content": [{"type": "text", "text": f"Unknown tool: {name}"}], "isError": True}
 
 
