@@ -54,12 +54,14 @@ fn open_main(cx: &mut App) {
         app_owns_titlebar_drag: window_setting("native_titlebar").and_then(|v| v.as_bool()) != Some(true),
         ..Default::default()
     };
-    gpui_kit::open_window(options, cx, |window, cx| {
+    let (handle, shell) = gpui_kit::open_window(options, cx, |window, cx| {
         let ws = cx.new(|cx| workspace::Workspace::new(window, cx));
         let anim = cx.new(|_| ui::anim::AnimLayer::default());
         cx.new(|_| Shell { ws, anim })
     })
     .expect("open the main window");
+    let ws = shell.read(cx).ws.downgrade();
+    MAIN.with(|m| *m.borrow_mut() = Some((handle, ws)));
     if window_setting("activate_on_start").and_then(|v| v.as_bool()) != Some(false) {
         cx.activate(true);
     }
@@ -166,15 +168,19 @@ fn main() {
     });
 }
 
+thread_local! {
+    /** The main window and its workspace (its root view is gpui-kit's Root, so it can't be found by type). */
+    static MAIN: std::cell::RefCell<Option<(AnyWindowHandle, WeakEntity<workspace::Workspace>)>> = const { std::cell::RefCell::new(None) };
+}
+
 /** Hands a URL the system opened in a.box to the main window's workspace (opening the window first if it was closed). */
 fn open_system_url(url: &str, cx: &mut App) {
-    if !cx.windows().iter().any(|w| w.downcast::<Shell>().is_some()) {
+    let deliver = |cx: &mut App| {
+        let Some((handle, ws)) = MAIN.with(|m| m.borrow().clone()) else { return false };
+        handle.update(cx, |_, window, cx| ws.update(cx, |ws, cx| ws.open_system_url(url, window, cx)).is_ok()).unwrap_or(false)
+    };
+    if !deliver(cx) {
         open_main(cx);
-    }
-    for w in cx.windows() {
-        if let Some(h) = w.downcast::<Shell>() {
-            let _ = h.update(cx, |shell, window, cx| shell.ws.clone().update(cx, |ws, cx| ws.open_system_url(url, window, cx)));
-            return;
-        }
+        deliver(cx);
     }
 }
