@@ -3107,7 +3107,7 @@ def cmd_undo(box, run, args):
                 sys.exit(2)
             paths = [x for x in git(box.repo, "diff", "--name-only", f"{merge}^1", merge)[1].splitlines() if x]
         lock = wait_for_box(run, paths, "adopted", local=True)
-        run.set("undoing", "Taking it out of your box", local=True)
+        run.set("undoing", "Putting it back in your box" if undo.get("mode") == "remove" else "Taking it out of your box", local=True)
         before = git(box.repo, "rev-parse", "HEAD")[1].strip()
         undo["undo"] = {"phase": "started", "before": before, "at": now()}
         run.save("undo.json", undo)
