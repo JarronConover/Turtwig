@@ -127,6 +127,7 @@ def build_wake_prompt(fid, feat, snap, reason, steer=None):
         "- Launch any build/fix/review/verify worker independently via `~/agent-box/bin/factory-worker launch` so workers never die when you sleep.",
         "- Update phases, scenarios, and MR details via `~/agent-box/bin/factory upsert-leg ...`.",
         f"- Post genuine human decisions via `~/agent-box/bin/factory need-post ...` (box ingester routes them to {who}'s idle Main Session automatically).",
+        f"- Never set `phase='ready_to_merge'` or `quest.yours=true` while CI is red/running, the MR is draft, a watcher is retrying, or an external outage (e.g. GitLab 5xx) prevents {who} from actually merging/acting right now; keep `phase='ci'` and `quest.yours=false` until {who} can act immediately.",
         f"- Self-heal any drift, stuck claims, or hot-reloadable tooling bugs autonomously without asking {who} (no retry cap); if a compiled Rust a.box change is needed, patch + test on a branch and run `~/agent-box/bin/factory set-reload --pending --note '<summary>'`.",
         "- End with a single concise receipt line summarizing what you advanced.",
     ]

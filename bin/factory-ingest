@@ -455,6 +455,13 @@ def sync_feature(fid, fmeta, existing_legs=None, open_needs=None):
         repo = w.get("repo") or srow.get("repo") or (handoff.get("repo") if isinstance(handoff, dict) else abxcfg.default_repo())
         ci_val = srow.get("ci")
         rnd = srow.get("review_round")
+        # Never mark a leg ready_to_merge (which triggers "Needs you" in the Quest Log)
+        # while the MR is still draft or CI is explicitly non-green (failed/running/pending/created).
+        if phase == "ready_to_merge" and (
+            bool(srow.get("draft"))
+            or (ci_val and str(ci_val).lower() != "success")
+        ):
+            phase = "ci"
 
         base = srow.get("base") or (handoff.get("base") if isinstance(handoff, dict) else None)
         if base and base != "main":

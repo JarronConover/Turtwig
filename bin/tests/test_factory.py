@@ -91,6 +91,33 @@ class FactoryIngestTests(unittest.TestCase):
             self.assertEqual(by_leg["L-3"], "queued", "queued snapshot legs beyond plan must be synced")
             self.assertFalse(any(c[0] == "need-post" for c in calls), "active worker leg must not auto-post a need")
 
+    def test_sync_feature_downgrades_ready_to_merge_when_ci_not_green_or_draft(self):
+        with tempfile.TemporaryDirectory() as td:
+            ledger = Path(td)
+            (ledger / "F-8.feature.json").write_text(json.dumps({"name": "Backfill", "engine": "v2"}))
+            (ledger / "F-8.snapshot.json").write_text(json.dumps({"parent": "F-8", "issues": [
+                {"id": "L-RED", "title": "Red CI", "status": "Reviewing"},
+                {"id": "L-DRAFT", "title": "Draft MR", "status": "Reviewing"},
+                {"id": "L-GREEN", "title": "Green MR", "status": "Reviewing"},
+            ]}))
+            status_rows = {
+                "L-RED": {"leg": "L-RED", "stage": "ready: approved", "ci": "failed", "draft": False},
+                "L-DRAFT": {"leg": "L-DRAFT", "stage": "ready: approved", "ci": "success", "draft": True},
+                "L-GREEN": {"leg": "L-GREEN", "stage": "ready: approved", "ci": "success", "draft": False},
+            }
+            labels_out = json.dumps([{"plan": [], "watch": {}}])
+            calls = []
+            with mock.patch.object(self.mod, "LEDGER_DIR", ledger), \
+                 mock.patch.object(self.mod, "SHIP_PY", ledger / "F-8.feature.json"), \
+                 mock.patch.object(self.mod, "load_status_rows", return_value=(status_rows, None)), \
+                 mock.patch.object(self.mod, "find_leg_worktree", return_value=None), \
+                 mock.patch.object(self.mod.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=labels_out, stderr="")), \
+                 mock.patch.object(self.mod, "factory_cmd", side_effect=lambda *a: calls.append(a)):
+                legs = dict(self.mod.sync_feature("F-8", {}, existing_legs={}, open_needs=[]))
+            self.assertEqual(legs["L-RED"], "ci", "failed CI must not be marked ready_to_merge")
+            self.assertEqual(legs["L-DRAFT"], "ci", "draft MR must not be marked ready_to_merge")
+            self.assertEqual(legs["L-GREEN"], "ready_to_merge", "non-draft green approved MR stays ready_to_merge")
+
     def test_sync_feature_mac_offline_waits_instead_of_parking(self):
         with tempfile.TemporaryDirectory() as td:
             ledger = Path(td)
