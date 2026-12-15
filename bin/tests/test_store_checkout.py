@@ -826,6 +826,16 @@ class SandboxTests(BoxCase):
         for k in ("ABOX_RUNNER_TOKEN", "GITLAB_TOKEN", "SSH_AUTH_SOCK"):
             self.assertNotIn(k, env)
 
+    def test_scripts_compile_in_the_run_folder_from_a_readable_one(self):
+        """cargo stops when it can't see its working folder, and a shared build folder would carry files to the next order"""
+        run = sc.Run(self.box, self.order(), None)
+        with mock.patch.object(sc, "load_pieces", return_value=[{"kind": "script", "name": "a.rs", "source": "fn init() {}"}]), \
+                mock.patch.object(sc, "require_sandbox"), mock.patch.object(sc, "fetch_crates"), \
+                mock.patch.object(sc, "jailed", side_effect=lambda r, cmd, **k: cmd), mock.patch.object(sc, "sh", return_value=(0, "")) as sh:
+            self.assertEqual(sc.compile_scripts(run), (True, ""))
+        self.assertEqual(sh.call_args[1]["cwd"], "/")
+        self.assertTrue((run.dir / "build/scripts/a/src/script.rs").exists())
+
     def test_a_build_slot_wrapper_stays_outside_the_sandbox(self):
         fake = self.tmp / "sandbox-exec"
         fake.write_text("")
@@ -889,7 +899,8 @@ class MacSandboxTests(BoxCase):
     def setUp(self):
         super().setUp()
         self.home = self.tmp / "home"
-        for f in (".ssh/id", ".aws/credentials", ".config/gh/hosts.yml", ".netrc", ".zshrc", ".cargo/bin/cargo", ".claude/settings.json"):
+        for f in (".ssh/id", ".aws/credentials", ".config/gh/hosts.yml", ".netrc", ".zshrc", ".cargo/bin/cargo", ".claude/settings.json",
+                  ".npmrc", ".claude/projects/p/chat.jsonl", ".cargo/credentials.toml", ".cargo/registry/src/lib.rs"):
             (self.home / f).parent.mkdir(parents=True, exist_ok=True)
             (self.home / f).write_text("s3cret\n")
         p = mock.patch.object(sc, "HOME", self.home)
@@ -909,10 +920,67 @@ class MacSandboxTests(BoxCase):
         for f in (self.home / ".ssh/id", self.home / ".aws/credentials", self.home / ".config/gh/hosts.yml", self.home / ".netrc", self.settings / "store.json"):
             self.assertIn("Operation not permitted", self.sh(f"cat '{f}'"))
             self.assertIn("Operation not permitted", self.sh(f"ln '{f}' '{self.target}/x' && cat '{self.target}/x'"))
-        # a rename of the folder above would leave the rule pointing at nothing
-        out = self.sh(f"mv '{self.home}/.config' '{self.target}/c'; cat '{self.target}/c/gh/hosts.yml'")
-        self.assertNotIn("s3cret", out)
-        self.assertTrue((self.home / ".config/gh/hosts.yml").exists())
+
+    def profiles(self):
+        with mock.patch.object(sc, "git_common_dir", return_value=self.repo / ".git"):
+            return {"build": (sc.build_profile(self.run_, self.target), self.target), "instance": (sc.instance_profile(self.run_), self.run_.test_dir)}
+
+    def test_a_folder_above_a_hidden_one_cannot_be_moved_or_cloned(self):
+        """the rules go by path: what such a folder holds would come out from under them"""
+        clone = ("import ctypes, sys; c = ctypes.CDLL(None, use_errno=True); "
+                 "print(c.clonefile(sys.argv[1].encode(), sys.argv[2].encode(), 0), ctypes.get_errno())")
+        for name, (profile, out) in self.profiles().items():
+            (out / "mine").mkdir(parents=True)
+            self.assertEqual(self.sh(shlex.join([sys.executable, "-c", clone, str(out / "mine"), str(out / "copy")]), profile), "0 0", name)  # the probe works
+            for d in (self.home / ".config", self.home, self.settings.parent, self.box.runs.parent, self.repo):
+                got = self.sh(f"mv '{d}' '{out}/c'; " + shlex.join([sys.executable, "-c", clone, str(d), str(out / "d")]) + f"; grep -r . '{out}/c' '{out}/d'", profile)
+                self.assertNotIn("s3cret", got, name)
+                self.assertNotIn("abx_boxtoken", got, name)
+                self.assertIn("-1 1", got, name)
+                self.assertTrue(d.exists(), name)
+
+    def test_home_and_temp_files_stay_hidden_but_for_what_a_build_needs(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop("CARGO_HOME", None)
+            profiles = self.profiles()
+        (self.tmp / "other-program.log").write_text("s3cret\n")
+        (self.run_.dir / "plan.json").write_text("the plan\n")
+        for name, (profile, _) in profiles.items():
+            for f in (".npmrc", ".claude/projects/p/chat.jsonl", ".claude/settings.json", ".cargo/credentials.toml", ".zshrc"):
+                self.assertIn("Operation not permitted", self.sh(f"cat '{self.home / f}'", profile), (name, f))
+            self.assertIn("Operation not permitted", self.sh(f"ls '{self.home}'", profile), name)
+            self.assertIn("Operation not permitted", self.sh(f"cat '{self.tmp}/other-program.log'", profile), name)
+            self.assertEqual(self.sh(f"cat '{self.home}/.cargo/registry/src/lib.rs' '{self.run_.dir}/plan.json' '{self.home}/.cargo/bin/cargo'", profile), "s3cret\nthe plan\ns3cret", name)
+
+    def test_a_test_instance_writes_only_its_scratch_folders(self):
+        profile = self.profiles()["instance"][0]
+        for f in (sc.passes_file(self.box), self.run_.dir / "report.json", self.run_.dir / "verify-1.json", self.run_.worktree / "rust/x.rs", self.repo / "README",
+                  self.home / ".zshrc", self.home / ".cargo/registry/src/lib.rs", self.tmp / "new"):
+            self.assertIn("Operation not permitted", self.sh(f"echo EVIL >> '{f}'", profile), f)
+        self.run_.test_dir.mkdir()
+        self.assertEqual(self.sh(f"cd '{self.run_.dir}' && echo ok | tee test-settings/a daemon/b tmux/c chats/d script-build/e screenshots/f", profile), "ok")
+
+    def test_a_test_instance_reaches_no_local_port_or_foreign_socket(self):
+        profile = self.profiles()["instance"][0]
+        port = self.store.server.server_address[1]
+        self.assertEqual(self.sh(f"(exec 3<>/dev/tcp/127.0.0.1/{port}) 2>/dev/null && echo REACHED || echo none", profile), "none")
+        d = Path(tempfile.mkdtemp(prefix="sc", dir="/private/tmp"))
+        self.addCleanup(shutil.rmtree, d, True)
+        self.run_.dir = d / "r"  # a unix socket's path is short
+        self.run_.shots, self.run_.test_dir, self.run_.before_dir = d / "r/s", d / "r/t", d / "r/b"
+        profile = self.profiles()["instance"][0]
+        dial = "import socket, sys; socket.socket(socket.AF_UNIX).connect(sys.argv[1]); print('REACHED')"
+        for path, want in ((d / "theirs", "Operation not permitted"), (d / "r/daemon/own", "REACHED")):
+            with socket.socket(socket.AF_UNIX) as s:
+                s.bind(str(path))
+                s.listen()
+                self.assertIn(want, self.sh(shlex.join([sys.executable, "-c", dial, str(path)]), profile))
+
+    def test_it_signals_only_its_own_processes(self):
+        p = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
+        self.addCleanup(p.kill)
+        for name, (profile, _) in self.profiles().items():
+            self.assertEqual(self.sh(f"kill -0 {p.pid} 2>/dev/null && echo REACHED; sleep 9 & kill $! && echo own", profile).splitlines()[0], "own", name)
 
     def test_it_writes_only_to_its_target_and_temp_folder(self):
         for f in (sc.passes_file(self.box), self.run_.dir / "report.json", self.repo / "README", self.repo / ".git/hooks/post-commit", self.run_.worktree / "rust/x.rs",
@@ -963,7 +1031,7 @@ class MacSandboxTests(BoxCase):
             profile = sc.fetch_profile(self.run_, self.target)
         for f in (self.home / ".cargo/bin/cargo", self.home / ".cargo/config.toml", self.home / ".zshrc", sc.passes_file(self.box)):
             self.assertIn("Operation not permitted", self.sh(f"echo EVIL >> '{f}'", profile))
-        self.assertEqual(self.sh(f"mkdir '{self.home}/.cargo/registry' && echo ok", profile), "ok")
+        self.assertEqual(self.sh(f"mkdir '{self.home}/.cargo/registry/new' && echo ok", profile), "ok")
 
 
 class LeaseTests(BoxCase):
