@@ -313,6 +313,7 @@ def origin_of(url):
 # ---------------------------------------------------------------- what may be in a screen
 
 PAGE = 1160             # how wide a page gets, in points
+READING = 760           # and its running text
 GAP = (0, 4, 8, 12, 16, 24, 32)
 PAD = (0, 6, 10, 14, 18, 24, 32)
 ALIGN = {"start": "start", "center": "center", "end": "end", "stretch": "stretch", "baseline": "baseline"}
@@ -516,7 +517,7 @@ class Screen:
             a = self.act(node["do"])
             if a is not None:
                 out["a"] = a
-                out["s"] = {**out["s"], "cursor": "pointer", "hover": {"background": "@hover"} if kind in ("card", "row") else {"opacity": 0.8}}
+                out["s"] = {**out["s"], "cursor": "pointer", "hover": {"card": {"border_color": "@selection_border"}, "row": {"background": "@hover", "radius": 8}}.get(kind, {"opacity": 0.8})}
         return out
 
     def field(self, node, p):
@@ -544,10 +545,11 @@ class Screen:
 
     def row(self, p, kids, _node, inside, width):
         # Texts and columns share the width the rest leaves, and what doesn't fit goes onto a next line. A spacer takes that
-        # width itself, so beside one a text is as wide as it reads.
-        to = "row" if not any(self.read(k)[0] == "spacer" for k in kids) else "loose"
-        out = self.box(p, kids, width * 0.6, {"direction": "row", "align": "center", "wrap": True, **fill(inside)}, gap=2, to=to)
-        return out
+        # width itself, so beside one a text is as wide as it reads. So it is in a row inside a row.
+        loose = inside in ("row", "loose")
+        to = "loose" if loose or any(self.read(k)[0] == "spacer" for k in kids) else "row"
+        size = {"shrink": 1, "max_width": "100%"} if loose else fill(inside)
+        return self.box(p, kids, width * 0.6, {"direction": "row", "align": "center", "wrap": True, **size}, gap=2, to=to)
 
     def grid(self, p, kids, _node, inside, width):
         # Inside something else its own width isn't known when it's drawn: the cells wrap, and share each line.
@@ -560,11 +562,17 @@ class Screen:
 
     def card(self, p, kids, _node, inside, width):
         edge = pick(EDGE, p.get("tone"), "@line")
-        size = fill(inside)
-        if inside == "cell":
-            size["height"] = "full"
-        return self.box(p, kids, width, {"direction": "column", **size, "background": "@card", "border": 1, "border_color": edge,
-                                          "radius": 12, "overflow": "hidden"}, gap=2, pad=3)
+        size = {**fill(inside), "grow": 1, "basis": "auto"} if inside == "cell" else fill(inside)
+        if [self.read(k)[0] for k in kids] == ["image"]:  # a picture to press is its own card
+            p = {**p, "pad": 0}
+        out = self.box(p, kids, width, {"direction": "column", **size, "background": "@card", "border": 1, "border_color": edge,
+                                        "radius": 12}, gap=2, pad=3)
+        if p.get("pad") == 0 and out["c"] and out["c"][0]["t"] == "image":
+            out["c"][0]["s"]["radius"] = 11
+        # Cards beside each other are as high as the highest: a closing row of buttons sits at the bottom of each.
+        if inside == "cell" and len(out["c"]) > 2 and self.read(kids[-1])[0] == "row":
+            out["c"][-1] = {"t": "box", "s": {"direction": "column", "grow": 1, "basis": "auto", "justify": "end", "min_width": 0}, "c": [out["c"][-1]]}
+        return out
 
     def text(self, p, _kids, _node, inside, width):
         text = words(p.get("text"))
@@ -576,6 +584,8 @@ class Screen:
         lines = number(p.get("lines"), 1, 6)
         if lines:
             style["truncate"] = True if int(lines) == 1 else int(lines)
+        if inside == "page" and p.get("size") not in ("title", "hero"):
+            style["max_width"] = READING
         if inside == "row":  # never narrower than it reads, up to a few words
             style.update(grow=1, width=0, min_width=min(170, int(len(text) * style["font_size"] * 0.56) + 2))
         return {"t": "text", "p": {"text": text}, "s": style}
@@ -584,7 +594,7 @@ class Screen:
         text = words(p.get("text"))
         # `untrusted`: no HTML and no pictures. Its links come back as a `link` to check.
         return {"t": "markdown", "p": {"text": text, "markdown": {"untrusted": True}, "selectable": True},
-                "s": {"width": "full", "min_width": 0, "font_size": 13.5, "line_height": 1.6}} if text else None
+                "s": {"width": "full", "max_width": READING, "min_width": 0, "font_size": 13.5, "line_height": 1.6}} if text else None
 
     def image(self, p, _kids, _node, inside, width):
         ratio, small = number(p.get("ratio"), 0.2, 8, 1.6), inside in ("row", "loose")
@@ -611,15 +621,15 @@ class Screen:
         if not label and not icon:
             return None
         kind = pick(KIND, p.get("kind"), "plain")
-        ink = "@on_accent" if kind != "plain" else "@text"
+        ink = {"primary": "@on_accent", "danger": "@danger"}.get(kind, "@text")
         style = {"direction": "row", "height": 30, "padding": [0, 14], "gap": 7, "align": "center", "justify": "center", "self": "start",
-                 "shrink": 0, "max_width": "100%", "radius": 15, "font_size": 13, "color": ink, "background": {"primary": "@accent", "danger": "@danger"}.get(kind, "@pill")}
-        if kind == "plain":
+                 "shrink": 0, "max_width": "100%", "radius": 15, "font_size": 13, "color": ink, "background": "@accent" if kind == "primary" else "@pill"}
+        if kind != "primary":
             style.update(border=1, border_color="@line")
         if inside in ("row", "loose"):
             style["self"] = "center"
         a = None if p.get("disabled") is True else self.act(node.get("do"))
-        style.update({"opacity": 0.45} if a is None else {"cursor": "pointer", "hover": {"background": "@pill_hover"} if kind == "plain" else {"opacity": 0.9},
+        style.update({"opacity": 0.45} if a is None else {"cursor": "pointer", "hover": {"opacity": 0.9} if kind == "primary" else {"background": "@pill_hover"},
                                                         "active": {"opacity": 0.75}})
         c = [{"t": "icon", "p": {"name": icon, "size": 14, "color": ink}, "s": {"shrink": 0}}] if icon else []
         if label:

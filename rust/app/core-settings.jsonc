@@ -526,7 +526,7 @@
           "id": "store-bar",
           "type": "row",
           "region": true,
-          "style": { "height": 44, "shrink": 0, "gap": 4, "align": "center", "padding": [0, 14, 0, 88] },
+          "style": { "height": 44, "shrink": 0, "gap": 4, "align": "center", "padding": [0, 14, 0, 88], "border_bottom": 1, "border_color": "@line" },
           "children": [
             { "if": ".data.store_view.back", "type": "IconButton", "id": "store-back", "props": { "icon": "arrow-left", "tooltip": "Back  esc", "do": "store.back" } },
             { "id": "store-title", "type": "text", "props": { "text": "{{ .data.store_view.title // \"\" | if . == \"\" then \"Store\" else . end }}" }, "style": { "font_size": 13, "font_weight": "semibold", "truncate": true, "min_width": 0, "margin": [0, 6] } },
@@ -566,7 +566,7 @@
           "props": { "virtual": true, "scrollbar": "scrolling", "overdraw": 500 },
           "style": { "grow": 1, "min_height": 0, "width": "full" },
           "children": [
-            { "type": "box", "style": { "height": 12 } },
+            { "type": "box", "style": { "height": 24 } },
             {
               // A row of the page; a grid is one row of cells for each line of it, as many as the window has room for.
               "for": "([.app.window.width - 48, 1160] | min) as $w | [.data.store_screen[]? | if .cells then . as $g | ([1, ([(.cells | length), (($w + .gap) / (.min + .gap) | floor)] | min)] | max) as $n | (.cells | length) as $all | range(0; $all; $n) | {cells: $g.cells[.:. + $n], n: $n, gap: $g.gap, g: (if . + $n < $all then $g.gap else $g.g end)} else . end]",
@@ -576,7 +576,7 @@
               "children": [
                 {
                   "type": "box",
-                  "style": { "width": "full", "max_width": 1160, "display": "{{ if .row.cells then \"grid\" else \"flex\" end }}", "grid_cols": "{{ .row.cells and .row.n or null }}", "gap": "{{ .row.gap // 0 }}" },
+                  "style": { "width": "full", "max_width": 1160, "display": "{{ if .row.cells then \"grid\" else \"flex\" end }}", "grid_cols": "{{ if .row.cells then .row.n else null end }}", "gap": "{{ .row.gap // 0 }}" },
                   "children": [{ "for": ".row.cells // [.row.n] | .[]", "as": "n", "type": "StoreNode" }]
                 }
               ]
@@ -609,7 +609,7 @@
         // The file is here once bin/store_screens.py has fetched and checked it; until then, or without one, its words.
         "if": ".n.t == \"image\"", "type": "box", "style": "{{ .n.s }}",
         "children": [
-          { "if": ".data.store_pics[.n.p.pic // \"\"]", "type": "image", "style": { "width": "full", "height": "full", "radius": 8, "overflow": "hidden" },
+          { "if": ".data.store_pics[.n.p.pic // \"\"]", "type": "image", "style": { "width": "full", "height": "full", "radius": "{{ .n.s.radius }}", "overflow": "hidden" },
             "props": { "src": "{{ .data.store_pics[.n.p.pic] }}", "fit": "{{ .n.p.fit }}" } },
           { "if": ".data.store_pics[.n.p.pic // \"\"] == null", "type": "column", "style": { "align": "center", "gap": 8, "padding": 16, "max_width": "full" }, "children": [
             { "type": "icon", "props": { "name": "image", "size": 18, "color": "@text_faint" } },

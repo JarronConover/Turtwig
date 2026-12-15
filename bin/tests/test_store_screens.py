@@ -21,7 +21,7 @@ NODE_KEYS = {"t", "id", "p", "s", "a", "c", "busy", "why"}
 PROPS = {"text", "markdown", "selectable", "pic", "alt", "fit", "name", "size", "color", "placeholder", "max_length", "multiline", "rows", "change_ms",
          "value", "options", "indeterminate", "untrusted"}
 STYLES = {"direction", "gap", "padding", "align", "justify", "wrap", "width", "height", "min_width", "max_width", "min_height", "grow", "shrink", "self", "background", "border",
-          "border_color", "radius", "overflow", "font_size", "font_weight", "line_height", "color", "truncate", "text_align", "aspect_ratio", "opacity", "cursor", "hover", "active", "position"}
+          "border_color", "radius", "overflow", "font_size", "font_weight", "line_height", "color", "truncate", "text_align", "aspect_ratio", "opacity", "basis", "cursor", "hover", "active", "position"}
 
 
 def walk(rows):
