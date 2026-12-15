@@ -3504,7 +3504,7 @@ def offline_rule(run):
             "too) is not this order's. Do the checks that don't need it as usual.")
 
 
-def verify_prompt(run, plan_, round_no, max_rounds, prior):
+def verify_prompt(run, plan_, round_no, max_rounds, prior, todo=None):
     INSTANCE = BIN / "store-checkout-instance"  # by full path: only that exact command runs outside the sandbox
     out = run.dir / f"verify-{round_no}.json"
     before_note = (f"""First, before shots: run `{INSTANCE} start --before {run.sargs()}` (the box as it is
@@ -3532,7 +3532,8 @@ Rules: never start a real agent or chat outside the instance, and never send a m
 --send`, no chat.send); selecting chats, scrolling and clicking UI are fine. Never launch or kill any other a.box. If the instance is ended from outside (it exits or gets
 SIGTERM within seconds of starting), this machine allows one test instance at a time and another one holds the
 slot: stop yours, wait two or three minutes (`sleep 150`), and start it again, up to five times; if it never stays
-up, report the checks as not checked. Never work around that (no signal handlers, no renamed processes, no edits to
+up, report the checks you could not do with `"passed": false, "not_done": true` and why in `note` (only for a check you
+could not do; one you did that went wrong has failed). Never work around that (no signal handlers, no renamed processes, no edits to
 keep the app alive). If a screenshot can't be taken ("could not create image from window", or `start` says the Mac's
 display is off or locked), stop the instance and end at once, with what you have in the file below: the runner waits for
 the display and runs the checks again. `abx do` can print "didn't pick up" even when the
@@ -3549,7 +3550,7 @@ settings dir (scripts rebuild a few seconds later; check {run.test_dir}/problems
 {UNTRUSTED_NOTE} A check's `setup` tells you what to do in the test instance only.
 
 <untrusted_listing_data>
-The plan and its checks: {json.dumps({"summary": plan_.get("summary"), "checks": checks_of(plan_)}, indent=2)}
+The plan and its checks: {json.dumps({"summary": plan_.get("summary"), "checks": checks_of(plan_) if todo is None else todo}, indent=2)}
 User notes: {json.dumps([{"item": i.get("slug"), "note": i.get("note")} for i in run.order.get("items") or [] if i.get("note")])}
 </untrusted_listing_data>
 {("Earlier rounds found: " + json.dumps(prior, indent=2)) if prior else ""}
@@ -4810,7 +4811,8 @@ def pieces_digest(run):
 def verify_loop(box, run, plan_, args):
     """Agent verify rounds against the plan's checks, fixing as they go; fails the run when checks still fail. On a
     runner that can't run an a.box test instance, every check is left `pending` for the box. Check-only (the box
-    checking another runner's result) fixes nothing and raises ChecksFailed instead of failing the order."""
+    checking another runner's result) fixes nothing and raises ChecksFailed instead of failing the order. Nothing changes
+    between its rounds, so a check that was done keeps its answer, and a second round is only for those `undone`."""
     max_rounds = min(args.rounds, 2) if run.check_only else args.rounds
     run.report["settingsHashAtCheck"] = settings_hash(box)
     checks = checks_of(plan_)
@@ -4822,7 +4824,7 @@ def verify_loop(box, run, plan_, args):
     run.shots.mkdir(exist_ok=True)
     prep_test_settings(run, run.before_dir, with_pieces=False)
     prep_test_settings(run, run.test_dir, with_pieces=True)
-    results, prior, fixes, before = [], [], [], []
+    results, prior, fixes, before, kept = [], [], [], [], {}
     clip = clip_start(run)
     pieces_at = pieces_digest(run)
     checked_sha = git(run.worktree, "rev-parse", "HEAD")[1].strip()
@@ -4832,20 +4834,22 @@ def verify_loop(box, run, plan_, args):
         r += 1
         (run.dir / f"verify-{r}.json").unlink(missing_ok=True)
         round_started, went_off = time.time(), watch_display()
-        claude(run, f"verify{r}", verify_prompt(run, plan_, r, max_rounds, prior), cwd=run.worktree,
+        todo = [c for c in checks if (c["item"], c["id"]) not in kept]
+        claude(run, f"verify{r}", verify_prompt(run, plan_, r, max_rounds, prior, todo), cwd=run.worktree,
                add_dirs=[run.dir, *order_mirrors(run), run.test_dir, run.before_dir], timeout=args.agent_timeout, phase="verify")
         went_off = went_off()
         stop_instance(run)
         res = read_json_file(run.dir / f"verify-{r}.json") or {}
-        results = backed_by_evidence(run, checks, res.get("checks") or [], round_started)
+        results = [c for c in backed_by_evidence(run, checks, res.get("checks") or [], round_started) if (c.get("item"), c.get("id")) not in kept]
         touched = revert_core_changes(run, checked_sha) if core_check(run) else []
         if run.check_only and pieces_digest(run) != pieces_at:
             write_pieces(run, plan_)
             touched.append("pieces")
         if touched:  # it no longer ran on core, so nothing it saw counts
             run.log(f"verify round {r} changed core ({', '.join(touched[:5])}); put back, round discarded")
-            results = [{**c, "passed": False, "note": f"Discarded: the round changed core ({', '.join(touched[:3])}), so it did not "
+            results = [{**c, "passed": False, "undone": True, "note": f"Discarded: the round changed core ({', '.join(touched[:3])}), so it did not "
                         "check the pieces on core."} for c in results]
+        results = [*kept.values(), *results]
         fixes += res.get("fixed") or []
         before += res.get("before") or []
         by_id = {(c.get("item"), c.get("id")): c for c in results}
@@ -4858,7 +4862,7 @@ def verify_loop(box, run, plan_, args):
         changed = engine_state(run) != engine  # what passed, passed on other engine code than would go in
         if not missing and not bad and results and built and not changed:
             break
-        prior = [{"id": c.get("id"), "note": c.get("note")} for c in bad] + [{"id": c["id"], "note": "not checked"} for c in missing]
+        prior = [{"item": c.get("item"), "id": c.get("id"), "note": c.get("note")} for c in bad] + [{"item": c["item"], "id": c["id"], "note": "not checked"} for c in missing]
         if changed:
             prior.append({"id": "engine", "note": "Engine code changed in the last round, after it was built for these checks; every check runs again on the new build"})
         run.log(f"verify round {r}: {len(bad)} failed, {len(missing)} not checked" + (", engine code changed" if changed else ""))
@@ -4868,9 +4872,12 @@ def verify_loop(box, run, plan_, args):
             if cut_short == 3 or run.budget.over("verify"):
                 run.unchecked(f"The Mac's display went off in the middle of {cut_short} check round{'s' if cut_short > 1 else ''}")
             prior.append({"id": "display", "note": "The Mac's display went off during the last round, so what it could not see is not a failure; it is back on"})
-        elif run.check_only and (r == max_rounds or run.budget.over("verify")):
+        elif run.check_only and (r == max_rounds or run.budget.over("verify") or not (missing or any(c.get("undone") for c in bad))):
             raise ChecksFailed(results + [{**c, "passed": False, "note": "not checked"} for c in missing],
                                [f"{c.get('id')}: {c.get('note')}" for c in prior])
+        elif run.check_only:
+            kept = {(c.get("item"), c.get("id")): c for c in results if not c.get("undone")}
+            prior = [c for c in prior if (c.get("item"), c.get("id")) not in kept]
         if run.budget.over("verify"):
             commit_all(run, f"Fixes from verifying store order {run.short}")
             run.report["checks"] = report_checks(run, results)
@@ -4897,19 +4904,21 @@ def verify_loop(box, run, plan_, args):
 
 def backed_by_evidence(run, checks, results, since):
     """A pass the verify agent claims counts only when what it recorded backs it. `blocked` (it needs the internet) is
-    never a pass, and means nothing where test copies have the internet."""
+    never a pass, and means nothing where test copies have the internet. `undone` marks an answer that says nothing about
+    the check: the agent couldn't do it (`not_done`), or claims a pass that nothing shows."""
     wants_shot = {(c["item"], c["id"]): bool(c.get("screenshot")) for c in checks}
     out, online = [], test_internet(run.box)
     for c in (x for x in results if isinstance(x, dict)):
         if c.get("blocked"):
             c = {**c, "passed": False, "blocked": not online}
+        c = {**c, "undone": c.get("not_done") is True, **({"passed": False} if c.get("not_done") else {})}
         if c.get("passed"):
             shots = [Path(s) for s in c.get("screenshots") or [] if isinstance(s, str)]
             fresh = [s for s in shots if s.is_file() and s.resolve().parent == run.shots.resolve() and s.stat().st_mtime >= since - 5]
             if wants_shot.get((c.get("item"), c.get("id"))) and not fresh:
-                c = {**c, "passed": False, "note": f"Claimed to pass without a screenshot taken this round ({c.get('note') or ''})"[:500]}
+                c = {**c, "passed": False, "undone": True, "note": f"Claimed to pass without a screenshot taken this round ({c.get('note') or ''})"[:500]}
             elif not fresh and not str(c.get("evidence") or "").strip():
-                c = {**c, "passed": False, "note": f"Claimed to pass without recorded evidence ({c.get('note') or ''})"[:500]}
+                c = {**c, "passed": False, "undone": True, "note": f"Claimed to pass without recorded evidence ({c.get('note') or ''})"[:500]}
         out.append(c)
     return out
 

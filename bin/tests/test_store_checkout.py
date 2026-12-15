@@ -3597,6 +3597,89 @@ class DisplayTests(CombinedCase):
         sh.assert_not_called()
 
 
+class BoxRoundTests(CombinedCase):
+    """The box's check rounds on another runner's result, with an agent whose nth pass is `rounds[n]`."""
+
+    CHECKS = [{"id": "jumps", "title": "Jumps", "setup": "Click the card", "expect": "It goes back"}, {"id": "hides", "title": "Hides", "expect": "No card"}]
+
+    def setUp(self):
+        super().setUp()
+        self.run_ = self.started(self.packaged(via="apply"))
+
+    def started(self, order):
+        run = sc.Run(self.box, order, report=False)
+        run.budget, run.check_only = sc.Budget.for_run(self.box), order.get("via") == "apply"
+        self.plan_ = {"summary": "s", "items": [{"slug": "sticky", "pieces": [], "checks": copy.deepcopy(self.CHECKS)}]}
+        sc.make_worktree(run, [])
+        self.addCleanup(shutil.rmtree, run.worktree, True)
+        run.report["baseCommitSha"] = self.core
+        sc.write_pieces(run, self.plan_)
+        return run
+
+    def said(self, cid, passed=True, **kw):
+        return {"item": "sticky", "id": cid, "passed": passed, "note": f"{cid} {'ok' if passed else 'broken'}", "evidence": "state", **kw}
+
+    def rounds(self, *rounds, max_rounds=3):
+        """Each round is the checks its report has, None for no report, or a function(run, report file)."""
+        self.prompts = []
+
+        def agent(run, name, prompt, **k):
+            self.prompts.append(prompt)
+            what, f = rounds[len(self.prompts) - 1], run.dir / f"{name.replace('verify', 'verify-')}.json"
+            if callable(what):
+                what(run, f)
+            elif what is not None:
+                sc.write_json(f, {"checks": what})
+        with mock.patch.object(sc, "claude", side_effect=agent), mock.patch.object(sc, "stop_instance"), mock.patch.object(sc, "build", return_value=(True, "")):
+            return sc.verify_loop(self.box, self.run_, self.plan_, self.args(rounds=max_rounds))
+
+    def asked(self, n):
+        """The checks the nth prompt asks for."""
+        text = self.prompts[n].split("The plan and its checks: ", 1)[1]
+        return [c["id"] for c in json.JSONDecoder().raw_decode(text)[0]["checks"]]
+
+    def test_a_check_that_failed_is_not_asked_again(self):
+        """Tonight's N3: nothing changes between the box's rounds, so a second one cost $0.98 for the same answer."""
+        with self.assertRaises(sc.ChecksFailed) as e:
+            self.rounds([self.said("jumps", False), self.said("hides")])
+        self.assertEqual(len(self.prompts), 1)
+        self.assertEqual([(c["id"], c["passed"]) for c in e.exception.results], [("jumps", False), ("hides", True)])
+        self.assertEqual(e.exception.reasons, ["jumps: jumps broken"])
+
+    def test_a_second_round_is_for_the_checks_that_were_not_done(self):
+        stopped = self.said("hides", False, note="the instance was stopped", not_done=True)
+        unproven = {**self.said("hides"), "evidence": ""}
+        for first in ([self.said("jumps")], [self.said("jumps"), stopped], [self.said("jumps"), unproven]):
+            with self.subTest(first[1:]):
+                results, _, _ = self.rounds(first, [self.said("hides")])
+                self.assertEqual([self.asked(0), self.asked(1)], [["jumps", "hides"], ["hides"]])
+                self.assertEqual([(c["id"], c["passed"]) for c in results], [("jumps", True), ("hides", True)])
+        self.assertTrue(all(c["passed"] for c in self.rounds(None, [self.said("jumps"), self.said("hides")])[0]))
+
+    def test_a_failure_stands_while_the_rest_is_done(self):
+        with self.assertRaises(sc.ChecksFailed) as e:
+            self.rounds([self.said("jumps", False)], [self.said("jumps"), self.said("hides")])
+        self.assertEqual(self.asked(1), ["hides"])
+        self.assertEqual([(c["id"], c["passed"]) for c in e.exception.results], [("jumps", False), ("hides", True)])
+
+    def test_not_done_is_never_a_pass(self):
+        with self.assertRaises(sc.ChecksFailed) as e:
+            self.rounds(*[[self.said("jumps"), self.said("hides", not_done=True)]] * 2)
+        self.assertEqual([c["id"] for c in e.exception.results if not c["passed"]], ["hides"])
+
+    def test_a_round_that_changed_the_pieces_is_done_again_whole(self):
+        def meddles(run, f):
+            (sc.pieces_dir(run) / "settings.json").write_text("[]\n\n")
+            sc.write_json(f, {"checks": [self.said("jumps", False), self.said("hides")]})
+        self.assertTrue(all(c["passed"] for c in self.rounds(meddles, [self.said("jumps"), self.said("hides")])[0]))
+        self.assertEqual(self.asked(1), ["jumps", "hides"])
+
+    def test_a_run_that_can_fix_still_tries_again(self):
+        self.run_ = self.started(self.packaged(oid="1" + ORDER_ID[1:]))
+        self.assertTrue(self.rounds([self.said("jumps", False), self.said("hides")], [self.said("jumps"), self.said("hides")])[0][0]["passed"])
+        self.assertEqual(self.asked(1), ["jumps", "hides"])
+
+
 class PriorPassTests(CombinedCase):
     def test_a_pass_the_store_lists_is_not_this_boxs_own(self):
         _, verify = self.checkout(self.packaged(verified=[self.theirs()]))
