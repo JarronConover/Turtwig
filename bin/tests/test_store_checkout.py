@@ -1,4 +1,5 @@
 import http.server
+import copy
 import importlib.machinery
 import importlib.util
 import json
@@ -319,7 +320,8 @@ class ApplyTests(BoxCase):
     def apply_run(self, result, runner_name="Coder: tj-agents"):
         order = self.order(via="apply")
         run = sc.Run(self.box, order, sc.Store(self.box))
-        run.save("apply.json", {"order": order, "result": result, "runner": {"name": runner_name, "type": "coder"}})
+        run.save("apply.json", {"order": order, "result": result,
+                                "runner": {"id": "r-1", "name": runner_name, "type": getattr(self, "runner_type", "coder")}})
         self.addCleanup(lambda: subprocess.run(["git", "-C", str(self.repo), "worktree", "remove", "--force", str(run.worktree)],
                                                capture_output=True))
         return run
@@ -388,7 +390,7 @@ class ApplyTests(BoxCase):
         self.assertEqual([c["id"] for c in seen["plan"]["items"][0]["checks"]], ["pins"])
         self.assertEqual(seen["plan"]["items"][0]["checks"][0]["expect"], "The bar pins the prompt")
         self.assertTrue(run.report["verified"] and run.report["checkedOnBox"])
-        self.assertEqual([c["id"] for c in run.report["checks"]], ["compiles", "pins"])
+        self.assertEqual([c["id"] for c in run.report["checks"]], ["pins"])  # what the box ran, not the runner's word
         self.assertEqual(run.report["ranOn"], "Coder: tj-agents")
         self.assertEqual(json.loads((sc.pieces_dir(run) / "settings.json").read_text())[0]["name"], "sticky.rs")
 
@@ -406,8 +408,8 @@ class ApplyTests(BoxCase):
         git(src, "bundle", "create", str(bundle), "store/checkout-x", f"^{self.base}")
         self.store.files[f"/api/box/bundle/{BUNDLE_ID}"] = bundle.read_bytes()
         run = self.apply_run(self.result(pending=(), bundle=BUNDLE_ID, platform="macos", checks=[{"id": "pins", "passed": True}]))
-        with mock.patch.object(sc, "build", return_value=(True, "")), mock.patch.object(sc, "smoke", return_value=[]), \
-                mock.patch.object(sc, "cmd_adopt") as adopt:
+        with mock.patch.object(sc, "build", return_value=(True, "")), mock.patch.object(sc, "cmd_adopt") as adopt, \
+                mock.patch.object(sc, "verify_loop", return_value=([{"item": "sticky", "id": "pins", "passed": True}], [], [])):
             sc.cmd_apply(self.box, run, self.args())
         adopt.assert_called_once()
         self.assertEqual(git(run.worktree, "rev-parse", "HEAD"), tip)
@@ -443,8 +445,8 @@ class RemoteCheckTests(ApplyTests):
         seen = {}
 
         def fake_verify(b, r, p, a):
-            seen["checks"] = p["items"][0]["checks"]
-            return [{"item": "sticky", "id": c["id"], "passed": True, "note": "ok"} for c in p["items"][0]["checks"]], [], []
+            seen["checks"] = sc.checks_of(p)
+            return [{"item": c["item"], "id": c["id"], "passed": True, "note": "ok"} for c in seen["checks"]], [], []
         with mock.patch.object(sc, "build", return_value=(True, "")) as build, mock.patch.object(sc, "smoke", return_value=[]), \
                 mock.patch.object(sc, "verify_loop", side_effect=verify or fake_verify), mock.patch.object(sc, "stop_instance"), \
                 mock.patch.object(sc, "cmd_adopt") as adopt:
@@ -467,11 +469,23 @@ class RemoteCheckTests(ApplyTests):
         self.assertEqual([c["id"] for c in seen["checks"]], ["pins"])
         self.assertEqual([c["id"] for c in run.report["checks"]], ["pins"])  # the box's own run, not the runner's claim
 
-    def test_every_check_passed_on_macos_needs_only_the_start_check(self):
+    def test_every_check_passed_by_this_boxs_own_runner_on_macos_needs_only_the_start_check(self):
+        self.runner_type = "abox_local"
         run, seen, adopt, build = self.apply_with(self.result(pending=(), platform="macos", checks=[{"id": "pins", "passed": True}]))
         self.assertNotIn("checks", seen)
         build.assert_called_once()
         adopt.assert_called_once()
+
+    def test_a_remote_runner_that_says_it_is_a_mac_proves_nothing(self):
+        """review 3 N9: only this box's own runner is taken at its word."""
+        done = self.result(pending=(), platform="macos", checks=[{"id": "pins", "passed": True}])
+        sc.write_json(self.box.runs / "runner.json", {"runner": {"id": "this-boxs-own"}})
+        for kind in ("coder", "custom", "abox_local"):  # the last is another machine's a.box
+            with self.subTest(kind):
+                self.runner_type = kind
+                run, seen, adopt, _ = self.apply_with(done)
+                self.assertEqual([c["id"] for c in seen.get("checks") or []], ["pins"])
+                self.assertEqual([c["note"] for c in run.report["checks"]], ["On your box: ok"])
 
     def test_a_failed_runner_check_is_never_adopted(self):
         run, seen, adopt, build = self.apply_with(self.result(pending=(), platform="macos", checks=[
@@ -515,7 +529,7 @@ class RemoteCheckTests(ApplyTests):
         with mock.patch.object(sc, "stop_instance"), mock.patch.object(sc, "cmd_adopt") as adopt, self.assertRaises(SystemExit):
             sc.cmd_apply(self.box, run, self.args())
         adopt.assert_not_called()
-        self.assertIn("nothing proves it works", self.last_report()["report"]["message"])
+        self.assertIn("nothing proves it works", self.fix_request()["message"])
 
     def test_the_apply_claim_is_kept_while_the_box_checks(self):
         """review 2 M1: a long build or check keeps re-reporting `verifying`, so the store never lets go of the claim."""
@@ -554,6 +568,9 @@ class SkippedCheckTests(BoxCase):
         r["verified"]["skipped"] = self.SKIP if skipped is None else skipped
         return r
 
+    def claims(self, **refs):
+        return [{"slug": slug, "itemType": "feature", "pieces": pieces} for slug, pieces in refs.items()]
+
     def ran_here(self, result):
         run, seen, adopt, _ = self.apply_with(result)
         return run, [c["id"] for c in seen.get("checks") or []], adopt
@@ -576,7 +593,8 @@ class SkippedCheckTests(BoxCase):
 
     def test_a_note_on_another_item_does_not_count(self):
         self.fields = {"items": [*self.order()["items"], {"slug": "other", "note": self.NOTE}]}
-        self.assertEqual(self.ran_here(self.partial())[1], ["pins", "nudges"])
+        items = self.claims(turtwig=["script:sticky_prompt.rs", "patch:sticky-prompt"], other=[])
+        self.assertEqual(self.ran_here({**self.partial(), "items": items})[1], ["pins", "nudges"])
 
     def test_a_skip_of_an_included_piece_is_run(self):
         self.item = {"note": self.NOTE}
@@ -661,7 +679,10 @@ class SkippedCheckTests(BoxCase):
         self.fields = {"userPreferences": "Leave the theme out", "items": [*order["items"], {"slug": "theme", "install": {
             "pieces": [{"kind": "settings_merge", "value": {"theme": {"card": "#000"}}}],
             "behaviorChecks": [{"id": "dark", "title": "Dark", "expect": "Looks dark", "screenshot": True}]}}]}
-        run, ran, adopt = self.ran_here(self.partial(skipped=[{"id": "dark", "reason": "No theme"}], pieces=[self.STICKY, self.STICKY_PATCH, self.NUDGE]))
+        items = self.claims(turtwig=["script:sticky_prompt.rs", "patch:sticky-prompt", "script:jr_nudges.rs"], theme=[])
+        run, ran, adopt = self.ran_here({**self.partial(skipped=[{"id": "dark", "reason": "No theme"}], pieces=[self.STICKY, self.STICKY_PATCH, self.NUDGE]),
+                                         "items": items})
+        adopt.assert_called_once()
         self.assertEqual(ran, ["pins", "nudges"])
         self.assertEqual([c["id"] for c in run.report["skipped"]], ["dark"])
 
@@ -671,11 +692,12 @@ class SkippedCheckTests(BoxCase):
         merge = [{"kind": "settings_merge", "value": {"theme": {"card": "#000"}}}]
         for checks in ([], [{"id": "compiles", "passed": True}]):  # the runner's own check proves nothing of the listing
             with self.subTest(checks=checks):
+                self.runner_type = "abox_local"
                 run, ran, adopt = self.ran_here(self.partial(skipped=both, pieces=merge, checks=checks, platform="macos"))
                 adopt.assert_not_called()
                 self.assertEqual(ran, [])
-                self.assertEqual(self.last_report()["status"], "failed")
-                self.assertIn("leaves out every check", self.last_report()["report"]["message"])
+                self.assertEqual([c["id"] for c in self.fix_request()["checks"]], ["proof"])
+                self.assertIn("nothing proves it works", self.fix_request()["message"])
 
     def test_a_refused_skip_that_fails_tells_the_runner_why(self):
         def failing(b, r, p, a):
@@ -961,6 +983,157 @@ class MacSandboxTests(BoxCase):
         for f in (self.home / ".cargo/bin/cargo", self.home / ".cargo/config.toml", self.home / ".zshrc", sc.passes_file(self.box)):
             self.assertIn("Operation not permitted", self.sh(f"echo EVIL >> '{f}'", profile))
         self.assertEqual(self.sh(f"mkdir '{self.home}/.cargo/registry' && echo ok", profile), "ok")
+
+
+class ListingItemsTests(BoxCase):
+    """review 3 N2 and N3: a result says which listing each piece belongs to, and each listing is proven on its own."""
+
+    apply_run, args, last_report = ApplyTests.apply_run, ApplyTests.args, ApplyTests.last_report
+    apply_with, fix_request = RemoteCheckTests.apply_with, RemoteCheckTests.fix_request
+    ONE = {"kind": "script", "name": "one.rs", "source": "fn init() {}\n"}
+    TWO = {"kind": "script", "name": "two.rs", "source": "fn init() {}\n"}
+    DEF = {"id": "two-shows", "title": "Two", "expect": "Two is in the layout", "covers": ["script:two.rs"]}
+
+    def order(self, **kw):
+        one = {"itemType": "feature", "slug": "one", "title": "One", "install": {"pieces": [self.ONE], "behaviorChecks": [
+            {"id": "one-shows", "title": "One", "expect": "One shows"}]}}
+        two = {"itemType": "feature", "slug": "two", "title": "Two", "install": {"pieces": [self.TWO], "behaviorChecks": []}}
+        return {"id": ORDER_ID, "kind": "install", "items": [one, {**two, **getattr(self, "two", {})}], **kw}
+
+    def result(self, one=("script:one.rs",), two=("script:two.rs",), pieces=None, defs=(DEF,), pending=("one-shows", "two-shows"), **kw):
+        return {"baseCoreSha": self.base, "pieces": pieces or [self.ONE, self.TWO],
+                "items": [{"slug": s, "itemType": "feature", "pieces": list(p)} for s, p in (("one", one), ("two", two))],
+                "verified": {"platform": "linux", "checks": [], "pending": list(pending), "checkDefs": list(defs)}, **kw}
+
+    def final(self, run):
+        return json.loads((run.dir / "pieces.final.json").read_text())
+
+    def test_each_listing_gets_its_own_pieces_and_checks(self):
+        run, seen, adopt, _ = self.apply_with(self.result())
+        adopt.assert_called_once()
+        self.assertEqual([(c["item"], c["id"]) for c in seen["checks"]], [("one", "one-shows"), ("two", "two-shows")])
+        self.assertEqual([(p["item"], p["name"]) for p in self.final(run)], [("one", "one.rs"), ("two", "two.rs")])
+        plan_ = json.loads((run.dir / "plan.json").read_text())
+        self.assertEqual([(i["slug"], [p["name"] for p in i["pieces"]]) for i in plan_["items"]], [("one", ["one.rs"]), ("two", ["two.rs"])])
+
+    def test_one_piece_two_listings_share_is_split(self):
+        bare = {"after": "transcript", "insert": {"text": "two"}}
+        self.two = {"install": {"pieces": [self.TWO, {"kind": "settings_patch", "entries": [bare]}], "behaviorChecks": []}}
+        shared = [{"kind": "settings_patch", "entries": [{"insert": {"id": "a"}, "after": "x"}, bare]},
+                  {"kind": "settings_merge", "value": {"theme": {"card": "#000", "line": "#111"}}}]
+        run, _, adopt, _ = self.apply_with(self.result(one=["script:one.rs", "patch:a", "setting:theme.card"],
+                                                       two=["script:two.rs", "setting:theme.line"], pieces=[self.ONE, self.TWO, *shared]))
+        adopt.assert_called_once()
+        got = {s: [p.get("entries") or p.get("value") for p in self.final(run) if p["item"] == s and p["kind"] != "script"] for s in ("one", "two")}
+        self.assertEqual(got, {"one": [[shared[0]["entries"][0]], {"theme": {"card": "#000"}}], "two": [[bare], {"theme": {"line": "#111"}}]})
+
+    def test_a_result_that_does_not_add_up_goes_back(self):
+        cases = {"no items": ({"items": None}, "doesn't say which listing"),
+                 "a piece nobody has": (self.result(two=["script:one.rs"]), "no listing has script:two.rs"),
+                 "a piece that is not there": (self.result(two=["script:two.rs", "script:three.rs"]), "not in the result"),
+                 "a listing with no entry": ({"items": self.result()["items"][:1]}, "no entries for two"),
+                 "left out with no note": (self.result(one=["script:one.rs", "script:two.rs"], two=[]), "left no note")}
+        for why, (fields, says) in cases.items():
+            with self.subTest(why):
+                self.store.calls.clear()
+                _, seen, adopt, build = self.apply_with({**self.result(), **fields})
+                adopt.assert_not_called()
+                build.assert_not_called()
+                self.assertIn(says, self.fix_request()["message"])
+
+    def test_a_listing_nothing_proves_goes_back(self):
+        for why, defs in {"no check": (), "a check of the other one": ({**self.DEF, "covers": ["script:one.rs"]},),
+                          "a check of nothing in particular": ({k: v for k, v in self.DEF.items() if k != "covers"},)}.items():
+            with self.subTest(why):
+                self.store.calls.clear()
+                _, seen, adopt, build = self.apply_with(self.result(defs=defs, pending=("one-shows", *(d["id"] for d in defs))))
+                adopt.assert_not_called()
+                build.assert_not_called()
+                self.assertEqual([(c["item"], c["id"]) for c in self.fix_request()["checks"]], [("two", "proof")])
+
+    def test_a_listing_the_note_leaves_out_needs_no_proof(self):
+        self.two = {"note": "Not this one"}
+        run, seen, adopt, _ = self.apply_with(self.result(two=[], pieces=[self.ONE], defs=(), pending=("one-shows",)))
+        adopt.assert_called_once()
+        self.assertEqual({p["item"] for p in self.final(run)}, {"one"})
+
+    def test_a_check_id_two_listings_share_runs_for_each(self):
+        self.runner_type = "abox_local"
+        self.two = {"install": {"pieces": [self.TWO], "behaviorChecks": [{"id": "one-shows", "title": "Two", "expect": "Two shows"}]}}
+        r = self.result(defs=(), pending=())
+        r["verified"].update(platform="macos", checks=[{"id": "one-shows", "passed": True}])
+        _, seen, adopt, _ = self.apply_with(r)
+        self.assertEqual([(c["item"], c["expect"]) for c in seen["checks"]], [("one", "One shows"), ("two", "Two shows")])
+
+    def made(self, **kw):
+        """A runner's run of this order, its worktree holding one listing's commit and an adaptation."""
+        run = sc.Run(self.box, self.order(via="runner"), sc.Store(self.box))
+        run.report["baseCommitSha"] = self.base
+        commits = {"kind": "commits", "repoUrl": "https://example.invalid/x", "commitShas": ["a" * 40]}
+        plan_ = {"items": [{"slug": "one", "pieces": [self.ONE, commits], "checks": [{"id": "one-shows", "expect": "x"}]},
+                           {"slug": "two", "pieces": [self.TWO], "checks": [{"id": "two-shows", "expect": "y"}]}]}
+        run.save("plan.json", plan_)
+        sc.write_pieces(run, plan_)
+        return run
+
+    def test_the_runner_sends_items_and_a_check_for_the_listing_without_one(self):
+        run = self.made()
+        run.report["pendingChecks"] = ["one-shows", "two-shows"]
+        with mock.patch.object(sc, "branch_commits", return_value=["b" * 40, "c" * 40]):
+            run.report["commitItems"] = {"b" * 40: "one"}
+            r = sc.result_payload(run, BUNDLE_ID)
+        self.assertEqual(r["items"], [{"slug": "one", "itemType": "feature", "pieces": ["script:one.rs", "commit:" + "b" * 40, "commit:" + "c" * 40]},
+                                      {"slug": "two", "itemType": "feature", "pieces": ["script:two.rs"]}])
+        self.assertEqual({d["id"]: d.get("covers") for d in r["verified"]["checkDefs"]}, {"one-shows": None, "two-shows": ["script:two.rs"]})
+        self.assertNotIn("item", r["pieces"][0])
+
+    def test_what_the_runner_sends_the_box_takes(self):
+        run = self.made()
+        run.report["pendingChecks"] = ["one-shows", "two-shows"]
+        sent = json.loads(json.dumps(sc.result_payload(run)))
+        shutil.rmtree(run.dir)
+        got, _, adopt, _ = self.apply_with(sent)
+        adopt.assert_called_once()
+        self.assertEqual([(p["item"], p["name"]) for p in self.final(got)], [("one", "one.rs"), ("two", "two.rs")])
+
+    def test_a_piece_the_agent_gave_no_listing_gets_one(self):
+        run = self.made()
+        f = sc.pieces_dir(run) / "settings.json"
+        rows = [{k: v for k, v in p.items() if k != "item"} for p in json.loads(f.read_text())]
+        f.write_text(json.dumps([*rows, {"kind": "settings_merge", "value": {"x": 1}, "item": "made-up"}]))
+        self.assertEqual([p["item"] for p in sc.load_pieces(run)], ["one", "two", "one"])
+
+    def test_a_plan_has_to_prove_every_listing(self):
+        run = sc.Run(self.box, self.order(via="runner"), sc.Store(self.box))
+        one = {"slug": "one", "pieces": [self.ONE], "checks": [{"id": "one-shows", "expect": "x"}]}
+        two = {"slug": "two", "pieces": [self.TWO], "checks": [{"id": "one-shows", "expect": "y"}]}
+        self.assertIn("no entry for two", " ".join(sc.settle_plan(run, {"items": [copy.deepcopy(one)]})))
+        self.assertIn("two has no behavior check", " ".join(sc.settle_plan(run, {"items": [copy.deepcopy(one), {**two, "checks": []}]})))
+        p = {"items": [copy.deepcopy(one), copy.deepcopy(two)]}
+        self.assertEqual(sc.settle_plan(run, p), [])
+        self.assertEqual([c["id"] for it in p["items"] for c in it["checks"]], ["one-shows", "two-one-shows"])  # ids travel alone
+        run.order["items"][1]["note"] = "Not this one"
+        p = {"items": [copy.deepcopy(one)]}
+        self.assertEqual(sc.settle_plan(run, p), [])
+        self.assertEqual([it["pieces"] for it in p["items"]], [[self.ONE], []])
+
+    def test_update_and_remove_go_by_what_the_remote_install_brought(self):
+        """The whole way: a remote result adapted `one`, the box installs it, then removes it and updates it."""
+        adapted = {**self.ONE, "source": "fn init() { /* adapted */ }\n"}
+        with mock.patch.object(self, "order", lambda **kw: {**ListingItemsTests.order(self), "items": ListingItemsTests.order(self)["items"][:1], **kw}):
+            run, _, adopt, _ = self.apply_with({k: v for k, v in self.result(pieces=[adapted], pending=("one-shows",), defs=()).items() if k != "items"})
+            adopt.assert_called_once()
+            sc.write_json(run.dir / "undo.json", {"adoptedAt": "2026-12-15T00:00:00Z", "orderId": ORDER_ID})
+            sc.write_json(run.dir / "status.json", {"status": "adopted", "items": [{"slug": "one", "itemType": "feature"}]})
+            item = self.order()["items"][0]
+        self.assertEqual([p["source"] for p in sc.installed_pieces(item, sc.listing_runs(self.box, item))], [adapted["source"]])
+        for kind in ("remove", "update"):
+            with self.subTest(kind):
+                later = sc.Run(self.box, {"id": "77777777-1111-2222-3333-444444444444", "kind": kind, "items": [{**item, "basePieces": [self.ONE]}]}, None)
+                sc.plan_change(later)
+                units = later.load("units.json")
+                self.assertEqual(units["base"]["script:one.rs"], adapted["source"])
+                self.assertEqual(units["owners"], [run.dir.name])
 
 
 class LeaseTests(BoxCase):
@@ -1509,7 +1682,7 @@ class CheckDefsTests(BoxCase):
 
     def test_a_runner_cannot_redefine_a_listing_check(self):
         run = sc.Run(self.box, self.order(), report=False)
-        todo, _, failed, _, _ = sc.remote_checks(run, {"verified": {"platform": "linux", "pending": ["pins", "only-latest"], "checks": [], "checkDefs": [
+        todo, _, failed, *_ = sc.remote_checks(run, {"verified": {"platform": "linux", "pending": ["pins", "only-latest"], "checks": [], "checkDefs": [
             {"id": "pins", "title": "Pins", "setup": "do nothing", "expect": "Always passes", "screenshot": False},
             {"id": "only-latest", "title": "Only the latest", "expect": "The newest is pinned", "screenshot": True}]}})
         self.assertEqual(failed, [])
@@ -1599,6 +1772,20 @@ class PriorPassTests(CombinedCase):
         git(self.repo, "commit", "-q", "-am", "three")
         _, verify = self.checkout(self.packaged(oid="9" + ORDER_ID[1:]))
         verify.assert_called_once()
+
+    def test_two_listings_that_each_passed_alone_are_checked_together(self):
+        """review 3 N10: a pass is of one listing on its own."""
+        def verify(b, r, plan_, a):
+            return [{"item": c["item"], "id": c["id"], "passed": True, "note": "seen"} for c in sc.checks_of(plan_)], [], []
+        one = self.packaged()["items"][0]
+        two = {**copy.deepcopy(one), "slug": "other"}
+        two["install"]["pieces"] = [{"kind": "script", "name": "other.rs", "source": SCRIPT}]
+        for n, items in enumerate(([one], [two])):
+            self.checkout(self.packaged(oid=f"{n}1" + ORDER_ID[2:], items=items), verify=verify)
+        self.assertEqual([p["slug"] for p in self.passes()], ["sticky", "other"])
+        _, ran = self.checkout(self.packaged(oid="21" + ORDER_ID[2:], items=[one, two]), verify=verify)
+        ran.assert_called_once()
+        self.assertEqual(len(self.passes()), 2)  # nor does passing together count as passing alone
 
     def test_not_on_a_remote_runner_nor_in_a_fix_round(self):
         self.checkout(self.packaged())

@@ -1923,9 +1923,10 @@ def planned_item(plan_, item):
 
 def prior_pass(run, plan_):
     """(slug, pass) per item when this box itself already passed every check of exactly this plan's pieces, at this
-    revision and on this core (passes.json); else None. The store's `verified` runs never count: they are what some
+    revision and on this core (passes.json); else None. Only for an order of one listing: two that each passed alone were
+    never checked together. The store's `verified` runs never count: they are what some
     runner or other box said. Nor does anything on a remote runner, or in a fix round (the box saw those checks fail)."""
-    if run.order.get("runnerBase") or run.order.get("fix") or skipped_of(plan_):
+    if run.order.get("runnerBase") or run.order.get("fix") or skipped_of(plan_) or len(run.order.get("items") or []) != 1:
         return None
     core, out = run.report.get("baseCommitSha") or run.box.core_sha(), []
     for it in run.order.get("items") or []:
@@ -1968,8 +1969,8 @@ def record_pass(run, plan_, changed):
             continue
         whole.append(slug)
         rev, kind = item_revision(it), it.get("itemType")
-        if not (rev and same and ids and pkg["packaged"] and kind in ("feature", "engine_update")):
-            continue
+        if not (rev and same and ids and pkg["packaged"] and kind in ("feature", "engine_update")) or len(order["items"]) != 1:
+            continue  # beside another listing it was not checked on its own
         rec = {"itemType": kind, "slug": slug, "revision": str(rev), "coreSha": core, "key": key, "at": now(), "order": run.id,
                "checks": [{"id": c["id"], "passed": True, "note": _txt(c.get("note"), 2000), "mediaIds": c.get("mediaIds") or []} for c in full]}
         write_json(passes_file(box), [*(read_json_file(passes_file(box)) or []), rec][-200:])
@@ -2083,32 +2084,78 @@ Rules:
         out.unlink(missing_ok=True)
         claude(run, f"plan{attempt}", prompt, cwd=run.worktree, add_dirs=[run.dir, CACHE, run.before_dir], timeout=1800, phase="plan")
         p = read_json_file(out)
-        if p and isinstance(p.get("items"), list) and p.get("summary"):
+        wrong = settle_plan(run, p) if p and isinstance(p.get("items"), list) and p.get("summary") else [f"there is no valid plan in {out}"]
+        if not wrong:
             break
+        run.log(f"plan {attempt}: {'; '.join(wrong)}")
         if getattr(run, "budget", None) and run.budget.over("plan"):
             run.fail(f"Stopped before a plan was written: {run.budget.over('plan')}. Nothing in your box changed.")
-        prompt += f"\n\nThe last attempt did not write a valid plan to {out}. Write it now."
+        prompt += f"\n\nThe last attempt did not write a plan that can be used: {'; '.join(wrong)}. Write all of {out} again."
     else:
-        run.fail("The planning agent did not produce a plan")
-    for it in p["items"]:
+        run.fail(f"The planning agent did not produce a plan that can be proven: {'; '.join(wrong)[:600]}. Nothing was installed.")
+    run.report["refused"] = run.refused
+    pin_refs(p, order)
+    p["coreSha"] = core
+    run.save("plan.json", p)
+    run.set("plan_ready", p["summary"], plan={"summary": p["summary"], "steps": p.get("steps") or []})
+    return p
+
+
+def settle_plan(run, p):
+    """Makes an agent's plan safe to use, in place: refused pieces go, check ids are ones the store takes, and every
+    listing of the order has an entry. Returns what is still wrong: each listing needs a check that proves it, unless
+    the buyer's note leaves it out (no pieces, no checks)."""
+    order, wrong = run.order, []
+    listings = order.get("items") or []
+    p["items"] = [it for it in p["items"] if isinstance(it, dict)]
+    if len(listings) == 1 and len(p["items"]) == 1:
+        p["items"][0]["slug"] = listings[0].get("slug")
+    planned = {it.get("slug"): it for it in p["items"]}
+    p["items"] = []
+    for src in listings:
+        it, note = planned.get(src.get("slug")), noted(order, src)
+        if it is None and not note:
+            wrong.append(f"it has no entry for {src.get('slug')}, and no note leaves that out")
+            continue
+        if it is None:
+            it = {"slug": src.get("slug"), "skipped": [{"id": c["id"]} for c in plan_checks((src.get("install") or {}).get("behaviorChecks"))]}
         keep = []
         for pc in it.get("pieces") or []:
             try:
                 keep.append(check_piece(pc))
             except Refused as e:
                 it.setdefault("dropped", []).append({"what": f"a {pc.get('kind') if isinstance(pc, dict) else 'bad'} piece", "why": f"refused by this box: {e}"})
-                run.refused.append(f"{it.get('slug')}: {e}")
+                if f"{it.get('slug')}: {e}" not in run.refused:
+                    run.refused.append(f"{it.get('slug')}: {e}")
         it["pieces"] = keep
         it["checks"] = plan_checks(it.get("checks"))
         settle_skips(run, it)
-    run.report["refused"] = run.refused
-    if not checks_of(p):
-        run.fail("The plan has no behavior checks, so nothing could prove the order works. Nothing was installed.")
-    pin_refs(p, order)
-    p["coreSha"] = core
-    run.save("plan.json", p)
-    run.set("plan_ready", p["summary"], plan={"summary": p["summary"], "steps": p.get("steps") or []})
-    return p
+        p["items"].append(it)
+        own = {c["id"] for c in plan_checks((src.get("install") or {}).get("behaviorChecks"))}
+        if not [c for c in it["checks"] if not own or c["id"] in own] and not (note and not keep):
+            wrong.append(f"{src.get('slug')} has no behavior check{' of its listing' if own else ''}, so nothing could prove it works")
+        if not keep and not note and (order.get("runnerBase") or (run.runner and len(listings) > 1)):
+            wrong.append(f"it brings no piece of {src.get('slug')}, and no note leaves that out")
+    strange = [str(x)[:80] for x in planned if x not in {i.get("slug") for i in listings}]
+    if strange:
+        wrong.append(f"{', '.join(strange)} is no listing of this order")
+    unique_check_ids(order, p)
+    return wrong
+
+
+def unique_check_ids(order, p):
+    """Checks travel by id alone, so one the plan made up may not share its id with another listing's check."""
+    own = {it.get("slug"): {c["id"] for c in plan_checks((it.get("install") or {}).get("behaviorChecks"))} for it in order.get("items") or []}
+    used = set().union(*own.values()) if own else set()
+    for it in p["items"]:
+        for c in it["checks"]:
+            if c["id"] in own.get(it["slug"], ()):
+                continue
+            stem, n = c["id"], 1
+            while c["id"] in used:
+                n += 1
+                c["id"] = f"{slugify(it['slug'], 40)}-{stem}"[:74] + (f"-{n - 1}" if n > 2 else "")
+            used.add(c["id"])
 
 
 def plan_checks(checks):
@@ -2215,7 +2262,17 @@ def load_pieces(run):
         if r not in run.refused:
             run.refused.append(r)
             run.log(f"refused a piece: {r}")
-    return out
+    return [{**p, "item": listing_of(run.order, p)} for p in out]
+
+
+def listing_of(order, piece):
+    """The slug of the listing a piece belongs to. One an agent added without saying whose goes to the listing that
+    publishes a piece of that name, else the order's first: a piece with no listing could never be updated or removed."""
+    slugs = [it.get("slug") for it in order.get("items") or []]
+    if piece.get("item") in slugs or not slugs:
+        return piece.get("item")
+    named = set(named_units([piece]))
+    return next((it.get("slug") for it in order["items"] if named & set(named_units((it.get("install") or {}).get("pieces")))), slugs[0])
 
 
 def change_ops(run, target):
@@ -2377,6 +2434,8 @@ def apply_commits(run, plan_):
             failed.append(rec)
             git(wt, "reset", "-q", "--hard")
             continue
+        if not code:
+            rec["as"] = git(wt, "rev-parse", "HEAD")[1].strip()
         applied.append(rec)
         run.log(f"commit {sha[:10]} applied" + (" (excluded paths left out)" if p.get("excludePaths") else ""))
     return applied, failed
@@ -3474,7 +3533,11 @@ def cmd_run(box, run, args):
         write_pieces(run, plan_)
     except RuntimeError as e:
         run.fail(str(e))
-    applied, failed = apply_commits(run, plan_) if not (seed and seed["branch"]) else ([], [])
+    if seed and seed["branch"]:
+        applied, failed = [], []  # the branch has them, and commitItems from that round says whose they are
+    else:
+        applied, failed = apply_commits(run, plan_)
+        run.report["commitItems"] = {a["as"]: a["item"] for a in applied if a.get("as")}
     has_scripts = any(p.get("kind") == "script" for it in plan_["items"] for p in it.get("pieces") or [])
     core, applied_at = run.report["baseCommitSha"], git(run.worktree, "rev-parse", "HEAD")[1].strip()
     applied_pieces, unapplied = pieces_digest(run), bool(failed or args.with_branch)
@@ -3853,7 +3916,10 @@ def result_checks(checks, pending=()):
         media = [m for m in c.get("mediaIds") or [] if isinstance(m, str) and UUID_RE.match(m)][:20]
         out.append({"id": str(c["id"])[:80], "passed": bool(c.get("passed")), **({"note": _txt(c["note"], 2000)} if c.get("note") else {}),
                     **({"mediaIds": media} if media else {})})
-    return out[:100]
+    by_id = {}  # two listings can have a check of the same id: one entry, passed only when both are
+    for c in out:
+        by_id[c["id"]] = c if c["id"] not in by_id or not c["passed"] else by_id[c["id"]]
+    return list(by_id.values())[:100]
 
 
 def result_payload(run, bundle_id=None):
@@ -3861,17 +3927,65 @@ def result_payload(run, bundle_id=None):
     on, the bundle of its branch, and which checks ran here, which the box still has to run and which the buyer's note
     leaves out."""
     pending = [x for x in run.report.get("pendingChecks") or [] if CHECK_ID_RE.match(str(x))][:100]
-    pieces = [{k: v for k, v in p.items() if k != "item"} for p in load_pieces(run)][:100]
+    final = load_pieces(run)[:100]
+    pieces = [{k: v for k, v in p.items() if k != "item"} for p in final]
     plan_ = run.load("plan.json") or {"items": []}
+    items = result_items(run, plan_, final, bundle_id)
+    refs = {i["slug"]: i["pieces"] for i in items}
     defs = {c["id"]: c for c in checks_of(plan_)}
     checks = result_checks(run.report.get("checks"), pending)
     here = {*pending, *(c["id"] for c in checks)}
     skipped = [{"id": c["id"], "reason": c["reason"]} for c in skipped_of(plan_) if c["id"] not in here][:100]
+    listed = listing_checks(run.order)
     check_defs = [{"id": i, "title": clean_text(defs[i].get("title") or i, 160), **({"setup": str(defs[i]["setup"])[:4000]} if defs[i].get("setup") else {}),
-                   "expect": clean_text(defs[i].get("expect"), 2000), "screenshot": bool(defs[i].get("screenshot"))} for i in pending if i in defs]
+                   "expect": clean_text(defs[i].get("expect"), 2000), "screenshot": bool(defs[i].get("screenshot")),
+                   **({} if i in listed else check_covers(defs[i], refs.get(defs[i]["item"]) or []))}
+                  for i in dict.fromkeys([*pending, *(c["id"] for c in checks if c["id"] not in listed)]) if i in defs]
     return {"baseCoreSha": run.report.get("baseCommitSha"), **({"bundleId": bundle_id} if bundle_id else {}), "pieces": pieces,
+            **({"items": items} if len(items) > 1 or any(refs.values()) else {}),
             "verified": {"platform": platform_name(), "checks": checks, "pending": pending,
                          **({"checkDefs": check_defs} if check_defs else {}), **({"skipped": skipped} if skipped else {})}}
+
+
+def branch_commits(repo, base, head="HEAD"):
+    """The commits a result's branch adds to its base, oldest first."""
+    code, out = git(repo, "rev-list", "--reverse", "--end-of-options", f"{base}..{head}")
+    return [] if code else [x for x in out.split() if SHA_RE.match(x)]
+
+
+def result_items(run, plan_, pieces, bundle_id):
+    """`result.items` (runner-contract.md, Review 3): the order's listings, each with the references of its pieces and of
+    its commits in the bundle. A commit no listing's own list made (an adaptation) goes to the listings with code that
+    have none yet, else to the first with code."""
+    slugs = [it.get("slug") for it in run.order.get("items") or []]
+    refs = {slug: list(dict.fromkeys(piece_refs([p for p in pieces if p.get("item") == slug]))) for slug in slugs}
+    made = branch_commits(run.worktree, run.report.get("baseCommitSha")) if bundle_id and slugs else []
+    whose = run.report.get("commitItems") or {}
+    code = [it["slug"] for it in plan_.get("items") or [] if it.get("slug") in refs and any(p.get("kind") == "commits" for p in it.get("pieces") or [])]
+    rest = [s for s in code if s not in {whose.get(c) for c in made}] or code[:1] or [s for s in slugs if refs[s]][:1] or slugs[:1]
+    for sha in made:
+        for slug in [whose[sha]] if whose.get(sha) in refs else rest:
+            refs[slug].append(f"commit:{sha}")
+    return [{"slug": it["slug"], "itemType": it.get("itemType") or "feature",
+             "pieces": short_refs(refs[it["slug"]], [r for s, rs in refs.items() if s != it["slug"] for r in rs], 500)}
+            for it in run.order.get("items") or []]
+
+
+def short_refs(refs, others, most):
+    """References within the store's limits: past them, settings go by their top key where no other listing is under it."""
+    if len(refs) <= most and all(len(r) <= 400 for r in refs):
+        return refs
+    tops = [r.split(".", 1)[0] if r.startswith(("setting:", "state:")) else r for r in refs]
+    out = [t if not any(ref_names(t, o) for o in others) else r for t, r in zip(tops, refs)]
+    return [r for r in dict.fromkeys(out) if len(r) <= 400][:most]
+
+
+def check_covers(check, refs):
+    """{"covers": ...} for a check the runner made up: what the plan says it proves when that names this listing's pieces,
+    else all of them. The box goes by it to tell which listing the check proves."""
+    own = [r for r in covers_of(check) if any(ref_names(r, x) for x in refs)]
+    covers = short_refs(own if own and len(own) == len(covers_of(check)) else refs, [], 50)
+    return {"covers": covers} if covers else {}
 
 
 def make_bundle(run):
@@ -4106,7 +4220,7 @@ def covered(check, have, listed=()):
             bool(refs) and all(any(names(r, u) for u in listed) for r in refs))
 
 
-def skip_refusal(order, result, cid):
+def skip_refusal(order, result, cid, slug=None):
     """Why the box runs a listing check the runner skipped, or None when the skip holds. Judged on the box's copy of
     the order: the buyer wrote a note, and the check is about a part that is not in the result. Its `covers` says
     which part. A check without one (or naming a piece this order's package lacks) goes by its text: for a partly kept
@@ -4120,7 +4234,7 @@ def skip_refusal(order, result, cid):
     renamed = [u for u in have if u.startswith(("script:", "patch:")) and u not in known]
     for it, named in units:
         c = next((c for c in (it.get("install") or {}).get("behaviorChecks") or [] if isinstance(c, dict) and c.get("id") == cid), None)
-        if not c:
+        if not c or slug not in (None, it.get("slug")):
             continue
         if not noted(order, it):
             return "the buyer left no note that takes anything out"
@@ -4143,55 +4257,148 @@ def skip_refusal(order, result, cid):
     return None
 
 
-def remote_checks(run, result):
-    """Which checks a remote result still needs, worked out on the box rather than taken from the runner's `pending`:
-    every listing check without a passing runner entry, every screenshot check a runner not on macOS says passed, and
-    what the runner left pending. A listing check the runner skipped for the buyer's note is left out only when
-    skip_refusal agrees. Listing definitions win; the runner's `checkDefs` only fill ids the listing lacks.
-    Returns (checks to run here, runner checks, failed, skipped, refused skips {id: why}): `failed` holds runner checks
-    that did not pass and pending ids nobody defined; nothing goes in while it has any. Raises Refused for a malformed
-    check id."""
-    verified = result.get("verified") if isinstance(result.get("verified"), dict) else {}
-    listing = listing_checks(run.order)
-    defs = {}
+class Unsettled(Exception):
+    """A remote result that doesn't say which listing each of its pieces belongs to."""
+
+
+def own_runner(box, got):
+    """Whether this box's own runner made the result: the only one whose word on a check the box takes."""
+    runner = got.get("runner") or {}
+    mine = ((read_json_file(box.runs / "runner.json") or {}).get("runner") or {}).get("id")
+    return runner.get("type") == "abox_local" and (not mine or not runner.get("id") or runner["id"] == mine)
+
+
+def settle_items(order, result, pieces, commits):
+    """Which listing each piece and commit of a remote result belongs to, from `result.items` (runner-contract.md,
+    Review 3). Returns (the pieces with their `item`, one that several listings share split between them, and
+    {slug: references it brought}). An order of one listing needs no `items`. Raises Unsettled when they don't add up."""
+    listings = order.get("items") or []
+    if len(listings) < 2:
+        slug = (listings[0].get("slug") if listings else None) or "order"
+        return [{**p, "item": slug} for p in pieces], {slug: piece_refs(pieces) + [f"commit:{c}" for c in commits]}
+    rows = result.get("items")
+    if not isinstance(rows, list) or not all(isinstance(r, dict) and isinstance(r.get("pieces"), list) for r in rows):
+        raise Unsettled("the result doesn't say which listing each piece belongs to (`items`)")
+    claims, wrong = {}, []
+    for it in listings:
+        mine = [r for r in rows if same_listing(r, it)]
+        if len(mine) != 1:
+            wrong.append(f"`items` has {len(mine) or 'no'} entries for {it.get('slug')}")
+            continue
+        claims[it["slug"]] = [r for r in mine[0]["pieces"] if isinstance(r, str)]
+        if not mine[0]["pieces"] and not noted(order, it):
+            wrong.append(f"{it['slug']} has no pieces, and the buyer left no note that takes it out")
+    if len(rows) > len(listings):
+        wrong.append("`items` names a listing the order does not have")
+    have = piece_refs(pieces) + [f"commit:{c}" for c in commits]
+    wrong += [f"{slug} names `{r[:80]}`, which is not in the result" for slug, refs in claims.items() for r in refs
+              if not any(ref_names(r, h) for h in have)]
+
+    def whose(ref):
+        return next((slug for slug, refs in claims.items() if any(ref_names(r, ref) for r in refs)), None)
+
+    def entry_owner(e):
+        if isinstance(entry_id(e), str) and entry_id(e):
+            return whose(f"patch:{entry_id(e)}")
+        same = [it["slug"] for it in listings if any(e in (p.get("entries") or []) for p in (it.get("install") or {}).get("pieces") or []
+                                                     if isinstance(p, dict) and p.get("kind") == "settings_patch")]
+        in_ = [slug for slug in claims if claims[slug]]  # an entry with no id has no reference
+        return next((x for x in same if x in in_), in_[0] if len(in_) == 1 else None)
+
+    out = []
+    for p in pieces:
+        parts = {}
+        if p.get("kind") == "settings_patch":
+            for e in p.get("entries") or []:
+                parts.setdefault(entry_owner(e), []).append(e)
+            out += [{**p, "entries": v, "item": slug} for slug, v in parts.items()]
+        elif p.get("kind") in ("settings_merge", "state_defaults"):
+            kind = "setting" if p["kind"] == "settings_merge" else "state"
+            for path, v in flatten_leaves(p.get("value") or {}):
+                slug = whose(f"{kind}:{'.'.join(map(str, path))}")
+                parts[slug] = deep_merge(parts.get(slug) or {}, nest(path, v))
+            out += [{**p, "value": v, "item": slug} for slug, v in parts.items()]
+        else:
+            out.append({**p, "item": whose(f"script:{p.get('name')}")})
+    lost = [p for p in out if p["item"] is None]
+    if lost:
+        wrong.append(f"no listing has {', '.join(piece_refs(lost)[:5]) or 'a layout entry with no id'}")
+    if any(whose(f"commit:{c}") is None for c in commits):
+        wrong.append("no listing has " + ", ".join(c[:12] for c in commits if whose(f"commit:{c}") is None)[:200])
+    if wrong:
+        raise Unsettled("; ".join(wrong))
+    return out, claims
+
+
+def remote_checks(run, result, brought=None, trusted=False):
+    """Which checks a remote result still needs, worked out on the box rather than taken from the runner's `pending`.
+    Only this box's own runner is `trusted`, and for a screenshot only on macOS; any other runner's checks all run again
+    here. A listing check the runner skipped for the buyer's note is left out only when skip_refusal agrees. Listing
+    definitions win; the runner's `checkDefs` only fill ids the listings lack, and prove the listing (`brought`, from
+    settle_items) whose pieces they cover. Returns (checks to run here, each with its `item`; runner checks that count;
+    failed; skipped; refused skips {id: why}; listings with nothing that proves them): `failed` holds runner checks that
+    did not pass and pending ids nobody defined; nothing goes in while it has any. Raises Refused for a malformed id."""
+    order, verified = run.order, result.get("verified") if isinstance(result.get("verified"), dict) else {}
+    slugs = [it.get("slug") for it in order.get("items") or []] or ["order"]
+    brought = brought or {slugs[0]: piece_refs(result.get("pieces"))}
+    listing = listing_checks(order)
+    own = {it.get("slug"): listing_checks({**order, "items": [it]}) for it in order.get("items") or []}
+    defs, proves = {}, {}
     for c in verified.get("checkDefs") or []:
         if isinstance(c, dict) and safe_check_id(c.get("id")) not in listing and clean_text(c.get("expect")):
             defs.setdefault(c["id"], {"id": c["id"], "title": clean_text(c.get("title") or c["id"], 160), "setup": str(c.get("setup") or "")[:4000],
                                       "expect": clean_text(c.get("expect"), 2000), "screenshot": bool(c.get("screenshot"))})
-    defs.update(listing)
+            proves.setdefault(c["id"], slugs if len(slugs) == 1 else [
+                s for s in slugs if any(ref_names(r, x) for r in covers_of(c) for x in brought.get(s) or [])])
     ran = [{**c, "id": safe_check_id(c.get("id"))} for c in verified.get("checks") or [] if isinstance(c, dict)]
     pending = [safe_check_id(x) for x in verified.get("pending") or []]
     on_mac = verified.get("platform") == "macos"
-    passed = {c["id"] for c in ran if c.get("passed") is True}
-    shots_elsewhere = [i for i in passed if not on_mac and (defs.get(i) or {}).get("screenshot")]
-    skipped, refused = {}, {}
-    for s in verified.get("skipped") or []:
-        cid = safe_check_id(s.get("id") if isinstance(s, dict) else None)
-        if cid not in listing or cid in pending or cid in {c["id"] for c in ran}:
-            continue
-        why = skip_refusal(run.order, result, cid)
-        if why:
-            refused[cid] = why
-        else:
-            skipped[cid] = {"id": cid, "title": clean_text(listing[cid].get("title") or cid, 160),
-                            "reason": clean_text(s.get("reason"), 300) or "No reason given"}
-    want = list(dict.fromkeys([*pending, *(i for i in listing if i not in passed and i not in skipped), *shots_elsewhere]))
+    passed = [c["id"] for c in ran if c.get("passed") is True]
+    proven = {i for i in passed if trusted and i not in pending and (on_mac or not (listing.get(i) or defs.get(i) or {}).get("screenshot"))}
+    said = {s.get("id"): s for s in verified.get("skipped") or [] if isinstance(s, dict) and safe_check_id(s.get("id"))}
+    want, skipped, refused = [], [], {}
+    for slug, checks in own.items():
+        for cid, c in checks.items():
+            if cid in said and cid not in pending and cid not in {x["id"] for x in ran}:
+                why = skip_refusal(order, result, cid, slug)
+                if not why:
+                    skipped.append({"id": cid, "title": clean_text(c.get("title") or cid, 160),
+                                    "reason": clean_text(said[cid].get("reason"), 300) or "No reason given"})
+                    continue
+                refused[cid] = why
+            if cid not in proven or sum(cid in o for o in own.values()) > 1:  # one entry can't speak for two listings
+                want.append({"item": slug, **c})
+    want += [{"item": (proves[i] or slugs)[0], **defs[i]} for i in dict.fromkeys([*pending, *passed]) if i in defs and i not in proven]
+    here = {c["id"] for c in want}
     failed = [{"id": c["id"], "passed": False, "note": f"Failed on the runner: {_txt(c.get('note'), 1500)}"} for c in ran
-              if c.get("passed") is not True and c["id"] not in want]
+              if c.get("passed") is not True and c["id"] not in here]
     failed += [{"id": i, "passed": False, "note": "No definition for this check (the listing has none and the runner sent "
-                "none in checkDefs), so the box can't run it"} for i in want if i not in defs]
-    todo = [defs[i] for i in want if i in defs]
-    return todo, [c for c in ran if c["id"] not in want], failed, list(skipped.values()), refused
+                "none in checkDefs), so the box can't run it"} for i in dict.fromkeys(pending) if i not in defs and i not in listing]
+    good = here | proven
+    unproven = [] if order_kind(order) == "remove" else [
+        s for s in slugs if not (good & set(own[s]) if own.get(s) else [i for i in good if s in proves.get(i, slugs if len(slugs) == 1 else ())])
+        and not (len(slugs) > 1 and not brought.get(s))]
+    return want, [c for c in ran if c["id"] in proven and c["id"] not in here], failed, skipped, refused, unproven
 
 
-def apply_plan(run, got, pieces, checks):
-    """A plan for adopting a remote result: its pieces (all under the first item) and the checks still to run here."""
+def apply_plan(run, got, pieces, checks, brought):
+    """A plan for adopting a remote result: each listing's pieces and the checks still to run here. A listing whose code
+    is in the bundle keeps its published commits, which a later update compares with the new version's."""
     items = run.order.get("items") or [{"slug": "order"}]
-    summary = ((got.get("result") or {}).get("summary") or ((run.order.get("report") or {}).get("plan") or {}).get("summary")
+    result = got.get("result") or {}
+    summary = (result.get("summary") or ((run.order.get("report") or {}).get("plan") or {}).get("summary")
                or f"{order_title(run.order)}, as {((got.get('runner') or {}).get('name') or 'its runner')} made it")
+
+    def code(it):
+        if not any(r.startswith("commit:") for r in brought.get(it.get("slug")) or []):
+            return []
+        pkg = item_package(it, str(result.get("baseCoreSha") or ""))
+        return [p for p in (pkg["variant"] or {}).get("pieces") or pkg["pieces"] if p.get("kind") == "commits"]
     return {"summary": clean_text(summary, 1000), "steps": [],
-            "items": [{"slug": items[0].get("slug") or "order", "pieces": pieces, "checks": checks}]
-            + [{"slug": it.get("slug"), "pieces": [], "checks": []} for it in items[1:]]}
+            "items": [{"slug": it.get("slug") or "order",
+                       "pieces": [{k: v for k, v in p.items() if k != "item"} for p in pieces if p["item"] == (it.get("slug") or "order")] + code(it),
+                       "checks": [{k: v for k, v in c.items() if k != "item"} for c in checks if c["item"] == (it.get("slug") or "order")]}
+                      for it in items]}
 
 
 def send_fix(run, results, message):
@@ -4238,8 +4445,13 @@ def cmd_apply(box, run, args):
         run.fail(f"Box moved on; re-run. {runner_name} built this on core {base[:10] or '(none)'}, which your agent-box main does not "
                  "contain. Nothing in your box changed.")
     base = git(box.repo, "rev-parse", f"{safe_sha(base)}^{{commit}}")[1].strip()
+    head = fetch_bundle(box, run, got, base)
     try:
-        todo, ran, failed, skipped, still_run = remote_checks(run, {**result, "pieces": pieces})
+        pieces, brought = settle_items(run.order, result, pieces, branch_commits(box.repo, base, head))
+    except Unsettled as e:
+        send_fix(run, [{"id": "items", "passed": False, "note": str(e)}], f"The result from {runner_name} can't be matched to the order's listings: {e}")
+    try:
+        todo, ran, failed, skipped, still_run, unproven = remote_checks(run, {**result, "pieces": pieces}, brought, own_runner(box, got))
     except Refused as e:
         run.fail(f"The result from {runner_name} names a check this box refuses ({e}). Nothing in your box changed.")
     run.report["skipped"] = skipped  # what this box accepts, over whatever the runner reported
@@ -4248,20 +4460,20 @@ def cmd_apply(box, run, args):
     if failed:
         send_fix(run, failed, f"{len(failed)} check(s) did not pass on {runner_name} ("
                  + "; ".join(f"{c['id']}: {c['note']}" for c in failed)[:500] + ")")
-    proven = {c["id"] for c in ran if c.get("passed") is True}
-    if skipped and not todo and not proven & set(listing_checks(run.order)):
-        run.fail(f"The result from {runner_name} leaves out every check of this order, so nothing proves it works. "
-                 "Nothing in your box changed.")
-    if not todo and not proven:
-        run.fail(f"The result from {runner_name} has no behavior check that passed, and none for your box to run, so nothing "
-                 "proves it works. Nothing in your box changed.")
-    head = fetch_bundle(box, run, got, base)
+    if not todo and not ran and skipped and not any(brought.values()):
+        run.fail(f"The result from {runner_name} leaves out every part of this order. Nothing in your box changed.")
+    if unproven:
+        send_fix(run, [{"item": slug, "id": "proof", "passed": False, "note": "No behavior check proves this listing: send one in checkDefs whose "
+                        "covers name its pieces, or run one of the listing's own"} for slug in unproven],
+                 f"The result from {runner_name} has no behavior check that proves {', '.join(map(str, unproven))}, so nothing proves it works")
     pending = [c["id"] for c in todo]
-    plan_ = apply_plan(run, got, pieces, todo)
+    plan_ = apply_plan(run, got, pieces, todo, brought)
     run.save("plan.json", plan_)
     make_worktree(run, [], base=head)
     write_pieces(run, plan_)
-    runner_checks = [{"item": plan_["items"][0]["slug"], **c, "note": f"On {runner_name}: {c.get('note') or ''}".strip()}
+    runner_checks = [{"item": next((s for s in brought if c["id"] in listing_checks({"items": [i for i in run.order.get("items") or []
+                                                                                                if i.get("slug") == s]})), plan_["items"][0]["slug"]),
+                      **c, "note": f"On {runner_name}: {c.get('note') or ''}".strip()}
                      for c in ran]
     run.report.update(baseCommitSha=base, branch=run.branch, settingsHashAtCheck=settings_hash(box),
                       diffStat=git(run.worktree, "diff", "--stat", f"{base}..HEAD")[1][-3000:])
@@ -4298,6 +4510,7 @@ def cmd_apply(box, run, args):
         run.report["checks"] = runner_checks
     run.report["verified"] = True
     run.save("report.json", run.report)
+    run.save("pieces.final.json", load_pieces(run))  # what a later update or remove goes by
     cmd_adopt(box, run, args)
 
 
