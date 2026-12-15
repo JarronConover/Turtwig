@@ -1,7 +1,8 @@
 """A stand-in for a store that sends screens: made-up ones, plain and hostile. The tests run it in-process; to look at them in
-a test box: `python3 bin/tests/screen_store.py PORT [DIR or NAME]`, with {"url": "http://127.0.0.1:PORT", "token": "test"}
+a test box: `python3 bin/tests/screen_store.py PORT [DIR or NAME [PICTURES]]`, with {"url": "http://127.0.0.1:PORT", "token": "test"}
 as its store.json. DIR holds screens as NAME.json, which it sends instead of its own (start.json is ""); with a NAME it
-opens on that one of its own. It prints what it's asked, and sends each line typed as topics."""
+opens on that one of its own. PICTURES is a folder of pictures it sends instead of its bands: 0-320.png, 0-640.png,
+0-1280.png, 1-320.webp and so on. It prints what it's asked, and sends each line typed as topics."""
 import http.server
 import json
 import struct
@@ -120,9 +121,9 @@ class Store:
     """`calls` keeps (op, body, authorization); `topic(...)` sends a live topic to every open stream. Pictures are `tall`
     times as high as they're asked wide."""
 
-    def __init__(self, port=0, tall=0.625, files=None, first=""):
+    def __init__(self, port=0, tall=0.625, files=None, first="", pictures=None):
         self.calls, self.paths, self.streams, self.made, self.tall, self.files, self.slow, self.opened = [], [], [], {}, tall, files, threading.Event(), 0
-        self.first, self.orders = first, []
+        self.first, self.orders, self.pictures = first, [], sorted(Path(pictures).glob("*-320.*")) if pictures else []
         me = self
 
         class H(http.server.BaseHTTPRequestHandler):
@@ -154,6 +155,9 @@ class Store:
                         return self.give({"error": "no"}, 404 if me.files else 401)
                     if name == "moved":
                         return self.give(b"", 302, Location=f"{me.url}/api/box/media/pic-1?w={w}")
+                    if me.pictures:
+                        f = me.pictures[sum(name.encode()) % len(me.pictures)]
+                        return self.give(f.with_name(f.name.replace("-320.", f"-{w}.")).read_bytes(), kind="image/webp")
                     size = {"too-wide": (int(w) + 1, 10), "too-tall": (int(w), 5000), "wide": (int(w), int(int(w) / 2.4))}.get(name, (int(w), int(int(w) * me.tall)))
                     made = {"page": b"<!doctype html><script>", "moves": b"GIF89a" + b"x" * 50, "cut": b"\x89PNG"}.get(name)
                     if not made:
@@ -238,7 +242,7 @@ class Store:
 
 if __name__ == "__main__":
     what = sys.argv[2] if len(sys.argv) > 2 else ""
-    store = Store(int(sys.argv[1]), **({"files": what} if Path(what or "-").is_dir() else {"first": what}))
+    store = Store(int(sys.argv[1]), **({"files": what} if Path(what or "-").is_dir() else {"first": what}), pictures=sys.argv[3] if len(sys.argv) > 3 else None)
     print(store.url, flush=True)
 
     def say():

@@ -9,7 +9,7 @@ or logged. Pictures need the token too, so they are fetched here and the app get
 What a store sends is data other people wrote. Every type, prop and action is looked up in the tables below and
 anything else is dropped; nothing is passed through as it came except text, which the app shows as text. Its answer:
 
-  {seq, ok: true, screen, params, title, back, etag, key, rows, acts, fields, pics}   or   {seq, ok: false, why, text}
+  {seq, ok: true, screen, params, title, etag, key, rows, acts, fields, pics}   or   {seq, ok: false, why, text}
 
 `rows` are drawn one at a time as they scroll into view: {n: node, g: space below} or {cells: [node], min, gap, g}.
 A node is {t, id?, p?, s?, a?, c?}: which part of StoreNode draws it, its a.box props and style (made here), which of
@@ -240,7 +240,7 @@ class Pictures:
     def __init__(self, client, settings, say):
         self.client, self.settings, self.say = client, settings, say
         self.dir = Path(os.environ.get("AGENT_BOX_HOME") or Path.home() / ".agent-box") / "store-cache/pictures"
-        self.todo, self.ready, self.more = deque(), {}, threading.Condition()
+        self.todo, self.ready, self.more, self.started = deque(), {}, threading.Condition(), False
 
     def file(self, origin, media, width):
         """Named by a hash: nothing the store wrote is in a path."""
@@ -255,7 +255,7 @@ class Pictures:
             except OSError:
                 pass
         with self.more:
-            if self.todo.maxlen is None and not getattr(self, "started", False) and len(have) < len(pics):
+            if not self.started and len(have) < len(pics):
                 self.started = True
                 self.prune()
                 for _ in range(4):
@@ -319,8 +319,7 @@ PAGE = 1160             # how wide a page gets, in points
 READING = 760           # and its running text
 GAP = (0, 4, 8, 12, 16, 24, 32)
 PAD = (0, 6, 10, 14, 18, 24, 32)
-ALIGN = {"start": "start", "center": "center", "end": "end", "stretch": "stretch", "baseline": "baseline"}
-JUSTIFY = {"start": "start", "center": "center", "end": "end", "between": "between", "around": "around"}
+ALIGN, JUSTIFY = ("start", "center", "end", "stretch", "baseline"), ("start", "center", "end", "between", "around")
 TONE = {"normal": "@text", "dim": "@text_muted", "accent": "@accent", "good": "@success", "bad": "@danger"}
 EDGE = {"accent": "@accent", "good": "@success", "bad": "@danger"}
 SIZE = {
@@ -329,9 +328,7 @@ SIZE = {
     "title": {"font_size": 16, "line_height": 1.35, "font_weight": "semibold"},
     "hero": {"font_size": 27, "line_height": 1.2, "font_weight": "bold"},
 }
-WEIGHT = {w: w for w in ("normal", "medium", "semibold", "bold")}
-FIT = {"cover": "cover", "contain": "contain"}
-KIND = {"primary": "primary", "plain": "plain", "danger": "danger"}
+WEIGHT = ("normal", "medium", "semibold", "bold")
 NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
 MEDIA_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}")
 HOST_RE = re.compile(r"(?=.{1,253}$)([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]([a-z0-9-]*[a-z0-9])")
@@ -356,8 +353,11 @@ def fill(inside):
     return {"grow": 1, "shrink": 1, "width": 0, "min_width": 170} if inside in ("row", "loose") else {"width": "full"}
 
 
-def pick(table, v, default=None):
-    return table.get(v, default) if isinstance(v, str) else default
+def pick(known, v, default=None):
+    """`v` looked up: what a table has for it, or itself when a list names it."""
+    if not isinstance(v, str) or v not in known:
+        return default
+    return known[v] if isinstance(known, dict) else v
 
 
 def number(v, low, high, default=None):
@@ -434,7 +434,7 @@ class Screen:
         live = got.get("live")
         self.live = [t for t in live if name_of(t)][:50] if isinstance(live, list) else []
         self.out = {"screen": self.screen, "params": self.params, "title": words(got.get("title"), 200).strip(),
-                    "back": got.get("back") is not False, "key": self.key, "etag": name_of(got.get("etag")), "rows": self.page(got["root"]),
+                    "key": self.key, "etag": name_of(got.get("etag")), "rows": self.page(got["root"]),
                     "acts": self.acts, "fields": self.fields}
 
     def measure(self, root):
@@ -540,7 +540,7 @@ class Screen:
             style["padding"] = step(PAD, p.get("pad"), pad)
         for k, table in (("align", ALIGN), ("justify", JUSTIFY)):
             if pick(table, p.get(k)):
-                style[k] = table[p[k]]
+                style[k] = p[k]
         return {"t": "box", "s": style, "c": [n for n in (self.node(k, to, width) for k in kids) if n]}
 
     def column(self, p, kids, _node, inside, width):
@@ -585,7 +585,7 @@ class Screen:
             return None
         style = {**pick(SIZE, p.get("size"), SIZE["body"]), "color": pick(TONE, p.get("tone"), TONE["normal"]), "min_width": 0}
         if pick(WEIGHT, p.get("weight")):
-            style["font_weight"] = WEIGHT[p["weight"]]
+            style["font_weight"] = p["weight"]
         lines = number(p.get("lines"), 1, 6)
         if lines:
             style["truncate"] = True if int(lines) == 1 else int(lines)
@@ -604,7 +604,7 @@ class Screen:
     def image(self, p, _kids, _node, inside, width):
         ratio, small = number(p.get("ratio"), 0.2, 8, 1.6), inside in ("row", "loose")
         size = {"height": 64, "width": round(64 * ratio), "shrink": 0} if small else {"width": "full", "aspect_ratio": ratio}
-        out = {"t": "image", "p": {"alt": "" if small else words(p.get("alt"), 200), "fit": pick(FIT, p.get("fit"), "cover")},
+        out = {"t": "image", "p": {"alt": "" if small else words(p.get("alt"), 200), "fit": pick(("cover", "contain"), p.get("fit"), "cover")},
                "s": {**size, "radius": 8, "overflow": "hidden", "background": "@pill", "align": "center", "justify": "center", "position": "relative"}}
         media = p.get("media")
         if isinstance(media, str) and MEDIA_RE.fullmatch(media):
@@ -625,7 +625,7 @@ class Screen:
         icon = icon if isinstance(icon, str) and NAME_RE.fullmatch(icon) else None
         if not label and not icon:
             return None
-        kind = pick(KIND, p.get("kind"), "plain")
+        kind = pick(("primary", "danger"), p.get("kind"), "plain")
         ink = {"primary": "@on_accent", "danger": "@danger"}.get(kind, "@text")
         style = {"direction": "row", "height": 30, "padding": [0, 14], "gap": 7, "align": "center", "justify": "center", "self": "start",
                  "shrink": 0, "max_width": "100%", "radius": 15, "font_size": 13, "color": ink, "background": "@accent" if kind == "primary" else "@pill"}
@@ -688,7 +688,7 @@ CLICKS = ("card", "row", "text")
 # ---------------------------------------------------------------- one request
 
 def ask(client, settings, req):
-    """A request as the script or the command writes it, as the store's own answer and the origin it came from."""
+    """The store's own answer to a request of the script's, and the origin it came from."""
     url, token = connection(settings)
     origin = origin_of(url)
     if "link" in req:
