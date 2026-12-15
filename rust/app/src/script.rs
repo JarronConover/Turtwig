@@ -1077,11 +1077,11 @@ fn init() {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /** Compiles `scripts/quest_rail.rs` to Wasm and verifies live start/select/resolve/refresh delivery. */
+    /** Compiles abox-classic's `scripts/quest_rail.rs` to Wasm and verifies live start/select/resolve/refresh delivery. */
     #[test]
     #[ignore]
     fn quest_rail_script_builds_and_publishes_live_data() {
-        let (mut s, dir) = load_bundled("quest_rail.rs", include_str!("../../../scripts/quest_rail.rs"), &Ctx::text("{}"));
+        let (mut s, dir) = load_bundled("quest_rail.rs", include_str!("../../../packages/abox-classic/scripts/quest_rail.rs"), &Ctx::text("{}"));
         assert!(s.has_action("quest.resolve_need"));
         assert!(s.has_action("quest.refresh"));
         assert!(s.has_action("quest.discuss_need"));
@@ -1146,7 +1146,7 @@ fn init() {
             ], "legs": [{ "id": "L-1", "feature_id": "F-1", "title": "Search", "phase": "building", "phase_since": 1.0, "worktree_path": "/wt/l1", "repo": "redo" }], "needs": [] },
         });
         let ctx = |v: &Value| Ctx::text(&v.to_string());
-        let (mut s, dir) = load_bundled("quest_log.rs", include_str!("../../../scripts/quest_log.rs"), &ctx(&base));
+        let (mut s, dir) = load_bundled("quest_log.rs", include_str!("../../../packages/abox-classic/scripts/quest_log.rs"), &ctx(&base));
         let actions = |out: &[Value]| -> Vec<Value> { out.iter().filter(|m| m["type"] == "do").flat_map(|m| m["action"].as_array().cloned().unwrap_or_else(|| vec![m["action"].clone()])).collect() };
         let did = |out: &[Value], what: &str| actions(out).into_iter().find(|a| a["do"] == what);
         let state_of = |out: &[Value], key: &str| actions(out).into_iter().rev().find(|a| a["do"] == "state.set" && a["key"] == key).map(|a| a["value"].clone());
