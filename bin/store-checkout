@@ -3043,6 +3043,20 @@ def use_box_build(run):
     return True
 
 
+def with_extensions(run, cmd):
+    """A `jailed` command, with the extensions the box's layers need in the a.box it builds or checks. The checkout's own bin/ext
+    adds them inside the sandbox, where it can't read the box's settings: ABOX_LAYERS says which layers they are."""
+    import abxcfg  # noqa: PLC0415
+    ext = run.worktree / "bin/ext"
+    if not (ext.is_file() and "ABOX_LAYERS" in ext.read_text()):
+        return cmd
+    env = ["/usr/bin/env", f"ABOX_LAYERS={' '.join(abxcfg.box_layers(run.box.settings))}", "ABOX_CARGO_WRAP="]
+    if "cargo" not in cmd:  # check-mac.sh, which goes by them itself
+        return [*cmd[:-1], *env, cmd[-1]]
+    i, python = cmd.index("cargo"), "/usr/bin/python3"  # one in your home folder is out of the sandbox's reach
+    return [*cmd[:i], *env, python if Path(python).exists() else "python3", "-B", str(ext), *cmd[i:]]
+
+
 def build(run):
     """build_engine, keeping which engine code the last good build was of."""
     (run.dir / "built-engine").unlink(missing_ok=True)
@@ -3092,7 +3106,7 @@ def build_engine(run):
     env = build_env(run, target)
     run.log("building (cargo build --release -p agent-box-app)")
     t0 = time.time()
-    code, out = sh(jailed(run, cargo("build", "--release", "-p", "agent-box-app", "--message-format", "short"), cwd=wt / "rust", target=target),
+    code, out = sh(with_extensions(run, jailed(run, cargo("build", "--release", "-p", "agent-box-app", "--message-format", "short"), cwd=wt / "rust", target=target)),
                    cwd=wt / "rust", env=env, timeout=3600)
     run.log(f"build {'ok' if code == 0 else 'failed'} in {time.time() - t0:.0f}s")
     (run.dir / "build.log").write_text(out)
@@ -3145,7 +3159,7 @@ def check_elsewhere(run, caps):
     require_sandbox(run)
     fetch_crates(run, run.worktree / "rust/Cargo.toml", run.worktree)
     target = build_dir(run) / "target"  # the jail's own; on a Mac without a.box's toolchain too
-    cmd, env = jailed(run, cmd, cwd=run.worktree / "rust", target=target), build_env(run, target)
+    cmd, env = with_extensions(run, jailed(run, cmd, cwd=run.worktree / "rust", target=target)), build_env(run, target)
     run.log(f"type-checking ({'check-mac.sh' if script.exists() else 'cargo check'})")
     code, out = sh(cmd, cwd=run.worktree / "rust", env=env, timeout=3600)
     (run.dir / "build.log").write_text(out)
@@ -6236,6 +6250,11 @@ APP_PATHS = ("rust/app/src/", "rust/app/Cargo", "rust/app/bundle", "rust/protoco
 DAEMON_PATHS = ("rust/daemon/", "rust/protocol/", "rust/Cargo", "rust/ext")
 
 
+def touches(files, paths):
+    """Whether files changed that a build of `paths` is made from: those, or which extensions a layer needs."""
+    return any(f.startswith(paths) or re.fullmatch(r"packages/[^/]+/package\.json", f) for f in files)
+
+
 def real_box(box):
     """Only the box's own settings dir gets the installed app rebuilt and relaunched; a sandbox only builds."""
     return box.settings == DEFAULT_SETTINGS.resolve()
@@ -6252,10 +6271,9 @@ def rebuild(run, old, new, relaunch):
     (restarted at once), the app (bundled, then restarted by store_orders.rs when you are away from it)."""
     box = run.box
     changed = git(box.repo, "diff", "--name-only", old, new)[1].splitlines()
-    daemon = any(c.startswith(DAEMON_PATHS) for c in changed)
-    app = any(c.startswith(APP_PATHS) for c in changed)
+    daemon, app = touches(changed, DAEMON_PATHS), touches(changed, APP_PATHS)
     relaunch = relaunch and real_box(box)
-    env = {**os.environ, "PATH": f"{HOME}/.cargo/bin:{os.environ.get('PATH', '')}"}
+    env = {**os.environ, "PATH": f"{HOME}/.cargo/bin:{os.environ.get('PATH', '')}", "AGENT_BOX_SETTINGS_DIR": str(box.settings)}
     out_all, what = [], []
     if daemon:
         code, out = sh(boxed_cargo(box, "build", "--release", "-p", "agent-boxd"), cwd=box.repo / "rust", env=env, timeout=3600)

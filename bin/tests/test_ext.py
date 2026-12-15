@@ -35,11 +35,13 @@ class Ext(unittest.TestCase):
             (d / "daemon").mkdir()
             (d / "daemon/Cargo.toml").write_text(f'[package]\nname = "abox-ext-{name}-daemon"\n')
 
-    def run_ext(self, *a):
+    def run_ext(self, *a, **more):
         env = {**os.environ, "AGENT_BOX_HOME": str(self.home), "AGENT_BOX_SETTINGS_DIR": str(self.settings),
                "PATH": f"{self.root / 'tools'}:{os.environ['PATH']}"}
         env.pop("ABOX_CARGO_WRAP", None)
+        env.pop("ABOX_LAYERS", None)
         env.pop("CARGO_TARGET_DIR", None)
+        env.update(more)
         return subprocess.run([sys.executable, str(self.root / "bin/ext"), *a], capture_output=True, text=True, env=env)
 
     def write(self, f, v):
@@ -50,8 +52,8 @@ class Ext(unittest.TestCase):
         """What `list --layers` names."""
         return self.ok("list", "--layers").split()[::2]
 
-    def ok(self, *a):
-        r = self.run_ext(*a)
+    def ok(self, *a, **env):
+        r = self.run_ext(*a, **env)
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout
 
@@ -132,11 +134,11 @@ class Ext(unittest.TestCase):
         self.assertEqual(self.names(), [])
         self.assertEqual(self.ok("list"), "")
 
-    def cargo(self, *a):
+    def cargo(self, *a, **env):
         """`ext cargo`, with a cargo that writes down how it was called."""
         self.write(self.root / "tools/cargo", f'#!/bin/sh\npwd > "{self.root}/called"\nprintf "%s\\n" "$@" >> "{self.root}/called"\n')
         (self.root / "tools/cargo").chmod(0o755)
-        self.ok("cargo", *a)
+        self.ok("cargo", *a, **env)
         return (self.root / "called").read_text().splitlines()
 
     def test_cargo_builds_what_the_layers_need_and_leaves_the_checkout_alone(self):
@@ -158,6 +160,27 @@ class Ext(unittest.TestCase):
         self.cargo("build")
         self.assertEqual((boxed / "exts/src/lib.rs").stat().st_mtime_ns, stamp)
         self.assertTrue((boxed / "new/Cargo.toml").exists())
+
+    def test_checkouts_that_share_a_target_folder_keep_out_of_each_others_way(self):
+        self.write(self.settings / "settings.jsonc", {"layers": ["abox-classic"]})
+        shared = self.root / "shared"
+        args = self.cargo("build", "-p", "agent-box-app", CARGO_TARGET_DIR=str(shared))
+        manifest = Path(args[args.index("--manifest-path") + 1])
+        self.assertEqual((args[-1], manifest.parents[2]), (str(shared), shared))
+        self.assertNotEqual(manifest.parents[1].name, "boxed")
+        self.assertFalse((self.rust / "target").exists())
+
+    def test_all_has_every_extension_here(self):
+        self.write(self.settings / "settings.jsonc", {"layers": []})
+        self.assertIn("--manifest-path", self.cargo("--all", "build"))
+        made = (self.rust / "target/boxed/rust/exts/src/lib.rs").read_text()
+        self.assertEqual([n for n in ("page_view", "plain", "terminal") if f"&abox_ext_{n}::EXT" in made], ["page_view", "plain", "terminal"])
+
+    def test_layers_can_be_named_where_the_settings_cannot_be_read(self):
+        self.write(self.settings / "settings.jsonc", {"layers": []})
+        self.assertIn("--manifest-path", self.cargo("build", ABOX_LAYERS="abox-classic"))
+        self.write(self.settings / "settings.jsonc", {"layers": ["abox-classic"]})
+        self.assertNotIn("--manifest-path", self.cargo("build", ABOX_LAYERS=""))
 
     def test_cargo_is_plain_cargo_when_the_list_has_it_all(self):
         self.ok("add", "terminal")
