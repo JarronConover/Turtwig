@@ -40,63 +40,117 @@ class FactoryIngestTests(unittest.TestCase):
             self.assertIn("NEW-1", found)
             self.assertIn("OPT-1", found)
 
-    def test_route_open_needs_prefers_most_specific_and_waits_for_idle(self):
-        snap = {
-            "needs": [{
-                "id": "N-1",
-                "leg_id": "L-1",
-                "feature_id": "F-1",
-                "title": "Use feature flag?",
-                "problem": "Two rollout options.",
-                "options": [{"key": "a", "label": "Flag"}, {"key": "b", "label": "Direct"}],
-            }]
-        }
-        chats_busy_feature = [
-            {"id": "c-meta", "name": "Meta", "alive": True, "scope": "*", "state": "idle"},
-            {"id": "c-feat", "name": "Feat", "alive": True, "scope": "feature:F-1", "state": "working"},
-        ]
-        sent = []
-        marked = []
+    def test_sync_feature_includes_queued_legs_and_preserves_live_worker_claim(self):
+        with tempfile.TemporaryDirectory() as td:
+            ledger = Path(td)
+            (ledger / "F-9.feature.json").write_text(json.dumps({
+                "name": "Past Answers", "slug": "past", "engine": "v2",
+                "short": {"L-1": "index", "L-2": "search", "L-3": "compare"},
+            }))
+            (ledger / "F-9.snapshot.json").write_text(json.dumps({
+                "parent": "F-9",
+                "issues": [
+                    {"id": "L-1", "title": "Index", "status": "Done"},
+                    {"id": "L-2", "title": "Search", "status": "Todo"},
+                    {"id": "L-3", "title": "Compare", "status": "Todo"},
+                    {"id": "F-9", "title": "Parent", "status": "Todo"},
+                ],
+            }))
+            status_rows = {
+                "L-1": {"leg": "L-1", "stage": "merged: deploying & testing", "status": "Done"},
+                "L-2": {"leg": "L-2", "stage": "parked: fix cap (3 sends)", "status": "Todo"},
+                "L-3": {"leg": "L-3", "stage": "todo (stacks on L-2)", "status": "Todo"},
+                "F-9": {"leg": "F-9", "stage": "todo", "status": "Todo"},
+            }
+            labels_out = json.dumps([{
+                "plan": [
+                    {"leg": "L-1", "label": "🚀 index", "stage": "merged: deploying & testing"},
+                    {"leg": "L-2", "label": "🛠️ search", "stage": "parked: fix cap (3 sends)"},
+                ],
+                "watch": {
+                    "L-1": {"stage": "merged: deploying & testing"},
+                    "L-2": {"stage": "parked: fix cap (3 sends)"},
+                },
+            }])
+            existing_legs = {
+                "L-2": {"id": "L-2", "phase": "verifying", "detail": "worker running", "claim_owner": "pid:4242@box", "claim_kind": "fix", "claim_at": time.time()},
+            }
+            calls = []
+            with mock.patch.object(self.mod, "LEDGER_DIR", ledger), \
+                 mock.patch.object(self.mod, "SHIP_PY", ledger / "F-9.feature.json"), \
+                 mock.patch.object(self.mod, "load_status_rows", return_value=(status_rows, "https://linear.app/redo/issue/F-9")), \
+                 mock.patch.object(self.mod, "local_host_tag", return_value="box"), \
+                 mock.patch.object(self.mod, "pid_alive", return_value=True), \
+                 mock.patch.object(self.mod, "find_leg_worktree", return_value=None), \
+                 mock.patch.object(self.mod.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=labels_out, stderr="")), \
+                 mock.patch.object(self.mod, "factory_cmd", side_effect=lambda *a: calls.append(a)):
+                legs = self.mod.sync_feature("F-9", {}, existing_legs=existing_legs, open_needs=[])
+            self.assertEqual([lid for lid, _ in legs], ["L-1", "L-2", "L-3"])
+            by_leg = dict(legs)
+            self.assertEqual(by_leg["L-2"], "verifying", "live worker claim must not be stomped to needs_you")
+            self.assertEqual(by_leg["L-3"], "queued", "queued snapshot legs beyond plan must be synced")
+            self.assertFalse(any(c[0] == "need-post" for c in calls), "active worker leg must not auto-post a need")
 
-        def fake_run(argv, **kw):
-            sent.append(argv)
-            return mock.Mock(returncode=0, stdout="", stderr="")
-
-        with mock.patch.object(self.mod, "run_json", return_value=chats_busy_feature), \
-             mock.patch.object(self.mod.subprocess, "run", side_effect=fake_run), \
-             mock.patch.object(self.mod, "factory_cmd", side_effect=lambda *a: marked.append(a)):
-            self.mod.route_open_needs(snap)
-        # Most specific owner (feature:F-1) is working -> must NOT fall back to Meta or interrupt!
-        self.assertEqual(sent, [])
-        self.assertEqual(marked, [])
-
-        # Once feature:F-1 goes idle, it receives the single raise and marks raised_chat.
-        chats_idle_feature = [
-            {"id": "c-meta", "name": "Meta", "alive": True, "scope": "*", "state": "idle"},
-            {"id": "c-feat", "name": "Feat", "alive": True, "scope": "feature:F-1", "state": "idle"},
-        ]
-        with mock.patch.object(self.mod, "run_json", return_value=chats_idle_feature), \
-             mock.patch.object(self.mod.subprocess, "run", side_effect=fake_run), \
-             mock.patch.object(self.mod, "factory_cmd", side_effect=lambda *a: marked.append(a)):
-            self.mod.route_open_needs(snap)
-        self.assertEqual(len(sent), 1)
-        self.assertEqual(sent[0][2], "c-feat")
-        self.assertEqual(marked, [("need-raised", "N-1", "c-feat")])
+    def test_sync_feature_mac_offline_waits_instead_of_parking(self):
+        with tempfile.TemporaryDirectory() as td:
+            ledger = Path(td)
+            (ledger / "F-7.feature.json").write_text(json.dumps({"name": "Mac", "engine": "v2"}))
+            (ledger / "F-7.snapshot.json").write_text(json.dumps({"parent": "F-7", "issues": [
+                {"id": "L-MAC", "title": "Mac leg", "status": "Todo"},
+                {"id": "L-BOX", "title": "Box leg", "status": "Todo"},
+            ]}))
+            status_rows = {
+                "L-MAC": {"leg": "L-MAC", "stage": "blocked (verify): host_exec to 'mac' timed out", "status": "Todo"},
+                "L-BOX": {"leg": "L-BOX", "stage": "parked: fix cap (3 sends)", "status": "Todo"},
+            }
+            labels_out = json.dumps([{"plan": [], "watch": {}}])
+            existing_legs = {
+                "L-MAC": {"id": "L-MAC", "phase": "verifying", "detail": "Mac snapshot run",
+                          "claim_owner": "pid:77@tj-MacBook-Pro", "claim_kind": "verify", "claim_at": time.time() - 5 * 3600},
+                "L-BOX": {"id": "L-BOX", "phase": "verifying", "detail": "cursor verifying"},
+            }
+            calls = []
+            with mock.patch.object(self.mod, "LEDGER_DIR", ledger), \
+                 mock.patch.object(self.mod, "SHIP_PY", ledger / "F-7.feature.json"), \
+                 mock.patch.object(self.mod, "load_status_rows", return_value=(status_rows, None)), \
+                 mock.patch.object(self.mod, "local_host_tag", return_value="box"), \
+                 mock.patch.object(self.mod.macstate, "local_host_tags", return_value={"box"}), \
+                 mock.patch.object(self.mod.macstate, "offline", return_value=True), \
+                 mock.patch.object(self.mod, "find_leg_worktree", return_value=None), \
+                 mock.patch.object(self.mod.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=labels_out, stderr="")), \
+                 mock.patch.object(self.mod, "factory_cmd", side_effect=lambda *a: calls.append(a)):
+                self.assertTrue(self.mod.leg_claim_alive(existing_legs["L-MAC"]), "an old Mac claim is paused, not dead")
+                legs = dict(self.mod.sync_feature("F-7", {}, existing_legs=existing_legs, open_needs=[]))
+            self.assertEqual(legs["L-MAC"], "verifying", "the Mac leg keeps its phase while the Mac is away")
+            mac_up = next(c for c in calls if c[0] == "upsert-leg" and c[1] == "L-MAC")
+            self.assertEqual(mac_up[mac_up.index("--detail") + 1], "Waiting for the Mac")
+            self.assertEqual(legs["L-BOX"], "needs_you", "box legs still park as before")
+            self.assertEqual([c[2] for c in calls if c[0] == "need-post"], ["L-BOX"], "no need is raised for the Mac leg")
 
     def test_heal_dead_claims_releases_and_marks_drift(self):
         snap = {
-            "legs": [{
-                "id": "L-1",
-                "feature_id": "F-1",
-                "title": "Leg 1",
-                "claim_owner": "pid:999999@box",
-            }]
+            "legs": [
+                {
+                    "id": "L-1",
+                    "feature_id": "F-1",
+                    "title": "Leg 1",
+                    "claim_owner": "pid:999999@box",
+                },
+                {
+                    "id": "L-REMOTE",
+                    "feature_id": "F-1",
+                    "title": "Remote Leg",
+                    "claim_owner": "pid:12345@tj-MacBook-Pro",
+                },
+            ]
         }
         calls = []
-        with mock.patch.object(self.mod, "pid_alive", return_value=False), \
+        with mock.patch.object(self.mod, "local_host_tag", return_value="box"), \
+             mock.patch.object(self.mod, "pid_alive", return_value=False), \
              mock.patch.object(self.mod, "factory_cmd", side_effect=lambda *a: calls.append(a)), \
              mock.patch.object(self.mod.subprocess, "Popen"):
             self.mod.heal_dead_claims(snap)
+        self.assertEqual(len(calls), 2, "remote host claim must not be probed locally")
         self.assertEqual(calls[0], ("release", "L-1", "--owner", "pid:999999@box"))
         self.assertEqual(calls[1][:5], ("upsert-leg", "L-1", "F-1", "Leg 1", "--phase"))
         self.assertEqual(calls[1][5], "drift")
@@ -247,6 +301,119 @@ class FactoryWorkerAndOrchEndToEndTests(unittest.TestCase):
             snap = json.loads(snap_r.stdout)
             self.assertEqual(len(snap["legs"]), 1)
             self.assertIsNone(snap["legs"][0]["claim_owner"], "claim should be released on exit")
+
+
+class FactoryDetailAndBridgeTests(unittest.TestCase):
+    def test_lgtm_linear_blocked_mapping_and_notes(self):
+        ingest = load_script("factory-ingest")
+        self.assertEqual(
+            ingest.lgtm_url("https://gitlab.com/redo/redoapp/product/redo/-/merge_requests/88635"),
+            "https://lgtm.redo.builders/open?url=https%3A%2F%2Fgitlab.com%2Fredo%2Fredoapp%2Fproduct%2Fredo%2F-%2Fmerge_requests%2F88635",
+        )
+        self.assertEqual(ingest.linear_ticket_url("AIOPSUP-943@internal-tools"), "https://linear.app/redo/issue/AIOPSUP-943")
+        self.assertEqual(ingest.map_ship_stage("blocked (fix, cached): findings: F3 not_fixed"), "needs_you")
+        self.assertEqual(ingest.map_ship_stage("ready: for your review"), "for_your_review")
+        self.assertEqual(ingest.map_ship_stage("ready: approval requested"), "awaiting_approval")
+        self.assertEqual(ingest.map_ship_stage("ready: approved"), "ready_to_merge")
+        self.assertEqual(ingest.map_ship_stage("merged: deployed"), "deployed")
+        self.assertEqual(ingest.map_ship_stage("merged: deploying & testing"), "deploying")
+        notes = ingest.build_leg_notes(
+            "blocked (fix, cached): findings: F3 not_fixed",
+            {"notes": ["Linear 'Reviewing' mismatch"], "fix_findings": {"F3": "not_fixed"}, "proxies_open": ["s1"],
+             "after_merge": [{"check": "Check Datadog logs", "done": False}]},
+            {},
+        )
+        self.assertIn("blocked (fix, cached): findings: F3 not_fixed", notes)
+        self.assertIn("Linear 'Reviewing' mismatch", notes)
+        self.assertIn("fix: 1 not fixed", notes)
+        self.assertIn("proxies to accept: 1", notes)
+        self.assertTrue(any("Check Datadog logs" in n for n in notes))
+
+    def test_agent_bridge_resolution_env_and_mcp_protocol(self):
+        bridge = load_script("agent-bridge")
+        self.assertEqual(bridge.resolve_target("opus"), ("claude", "opus"))
+        self.assertEqual(bridge.resolve_target("neon"), ("agy", "gemini-4-neon-high"))
+        self.assertEqual(bridge.resolve_target("agy", "neon-xhigh"), ("agy", "gemini-4-neon-xhigh"))
+
+        with mock.patch.dict(os.environ, {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "abc", "ANTIGRAVITY_FOO": "bar"}):
+            env = bridge.clean_env(1)
+            self.assertNotIn("CLAUDECODE", env)
+            self.assertNotIn("CLAUDE_CODE_SESSION_ID", env)
+            self.assertNotIn("ANTIGRAVITY_FOO", env)
+            self.assertEqual(env["ABOX_BRIDGE_DEPTH"], "1")
+
+        argv_claude = bridge.build_argv("claude", "/bin/claude", "hello", model="opus", session_id="s1", read_only=True, effort="high")
+        self.assertIn("--permission-mode", argv_claude)
+        self.assertIn("plan", argv_claude)
+        self.assertIn("--resume", argv_claude)
+        self.assertIn("opus", argv_claude)
+
+        argv_agy = bridge.build_argv("agy", "/bin/agy", "hello", model="gemini-4-neon-high", session_id="c1", read_only=False)
+        self.assertIn("--dangerously-skip-permissions", argv_agy)
+        self.assertIn("--conversation", argv_agy)
+
+        # Depth guard stops infinite Neon <-> Opus recursion
+        with mock.patch.dict(os.environ, {"ABOX_BRIDGE_DEPTH": "2"}):
+            res = bridge.run_sync("opus", "loop")
+            self.assertFalse(res["ok"])
+            self.assertIn("depth limit", res["error"])
+
+        # MCP JSON-RPC initialize + tools/list + list_subscription_agents over stdio
+        mcp = load_script("abox-bridge-mcp")
+        init_resp = mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        self.assertEqual(init_resp["result"]["serverInfo"]["name"], "a-box-bridge")
+        list_resp = mcp.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        names = {t["name"] for t in list_resp["result"]["tools"]}
+        self.assertTrue({"ask_opus", "ask_claude", "ask_neon", "delegate_start", "delegate_status", "delegate_wait", "list_subscription_agents"} <= names)
+        with mock.patch.object(mcp.BRIDGE, "run_sync", return_value={"ok": True, "agent": "claude", "model": "opus", "session_id": "sess-9", "result": "Opus did it", "duration_ms": 42}):
+            call_resp = mcp.handle_request({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "ask_opus", "arguments": {"prompt": "fix it"}},
+            })
+            self.assertFalse(call_resp["result"]["isError"])
+            self.assertIn("Opus did it", call_resp["result"]["content"][0]["text"])
+            self.assertIn("session_id=sess-9", call_resp["result"]["content"][0]["text"])
+
+    def test_host_exec_and_cross_host_mcp_tools(self):
+        hexec = load_script("host-exec")
+        self.assertEqual(hexec.normalize_host("laptop"), "mac")
+        self.assertEqual(hexec.normalize_host("cloud"), "box")
+        self.assertEqual(hexec.normalize_host("mac"), "mac")
+        self.assertEqual(hexec.normalize_host("box"), "box")
+
+        mcp = load_script("abox-bridge-mcp")
+        list_resp = mcp.handle_request({"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}})
+        names = {t["name"] for t in list_resp["result"]["tools"]}
+        self.assertTrue({
+            "run_on_host", "run_on_host_start", "host_job_status",
+            "host_job_wait", "read_host_file", "write_host_file", "list_hosts",
+        } <= names)
+
+        with mock.patch.object(
+            mcp.HOST_EXEC, "exec_on_host",
+            return_value={"ok": True, "host": "mac", "code": 0, "stdout": "Darwin\n", "stderr": "", "duration_ms": 12},
+        ) as m_exec:
+            resp = mcp.handle_request({
+                "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                "params": {"name": "run_on_host", "arguments": {"host": "mac", "command": "uname"}},
+            })
+            self.assertFalse(resp["result"]["isError"])
+            self.assertIn("Darwin", resp["result"]["content"][0]["text"])
+            m_exec.assert_called_once()
+
+        # ask_opus with remote host routes through HOST_EXEC.exec_on_host
+        remote_json = json.dumps({"ok": True, "agent": "claude", "model": "opus", "session_id": "s-mac", "result": "Built on Mac", "duration_ms": 99})
+        with mock.patch.object(mcp.HOST_EXEC.abxcfg, "host_id", return_value="box"), \
+             mock.patch.object(mcp.HOST_EXEC, "exec_on_host", return_value={"ok": True, "host": "mac", "code": 0, "stdout": remote_json, "stderr": ""}) as m_rem:
+            resp = mcp.handle_request({
+                "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                "params": {"name": "ask_opus", "arguments": {"host": "mac", "prompt": "build app"}},
+            })
+            self.assertFalse(resp["result"]["isError"])
+            self.assertIn("Built on Mac", resp["result"]["content"][0]["text"])
+            self.assertEqual(m_rem.call_args[0][0], "mac")
+
+
 
 
 if __name__ == "__main__":

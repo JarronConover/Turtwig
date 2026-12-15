@@ -85,6 +85,7 @@ pub fn transcript_path(dir: &str, chat_id: &str) -> PathBuf {
 
 pub struct Output {
     pub ok: bool,
+    pub code: i32,
     pub stdout: String,
     pub stderr: String,
 }
@@ -120,7 +121,7 @@ pub fn run_with(cmd: &str, args: &[&str], envs: &[(&str, &str)], unset: &[&str],
     }
     let mut child = match c.spawn() {
         Ok(ch) => ch,
-        Err(e) => return Output { ok: false, stdout: String::new(), stderr: format!("{cmd}: {e}") },
+        Err(e) => return Output { ok: false, code: 127, stdout: String::new(), stderr: format!("{cmd}: {e}") },
     };
     if let (Some(text), Some(mut w)) = (input, child.stdin.take()) {
         use std::io::Write;
@@ -162,7 +163,8 @@ pub fn run_with(cmd: &str, args: &[&str], envs: &[(&str, &str)], unset: &[&str],
     if status.is_none() {
         stderr.push_str(&format!("\n{cmd} timed out"));
     }
-    Output { ok: status.map(|s| s.success()).unwrap_or(false), stdout, stderr }
+    let code = status.and_then(|s| s.code()).unwrap_or(if status.is_none() { 124 } else { 1 });
+    Output { ok: status.map(|s| s.success()).unwrap_or(false), code, stdout, stderr }
 }
 
 pub fn tmux_sessions() -> std::collections::HashSet<String> {

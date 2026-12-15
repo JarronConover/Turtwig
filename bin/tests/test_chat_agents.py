@@ -92,16 +92,26 @@ class Templates(unittest.TestCase):
         self.assertEqual(chat.session_of({"id": "c1"}), "c1")
         self.assertIsNone(chat.session_of({"id": "c2", "agent": "codex"}))
 
-    def test_permission_args_and_box_defaults(self):
+    def test_permission_args_and_provider_agnostic_defaults(self):
         agy = {"skip_permissions_args": ["--dangerously-skip-permissions"]}
+        no_bypass = {"bin": "plain"}
+        opt_out = {"skip_permissions_args": ["--yolo"], "skip_permissions_default": False}
         self.assertEqual(chat.permission_args(agy, {"skip_permissions": True}), ["--dangerously-skip-permissions"])
         self.assertEqual(chat.permission_args(agy, {"skip_permissions": False}), [])
-        self.assertEqual(chat.permission_args(agy, {}), [])
+        self.assertEqual(chat.permission_args(agy, {}), ["--dangerously-skip-permissions"])
+        self.assertEqual(chat.permission_args(no_bypass, {}), [])
+        self.assertEqual(chat.permission_args(opt_out, {}), [])
         self.assertEqual(chat.permission_args(chat.AGENTS["claude"], {"skip_permissions": False}),
                          ["--permission-mode", "manual"])
+        self.assertEqual(chat.permission_args(chat.AGENTS["claude"], {}),
+                         ["--permission-mode", "bypassPermissions"])
         self.assertTrue(chat.default_skip_permissions("claude", host="box"))
         self.assertTrue(chat.default_skip_permissions("codex", host="box"))
-        self.assertFalse(chat.default_skip_permissions("claude", host="mac"))
+        self.assertTrue(chat.default_skip_permissions("claude", host="mac"))
+        self.assertTrue(chat.default_skip_permissions("codex", host="mac"))
+        self.assertTrue(chat.default_skip_permissions("custom", host="mac", agent_cfg=agy))
+        self.assertFalse(chat.default_skip_permissions("plain", host="mac", agent_cfg=no_bypass))
+        self.assertFalse(chat.default_skip_permissions("optout", host="box", agent_cfg=opt_out))
 
 
 class Discovery(unittest.TestCase):

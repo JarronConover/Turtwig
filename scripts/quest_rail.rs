@@ -7,15 +7,19 @@ Consumes live `.factory` state pushed by `agent-boxd` (zero UI polling):
 */
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 struct UiState {
     level: String, // "overall" | "feature" | "leg"
+    tab: String,   // "active" | "completed"
     active_feature: String,
     active_leg: String,
     open: bool,
     orch_open: bool,
     leg_details_open: bool,
+    collapsed_features: HashSet<String>,
+    collapsed_legs: HashSet<String>,
+    skip_next_follow: bool,
     hovered_leg: Option<String>,
     last_selected_wt: String,
     last_selected_chat: String,
@@ -36,11 +40,15 @@ impl Default for UiState {
     fn default() -> Self {
         Self {
             level: "feature".into(),
+            tab: "active".into(),
             active_feature: String::new(),
             active_leg: String::new(),
             open: true,
             orch_open: false,
             leg_details_open: false,
+            collapsed_features: HashSet::new(),
+            collapsed_legs: HashSet::new(),
+            skip_next_follow: false,
             hovered_leg: None,
             last_selected_wt: String::new(),
             last_selected_chat: String::new(),
@@ -196,6 +204,12 @@ fn follow_selection(ctx: &Value) {
 
     UI.with(|c| {
         let mut st = c.borrow_mut();
+        if st.skip_next_follow {
+            st.skip_next_follow = false;
+            st.last_selected_wt = wt_path.clone();
+            st.last_selected_chat = chat_id.clone();
+            return;
+        }
         if st.last_selected_wt == wt_path && st.last_selected_chat == chat_id {
             return;
         }
@@ -343,16 +357,46 @@ fn publish(ctx: &Value) {
         let meta_chat_state = meta_chat.and_then(|c| c["state"].as_str()).unwrap_or("");
         let meta_chat_selected = meta_chat.and_then(|c| c["id"].as_str()) == Some(selected_chat_id) && !selected_chat_id.is_empty();
 
+        let feature_order: Vec<String> = factory["feature_order"]
+            .as_array()
+            .unwrap_or(&empty_vec)
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        let has_custom_order = !feature_order.is_empty();
+
+        // Sort raw features first so both Quest Rail `features` and Sidebar `main_chats` share TJ's priority order.
+        let mut sorted_features: Vec<&Value> = raw_features.iter().collect();
+        sorted_features.sort_by_key(|f| {
+            let fid = f["id"].as_str().unwrap_or("");
+            let pos = feature_order.iter().position(|x| x == fid);
+            let needs = f["needs_count"].as_u64().unwrap_or(0);
+            let active = f["active_count"].as_u64().unwrap_or(0);
+            let total = f["total_count"].as_u64().unwrap_or(0);
+            let rank = if needs > 0 {
+                0u8
+            } else if active > 0 {
+                1
+            } else if total > 0 {
+                2
+            } else {
+                3
+            };
+            (pos.is_none(), pos.unwrap_or(usize::MAX), rank, std::cmp::Reverse(needs), f["name"].as_str().unwrap_or("").to_string())
+        });
+
         let mut main_chats_out: Vec<Value> = Vec::new();
         let mut section_main_map = ab::serde_json::Map::new();
         let mut features_out = Vec::new();
-        for f in raw_features {
+        for f in sorted_features {
             let fid = f["id"].as_str().unwrap_or("");
             let fname = f["name"].as_str().unwrap_or(fid);
             let tone = f["tone"].as_str().unwrap_or("working");
             let ready = f["ready_count"].as_u64().unwrap_or(0);
             let total = f["total_count"].as_u64().unwrap_or(0);
             let since = f["status_since"].as_f64().unwrap_or(now);
+            let flinear = f["linear_url"].as_str().unwrap_or("");
             let want_scope = format!("feature:{fid}");
             let main_chat = find_main_chat_info(&want_scope, f["orch_chat_id"].as_str());
             let has_main_chat = main_chat.is_some();
@@ -408,13 +452,14 @@ fn publish(ctx: &Value) {
                     })
                 })
                 .collect();
-            features_out.push(json!({
+            let mut feat_val = json!({
                 "id": fid,
                 "name": f["name"],
                 "needs": f["needs_count"],
                 "active": f["active_count"],
                 "ready": ready,
                 "total": total,
+                "legs_label": if total == 1 { "1 leg".to_string() } else { format!("{total} legs") },
                 "fraction": format!("{ready}/{total}"),
                 "feature_status": f["status"],
                 "icon": f["icon"],
@@ -427,27 +472,21 @@ fn publish(ctx: &Value) {
                 "orch_state": f["orch_state"],
                 "orch_passes": f["orch_passes"],
                 "orch_log": f["orch_log"],
-                "has_main_chat": has_main_chat,
-                "main_chat_alive": main_chat_alive,
-                "selected": fid == st.active_feature,
-            }));
+            });
+            let fstatus = f["status"].as_str().unwrap_or("");
+            let is_completed = matches!(fstatus, "Deployed" | "Shipped");
+            let collapsed = st.collapsed_features.contains(fid);
+            if let Some(fm) = feat_val.as_object_mut() {
+                fm.insert("has_main_chat".into(), json!(has_main_chat));
+                fm.insert("main_chat_alive".into(), json!(main_chat_alive));
+                fm.insert("selected".into(), json!(fid == st.active_feature));
+                fm.insert("linear_url".into(), json!(flinear));
+                fm.insert("has_linear".into(), json!(!flinear.is_empty()));
+                fm.insert("is_completed".into(), json!(is_completed));
+                fm.insert("collapsed".into(), json!(collapsed));
+            }
+            features_out.push(feat_val);
         }
-        // Order Overall view by urgency: Needs decision -> In flight -> Ready to ship -> Shipped.
-        features_out.sort_by_key(|f| {
-            let needs = f["needs"].as_u64().unwrap_or(0);
-            let active = f["active"].as_u64().unwrap_or(0);
-            let total = f["total"].as_u64().unwrap_or(0);
-            let rank = if needs > 0 {
-                0u8
-            } else if active > 0 {
-                1
-            } else if total > 0 {
-                2
-            } else {
-                3
-            };
-            (rank, std::cmp::Reverse(needs), f["name"].as_str().unwrap_or("").to_string())
-        });
 
         let b = st.beat;
         let build_leg = |l: &Value, focused: bool| -> Value {
@@ -510,6 +549,114 @@ fn publish(ctx: &Value) {
             let mr_text = l["mr_number"].as_u64().map(|n| format!("!{n}")).unwrap_or_else(|| "—".into());
             let total_mins = ((now - created).max(0.0) / 60.0) as u64;
             let round = l["round"].as_u64().unwrap_or(1);
+
+            let mr_url = l["mr_url"].as_str().unwrap_or("");
+            let lgtm_url = l["lgtm_url"].as_str().filter(|s| !s.is_empty()).unwrap_or(mr_url);
+            let has_lgtm = !lgtm_url.is_empty();
+            let mr_draft = l["mr_draft"].as_bool().unwrap_or(false);
+            let mr_approved = l["mr_approved"].as_bool().unwrap_or(false);
+            let mr_tooltip = if has_lgtm {
+                let state_tag = if mr_approved {
+                    " · approved"
+                } else if mr_draft {
+                    " · draft"
+                } else {
+                    " · ready"
+                };
+                format!("Open {mr_text} in LGTM{state_tag}")
+            } else {
+                String::new()
+            };
+
+            let linear_url = l["linear_url"].as_str().unwrap_or("");
+            let has_linear = !linear_url.is_empty();
+            let linear_status = l["linear_status"].as_str().unwrap_or("");
+            let linear_tooltip = if !linear_status.is_empty() {
+                format!("Linear: {id} · {linear_status}")
+            } else {
+                format!("Open {id} in Linear")
+            };
+
+            let cursor_url = l["cursor_url"].as_str().unwrap_or("");
+            let has_cursor = !cursor_url.is_empty();
+
+            let ci_str = l["ci"].as_str().unwrap_or("");
+            let ci_url = l["ci_url"].as_str().unwrap_or("");
+            let has_ci = !ci_str.is_empty();
+            let has_ci_url = !ci_url.is_empty();
+            let (ci_icon, ci_color) = match ci_str.to_ascii_lowercase().as_str() {
+                "success" | "passed" => ("circle-check", "@success"),
+                "failed" | "canceled" => ("circle-x", "@danger"),
+                "running" | "pending" | "created" | "preparing" => ("loader", "@accent"),
+                _ => ("gitlab", "@text_muted"),
+            };
+            let ci_tooltip = if has_ci_url {
+                format!("CI: {ci_str} · click to open pipeline in LGTM")
+            } else {
+                format!("CI: {ci_str}")
+            };
+
+            let base_branch = l["base_branch"].as_str().unwrap_or("");
+            let is_stacked = !base_branch.is_empty() && base_branch != "main";
+            let base_tooltip = format!("Base: {base_branch}");
+
+            let review_verdict = l["review_verdict"].as_str().unwrap_or("");
+            let review_stale = l["review_stale"].as_bool().unwrap_or(false);
+            let open_decides = l["open_decides"].as_u64().unwrap_or(0);
+            let proxies_open = l["proxies_open"].as_u64().unwrap_or(0);
+            let has_review = !review_verdict.is_empty();
+            let review_color = match review_verdict {
+                "clean" => if review_stale { "@text_muted" } else { "@success" },
+                "decide" => "@warning",
+                "fix" => "@danger",
+                _ => "@text_muted",
+            };
+            let review_badge = if review_stale { format!("r{round}*") } else { format!("r{round}") };
+            let mut review_tip = format!("Review r{round}: {review_verdict}");
+            if review_stale {
+                review_tip.push_str(" (head moved)");
+            }
+            if open_decides > 0 {
+                review_tip.push_str(&format!(" · {open_decides} decide open"));
+            }
+            if proxies_open > 0 {
+                review_tip.push_str(&format!(" · {proxies_open} proxies to accept"));
+            }
+
+            let am_open = l["after_merge_open"].as_u64().unwrap_or(0);
+            let am_total = l["after_merge_total"].as_u64().unwrap_or(0);
+            let has_after_merge = am_total > 0;
+            let am_done = am_total.saturating_sub(am_open);
+            let am_label = format!("{am_done}/{am_total}");
+            let am_color = if am_open > 0 { "@warning" } else { "@success" };
+            let am_tooltip = format!("After Merge: {am_open} of {am_total} open");
+
+            let notes_vec: Vec<String> = l["notes"]
+                .as_array()
+                .unwrap_or(&empty_vec)
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            let notes_count = notes_vec.len();
+            let has_notes = !notes_vec.is_empty();
+            let notes_tooltip = if has_notes {
+                notes_vec.iter().map(|n| format!("• {n}")).collect::<Vec<_>>().join("\n")
+            } else {
+                String::new()
+            };
+
+            let repo_str = l["repo"].as_str().unwrap_or("redo");
+            let is_other_repo = !repo_str.is_empty() && repo_str != "redo";
+            let repo_short = match repo_str {
+                "internal-tools" => "tools",
+                "redo-data" => "data",
+                other => other,
+            };
+            let has_action_bar = has_lgtm || has_linear || has_cursor || has_ci || has_review
+                || is_stacked || has_after_merge || has_notes || is_other_repo;
+
             let history: Vec<Value> = l["history"]
                 .as_array()
                 .unwrap_or(&empty_vec)
@@ -547,19 +694,58 @@ fn publish(ctx: &Value) {
                 "elapsed": fmt_clock(now - since),
                 "meta": format!("r{round} · {total_mins}m"),
                 "mr": mr_text,
-                "mr_url": l["mr_url"],
-                "ci": l["ci"].as_str().unwrap_or(""),
+                "mr_url": mr_url,
+                "ci": ci_str,
                 "worker": l["worker"].as_str().unwrap_or(""),
                 "detail": l["detail"].as_str().unwrap_or(""),
                 "focused": focused,
             });
             if let Some(m) = leg_val.as_object_mut() {
+                m.insert("lgtm_url".into(), json!(lgtm_url));
+                m.insert("has_lgtm".into(), json!(has_lgtm));
+                m.insert("mr_draft".into(), json!(mr_draft));
+                m.insert("mr_approved".into(), json!(mr_approved));
+                m.insert("mr_tooltip".into(), json!(mr_tooltip));
+                m.insert("linear_url".into(), json!(linear_url));
+                m.insert("has_linear".into(), json!(has_linear));
+                m.insert("linear_status".into(), json!(linear_status));
+                m.insert("linear_tooltip".into(), json!(linear_tooltip));
+                m.insert("cursor_url".into(), json!(cursor_url));
+                m.insert("has_cursor".into(), json!(has_cursor));
+                m.insert("ci_url".into(), json!(ci_url));
+                m.insert("has_ci".into(), json!(has_ci));
+                m.insert("has_ci_url".into(), json!(has_ci_url));
+                m.insert("ci_icon".into(), json!(ci_icon));
+                m.insert("ci_color".into(), json!(ci_color));
+                m.insert("ci_tooltip".into(), json!(ci_tooltip));
+                m.insert("base_branch".into(), json!(base_branch));
+                m.insert("is_stacked".into(), json!(is_stacked));
+                m.insert("base_tooltip".into(), json!(base_tooltip));
+                m.insert("review_verdict".into(), json!(review_verdict));
+                m.insert("has_review".into(), json!(has_review));
+                m.insert("review_badge".into(), json!(review_badge));
+                m.insert("review_color".into(), json!(review_color));
+                m.insert("review_tooltip".into(), json!(review_tip));
+                m.insert("open_decides".into(), json!(open_decides));
+                m.insert("has_decides".into(), json!(open_decides > 0));
+                m.insert("has_after_merge".into(), json!(has_after_merge));
+                m.insert("am_label".into(), json!(am_label));
+                m.insert("am_color".into(), json!(am_color));
+                m.insert("am_tooltip".into(), json!(am_tooltip));
+                m.insert("notes".into(), json!(notes_vec));
+                m.insert("notes_count".into(), json!(notes_count));
+                m.insert("has_notes".into(), json!(has_notes));
+                m.insert("notes_tooltip".into(), json!(notes_tooltip));
+                m.insert("is_other_repo".into(), json!(is_other_repo));
+                m.insert("repo_short".into(), json!(repo_short));
+                m.insert("has_action_bar".into(), json!(has_action_bar));
                 m.insert("branch".into(), json!(l["branch"].as_str().unwrap_or("—")));
                 m.insert("worktree_path".into(), json!(l["worktree_path"].as_str().unwrap_or("")));
                 m.insert("claim_owner".into(), json!(l["claim_owner"].as_str().unwrap_or("")));
                 m.insert("has_history".into(), json!(!history.is_empty()));
                 m.insert("history".into(), json!(history));
                 m.insert("details_open".into(), json!(st.leg_details_open));
+                m.insert("collapsed".into(), json!(st.collapsed_legs.contains(id)));
                 m.insert("hovered".into(), json!(st.hovered_leg.as_deref() == Some(id)));
                 m.insert("has_need".into(), json!(open_need.is_some()));
                 m.insert("need_id".into(), json!(need_id));
@@ -600,6 +786,27 @@ fn publish(ctx: &Value) {
 
         let orch_live = current_feature["orch_state"].as_str() == Some("live");
 
+        let active_features: Vec<Value> = features_out
+            .iter()
+            .filter(|f| f["is_completed"].as_bool() != Some(true))
+            .cloned()
+            .collect();
+        let completed_features: Vec<Value> = features_out
+            .iter()
+            .filter(|f| f["is_completed"].as_bool() == Some(true))
+            .cloned()
+            .collect();
+        let visible_features: Vec<Value> = if st.tab == "completed" {
+            completed_features.clone()
+        } else {
+            active_features.clone()
+        };
+        let all_cards_collapsed = if st.level == "overall" {
+            !visible_features.is_empty() && visible_features.iter().all(|f| f["collapsed"].as_bool() == Some(true))
+        } else {
+            !feature_legs.is_empty() && feature_legs.iter().all(|l| l["collapsed"].as_bool() == Some(true))
+        };
+
         let mut quest_val = json!({
             "has_data": !features_out.is_empty(),
             "level": st.level,
@@ -607,7 +814,7 @@ fn publish(ctx: &Value) {
             "is_feature": st.level == "feature",
             "is_leg": st.level == "leg",
             "open": st.open,
-            "features": features_out,
+            "features": visible_features,
             "feature": current_feature,
             "feature_legs": feature_legs,
             "leg": focused_leg,
@@ -615,6 +822,7 @@ fn publish(ctx: &Value) {
             "pending_reload": pending_reload,
             "pending_reload_note": pending_reload_note,
             "last_sync": if last_sync_at > 0.0 { fmt_clock(now - last_sync_at) } else { "—".into() },
+            "sync_stale": last_sync_at <= 0.0 || now - last_sync_at > 300.0,
             "impact_global_flash": st.impact_global == 1,
             "impact_global_any": st.impact_global > 0,
             "impact_global_label": st.impact_global_label,
@@ -632,6 +840,14 @@ fn publish(ctx: &Value) {
             m.insert("meta_chat_selected".into(), json!(meta_chat_selected));
             m.insert("main_chats".into(), json!(main_chats_out));
             m.insert("section_main".into(), Value::Object(section_main_map));
+            m.insert("has_custom_order".into(), json!(has_custom_order));
+            m.insert("tab".into(), json!(st.tab));
+            m.insert("is_active_tab".into(), json!(st.tab != "completed"));
+            m.insert("is_completed_tab".into(), json!(st.tab == "completed"));
+            m.insert("active_count".into(), json!(active_features.len()));
+            m.insert("completed_count".into(), json!(completed_features.len()));
+            m.insert("has_completed".into(), json!(!completed_features.is_empty()));
+            m.insert("all_collapsed".into(), json!(all_cards_collapsed));
         }
         ab::data("quest", quest_val);
     });
@@ -710,16 +926,180 @@ fn init() {
 
     ab::action("quest.go_leg", |args, ctx| {
         let lid = args["id"].as_str().unwrap_or("").to_string();
+        let jump = args["jump"].as_bool().unwrap_or(false);
+        let mut jump_action: Option<Value> = None;
         UI.with(|c| {
             let mut st = c.borrow_mut();
             if let Some(l) = ctx["factory"]["legs"].as_array().and_then(|a| a.iter().find(|x| x["id"].as_str() == Some(lid.as_str()))) {
-                st.active_feature = l["feature_id"].as_str().unwrap_or("").to_string();
+                let fid = l["feature_id"].as_str().unwrap_or("").to_string();
+                st.active_feature = fid.clone();
                 if st.active_leg != lid {
                     st.leg_details_open = false;
                 }
-                st.active_leg = lid;
+                st.active_leg = lid.clone();
                 st.level = "leg".into();
                 st.open = true;
+
+                if jump {
+                    let phase = l["phase"].as_str().unwrap_or("");
+                    let lgtm = l["lgtm_url"].as_str().filter(|s| !s.is_empty()).or_else(|| l["mr_url"].as_str().filter(|s| !s.is_empty()));
+                    let wt = l["worktree_path"].as_str().filter(|s| !s.is_empty());
+                    let has_open_need = ctx["factory"]["needs"]
+                        .as_array()
+                        .is_some_and(|arr| arr.iter().any(|n| n["leg_id"].as_str() == Some(lid.as_str())));
+
+                    // Check if the leg's worktree exists in a.box and whether it has an actively waiting chat.
+                    let wt_entry = wt.and_then(|p| {
+                        ctx["worktrees"]
+                            .as_array()
+                            .and_then(|arr| arr.iter().find(|w| w["path"].as_str() == Some(p)))
+                    });
+                    let wt_has_waiting_chat = wt_entry.is_some_and(|w| {
+                        w["chat_ids"].as_array().is_some_and(|cids| {
+                            ctx["chats"].as_array().is_some_and(|chats| {
+                                chats.iter().any(|ch| {
+                                    cids.iter().any(|cid| cid.as_str() == ch["id"].as_str())
+                                        && ch["state"].as_str() == Some("waiting")
+                                })
+                            })
+                        })
+                    });
+
+                    if matches!(phase, "for_your_review" | "ready_to_merge") {
+                        if let Some(url) = lgtm {
+                            jump_action = Some(json!({ "do": "open", "url": url }));
+                        } else if wt_entry.is_some() {
+                            st.skip_next_follow = true;
+                            jump_action = Some(json!({ "do": "select", "worktree": wt.unwrap() }));
+                        }
+                    } else if matches!(phase, "needs_you" | "drift") || has_open_need {
+                        if wt_has_waiting_chat {
+                            st.skip_next_follow = true;
+                            jump_action = Some(json!({ "do": "select", "worktree": wt.unwrap() }));
+                        } else if !fid.is_empty() {
+                            // Jump right into the feature's Main chat while keeping Level 2 pinned on this leg's blocker card!
+                            st.skip_next_follow = true;
+                            jump_action = Some(json!({ "do": "factory.open_main", "feature": fid }));
+                        } else if let Some(url) = lgtm {
+                            jump_action = Some(json!({ "do": "open", "url": url }));
+                        }
+                    } else if wt_entry.is_some() {
+                        st.skip_next_follow = true;
+                        jump_action = Some(json!({ "do": "select", "worktree": wt.unwrap() }));
+                    }
+                }
+            }
+        });
+        if let Some(act) = jump_action {
+            ab::run(act);
+        }
+        publish(&ctx);
+    });
+
+    ab::action("quest.open_feature_needs", |args, ctx| {
+        let fid = args["id"].as_str().unwrap_or("").to_string();
+        let first_leg = ctx["factory"]["legs"].as_array().and_then(|arr| {
+            arr.iter()
+                .find(|l| {
+                    l["feature_id"].as_str() == Some(fid.as_str())
+                        && matches!(l["phase"].as_str(), Some("needs_you" | "for_your_review" | "drift" | "ready_to_merge"))
+                })
+                .and_then(|l| l["id"].as_str())
+                .map(str::to_string)
+        });
+        if let Some(lid) = first_leg {
+            ab::run(json!({ "do": "quest.go_leg", "id": lid, "jump": true }));
+        } else if !fid.is_empty() {
+            ab::run(json!({ "do": "quest.go_feature", "id": fid }));
+        }
+    });
+
+    ab::action("quest.tab_active", |_, ctx| {
+        UI.with(|c| {
+            let mut st = c.borrow_mut();
+            st.tab = "active".into();
+            st.level = "overall".into();
+        });
+        publish(&ctx);
+    });
+
+    ab::action("quest.tab_completed", |_, ctx| {
+        UI.with(|c| {
+            let mut st = c.borrow_mut();
+            st.tab = "completed".into();
+            st.level = "overall".into();
+        });
+        publish(&ctx);
+    });
+
+    ab::action("quest.toggle_feature_collapse", |args, ctx| {
+        let fid = args["id"].as_str().unwrap_or("").to_string();
+        if !fid.is_empty() {
+            UI.with(|c| {
+                let mut st = c.borrow_mut();
+                if !st.collapsed_features.remove(&fid) {
+                    st.collapsed_features.insert(fid);
+                }
+            });
+            publish(&ctx);
+        }
+    });
+
+    ab::action("quest.toggle_leg_collapse", |args, ctx| {
+        let lid = args["id"].as_str().unwrap_or("").to_string();
+        if !lid.is_empty() {
+            UI.with(|c| {
+                let mut st = c.borrow_mut();
+                if !st.collapsed_legs.remove(&lid) {
+                    st.collapsed_legs.insert(lid);
+                }
+            });
+            publish(&ctx);
+        }
+    });
+
+    ab::action("quest.toggle_all_cards", |_, ctx| {
+        UI.with(|c| {
+            let mut st = c.borrow_mut();
+            if st.level == "overall" {
+                let ids: Vec<String> = ctx["factory"]["features"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|f| {
+                        let done = matches!(f["status"].as_str(), Some("Deployed" | "Shipped"));
+                        if st.tab == "completed" { done } else { !done }
+                    })
+                    .filter_map(|f| f["id"].as_str().map(str::to_string))
+                    .collect();
+                let all_closed = !ids.is_empty() && ids.iter().all(|id| st.collapsed_features.contains(id));
+                if all_closed {
+                    for id in ids {
+                        st.collapsed_features.remove(&id);
+                    }
+                } else {
+                    for id in ids {
+                        st.collapsed_features.insert(id);
+                    }
+                }
+            } else {
+                let ids: Vec<String> = ctx["factory"]["legs"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|l| l["feature_id"].as_str() == Some(st.active_feature.as_str()) && l["phase"].as_str() != Some("done"))
+                    .filter_map(|l| l["id"].as_str().map(str::to_string))
+                    .collect();
+                let all_closed = !ids.is_empty() && ids.iter().all(|id| st.collapsed_legs.contains(id));
+                if all_closed {
+                    for id in ids {
+                        st.collapsed_legs.remove(&id);
+                    }
+                } else {
+                    for id in ids {
+                        st.collapsed_legs.insert(id);
+                    }
+                }
             }
         });
         publish(&ctx);

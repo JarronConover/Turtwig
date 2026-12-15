@@ -217,6 +217,22 @@ class Environment(Config):
             self.assertEqual(out.stdout.strip(), "")
             self.assertTrue((Path(d) / "state" / ".git").is_dir())
 
+    def test_the_box_services_that_must_come_back_do_and_the_store_runner_may_end(self):
+        """The factory sync and the Mac watch run under keepalive. The store runner must not: with none installed it ends at
+        once, and keepalive would start it again forever."""
+        names = [s["name"] for s in abxcfg.BOX_BOOT["services"]]
+        self.assertEqual(len(names), len(set(names)))
+        services = {s["name"]: s for s in abxcfg.BOX_BOOT["services"]}
+        for name, script in (("agent-box-factory", "factory-ingest"), ("agent-box-mac-watch", "mac-watch")):
+            self.assertTrue(services[name].get("restart"), name)
+            self.assertIn(f"/bin/{script} --loop", services[name]["cmd"])
+        self.assertNotIn("restart", services["abox-runner"])
+        cmd = services["abox-runner"]["cmd"].replace("{agent_box_dir}", str(Path(abxcfg.__file__).resolve().parents[1]))
+        with tempfile.TemporaryDirectory() as d:
+            r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=60, env=dict(os.environ, HOME=d))
+            self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+            self.assertEqual(list(Path(d).iterdir()), [])
+
     def test_boot_keeps_the_stores_files_out_of_the_state_repo(self):
         """On a fresh box and on one whose state repo is already there, before store.json is ever written."""
         bin_dir = Path(abxcfg.__file__).parent

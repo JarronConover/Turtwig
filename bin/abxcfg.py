@@ -70,7 +70,7 @@ BOX_BOOT = {
     "bashrc_hook": True,
     "tmux_status_off": True,
     "services": [
-        {"name": "agent-box", "cmd": "{agent_box_dir}/bin/chat supervise 2>&1 | tee -a {agent_home}/log/supervisor.log"},
+        {"name": "agent-box", "restart": True, "cmd": "{agent_box_dir}/bin/chat supervise 2>&1 | tee -a {agent_home}/log/supervisor.log"},
         {"name": "agent-box-web", "cmd": "{agent_box_dir}/bin/dashboard --port 8790 2>&1 | tee -a {agent_home}/log/dashboard.log"},
         {"name": "agent-box-tty", "cmd": "ttyd -i 127.0.0.1 -p 8791 -W -a -t fontSize=13 -t 'fontFamily=ui-monospace,SF Mono,Menlo,monospace' "
                                          "-t 'theme={\"background\":\"#1e1e1f\",\"foreground\":\"#d6d6d8\",\"cursor\":\"#d6d6d8\",\"selectionBackground\":\"#3a4252\"}' "
@@ -82,8 +82,14 @@ BOX_BOOT = {
                                         "--socket={agent_home}/ts/tailscaled.sock --port=0 2>&1 | tee -a {agent_home}/log/ts.log"},
         {"name": "agent-box-gc", "cmd": "{agent_box_dir}/bin/git-gc"},
         {"name": "agent-box-memguard", "cmd": "{agent_box_dir}/bin/memguard"},
-        {"name": "agent-box-factory", "cmd": "{agent_box_dir}/bin/factory-ingest --loop --webhook-port 8795 2>&1 | tee -a {agent_home}/log/factory-ingest.log"},
-        # A store checkout runner installed here (`store-checkout runner install`); ends at once when there is none.
+        # The Quest Rail's deterministic sync: restarted on exit (bin/keepalive) and recreated by `chat supervise`.
+        {"name": "agent-box-factory", "restart": True,
+         "cmd": "{agent_box_dir}/bin/factory-ingest --loop --webhook-port 8795 2>&1 | tee -a {agent_home}/log/factory-ingest.log"},
+        # Mac reachability (bin/macstate.py): Mac-hosted work waits while the laptop is closed, resumes when it's back.
+        {"name": "agent-box-mac-watch", "restart": True,
+         "cmd": "{agent_box_dir}/bin/mac-watch --loop 2>&1 | tee -a {agent_home}/log/mac-watch.log"},
+        # A store checkout runner installed here (`store-checkout runner install`); ends at once when there is none,
+        # so it is not "restart": it loops by itself when there is one.
         {"name": "abox-runner", "cmd": "{agent_box_dir}/bin/store-checkout runner supervise"},
     ],
 }
@@ -144,6 +150,7 @@ LOGS = {
     "supervisor": "~/.agent-box/log/supervisor.log", "boxd-build": "~/.agent-box/log/boxd-build.log",
     "dashboard": "~/.agent-box/log/dashboard.log", "ttyd": "~/.agent-box/log/ttyd.log",
     "phone": "~/.agent-box/log/phone.log", "ts": "~/.agent-box/log/ts.log",
+    "mac-watch": "~/.agent-box/log/mac-watch.log",
 }
 
 ENV_PUSH = {

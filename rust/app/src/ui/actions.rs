@@ -132,6 +132,7 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("ui.hitstop", "{ms?}: trigger a tactile motion freeze-frame (default `motion.hitstop_ms`, 55 ms) before spring motion resumes"),
     ("ui.impact", "{key, kind?: success|warning|accent|danger, label?, hitstop_ms?}: fire a 3-beat hitstop -> flash -> settle impact frame exposed at `.app.impact`"),
     ("factory.open_main", "{feature?}: jump to the feature's Main Session chat (or `*` for Meta Main), creating one if none exists yet"),
+    ("factory.move_feature / factory.reset_order", "{id?, target?, zone?: before|after, index?, delta?}: reorder feature cards in the Quest Rail (drag-and-drop or menu), or reset to urgency order"),
     ("factory.resolve_need / factory.refresh / factory.open_orch / factory.sleep_orch", "optimistic factory status mutations with hitstop and impact frames"),
 ];
 
@@ -422,6 +423,7 @@ impl Workspace {
                                 orch_chat_id: feat.orch_chat_id,
                                 orch_state: Some("dormant".into()),
                                 orch_log_entry: None,
+                                meta: None,
                             },
                             cx,
                         );
@@ -734,6 +736,7 @@ impl Workspace {
                                     orch_chat_id: Some(id.clone()),
                                     orch_state: Some("live".into()),
                                     orch_log_entry: None,
+                                    meta: None,
                                 },
                                 crate::optimistic::Mutation::FactoryOrchState {
                                     feature_id: feat.id,
@@ -786,6 +789,7 @@ impl Workspace {
                                 orch_chat_id: feat.orch_chat_id.clone(),
                                 orch_state: Some("dormant".into()),
                                 orch_log_entry: None,
+                                meta: None,
                             },
                             crate::optimistic::Mutation::FactoryOrchState {
                                 feature_id: feat.id,
@@ -798,6 +802,67 @@ impl Workspace {
                         );
                     }
                 }
+            }
+            "factory.move_feature" => {
+                if let Some(id) = s("id").or_else(|| s("dragged")) {
+                    if let Some(fac) = self.model.factory.as_ref() {
+                        // Start from the currently visible order (custom order first, then urgency).
+                        let custom = &fac.feature_order;
+                        let mut feats: Vec<&agent_box_protocol::FactoryFeature> = fac.features.iter().collect();
+                        feats.sort_by_key(|f| {
+                            let pos = custom.iter().position(|x| x == &f.id);
+                            let rank = if f.needs_count > 0 {
+                                0u8
+                            } else if f.active_count > 0 {
+                                1
+                            } else if f.total_count > 0 {
+                                2
+                            } else {
+                                3
+                            };
+                            (pos.is_none(), pos.unwrap_or(usize::MAX), rank, std::cmp::Reverse(f.needs_count), f.name.clone())
+                        });
+                        let mut order: Vec<String> = feats.into_iter().map(|f| f.id.clone()).collect();
+                        if let Some(from) = order.iter().position(|x| *x == id) {
+                            order.remove(from);
+                            let after = s("zone").as_deref() == Some("after");
+                            let target = s("target").or_else(|| s("before"));
+                            let idx = if let Some(explicit) = a.get("index").and_then(Value::as_u64) {
+                                (explicit as usize).min(order.len())
+                            } else if let Some(delta) = a.get("delta").and_then(Value::as_i64) {
+                                ((from as i64) + delta).clamp(0, order.len() as i64) as usize
+                            } else if let Some(t) = target {
+                                order.iter().position(|x| *x == t).map(|i| i + after as usize).unwrap_or(order.len())
+                            } else {
+                                order.len()
+                            };
+                            order.insert(idx.min(order.len()), id.clone());
+                            let hs = (self.hitstop_ms() / 2).min(30);
+                            self.trigger_impact(id.clone(), "accent".into(), "REORDERED".into(), hs, cx);
+                            self.mutate(
+                                Call::FactoryReorderFeatures { order: order.clone() },
+                                crate::optimistic::Mutation::FactoryReorderFeatures { order },
+                                true,
+                                15.0,
+                                cx,
+                            );
+                            // Deliver immediately in the same frame so Quest Rail & Main Sessions re-sort at 0ms.
+                            self.script_deliver(json!({"type": "event", "name": "model"}), window, cx);
+                        }
+                    }
+                }
+            }
+            "factory.reset_order" => {
+                let hs = (self.hitstop_ms() / 2).min(30);
+                self.trigger_impact("factory:order".into(), "accent".into(), "URGENCY ORDER".into(), hs, cx);
+                self.mutate(
+                    Call::FactoryReorderFeatures { order: vec![] },
+                    crate::optimistic::Mutation::FactoryReorderFeatures { order: vec![] },
+                    true,
+                    15.0,
+                    cx,
+                );
+                self.script_deliver(json!({"type": "event", "name": "model"}), window, cx);
             }
             "history.load" => {
                 let hosts = a.get("hosts").and_then(Value::as_array).map(|h| h.iter().filter_map(Value::as_str).map(str::to_string).collect());

@@ -3,6 +3,7 @@ Requests get a `Response` with the same `id`; the daemon pushes `Event`s at any 
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
@@ -87,6 +88,30 @@ pub enum Call {
     /** Run a shell command on this host (bash -lc, in bin/agent-env): `{code, stdout, stderr}`. For scripts that
     add host-side abilities; off when the `exec_allowed` option is false. */
     Exec { cmd: String, cwd: Option<String>, timeout_secs: Option<u64> },
+    /** Run a shell command on ANY connected host (`mac`, `box`, or local host id). When targeting a remote
+    host without direct SSH (e.g. box -> mac), relays seamlessly over the live `a.box` app connection. */
+    HostExec {
+        host: String,
+        cmd: String,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+        #[serde(default)]
+        env: Option<HashMap<String, String>>,
+    },
+    /** Reply from `a.box.app` carrying the completed result of an `Event::HostExecRequest`. */
+    HostExecReply {
+        req_id: String,
+        ok: bool,
+        code: i32,
+        stdout: String,
+        stderr: String,
+        #[serde(default)]
+        duration_ms: u64,
+        #[serde(default)]
+        error: Option<String>,
+    },
     ProjectMove { repo: String, index: usize },
     /** `{diff, base, from, truncated}`: unified diff text; `base` "uncommitted" (default) or "branch". */
     WorktreeDiff { path: String, base: Option<String> },
@@ -270,6 +295,8 @@ pub enum Call {
         orch_state: Option<String>,
         #[serde(default)]
         orch_log_entry: Option<String>,
+        #[serde(default)]
+        meta: Option<Value>,
     },
     /** Create or update a ticket leg; stamps `phase_since` automatically when `phase` changes. */
     FactoryUpsertLeg {
@@ -301,6 +328,13 @@ pub enum Call {
         scenarios_total: Option<u32>,
         #[serde(default)]
         note: Option<String>,
+        #[serde(default)]
+        meta: Option<Value>,
+    },
+    /** Persist TJ's custom feature card order in the Quest Rail (empty vec resets to urgency order). */
+    FactoryReorderFeatures {
+        #[serde(default)]
+        order: Vec<String>,
     },
     /** Remove a leg from active factory tracking. */
     FactoryDeleteLeg { id: String },
@@ -394,6 +428,18 @@ pub enum Event {
     TermExit { term_id: u64 },
     /** An action an agent on this machine asked the app to run (its settings folder's run.json). */
     AppAction { action: Value },
+    /** Cross-host command execution request relayed through the connected `a.box` app. */
+    HostExecRequest {
+        req_id: String,
+        target_host: String,
+        cmd: String,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+        #[serde(default)]
+        env: Option<HashMap<String, String>>,
+    },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -441,6 +487,8 @@ pub struct FactorySnapshot {
     #[serde(default)]
     pub refresh_requested_at: f64,
     #[serde(default)]
+    pub feature_order: Vec<String>,
+    #[serde(default)]
     pub rev: i64,
 }
 
@@ -464,6 +512,8 @@ pub struct FactoryFeature {
     pub slug: Option<String>,
     #[serde(default)]
     pub section_id: Option<String>,
+    #[serde(default)]
+    pub linear_url: Option<String>,
     #[serde(default)]
     pub orch_chat_id: Option<String>,
     #[serde(default)]
@@ -535,7 +585,37 @@ pub struct FactoryLeg {
     #[serde(default)]
     pub mr_url: Option<String>,
     #[serde(default)]
+    pub lgtm_url: Option<String>,
+    #[serde(default)]
+    pub linear_url: Option<String>,
+    #[serde(default)]
+    pub linear_status: Option<String>,
+    #[serde(default)]
+    pub cursor_url: Option<String>,
+    #[serde(default)]
     pub ci: Option<String>,
+    #[serde(default)]
+    pub ci_url: Option<String>,
+    #[serde(default)]
+    pub base_branch: Option<String>,
+    #[serde(default)]
+    pub mr_draft: bool,
+    #[serde(default)]
+    pub mr_approved: bool,
+    #[serde(default)]
+    pub review_verdict: Option<String>,
+    #[serde(default)]
+    pub review_stale: bool,
+    #[serde(default)]
+    pub open_decides: u32,
+    #[serde(default)]
+    pub proxies_open: u32,
+    #[serde(default)]
+    pub after_merge_open: u32,
+    #[serde(default)]
+    pub after_merge_total: u32,
+    #[serde(default)]
+    pub notes: Vec<String>,
     #[serde(default)]
     pub worker: Option<String>,
     #[serde(default)]

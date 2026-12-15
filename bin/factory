@@ -19,6 +19,7 @@ Commands:
   factory release LEG_ID [--owner OWNER]
   factory set-reload --pending | --clear [--note TEXT]
   factory refresh [--clear-reload]
+  factory synced
 """
 import argparse
 import json
@@ -90,6 +91,7 @@ def main():
     uf.add_argument("--orch-chat")
     uf.add_argument("--orch-state")
     uf.add_argument("--log")
+    uf.add_argument("--meta", help="JSON object of rich feature metadata (e.g. linear_url)")
 
     ul = sub.add_parser("upsert-leg")
     ul.add_argument("id")
@@ -107,6 +109,10 @@ def main():
     ul.add_argument("--detail")
     ul.add_argument("--scenarios", help="DONE/TOTAL e.g. 2/3")
     ul.add_argument("--note")
+    ul.add_argument("--meta", help="JSON object of rich leg metadata (lgtm_url, linear_url, cursor_url, notes, ...)")
+
+    ro = sub.add_parser("reorder-features")
+    ro.add_argument("ids", nargs="*", help="Ordered feature IDs (empty resets to urgency order)")
 
     dl = sub.add_parser("delete-leg")
     dl.add_argument("id")
@@ -151,6 +157,8 @@ def main():
     rf = sub.add_parser("refresh")
     rf.add_argument("--clear-reload", action="store_true")
 
+    sub.add_parser("synced")
+
     a = ap.parse_args()
     if a.cmd == "snapshot":
         return dispatch(["snapshot"])
@@ -158,6 +166,7 @@ def main():
         return dispatch(["upsert-feature"], {
             "id": a.id, "name": a.name, "slug": a.slug, "section_id": a.section,
             "orch_chat_id": a.orch_chat, "orch_state": a.orch_state, "orch_log_entry": a.log,
+            "meta": json.loads(a.meta) if a.meta else None,
         })
     if a.cmd == "upsert-leg":
         sd, st = None, None
@@ -170,7 +179,10 @@ def main():
             "round": a.round, "mr_number": a.mr, "mr_url": a.mr_url, "ci": a.ci,
             "worker": a.worker, "detail": a.detail, "scenarios_done": sd,
             "scenarios_total": st, "note": a.note,
+            "meta": json.loads(a.meta) if a.meta else None,
         })
+    if a.cmd == "reorder-features":
+        return dispatch(["reorder-features"], {"order": a.ids})
     if a.cmd == "delete-leg":
         return dispatch(["delete-leg", a.id])
     if a.cmd == "delete-feature":
@@ -198,6 +210,8 @@ def main():
         return dispatch(["set-reload"], {"pending": pending, "note": a.note})
     if a.cmd == "refresh":
         return dispatch(["refresh"] + (["--clear-reload"] if a.clear_reload else []))
+    if a.cmd == "synced":
+        return dispatch(["synced"])
     return 2
 
 

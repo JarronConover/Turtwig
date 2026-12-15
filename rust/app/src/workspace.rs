@@ -2134,6 +2134,64 @@ impl Workspace {
                 }
                 return;
             }
+            Incoming::Event(Event::HostExecRequest { req_id, target_host, cmd, cwd, timeout_secs, env }) => {
+                let from_host = host.to_string();
+                let allowed = self.settings.get("inspect.host_exec").and_then(Value::as_bool).unwrap_or(true);
+                let reply_remote = self.remote_for_host(&from_host);
+                if !allowed {
+                    reply_remote.send(Call::HostExecReply {
+                        req_id,
+                        ok: false,
+                        code: 1,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        duration_ms: 0,
+                        error: Some("cross-host exec is disabled (inspect.host_exec = false)".into()),
+                    });
+                    return;
+                }
+                let target_remote = self.remote_for_host(&target_host);
+                let wait = Duration::from_secs(timeout_secs.unwrap_or(120).saturating_add(15));
+                let (_id, rx) = target_remote.start_call_with_timeout(
+                    Call::HostExec { host: target_host.clone(), cmd, cwd, timeout_secs, env },
+                    wait,
+                );
+                let t0 = std::time::Instant::now();
+                cx.spawn(async move |_, _| {
+                    let reply = match rx.recv_async().await {
+                        Ok(Ok(val)) => Call::HostExecReply {
+                            req_id,
+                            ok: val.get("ok").and_then(Value::as_bool).unwrap_or_else(|| val.get("code").and_then(Value::as_i64) == Some(0)),
+                            code: val.get("code").and_then(Value::as_i64).unwrap_or(0) as i32,
+                            stdout: val.get("stdout").and_then(Value::as_str).unwrap_or("").to_string(),
+                            stderr: val.get("stderr").and_then(Value::as_str).unwrap_or("").to_string(),
+                            duration_ms: val.get("duration_ms").and_then(Value::as_u64).unwrap_or_else(|| t0.elapsed().as_millis() as u64),
+                            error: val.get("error").and_then(Value::as_str).map(str::to_string),
+                        },
+                        Ok(Err(err)) => Call::HostExecReply {
+                            req_id,
+                            ok: false,
+                            code: 1,
+                            stdout: String::new(),
+                            stderr: String::new(),
+                            duration_ms: t0.elapsed().as_millis() as u64,
+                            error: Some(format!("target host '{target_host}' error: {err}")),
+                        },
+                        Err(_) => Call::HostExecReply {
+                            req_id,
+                            ok: false,
+                            code: 124,
+                            stdout: String::new(),
+                            stderr: String::new(),
+                            duration_ms: t0.elapsed().as_millis() as u64,
+                            error: Some(format!("target host '{target_host}' channel closed")),
+                        },
+                    };
+                    reply_remote.send(reply);
+                })
+                .detach();
+                return;
+            }
             Incoming::Event(Event::AppAction { action }) => {
                 self.log_action(&json!({"from": host, "action": "relayed"}));
                 let req = crate::behavior::parse_request(None, action);
@@ -2537,6 +2595,7 @@ impl Workspace {
             | Call::ChatPermissions { chat_id, .. }
             | Call::ChatSetScope { chat_id, .. }
             | Call::ChatHandoff { chat_id, .. } => self.host_of_chat(chat_id),
+            Call::HostExec { host, .. } => host.clone(),
             Call::FactorySnapshot
             | Call::FactoryUpsertFeature { .. }
             | Call::FactoryUpsertLeg { .. }
@@ -2548,6 +2607,7 @@ impl Workspace {
             | Call::FactoryClaimLeg { .. }
             | Call::FactoryReleaseLeg { .. }
             | Call::FactorySetReload { .. }
+            | Call::FactoryReorderFeatures { .. }
             | Call::FactoryRefresh { .. } => self.factory_host(),
             Call::TranscriptRead { chat_id, .. }
             | Call::TranscriptUnwatch { chat_id }
@@ -4792,6 +4852,7 @@ impl Workspace {
         });
         self.merge_models();
         self.ctx_rev += 1;
+        self.pending_script.push(json!({"type": "event", "name": "model"}));
         serial
     }
 
@@ -4807,6 +4868,7 @@ impl Workspace {
         if self.pending_mutations.len() != before {
             self.merge_models();
             self.ctx_rev += 1;
+            self.pending_script.push(json!({"type": "event", "name": "model"}));
             cx.notify();
         }
     }

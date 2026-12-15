@@ -686,7 +686,7 @@ fn chats(states: &ChatStates) -> Vec<Chat> {
         let skip_permissions = v
             .get("skip_permissions")
             .and_then(Value::as_bool)
-            .unwrap_or_else(|| host == "box" && agent == "claude");
+            .unwrap_or_else(|| crate::agents::default_skip_permissions(&agent));
         out.push(Chat {
             id,
             name,
