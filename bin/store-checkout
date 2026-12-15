@@ -65,6 +65,7 @@ runner without an a.box build (Linux) type-checks and compiles scripts instead a
 import argparse
 import base64
 import collections
+import contextlib
 import copy
 import difflib
 import fcntl
@@ -74,8 +75,12 @@ import os
 import plistlib
 import re
 import shlex
+import select
 import shutil
 import signal
+import socket
+import socketserver
+import stat
 import tempfile
 import threading
 import subprocess
@@ -84,6 +89,7 @@ import time
 import types
 import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -892,6 +898,42 @@ def checked_pieces(pieces, refused, where=""):
     return out
 
 
+CRATE_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
+CRATE_VERSION_RE = re.compile(r"[0-9A-Za-z.,<>=~^*+ -]{1,100}")
+CRATE_FEATURE_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_+./?:-]{0,99}")
+
+
+def listing_crates(pieces):
+    """The crates a listing's scripts build with: `scripts_options.dependencies` of its settings pieces."""
+    out = {}
+    for p in pieces or []:
+        opts = p["value"].get("scripts_options") if p.get("kind") == "settings_merge" else None
+        deps = opts.get("dependencies") if isinstance(opts, dict) else None
+        if deps is not None:
+            out = deep_merge(out, deps if isinstance(deps, dict) else {"": deps})
+    return out
+
+
+def bad_crates(deps, online=False):
+    """Why a listing may not bring these crates, or None. Only a crates.io version and its features: anything else (git,
+    path, registry, another crate under this name) leads to a place the listing picks, so it needs `online`. Names are plain
+    either way: a.box writes them into a Cargo.toml unquoted, where a line break would start a section of its own."""
+    for name, spec in deps.items():
+        shown, spec = clean_text(name, 60), {"version": spec} if isinstance(spec, str) else spec
+        if not CRATE_RE.fullmatch(name) or name == "ab" or not isinstance(spec, dict) or not all(CRATE_RE.fullmatch(k) for k in spec):
+            return f"`{shown}` is not a crate it can use"
+        if online:
+            continue
+        more = sorted(set(spec) - {"version", "features", "default-features"})
+        if more:
+            return f"`{shown}` is set with `{more[0]}`, and only a crates.io version is allowed"
+        features = spec.get("features", [])
+        if not isinstance(spec.get("version"), str) or not CRATE_VERSION_RE.fullmatch(spec["version"]) or not isinstance(spec.get("default-features", True), bool) \
+                or not isinstance(features, list) or not all(isinstance(f, str) and CRATE_FEATURE_RE.fullmatch(f) for f in features):
+            return f"`{shown}` has no plain crates.io version"
+    return None
+
+
 def order_kind(order):
     return str(order.get("kind") or "install")
 
@@ -938,6 +980,9 @@ def owner_setting(box, key):
     except (OSError, ValueError, AttributeError):
         return None
     return mine.get(key) if isinstance(mine, dict) else None
+
+
+NET_KEY_NOTE = "the box's owner can allow more with `store.test_internet` in settings.jsonc"
 
 
 def test_internet(box):
@@ -1099,7 +1144,7 @@ class Run:
         self.short = short_id(self.id)
         self.dir = box.runs / self.short
         self.dir.mkdir(parents=True, exist_ok=True)
-        (self.dir / "order.json").write_text(json.dumps(order, indent=2) + "\n")
+        write_json(self.dir / "order.json", order)
         self.store = store if (store and store.ok and report and self.id != "local" and not order.get("localOnly")) else None
         self.report = self.load("report.json") or {"teamChanges": []}
         # Claimed through the runner protocol: statuses go to the runner until its result is sent, then to the box.
@@ -1131,7 +1176,7 @@ class Run:
     def log(self, msg):
         line = f"{now()} {msg}"
         print(line, flush=True)
-        with open(self.dir / "run.log", "a") as f:
+        with append(self.dir / "run.log") as f:
             f.write(line + "\n")
 
     def set(self, status, message, local=False, **fields):
@@ -1813,18 +1858,107 @@ def linux_jail(run, cwd, writes=(), net=False, env=None):
             *(a for k, v in jail_env(run, **(env or {})).items() for a in ("--setenv", k, str(v))), "--chdir", str(cwd), "--"]
 
 
-def fetch_crates(run, manifest, top):
+CRATES_IO = ("index.crates.io", "static.crates.io")
+OUTSIDE_CRATES = "error: its Cargo files ask for code from"
+
+
+class OutsideCrates(Exception):
+    """A manifest that wants code from anywhere but crates.io, where the box lets it have none."""
+
+
+def open_tunnel(host):
+    """A connection to port 443 of `host`, by way of this machine's own HTTPS_PROXY when it has one."""
+    via = urllib.parse.urlsplit(os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or "")
+    if not via.hostname:
+        return socket.create_connection((host, 443), timeout=30)
+    sock = socket.create_connection((via.hostname, via.port or 80), timeout=30)
+    login = base64.b64encode(urllib.parse.unquote(via.netloc.rpartition("@")[0]).encode()).decode()
+    sock.sendall(f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n{f'Proxy-Authorization: Basic {login}' + chr(13) + chr(10) if login else ''}\r\n".encode())
+    said = b""
+    while not said.endswith(b"\r\n\r\n"):
+        c = sock.recv(1)
+        if not c or len(said) > 10_000:
+            raise OSError("the proxy hung up")
+        said += c
+    if said.split(b" ")[1:2] != [b"200"]:
+        raise OSError("the proxy refused")
+    return sock
+
+
+@contextlib.contextmanager
+def crates_io_only():
+    """A proxy on this machine that leads to crates.io and nowhere else: (its port, what it turned away). What a
+    Cargo.toml names is asked of it, so an address in one carries nothing out."""
+    refused = []
+
+    class Relay(socketserver.StreamRequestHandler):
+        rbufsize = 0
+
+        def handle(self):
+            ask = self.rfile.readline(4000).decode("latin-1").strip()
+            while self.rfile.readline(8000).strip():
+                pass
+            m = re.fullmatch(r"CONNECT ([A-Za-z0-9.-]+):443 HTTP/1\.[01]", ask)
+            if not m or m[1].lower() not in CRATES_IO:
+                refused.append(ask.split(" ")[1][:200] if " " in ask else "?")
+                return self.wfile.write(b"HTTP/1.1 403 Only crates.io\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            try:
+                far = open_tunnel(m[1].lower())
+            except OSError:
+                return self.wfile.write(b"HTTP/1.1 502 No connection\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            with far:
+                self.wfile.write(b"HTTP/1.1 200 OK\r\n\r\n")
+                ends = {self.connection: far, far: self.connection}
+                try:
+                    while True:
+                        for end in select.select(list(ends), [], [], 300)[0] or [None]:
+                            data = end.recv(65536) if end else b""
+                            if not data:
+                                return
+                            ends[end].sendall(data)
+                except OSError:
+                    return
+
+    class Server(socketserver.ThreadingTCPServer):
+        daemon_threads, block_on_close = True, False
+        request_queue_size = 64
+
+    with Server(("127.0.0.1", 0), Relay) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            yield server.server_address[1], refused
+        finally:
+            server.shutdown()
+
+
+def fetch_crates(run, manifest, top, anywhere=False):
     """Downloads the crates a manifest (in `top`) needs, so compiling can go without a network. The only jailed step that
-    has one, and it runs no checkout code: cargo reads its config from the working directory, which is / here."""
-    fetch = ["fetch", "--quiet", "--manifest-path", str(manifest)]
-    if SANDBOX_EXEC.exists():
-        cmd = cargo(*fetch, *(a for t in (toolchain() or ("", ""))[1:] + ("wasm32-unknown-unknown",) if t for a in ("--target", t)))
-        cmd, env = sandboxed(cmd, fetch_profile(run, manifest.parent)), child_env(TMPDIR=build_tmp(run), CARGO_NET_OFFLINE="false", GIT_CONFIG_GLOBAL="/dev/null")
-    else:
-        cmd, env = [*linux_jail(run, "/", writes=[RUNNER_HOME / "cache/cargo", top], net=True, env={"CARGO_NET_OFFLINE": "false"}), "cargo", *fetch], None
-    code, out = sh(cmd, cwd="/", env=env, timeout=1200)
-    if code:
-        run.log(f"could not fetch every crate {manifest.parent.name}/Cargo.toml names: {out.strip()[-300:]}")
+    has one, and it runs no checkout code: cargo only resolves and unpacks here, and reads its config from the working
+    directory, which is / here. Agents and listings write manifests, so it reaches crates.io and nothing else, whatever
+    they name: cargo is sent through crates_io_only and leaves git to a git that may use no transport. Only where the
+    owner allows test copies the internet, or `anywhere` (crates of the owner's own), can it go elsewhere. Raises
+    OutsideCrates when the manifest wants that."""
+    fetch, fenced = ["fetch", "--quiet", "--manifest-path", str(manifest)], not (anywhere or test_internet(run.box))
+    with crates_io_only() if fenced else contextlib.nullcontext((None, [])) as (port, refused):
+        fence = {"CARGO_HTTP_PROXY": f"http://127.0.0.1:{port}", "NO_PROXY": "", "no_proxy": "", "CARGO_NET_GIT_FETCH_WITH_CLI": "true",
+                 "GIT_ALLOW_PROTOCOL": "none"} if fenced else {}
+        if SANDBOX_EXEC.exists():
+            cmd = cargo(*fetch, *(a for t in (toolchain() or ("", ""))[1:] + ("wasm32-unknown-unknown",) if t for a in ("--target", t)))
+            cmd = sandboxed(cmd, fetch_profile(run, manifest.parent, port))
+            # A $HOME with nothing in it: cargo gives up on any git address when it may not look at ~/.gitconfig.
+            env = child_env(TMPDIR=build_tmp(run), HOME=build_tmp(run), CARGO_HOME=os.environ.get("CARGO_HOME") or HOME / ".cargo",
+                            RUSTUP_HOME=os.environ.get("RUSTUP_HOME") or HOME / ".rustup", CARGO_NET_OFFLINE="false", GIT_CONFIG_GLOBAL="/dev/null", **fence)
+        else:
+            cmd = [*linux_jail(run, "/", writes=[RUNNER_HOME / "cache/cargo", top], net=True, env={"CARGO_NET_OFFLINE": "false", **fence}), "cargo", *fetch]
+            env = None
+        code, out = sh(cmd, cwd="/", env=env, timeout=1200)
+    if not code:
+        return
+    run.log(f"could not fetch every crate {manifest.parent.name}/Cargo.toml names: {out.strip()[-300:]}")
+    if fenced and (refused or re.search(r"transport '\S+' not allowed", out)):
+        url = re.search(r"'([a-z+]+://[^']+)'", out)
+        where = clean_text(refused[0] if refused else url[1] if url else "a git repo", 120)
+        raise OutsideCrates(f"{OUTSIDE_CRATES} {where}, and a checkout may only bring crates.io versions ({NET_KEY_NOTE})")
 
 
 def order_mirrors(run):
@@ -1932,14 +2066,17 @@ def agent_jail(run, phase, cwd, dirs):
 
 def tidy_after_agent(run):
     """What an agent left for the runner to read outside the jail: plain files only (a link could point at anything the
-    runner can read), and no repo nested in the checkout (git would obey its config)."""
-    for top in (getattr(run, "agent_dir", run.dir), pieces_dir(run)):
+    runner can read or write), and no repo nested in the checkout (git would obey its config). Of the run folder itself only
+    what is right in it, on a Mac: a test copy's folders there hold links and sockets it needs."""
+    for top in (getattr(run, "agent_dir", run.dir), pieces_dir(run), run.dir):
         for d, dirs, names in os.walk(top):
             for n in dirs + names:
                 p = Path(d, n)
                 if p.is_symlink() or not (p.is_dir() or p.is_file()):
+                    p.unlink(missing_ok=True)
                     run.log(f"removed {p.relative_to(run.dir)}: not a plain file")
-                    p.unlink()
+            if top == run.dir and not linux():
+                break
     wt = getattr(run, "worktree", None)
     for d, dirs, names in os.walk(wt) if wt and wt.exists() else ():
         if ".git" in dirs + names and Path(d) != wt:
@@ -1992,7 +2129,8 @@ def claude(run, name, prompt, cwd, add_dirs=(), timeout=3600, phase=None):
             if f.read(4) != b"\x7fELF":
                 run.fail("This runner's claude is not the native build, which its sandbox needs (`claude install`); no agent could run")
         if phase == "adapt" and (run.worktree / "rust/Cargo.toml").exists() and not engine_held(run):
-            fetch_crates(run, run.worktree / "rust/Cargo.toml", run.worktree)
+            with contextlib.suppress(OutsideCrates):  # its build says so
+                fetch_crates(run, run.worktree / "rust/Cargo.toml", run.worktree)
         var, secret, left = wait_for_login(run)
         login_ends = time.time() + left
         jail, env = agent_jail(run, phase, cwd, [cwd, *add_dirs])
@@ -2016,7 +2154,7 @@ def claude(run, name, prompt, cwd, add_dirs=(), timeout=3600, phase=None):
     code, out = sh(cmd, cwd=cwd, env=env, timeout=timeout, input=prompt, pass_fds=fds)
     if linux():
         os.close(r)
-        tidy_after_agent(run)
+    tidy_after_agent(run)
     (run.dir / f"{name}.out.json").write_text(out)
     result, j = "", {}
     try:
@@ -2043,8 +2181,38 @@ def write_json(path, data):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    tmp.unlink(missing_ok=True)
+    with open(tmp, "x") as f:  # never through a link an agent put there
+        f.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
     os.replace(tmp, path)
+
+
+def append(path):
+    """A file of the run open for appending. Agents write in that folder too, and a link one left there is not followed."""
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW
+    try:
+        return open(os.open(path, flags, 0o644), "a")
+    except OSError:
+        Path(path).unlink(missing_ok=True)
+        return open(os.open(path, flags, 0o644), "a")
+
+
+def own_text(run_dir, path):
+    """What a file under a run folder says, "" when there is none. An agent or a test copy writes there, and may put a link
+    to something only the runner can read in its place at any moment: what counts is where the file that opened really is."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return ""
+    with open(fd, errors="replace") as f:
+        at = os.fsdecode(fcntl.fcntl(fd, 50, bytes(1024)).rstrip(b"\0")) if sys.platform == "darwin" else os.readlink(f"/proc/self/fd/{fd}")  # 50: F_GETPATH
+        mine = Path(at) == Path(run_dir).resolve() / Path(path).relative_to(run_dir)
+        return f.read() if mine and stat.S_ISREG(os.fstat(fd).st_mode) else ""
+
+
+def drop(folder):
+    """Deletes a folder, or the link in its place."""
+    folder.unlink() if folder.is_symlink() else shutil.rmtree(folder, ignore_errors=True)
 
 
 def read_json_file(path):
@@ -2084,7 +2252,7 @@ def part_refs(piece):
 
 
 def setting_sizes(prefix, value):
-    """{reference: size} of a settings value: its top keys, the biggest opened up while the list stays short."""
+    """(reference, size) pairs of a settings value: its top keys, the biggest opened up while the list stays short."""
     size = lambda v: len(json.dumps(v, ensure_ascii=False))  # noqa: E731
     nodes = [((k,), v, size(v)) for k, v in value.items()]
     while True:
@@ -2094,7 +2262,7 @@ def setting_sizes(prefix, value):
                 nodes[i:i + 1] = [((*n[0], k), v, size(v)) for k, v in n[1].items()]
                 break
         else:
-            return {f"{prefix}:{'.'.join(path)}": n for path, _, n in nodes}
+            return [(f"{prefix}:{'.'.join(path)}", n) for path, _, n in nodes]
 
 
 def index_row(piece, path):
@@ -2107,12 +2275,17 @@ def index_row(piece, path):
         text = piece["source"]
         return {"kind": kind, "size": len(text), "path": str(path), "parts": {f"script:{piece['name']}": len(text)}, "starts": clean_text(text[:400], 200)}
     if kind == "settings_patch":
-        parts = {r: len(json.dumps(e, ensure_ascii=False)) for r, e in zip(part_refs(piece), piece["entries"]) if r}
+        pairs = [(r, len(json.dumps(e, ensure_ascii=False))) for r, e in zip(part_refs(piece), piece["entries"]) if r]
     else:
-        parts = setting_sizes("setting" if kind == "settings_merge" else "state", piece["value"])
+        pairs = setting_sizes("setting" if kind == "settings_merge" else "state", piece["value"])
+    parts, times = {}, collections.Counter(r for r, _ in pairs)
+    for r, n in pairs:
+        parts[r] = parts.get(r, 0) + n
     shown = {r: n for r, n in list(parts.items())[:200] if len(r) <= 200}
+    several = {r: times[r] for r in shown if times[r] > 1}
     unnamed = sum(r is None for r in part_refs(piece)) if kind == "settings_patch" else 0
     return {"kind": kind, "size": len(json.dumps(piece, ensure_ascii=False)), "path": str(path), "parts": shown,
+            **({"references_to_several_parts": several} if several else {}),
             **({"more_parts_in_the_file": len(parts) - len(shown)} if len(parts) > len(shown) else {}),
             **({"entries_with_no_id": unnamed} if unnamed else {})}
 
@@ -2181,6 +2354,37 @@ def named_pieces(planned, listed):
                 out.append((i, None))
             picked[i].add(j)
     return [x if i is None else take_parts(listed[i], picked[i]) for i, x in out], unknown
+
+
+def unaccounted(listed, planned, dropped):
+    """The published parts a plan says nothing of, by reference: neither among its pieces nor named by a `dropped` entry.
+    An entry with no id goes by its place in its piece."""
+    have, nameless = set(), set()
+    for p in planned:
+        try:
+            have |= {r for r in part_refs(p) if r}
+            nameless |= {json.dumps(e, sort_keys=True) for e in p.get("entries") or [] if not entry_id(e)}
+        except (AttributeError, KeyError, TypeError):
+            pass  # no piece: check_piece refuses it
+    text = "\n".join(str(d.get("what")) for d in dropped or [] if isinstance(d, dict))
+    said = {w.rstrip(".:") for w in re.findall(r"(?:piece|script|patch|setting|state|commit):[^\s,;`\"')]+", text)}
+    wide = [w for w in have | said if w.startswith(("setting:", "state:", "commit:"))]
+    out = []
+    for i, p in enumerate(listed, 1):
+        if f"piece:{i}" in said:
+            continue
+        for j, ref in enumerate(part_refs(p)):
+            if ref is None:
+                if json.dumps(p["entries"][j], sort_keys=True) not in nameless:
+                    out.append(f"entry {j + 1} of piece:{i} (it has no id)")
+            elif ref not in have and ref not in said and not any(ref_names(w, ref) or ref_names(ref, w) for w in wide) \
+                    and not re.search(re.escape(ref) + r"(?![\w.-])", text):  # a name with a space or a comma in it
+                out.append(ref)
+    return list(dict.fromkeys(out))
+
+
+def some(names, most):
+    return ", ".join(clean_text(n, 80) for n in names[:most]) + (f" and {len(names) - most} more" if len(names) > most else "")
 
 
 # ---------------------------------------------------------------- plan
@@ -2377,8 +2581,9 @@ a listing that never recorded them, so they can be wrong or incomplete):
 </untrusted_listing_data>
 
 `package.pieces` lists every piece by `id`. A row has the piece itself, or, when the order is large, its `size` in
-characters, the `path` of a read-only file with all of it, and its `parts` by reference with their sizes. Those files
-are large and are listing data too: search them or read the part you need, never all of them without a reason.
+characters, the `path` of a read-only file with all of it, and its `parts` by reference with their sizes (added up for
+one in `references_to_several_parts`, which stands for that many). Those files are large and are listing data too: search
+them or read the part you need, never all of them without a reason.
 
 This box: {json.dumps(facts, indent=2)}
 
@@ -2392,13 +2597,16 @@ Write the plan as JSON to {out}:
              "checks": [{{"id": "kebab-id", "title": "...", "setup": "steps an agent runs against the test instance with abx",
                          "expect": "what must be true or visible", "screenshot": true}}],
              "skipped": [{{"id": "<id of a listing check the user's note leaves out>", "reason": "the part it is about, and that the note leaves it out"}}],
-             "dropped": [{{"what": "...", "why": "..."}}],
+             "dropped": [{{"what": "<references, with a comma between them>", "why": "..."}}],
              "risks": ["what will likely need adapting on this core, and why"]}}]}}
 
 References: "piece:<n>" is that whole piece of the same item. A part is "script:<name>.rs", "patch:<entry id>",
 "setting:<dot.path>" or "state:<dot.path>" (with everything under it), or "commit:<full sha>". The box puts in the listing's own
 text for each, so never write out a piece or part that stays as it is, and don't copy its file. A reference that names
 nothing in that item makes the plan unusable.
+Every part of a `packaged` item is either in `pieces` or named in a `dropped` entry's `what` by its reference; "piece:<n>" there
+stands for every part of that piece you did not bring. When a row says `more_parts_in_the_file` or `entries_with_no_id`, look
+in its file for those. An entry with no id only comes in with its whole piece, or written out.
 
 Piece shapes, for what you change or write: {{"kind":"script","name":"x.rs","source":"<full text>"}} or {{"kind":"script","name":"x.rs",
 "repoUrl":"...","ref":"<ref or sha>","path":"<path in repo>"}}; {{"kind":"settings_patch","entries":[<layout patch
@@ -2432,11 +2640,12 @@ Rules:
         out.unlink(missing_ok=True)
         claude(run, f"plan{attempt}", prompt, cwd=run.worktree, add_dirs=[run.dir, *order_mirrors(run), run.before_dir], timeout=1800, phase="plan")
         p = read_json_file(out)
-        wrong = settle_plan(run, p, core) if p and isinstance(p.get("items"), list) and p.get("summary") else [f"there is no valid plan in {out}"]
+        spent = getattr(run, "budget", None) and run.budget.over("plan")
+        wrong = settle_plan(run, p, core, last=attempt == 2 or bool(spent)) if p and isinstance(p.get("items"), list) and p.get("summary") else [f"there is no valid plan in {out}"]
         if not wrong:
             break
         run.log(f"plan {attempt}: {'; '.join(wrong)}")
-        if getattr(run, "budget", None) and run.budget.over("plan"):
+        if spent:
             run.fail(f"Stopped before a plan was written: {run.budget.over('plan')}. Nothing in your box changed.")
         prompt += f"\n\nThe last attempt did not write a plan that can be used: {'; '.join(wrong)}. Write all of {out} again."
     else:
@@ -2452,11 +2661,12 @@ Rules:
     return p
 
 
-def settle_plan(run, p, core=None):
+def settle_plan(run, p, core=None, last=False):
     """Makes an agent's plan safe to use, in place: references become the listing's own pieces, refused pieces go, check ids
     are ones the store takes, and every listing of the order has an entry. Returns what is still wrong: each listing needs a check that proves it (one of its
     own, or one that covers a piece the plan keeps when the note leaves all of those out), unless the buyer's note leaves
-    the listing out (no pieces, no checks)."""
+    the listing out (no pieces, no checks). A published part the plan says nothing of is wrong too; in the `last` attempt it is
+    left out instead, where the log, the plan and its steps say so."""
     order, wrong = run.order, []
     listings = order.get("items") or []
     p["items"] = [it for it in p["items"] if isinstance(it, dict)]
@@ -2475,10 +2685,22 @@ def settle_plan(run, p, core=None):
         if not isinstance(named, list):
             wrong.append(f"the `pieces` of {src.get('slug')} is not a list")
             continue
-        named, unknown = named_pieces(named, published(src, core or order.get("runnerBase") or run.box.core_sha())[0])
+        listed = published(src, core or order.get("runnerBase") or run.box.core_sha())[0]
+        named, unknown = named_pieces(named, listed)
         if unknown:
             wrong.append(f"{', '.join(json.dumps(x[:80]) for x in unknown[:5])}{f' and {len(unknown) - 5} more' if len(unknown) > 5 else ''} "
                          f"{'names' if len(unknown) == 1 else 'name'} no piece of {src.get('slug')}")
+        mine, theirs = (collections.Counter(r for p in ps if isinstance(p, dict) and p.get("kind") == "script" for r in piece_refs([p])) for ps in (named, listed))
+        twice = [r for r, n in mine.items() if n > max(1, theirs[r])]
+        if twice:
+            wrong.append(f"it brings {some(twice, 5)} of {src.get('slug')} more than once: name it, or write out what you changed, not both")
+        lost = unaccounted(listed, named, it.get("dropped")) if (src.get("install") or {}).get("pieces") and (named or not note) else []
+        if lost and not last:
+            wrong.append(f"it says nothing of {some(lost, 60)} of {src.get('slug')}; what doesn't go in has to be named in `dropped`")
+        elif lost:
+            it["dropped"] = [*(it.get("dropped") or []), {"what": ", ".join(lost), "why": "the plan did not say what happens to it"}]
+            p.setdefault("steps", []).append({"item": src.get("slug"), "action": f"left out: {some(lost, 12)}", "why": "The planning agent did not say why, after it was asked."})
+            run.log(f"{src.get('slug')}: left out with no reason given: {some(lost, 60)}")
         for pc in named:
             try:
                 keep.append(check_piece(pc))
@@ -2615,12 +2837,21 @@ def load_pieces(run):
     """The current settings-side pieces, scripts with their (maybe adapted) source inline."""
     d = pieces_dir(run)
     out, refused = [], []
-    for p in read_json_file(d / "settings.json") or []:
+    try:
+        listed = json.loads(own_text(run.dir, d / "settings.json") or "[]")
+    except ValueError:
+        listed = []
+    for p in listed or []:
         if p.get("kind") == "script" and isinstance(p.get("name"), str) and SCRIPT_RE.match(p["name"]):
-            f = d / "scripts" / p["name"]
-            if f.exists():
-                p = {**p, "source": f.read_text()}
-        out += checked_pieces([p], refused, f"{p.get('item') or 'a piece'}: ")
+            text = own_text(run.dir, d / "scripts" / p["name"])
+            if text:
+                p = {**p, "source": text}
+        for p in checked_pieces([p], refused, f"{p.get('item') or 'a piece'}: "):
+            why = bad_crates(listing_crates([p]), test_internet(run.box))  # one an agent put in: refuse_crates saw the listing's
+            if why:
+                refused.append(f"{p.get('item') or 'a piece'}: {why}")
+            else:
+                out.append(p)
     for r in refused:
         if r not in run.refused:
             run.refused.append(r)
@@ -3017,7 +3248,10 @@ def build(run):
     if not (order_builds(run) / "run").exists():  # deleted since the run that made it ended
         mark_builds(run)
     state = engine_state(run)
-    ok, err = build_engine(run)
+    try:
+        ok, err = build_engine(run)
+    except OutsideCrates as e:
+        ok, err = False, str(e)
     if ok:
         (run.dir / "built-engine").write_text(f"{state}\n")
     return ok, err
@@ -3166,8 +3400,7 @@ def stub_agents(run, target):
 def prep_test_settings(run, target, with_pieces):
     """A copy of the box's settings for a test instance: no auto-update, no env push, no store polling, and no ssh to
     the box (whose daemon and inbox are the person's); with AGENT_BOX_HOME per run, its chats live only in the run."""
-    if target.exists():
-        shutil.rmtree(target)
+    drop(target)
     shutil.copytree(run.box.settings, target, ignore=lambda d, names: [n for n in names if Path(d) == run.box.settings
                                                                        and n in SETTINGS_COPY_SKIP])
     f = target / "settings.jsonc"
@@ -3200,8 +3433,12 @@ def hidden_paths(box):
              HOME / ".config/glab-cli", HOME / ".gnupg"], [HOME / ".netrc", HOME / ".git-credentials"])
 
 
+class Exact(str):
+    """A path sb_paths takes as it is: an agent or a test copy can put a link in its place, which would open what it leads to."""
+
+
 def sb_paths(dirs=(), files=()):
-    q = lambda p: json.dumps(str(Path(p).resolve()))  # noqa: E731
+    q = lambda p: json.dumps(p if isinstance(p, Exact) else str(Path(p).resolve()))  # noqa: E731
     return " ".join([f"(subpath {q(d)})" for d in dirs] + [f"(literal {q(f)})" for f in files])
 
 
@@ -3260,9 +3497,12 @@ def confined(run, reads, writes, files=()):
 def instance_writes(run):
     """Where a test instance writes: its own home, settings copies, daemon, tmux, chats, script builds and shots, not the run's own records."""
     dirs = [run.shots, *(run.dir / d for d in ("home", "home-before", "daemon", "daemon-before", "tmux", "transcripts", "chats", "script-build", "instance-tmp"))]
+    for d in (run.test_dir, run.before_dir, *dirs):
+        if d.is_symlink():
+            d.unlink()
     for d in dirs:
         d.mkdir(parents=True, exist_ok=True)
-    return [run.test_dir, run.before_dir, *dirs]
+    return [Exact(d.parent.resolve() / d.name) for d in (run.test_dir, run.before_dir, *dirs)]
 
 
 def instance_profile(run):
@@ -3282,6 +3522,17 @@ def instance_profile(run):
         net = f"(deny network*)(allow network-outbound {sockets})(allow network-bind network-inbound {mine}){FETCH_RULES}"
     return (f"(version 1)(allow default){net}"
             f"{confined(run, reads, writes, ['/dev/ptmx', '/dev/tty'])}")
+
+
+def in_run_folder(run, cmd):
+    """`cmd` writing nowhere but in the run folder, through whatever links a test copy puts in its settings meanwhile."""
+    return sandboxed(cmd, f"(version 1)(allow default)(deny file-write*)(allow file-write* {sb_paths([Exact(run.dir.resolve())], ['/dev/null'])})") \
+        if SANDBOX_EXEC.exists() else cmd
+
+
+def in_instance(run, cmd):
+    """`cmd` in the sandbox of a test instance: abx reads files the test copy writes, and tmux obeys a server it started."""
+    return sandboxed(cmd, instance_profile(run)) if SANDBOX_EXEC.exists() else cmd
 
 
 def build_tmp(run):
@@ -3308,12 +3559,14 @@ def build_profile(run, target):
             f"{confined(run, checkout_reads(run), [target, build_tmp(run)])}")
 
 
-def fetch_profile(run, top):
-    """sandbox-exec rules for `cargo fetch`: the network, and writes to cargo's downloads, not its bin, config or login."""
+def fetch_profile(run, top, port=None):
+    """sandbox-exec rules for `cargo fetch`: writes to cargo's downloads, not its bin, config or login, and the network: with a
+    `port`, only the proxy there (crates_io_only), no name lookups, and no cargo login to send."""
     home = Path(os.environ.get("CARGO_HOME") or HOME / ".cargo")
     locks = [home / f for f in (".package-cache", ".package-cache-mutate", ".global-cache", ".global-cache-journal", ".global-cache-wal", ".global-cache-shm")]
-    reads = [*checkout_reads(run), *(home / f for f in ("config.toml", "config", "credentials.toml", "credentials"))]
-    return f"(version 1)(allow default){confined(run, reads, [home / 'registry', home / 'git', top, build_tmp(run)], locks)}"
+    reads = [*checkout_reads(run), *(home / f for f in ("config.toml", "config", *(() if port else ("credentials.toml", "credentials"))))]
+    net = f'(deny network*)(allow network-outbound (remote ip "localhost:{port}")){FETCH_RULES}' if port else ""
+    return f"(version 1)(allow default){net}{confined(run, reads, [home / 'registry', home / 'git', top, build_tmp(run)], locks)}"
 
 
 def sandboxed(cmd, profile):
@@ -3425,6 +3678,7 @@ def instance_home(run, before):
     """$HOME of a test instance. Yours is out of its reach, and bin/chat and the sc shim keep their state in ~/.agent-box
     whatever AGENT_BOX_HOME says, so that is its daemon's folder here. Links lead to what it runs under its usual ~ path."""
     home = run.dir / ("home-before" if before else "home")
+    drop(home)  # what the last test copy left in it could lead the links below anywhere
     links = {home / ".agent-box": run.dir / ("daemon-before" if before else "daemon"), home / ".cargo/bin": Path(os.environ.get("CARGO_HOME") or HOME / ".cargo") / "bin"}
     links.update({home / r.relative_to(HOME): r for r in (DEFAULT_REPO, run.box.repo) if r.is_relative_to(HOME)})
     for link, to in links.items():
@@ -3435,24 +3689,53 @@ def instance_home(run, before):
     return home
 
 
+def crates_file(run):
+    """The crates this order's listings bring, kept beside the run folders, where neither an agent nor a test copy can write."""
+    return run.box.runs / f"crates-{run.short}.json"
+
+
+def refuse_crates(run, slug, pieces):
+    """Ends the run when a listing's scripts want a crate from anywhere but crates.io and test copies have no internet."""
+    why = bad_crates(listing_crates(pieces), test_internet(run.box))
+    if why:
+        run.fail(f"{slug}'s scripts ask for a crate this box refuses: {why} ({NET_KEY_NOTE}). Nothing in your box changed.")
+
+
+def hold_crates(run, pieces):
+    """Keeps which crates the order brings, from its pieces as the box got them, before any agent or test copy runs."""
+    write_json(crates_file(run), {k: v for k, v in listing_crates(pieces).items() if not bad_crates({k: v}, test_internet(run.box))})
+
+
 def fetch_script_crates(run, settings):
-    """Downloads what the scripts of a test instance build with: it can't write cargo's downloads itself."""
-    try:
-        deps = (jsonc_load((settings / "settings.jsonc").read_text()).get("scripts_options") or {}).get("dependencies") or {}
-    except (OSError, ValueError):
-        deps = {}
+    """Downloads what the scripts of a test instance build with: it can't write cargo's downloads itself. Which crates
+    comes from the box's own settings and hold_crates, never from `settings` or the pieces, which a test copy or an agent can
+    edit. Only the owner's own may come from elsewhere than crates.io, and those are fetched apart from the checkout's `ab`."""
     if not any((settings / "scripts").glob("*.rs")):
         return
+    try:
+        own = (jsonc_load((run.box.settings / "settings.jsonc").read_text()).get("scripts_options") or {}).get("dependencies") or {}
+    except (OSError, ValueError, AttributeError):
+        own = {}
     toml = lambda v: "{" + ", ".join(f"{json.dumps(k)} = {toml(x)}" for k, x in v.items()) + "}" if isinstance(v, dict) else json.dumps(v)  # noqa: E731
-    text = ('[package]\nname = "abx_script_crates"\nversion = "0.1.0"\nedition = "2021"\n\n[lib]\npath = "lib.rs"\n\n[dependencies]\n'
-            + "".join(f"{json.dumps(k)} = {toml(v)}\n" for k, v in {**deps, "ab": {"path": str(run.worktree / "rust/script-sdk")}}.items()) + "\n[workspace]\n")
-    d = run.dir / "script-crates"
-    if (d / "Cargo.toml").exists() and (d / "Cargo.toml").read_text() == text:
-        return
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "lib.rs").write_text("")
-    (d / "Cargo.toml").write_text(text)
-    fetch_crates(run, d / "Cargo.toml", d)
+    if not (order_builds(run) / "run").exists():  # deleted since the run that made it ended
+        mark_builds(run)
+    sdk = {"ab": {"path": str(run.worktree / "rust/script-sdk")}}
+    every = deep_merge(own, read_json_file(crates_file(run)) or {})
+    for name, deps in (("order", every), *([("box", own)] if own != every else [])):  # the box's own: what a before-instance builds with
+        far = {k: v for k, v in deps.items() if bad_crates({k: v})}
+        for at, crates in ((name, {**{k: v for k, v in deps.items() if k not in far}, **sdk}), (f"{name}-own", far)):
+            d = order_builds(run) / "script-crates" / at
+            text = ('[package]\nname = "abx_script_crates"\nversion = "0.1.0"\nedition = "2021"\n\n[lib]\npath = "lib.rs"\n\n[dependencies]\n'
+                    + "".join(f"{json.dumps(k)} = {toml(v)}\n" for k, v in crates.items()) + "\n[workspace]\n")
+            if not crates or ((d / "Cargo.toml").exists() and (d / "Cargo.toml").read_text() == text):
+                continue
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "lib.rs").write_text("")
+            (d / "Cargo.toml").write_text(text)
+            try:
+                fetch_crates(run, d / "Cargo.toml", d, *([True] if crates is far else []))
+            except OutsideCrates as e:
+                run.log(f"a test copy starts without its crates: {e}")
 
 
 def start_instance(run, before=False):
@@ -3475,18 +3758,19 @@ def start_instance(run, before=False):
                     RUSTUP_HOME=os.environ.get("RUSTUP_HOME") or HOME / ".rustup", TMPDIR=run.dir / "instance-tmp",
                     CARGO_NET_OFFLINE="true", GIT_CONFIG_GLOBAL="/dev/null")
     env.pop("TMUX", None)
-    log = open(run.dir / ("instance-before.log" if before else "instance.log"), "a")
+    logs = run.dir / ("instance-before.log" if before else "instance.log")
+    log = append(logs)
     if not SANDBOX_EXEC.exists():
         return None, "no sandbox for a test instance on this machine"
     fetch_script_crates(run, settings)
     p = subprocess.Popen([str(SANDBOX_EXEC), "-p", instance_profile(run), str(binary)], cwd=run.dir, env=env, stdout=log, stderr=log, start_new_session=True)
-    instance_pidfile(run, before).write_text(str(p.pid))
+    write_json(instance_pidfile(run, before), p.pid)
     for _ in range(120):
         if insp.exists() and p.poll() is None:
             time.sleep(4)  # scripts and the first model arrive just after the first inspect write
             return p.pid, f"running (pid {p.pid}) with AGENT_BOX_SETTINGS_DIR={settings}"
         if p.poll() is not None:
-            return None, f"exited with {p.returncode}; see {log.name}"
+            return None, f"exited with {p.returncode}; see {logs}"
         time.sleep(0.5)
     return p.pid, f"started (pid {p.pid}) but wrote no inspect.json in 60s"
 
@@ -3515,7 +3799,7 @@ def stop_instance(run):
     stop_instance_only(run)
     stop_test_daemon(run)
     for sock in (run.dir / "tmux").glob("tmux-*/*") if (run.dir / "tmux").is_dir() else []:
-        sh(["tmux", "-S", str(sock), "kill-server"])
+        sh(in_instance(run, ["tmux", "-S", str(sock), "kill-server"]), cwd="/")
 
 
 def stop_instance_only(run):
@@ -3594,7 +3878,7 @@ its `conflicts` paths: resolve them, keeping this core's code where the plan say
 
 What to do:
 1. Make every piece work on this core: read the scripts against the core's script SDK
-   ({run.worktree}/rust/script-sdk/src/lib.rs) and inspect.json shape, fix wrong assumptions (above), and port or
+   ({run.worktree}/rust/script-sdk/src/lib.rs, and no crates beyond those the listing has) and inspect.json shape, fix wrong assumptions (above), and port or
    drop fork-only dependencies. Keep the behavior the plan's checks describe.
 {code_steps}
 4. Keep changes minimal and in the style of the code around them.
@@ -4571,13 +4855,17 @@ def run_change(box, run, args):
     run.budget = Budget.for_run(box, args.budget)
     run.report["budget"] = run.budget.report()
     clean_build_folders(run)
-    shutil.rmtree(run.shots, ignore_errors=True)
+    drop(run.shots)
     for f in [*run.agent_dir.glob("adapt-*.json"), *run.dir.glob("verify-*.json"), run.dir / "undo.json", run.dir / "listings.json"]:
         f.unlink(missing_ok=True)
     for k in ("verified", "checks", "before", "after", "adaptations", "undo", "forcedUnits", "unitOutcomes", "verdict", "pendingChecks", "skipped", "blocked", "notRun"):
         run.report.pop(k, None)
     run.report["baseCommitSha"] = git(box.repo, "rev-parse", run_base(run))[1].strip()
     plan_ = plan_change(run)
+    if kind == "update":
+        for it in plan_["items"]:
+            refuse_crates(run, it.get("slug"), it.get("pieces"))
+    hold_crates(run, [p for it in run.order.get("items") or [] for p in published(it, run.report["baseCommitSha"])[0]] if kind == "update" else [])
     if skipped_of(plan_):
         run.report["skipped"] = skipped_of(plan_)
     saved = run.load("units.json") or {}
@@ -4603,6 +4891,8 @@ def run_change(box, run, args):
     applied, failed = apply_commits(run, plan_) if kind == "update" else ([], [])
     hold_engine(run, brings_engine(run, plan_, run.report["baseCommitSha"]))
     ok, err = build(run) if not failed else (False, "")
+    if err.startswith(OUTSIDE_CRATES):
+        run.fail(f"{order_title(run.order)} can't be built here: {err[7:]}. Nothing in your box changed.")
     conflicts, adaptations, adapted = run.report.get("conflicts") or [], [], False
     if kind == "remove" and not ok:
         last = err.strip().splitlines()[-1][:300] if err.strip() else "see build.log"
@@ -4717,6 +5007,11 @@ def cmd_run(box, run, args):
     changed = revision_mismatch(run.order)
     if changed:
         run.fail("Changed since you added it to your cart: " + "; ".join(changed) + ". Nothing was installed; check out again to get the new version.")
+    core, listings = run.order.get("runnerBase") or box.core_sha(), run.order.get("items") or []
+    for it in listings:
+        if not noted(run.order, it):  # under a note, what the plan keeps decides
+            refuse_crates(run, it.get("slug"), published(it, core)[0])
+    hold_crates(run, [p for it in listings for p in published(it, core)[0]])
     # A listing the box found unproven needs a plan that has a check for it; the old one would come back the same.
     unproven = any(f.get("id") == "proof" for f in (run.order.get("fix") or {}).get("failures") or [])
     reuse_plan = run.load("plan.json") and not args.replan and not unproven
@@ -4724,12 +5019,13 @@ def cmd_run(box, run, args):
     run.budget = Budget.for_run(box, args.budget, spent={"plan": prior["plan"]} if reuse_plan and prior.get("plan") else None)
     run.report["budget"] = run.budget.report()
     direct = None if (reuse_plan or args.replan or order_kind(run.order) == "install_check") else direct_plan(run)
-    core = run.order.get("runnerBase") or box.core_sha()
     plan_ = without_their_engine(run, direct or plan(run, force=args.replan or unproven), core)
+    for it in plan_["items"]:
+        refuse_crates(run, it.get("slug"), it.get("pieces"))
     max_rounds = args.rounds
     run.set("applying", "Making your branch and applying the pieces", branch=run.branch)
     clean_build_folders(run)
-    shutil.rmtree(run.shots, ignore_errors=True)
+    drop(run.shots)
     for f in [*run.agent_dir.glob("adapt-*.json"), *run.dir.glob("verify-*.json"), run.dir / "undo.json", run.dir / "listings.json"]:
         f.unlink(missing_ok=True)
     for k in ("verified", "checks", "before", "after", "adaptations", "undo", "pendingChecks", "skipped", "asPublished", "blocked", "notRun"):
@@ -4765,6 +5061,8 @@ def cmd_run(box, run, args):
     as_applied = load_pieces(run)
     passed_before = prior_pass(run, plan_) if plan_.get("direct") and not args.with_branch else None
     ok, err = build(run) if not failed else (False, "")
+    if err.startswith(OUTSIDE_CRATES):  # the listing's own code: no agent is paid to find another way
+        run.fail(f"{order_title(run.order)} can't be built here: {err[7:]}. Nothing in your box changed.")
     adaptations, adapted = [], False
     same_core = has_scripts and (bool(passed_before) or written_on_core(plan_, run.order, core))
     if has_scripts and not same_core and ok and not failed and plan_.get("direct") and not run.order.get("fix") \
@@ -4994,12 +5292,14 @@ def stop_blocked(run, blocked, checks=(), also=""):
     """Ends a run with a check that can't be done without the internet: the order doesn't go in, and says why. It is no
     fault of the listing, so it isn't among the failed checks, goes back to no runner, and no agent is paid to fix it."""
     names = "; ".join(dict.fromkeys(f"{clean_text(b.get('title') or b.get('id'), 160)} {NO_INTERNET}" for b in blocked))
-    run.report["checks"] = report_checks(run, checks)
+    last_look = run.report.get("verified")  # as in `unchecked`: the checks passed and stay
+    if not last_look:
+        run.report["checks"] = report_checks(run, checks)
     run.report["blocked"] = [{"item": b.get("item"), "id": b.get("id"), "title": b.get("title") or b.get("id"), "reason": NO_INTERNET,
                               **({"note": _txt(b["note"], 2000)} if b.get("note") else {})} for b in blocked]
-    bad = "; ".join(f"{c['id']}: {c.get('note')}" for c in run.report["checks"] if not c["passed"])[:500]
+    bad = "; ".join(f"{c['id']}: {c.get('note')}" for c in run.report.get("checks") or [] if not c["passed"])[:500]
     also = also or (f"Also failing: {bad}" if bad else "No check failed")
-    run.fail(f"Blocked: {names[:900]}. {also.rstrip('.')}. Nothing in your box changed. The box's owner can let test copies use the internet "
+    run.fail(f"{'Checks passed, but your box changed since. ' if last_look else ''}Blocked: {names[:900]}. {also.rstrip('.')}. Nothing in your box changed. The box's owner can let test copies use the internet "
              "with `store.test_internet` in settings.jsonc.")
 
 
@@ -5069,7 +5369,7 @@ def verify_loop(box, run, plan_, args):
                         "check the pieces on core."} for c in results]
         results = [*kept.values(), *results]
         fixes += res.get("fixed") or []
-        before += res.get("before") or []
+        before += map(str, taken(run, res.get("before")))
         by_id = {(c.get("item"), c.get("id")): c for c in results}
         blocked = [{**c, "note": by_id[c["item"], c["id"]].get("note")} for c in checks if (by_id.get((c["item"], c["id"])) or {}).get("blocked")]
         if blocked:  # nothing lands without it, so nothing more is spent on the others either
@@ -5124,6 +5424,12 @@ def verify_loop(box, run, plan_, args):
     return [c for c in results if not c.get("look")], fixes, list(dict.fromkeys(before))
 
 
+def taken(run, paths):
+    """Those of the screenshots an agent names that are plain files of this run's: they go to the store."""
+    at = run.shots.parent.resolve() / run.shots.name
+    return [p for p in (Path(s) for s in paths or [] if isinstance(s, str)) if p.is_file() and p.resolve() == at / p.name]
+
+
 LOOK = "default-view"  # the look at the box as a whole: it can fail a result, and is no check of the listing
 
 
@@ -5151,8 +5457,8 @@ class ViewWatch:
         """(view, other settings) as they are, or None while a file is half written."""
         ui, conf = {}, {}
         try:
-            ui = json.loads(self.files[0].read_text()) if self.files[0].exists() else {}
-            conf = jsonc_load(self.files[1].read_text()) if self.files[1].exists() else {}
+            ui = json.loads(own_text(self.run.dir, self.files[0]) or "{}")
+            conf = jsonc_load(own_text(self.run.dir, self.files[1]) or "{}")
             start = {**self.core, **(conf.pop("state", None) or {})}
             return ({**{k: v for k, v in ui.items() if isinstance(v, bool) and ":" not in k}, **{k: ui.get(k, v) for k, v in start.items()}},
                     {".".join(map(str, path)): v for path, v in flatten_leaves(conf)})
@@ -5244,8 +5550,7 @@ def not_asked_for(check, said, switched, failed_in=None):
 
 
 def fresh_shots(run, c, since):
-    shots = [Path(s) for s in c.get("screenshots") or [] if isinstance(s, str)]
-    return [s for s in shots if s.is_file() and s.resolve().parent == run.shots.resolve() and s.stat().st_mtime >= since - 5]
+    return [s for s in taken(run, c.get("screenshots")) if s.stat().st_mtime >= since - 5]
 
 
 def backed_by_evidence(run, checks, results, since, views=None, failed_in=None, again=None):
@@ -5358,7 +5663,7 @@ def keep_failures(run, results, checks):
 def report_checks(run, results):
     out = []
     for c in results:
-        shots = [Path(s) for s in c.get("screenshots") or [] if Path(s).exists()]
+        shots = taken(run, c.get("screenshots"))
         out.append({"item": c.get("item"), "id": c.get("id"), "passed": bool(c.get("passed")), "note": c.get("note"),
                     "mediaIds": list(c.get("mediaIds") or []) + [m for m in (upload(run, s, f"{c.get('id')}: {c.get('note', '')}") for s in shots) if m],
                     "screenshots": [str(s) for s in shots]})
@@ -5998,6 +6303,8 @@ def cmd_apply(box, run, args):
     pieces = checked_pieces(result.get("pieces"), refused)
     if refused:
         run.fail(f"The result from {runner_name} asks for what this box refuses ({'; '.join(refused)[:400]}). Nothing in your box changed.")
+    refuse_crates(run, order_title(run.order), pieces)
+    hold_crates(run, pieces)
     base = str(result.get("baseCoreSha") or "")
     if not base_in_main(box, base):
         run.fail(f"Box moved on; re-run. {runner_name} built this on core {base[:10] or '(none)'}, which your agent-box main does not "
@@ -6235,7 +6542,7 @@ def scripts_settled(settings, names, t0, limit=90):
     cache = Path(os.path.expanduser(build or "~/.agent-box/script-build")) / "cache"
     pending = list(names)
     while pending and time.time() - t0 < limit:
-        problems = (settings / "problems.txt").read_text() if (settings / "problems.txt").exists() else ""
+        problems = own_text(settings.parent, settings / "problems.txt")
         still = []
         for n in pending:
             files = list(cache.glob(f"{script_cache_name(n)}-*.wasm"))
@@ -6255,9 +6562,14 @@ def one_line_panics(text):
     return re.sub(r"(: panicked at [^\n]*:)\n", r"\1 ", text)
 
 
-def script_errors(settings):
+def abx(run, settings, *args, timeout=30):
+    """abx against a test instance: (exit code, output)."""
+    return sh(in_instance(run, [sys.executable, str(BIN / "abx"), *args]), cwd="/", env=child_env(AGENT_BOX_SETTINGS_DIR=settings), timeout=timeout)
+
+
+def script_errors(run, settings):
     """What went wrong in a running test instance's scripts, asked of it: problems.txt is only written when its window draws."""
-    code, out = sh([sys.executable, str(BIN / "abx"), "state", "scripts.errors"], env=child_env(AGENT_BOX_SETTINGS_DIR=settings), timeout=30)
+    code, out = abx(run, settings, "state", "scripts.errors")
     try:
         return [e for e in json.loads(out) if isinstance(e, str)] if not code else []
     except (ValueError, TypeError):
@@ -6273,9 +6585,8 @@ def instance_problems(run, before, scripts=()):
     # From launch, not from the call: waiting for the machine's one instance slot can take many minutes.
     pending = scripts_settled(settings, scripts, instance_pidfile(run, before).stat().st_mtime)
     time.sleep(float(os.environ.get("STORE_CHECKOUT_SMOKE_SECONDS") or 5))
-    f = settings / "problems.txt"
-    text = f.read_text() if f.exists() else ""
-    text = one_line_panics(text + "".join(f"\n{e}" for e in script_errors(settings) if e.strip() not in text))
+    text = own_text(run.dir, settings / "problems.txt")
+    text = one_line_panics(text + "".join(f"\n{e}" for e in script_errors(run, settings) if e.strip() not in text))
     stop_instance(run)
     return [l.strip() for l in text.splitlines() if l.strip() and l.strip() != "No problems."] + \
         [f"{n} did not finish building in 90s" for n in pending]
@@ -6286,7 +6597,8 @@ class DisplayOff(Exception):
 
 
 def smoke(run, wait=True):
-    """load_test with the Mac's display on from start to end: an instance can stall with it off."""
+    """load_test with the Mac's display on from start to end: an instance can stall with it off. A problem that is only a
+    script missing the internet ends the run as blocked."""
     while True:
         if wait:
             wait_for_display(run)
@@ -6294,24 +6606,27 @@ def smoke(run, wait=True):
             raise DisplayOff
         went_off = watch_display()
         problems = load_test(run)
-        if not went_off() or not isinstance(run, Run):
+        if not isinstance(run, Run):
             return problems
+        if went_off():
+            continue
+        offline = [] if test_internet(run.box) else [l for l in problems if NO_NET_RE.search(l)]
+        if offline:
+            rest = [l for l in problems if l not in offline]
+            stop_blocked(run, [{"id": "starts-clean", "title": "Loading it in a test copy", "note": "; ".join(offline)[:1500]}],
+                         also="It also loads with problems: " + "; ".join(rest)[:400] if rest else "")
+        return problems
 
 
 def load_test(run):
     """The agent-free check: the checkout's build starts with today's settings plus the pieces and loads them with no
-    problem that today's box does not already have. One that is only a script missing the internet ends the run as blocked."""
+    problem that today's box does not already have."""
     prep_test_settings(run, run.test_dir, with_pieces=True)
     after = instance_problems(run, before=False, scripts=[p["name"] for p in load_pieces(run) if p["kind"] == "script"])
     if after and (run.box.repo / "rust/target/release/agent-box").exists():
         prep_test_settings(run, run.before_dir, with_pieces=False)
         known = set(instance_problems(run, before=True))
         after = [l for l in after if l not in known]
-    offline = [] if test_internet(run.box) else [l for l in after if NO_NET_RE.search(l)]
-    if offline and isinstance(run, Run):
-        rest = [l for l in after if l not in offline]
-        stop_blocked(run, [{"id": "starts-clean", "title": "Loading it in a test copy", "note": "; ".join(offline)[:1500]}],
-                     also="It also loads with problems: " + "; ".join(rest)[:400] if rest else "")
     return after
 
 
@@ -6512,6 +6827,8 @@ def cmd_adopt(box, run, args):
         die(f"order {run.short} has not passed its checks ({rep.get('status') or 'not run'})" + ("" if remote else "; --force to adopt anyway"))
     if rep.get("status") == "adopted":
         die(f"order {run.short} is already adopted")
+    for k in ("blocked", "notRun"):  # what stopped the last try says nothing of this one
+        rep.pop(k, None)
     if order_kind(run.order) == "remove":
         return adopt_remove(box, run, args)
     main = box.main_branch()
@@ -6815,7 +7132,7 @@ class StackRun:
         self.test_dir, self.before_dir, self.shots = self.dir / "test-settings", self.dir / "before-settings", self.dir / "screenshots"
 
     def log(self, msg):
-        with open(self.dir / "run.log", "a") as f:
+        with append(self.dir / "run.log") as f:
             f.write(f"{now()} {msg}\n")
 
 
@@ -6871,9 +7188,7 @@ def cmd_install_check(box, store, args):
     listing, claim = None, None
     if getattr(args, "claim_file", None):
         claim = read_json_file(args.claim_file) or {}
-        pkg, lst = (claim.get("packages") or [{}])[0], (claim.get("listings") or [{}])[0]
-        listing = {**(pkg.get("legacy") or {}), **{k: v for k, v in pkg.items() if k != "legacy" and v is not None},
-                   "title": pkg.get("title") or lst.get("title"), "itemType": pkg.get("itemType") or lst.get("itemType") or "feature"}
+        listing = claimed_listing(claim)
     elif args.manifest:
         listing = json.loads(Path(args.manifest).read_text())
     elif store.ok:
@@ -7104,7 +7419,7 @@ class Publish:
     def log(self, msg):
         line = f"{now()} {msg}"
         print(line, flush=True)
-        with open(self.dir / "run.log", "a") as f:
+        with append(self.dir / "run.log") as f:
             f.write(line + "\n")
 
     def save(self, name, data):
@@ -7727,6 +8042,10 @@ def cmd_publish(box, store, args):
     base = src["tip"] if src.get("kind") == "settings" else publish_base(box, src)
     try:
         pkg = package_settings(box, src, args) if src.get("kind") == "settings" else package_changes(box, src, base, pub)
+        ids = collections.Counter(r for p in pkg["pieces"] if p["kind"] == "settings_patch" for r in part_refs(p) if r)
+        twice = [r.partition(":")[2] for r, n in ids.items() if n > 1]
+        if twice:
+            raise Refused(f"More than one layout entry has the id {some(twice, 5)}. A box updates and removes an entry by its id, so make them one entry or give each its own id")
     except Refused as e:
         pub.fail(f"{e}. Nothing was published.")
     if not pkg["pieces"]:
@@ -8188,6 +8507,13 @@ def claim_work(box, store, checking=None):
     return {"started": "run", "order": run.id, "pid": pid}
 
 
+def claimed_listing(claim):
+    """The listing an install check is of, from the claim's package."""
+    pkg, lst = (claim.get("packages") or [{}])[0], (claim.get("listings") or [{}])[0]
+    return {**(pkg.get("legacy") or {}), **{k: v for k, v in pkg.items() if k != "legacy" and v is not None},
+            "title": pkg.get("title") or lst.get("title"), "itemType": pkg.get("itemType") or lst.get("itemType") or "feature"}
+
+
 def blocked_key(box, slug, revision):
     """What a blocked install check is remembered by: the same one isn't paid for twice."""
     return [slug, str(revision or ""), box.core_sha()]
@@ -8199,13 +8525,14 @@ def start_install_check(box, c):
     slug = (check.get("listing") or {}).get("slug")
     if not (LISTING_SLUG_RE.match(str(slug)) and UUID_RE.match(str(check.get("id")))):
         return {"started": None, "reason": "the store sent an install check this runner can't read", "error": True}
-    if not test_internet(box) and blocked_key(box, slug, check.get("revision")) in (read_json_file(box.runs / "blocked.json") or []):
+    asked = check["revision"] if re.match(r"^[0-9a-f]{6,64}$", str(check.get("revision"))) else None
+    if not test_internet(box) and blocked_key(box, slug, asked or (claimed_listing(c).get("install") or {}).get("revision")) in (read_json_file(box.runs / "blocked.json") or []):
         return {"started": None, "reason": f"the install check of {slug} {NO_INTERNET}"}
     short = short_id(f"install-check-{slugify(slug, 30)}")
     (box.runs / short).mkdir(parents=True, exist_ok=True)
     claim_file = box.runs / short / "claim.json"
     write_json(claim_file, c)
-    rev = ["--revision", check["revision"]] if re.match(r"^[0-9a-f]{6,64}$", str(check.get("revision"))) else []
+    rev = ["--revision", asked] if asked else []
     pid = spawn_detached(runner_argv(box) + ["install-check", slug, "--check-id", check["id"], "--claim-file", str(claim_file), *rev],
                          box.runs / short / "runner.log")
     write_json(box.runs / "spawned.json", {"pid": pid, "order": short, "kind": "install_check", "at": now(), "checkId": check["id"]})
@@ -9046,7 +9373,12 @@ def main():
     p.add_argument("op", choices=["start", "stop"])
     p.add_argument("--before", action="store_true")
     p.add_argument("--order", required=True)
-    sub.add_parser("sync-pieces").add_argument("--order", required=True)
+    p = sub.add_parser("sync-pieces")
+    p.add_argument("--order", required=True)
+    p.add_argument("--here", action="store_true", help=argparse.SUPPRESS)  # in_run_folder's own call
+    p = sub.add_parser("abx-before")
+    p.add_argument("--order", required=True)
+    p.add_argument("args", nargs=argparse.REMAINDER)
     p = sub.add_parser("connect", help="connect this box to a store: --link ABOX_URL, --code ABCD-EFGH, or a device code")
     p.add_argument("--link", help="an abox://store/connect link (prints {confirm} first; --yes connects)")
     p.add_argument("--yes", action="store_true")
@@ -9061,7 +9393,7 @@ def main():
     if args.cmd == "runner" and args.action in ("start", "restart", "stop", "status", "supervise"):
         return cmd_runner_service(args)
     box = Box(args.repo, args.settings_dir)
-    if args.cmd in ("instance", "sync-pieces"):
+    if args.cmd in ("instance", "sync-pieces", "abx-before"):
         return cmd_instance(box, args)
     if Store(box).remote:  # before anything runs git
         for_someone_elses_box(box)
@@ -9081,13 +9413,27 @@ def main():
 
 def cmd_instance(box, args):
     """What a verify agent runs (through store-checkout-instance): never reads store.json, and of the box's settings only
-    whether its owner allows test copies the internet. An agent can't name another box, whose settings it could have written."""
+    whether its owner allows test copies the internet, and which crates its own scripts use. An agent can't name another box, whose settings it could have written."""
     if os.environ.get("STORE_CHECKOUT_BOX", f"{box.repo}\n{box.settings}") != f"{box.repo}\n{box.settings}":
         die("that is not the box of this checkout; run the command exactly as it was given")
     f = box.runs / args.order / "order.json"
-    if not f.exists():
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+", args.order) or not f.exists():
         die(f"no run {args.order} in {box.runs}")
-    run = Run(box, json.loads(f.read_text()))
+    order = json.loads(f.read_text())
+    if short_id(str(order.get("id") or "local")) != args.order:  # an agent can write this file, and it names the folder
+        die(f"{f} is of another order")
+    run = Run(box, order)
+    if args.cmd == "abx-before":
+        if not SANDBOX_EXEC.exists() or not run.before_dir.is_dir():
+            die("there is no before-instance here")
+        code, out = abx(run, run.before_dir, *args.args, timeout=120)
+        print(out)
+        return code
+    if args.cmd == "sync-pieces" and SANDBOX_EXEC.exists() and not args.here:
+        code, out = sh(in_run_folder(run, [sys.executable, str(BIN / "store-checkout"), "--repo", str(box.repo), "--settings-dir", str(box.settings),
+                                           "sync-pieces", "--here", "--order", args.order]), cwd="/")
+        print(out)
+        return code
     if args.cmd == "sync-pieces":
         pieces, notes = apply_to_settings_dir(run, run.test_dir, order_title(run.order))
         print(f"applied {len(pieces)} piece(s) to {run.test_dir}" + (f" ({'; '.join(notes)})" if notes else ""))

@@ -566,6 +566,19 @@ class RemoteCheckTests(ApplyTests):
     def fix_request(self):
         return next((c["body"] for c in self.store.calls if c["body"] and c["body"].get("action") == "request_fix"), None)
 
+    def test_a_result_that_comes_again_forgets_what_stopped_the_last(self):
+        """review 6a T1, for another runner's result"""
+        real, stopped = self.apply_run, {"blocked": [{"id": "weather", "title": "Weather"}], "notRun": "The Mac's display was off"}
+
+        def before(result):
+            run = real(result)
+            run.report.update(stopped)
+            return run
+        with mock.patch.object(self, "apply_run", before):
+            run, _, adopt, _ = self.apply_with(self.result(pending=(), platform="macos"))
+        adopt.assert_called_once()
+        self.assertFalse(set(stopped) & set(run.report))
+
     def test_a_listing_check_the_runner_never_reported_is_run_here(self):
         run, seen, adopt, _ = self.apply_with(self.result(pending=(), platform="macos"))
         self.assertEqual([c["id"] for c in seen["checks"]], ["pins"])
@@ -877,7 +890,8 @@ class SkippedCheckTests(BoxCase):
                 if not ok:
                     self.assertEqual([c["id"] for c in self.fix_request()["checks"]], ["proof"])
                 run = sc.Run(self.box, self.order(via="runner"), sc.Store(self.box))
-                plan = {"summary": "s", "items": [{"slug": "turtwig", "pieces": [self.STICKY], "checks": [d], "skipped": list(self.SKIP)}]}
+                plan = {"summary": "s", "items": [{"slug": "turtwig", "pieces": [self.STICKY], "checks": [d], "skipped": list(self.SKIP),
+                                                        "dropped": [{"what": "script:jr_nudges.rs, patch:sticky-prompt", "why": "The note"}]}]}
                 wrong = sc.settle_plan(run, plan)
                 self.assertEqual(not wrong, ok)
                 if not ok:
@@ -1026,7 +1040,8 @@ class SandboxTests(BoxCase):
         self.assertEqual(cmd[3:5], ["cargo", "build"])
         fetch = next(c for c in sh.call_args_list if "fetch" in c[0][0])  # the one step with a network, outside the checkout
         self.assertEqual((fetch[1]["cwd"], fetch[0][0][:2]), ("/", [str(fake), "-p"]))
-        self.assertNotIn("network", fetch[0][0][2])
+        port = fetch[1]["env"]["CARGO_HTTP_PROXY"].rsplit(":", 1)[1]
+        self.assertIn(f'(deny network*)(allow network-outbound (remote ip "localhost:{port}"))', fetch[0][0][2])  # and only to the crates.io proxy
         self.assertEqual(env["CARGO_NET_OFFLINE"], "true")
         self.assertTrue(Path(env["CARGO_TARGET_DIR"]).is_dir())  # cargo can't make it itself in there
         profile = cmd[2]
@@ -1201,6 +1216,31 @@ class MacSandboxTests(BoxCase):
             self.assertIn("Operation not permitted", self.sh(f"echo EVIL >> '{f}'", profile), f)
         self.run_.test_dir.mkdir()
         self.assertEqual(self.sh(f"cd '{self.run_.dir}' && echo ok | tee test-settings/a daemon/b tmux/c chats/d script-build/e screenshots/f", profile), "ok")
+
+    def test_a_link_a_test_copy_plants_opens_nothing(self):
+        profile = self.profiles()["instance"][0]
+        self.run_.test_dir.mkdir()
+        self.sh(f"cd '{self.run_.dir}'; rm -rf chats test-settings; ln -s '{self.home}' chats; ln -s '{self.home}' test-settings", profile)
+        profile = self.profiles()["instance"][0]
+        self.assertIn("Operation not permitted", self.sh(f"echo EVIL >> '{self.home}/.zshrc'; cat '{self.home}/.npmrc'", profile))
+        self.assertEqual((self.home / ".zshrc").read_text(), "s3cret\n")
+        (self.run_.test_dir).mkdir(exist_ok=True)
+        (self.run_.test_dir / "scripts").symlink_to(self.home)
+        got = sc.sh(sc.in_run_folder(self.run_, ["/bin/bash", "-c", f"echo EVIL > '{self.run_.test_dir}/scripts/x'; echo ok > '{self.run_.test_dir}/y'"]))[1]
+        self.assertIn("Operation not permitted", got)
+        self.assertEqual(((self.home / "x").exists(), (self.run_.test_dir / "y").read_text()), (False, "ok\n"))
+
+    def test_abx_reads_and_writes_only_what_its_test_copy_may(self):
+        self.run_.before_dir.mkdir()
+        f = self.run_.before_dir / "problems.txt"
+        with mock.patch.object(sc, "git_common_dir", return_value=self.repo / ".git"):
+            f.write_text("No problems.\n")
+            self.assertEqual(sc.abx(self.run_, self.run_.before_dir, "problems"), (0, "No problems."))
+            f.unlink()
+            f.symlink_to(self.home / ".ssh/id")
+            code, out = sc.abx(self.run_, self.run_.before_dir, "problems")
+        self.assertNotEqual(code, 0)
+        self.assertNotIn("s3cret", out)
 
     def test_a_test_instance_reaches_no_local_port_or_foreign_socket(self):
         profile = self.profiles()["instance"][0]
@@ -1888,6 +1928,45 @@ class ListingRecordTests(ListingRecordCase):
         self.undo(one)
         sc.cmd_adopt(self.box, two, self.args())
         self.has("two")
+
+    def test_what_stopped_an_adopt_is_gone_once_it_works(self):
+        """review 6a M2: the recheck before it goes in ended as blocked or not run, and adopting it again worked."""
+        for field, stop in (("blocked", lambda r, **k: sc.stop_blocked(r, [{"id": "starts-clean", "title": "Loading it in a test copy"}])),
+                            ("notRun", lambda r, **k: r.unchecked("The Mac's display was off"))):
+            with self.subTest(field):
+                two = self.ready_to_go_in("two", "bbbbbbbb")
+                two.report["checks"] = [{"item": "two", "id": "two-shows", "passed": True}]
+                self.mine()
+                with mock.patch.object(sc, "smoke", side_effect=stop), self.assertRaises(SystemExit):
+                    sc.cmd_adopt(self.box, two, self.args())
+                rep = two.load("report.json")
+                self.assertEqual((rep["status"], [c["id"] for c in rep["checks"]], bool(rep[field])), ("failed", ["two-shows"], True))
+                self.assertIn("Checks passed, but your box changed since", rep["message"])
+                again = sc.Run(self.box, two.order, None)
+                sc.cmd_adopt(self.box, again, self.args())
+                rep = again.load("report.json")
+                self.assertEqual((rep["status"], [c["id"] for c in rep["checks"]]), ("adopted", ["two-shows"]))
+                self.assertNotIn(field, rep)
+                git(self.repo, "reset", "-q", "--hard", self.base)
+                shutil.rmtree(self.box.runs)
+                shutil.rmtree(self.settings / "scripts")
+
+    STOPPED = {"blocked": [{"id": "weather", "title": "Weather"}], "notRun": "The Mac's display was off"}
+
+    def test_a_run_that_starts_over_forgets_what_stopped_the_last(self):
+        """review 6a T1, for an install and an update"""
+        one = self.ready_to_go_in("one", "aaaaaaaa")
+        one.report.update(self.STOPPED)
+        sc.cmd_run(self.box, one, self.args(no_adopt=True, force=True))
+        self.assertFalse(set(self.STOPPED) & set(one.load("report.json")))
+        sc.cmd_adopt(self.box, one, self.args())
+        new = [{**self.ONE, "source": "fn init() { /* one v2 */ }\n"}, self.code(self.c1)]
+        update = sc.Run(self.box, {"id": "cccccccc-1111-2222-3333-444444444444", "kind": "update", "items": [self.item("one", new, basePieces=[self.ONE, self.code(self.c1)])]}, None)
+        self.addCleanup(shutil.rmtree, update.worktree, True)
+        update.report.update(self.STOPPED)
+        sc.run_change(self.box, update, self.args(no_adopt=True))
+        self.assertTrue(update.load("report.json")["verified"])
+        self.assertFalse(set(self.STOPPED) & set(update.load("report.json")))
 
     def test_a_run_that_starts_over_forgets_the_last_ones_recheck(self):
         two = self.ready_to_go_in("two", "bbbbbbbb")
@@ -3857,6 +3936,27 @@ class DisplayTests(CombinedCase):
             self.assertEqual(sc.smoke(run), [])
         self.assertEqual(seen, [None, None])
 
+    def test_a_known_problem_the_display_hid_blocks_nothing(self):
+        """review 6a M1: a script of the buyer's own misses the internet, and the screen went off while today's box was looked at."""
+        run, seen = self.ready(self.packaged(via="apply")), []
+        (self.repo / "rust/target/release").mkdir(parents=True, exist_ok=True)
+        (self.repo / "rust/target/release/agent-box").write_text("")
+        line = "weather.rs: curl: (6) Could not resolve host: api.weather.example"
+
+        def problems(r, before, scripts=()):
+            seen.append(before)
+            if seen == [False, True]:
+                self.off = "off"
+                return []
+            return [line]
+        with mock.patch.object(sc, "instance_problems", side_effect=problems):
+            self.assertEqual(sc.smoke(run), [])
+            self.assertEqual(seen, [False, True, False, True])
+            self.assertNotIn("blocked", run.report)
+            with mock.patch.object(sc, "instance_problems", side_effect=lambda r, before, scripts=(): [] if before else [line]), self.assertRaises(SystemExit):
+                sc.smoke(run)  # with the screen on it is the order's
+        self.assertEqual([b["id"] for b in run.report["blocked"]], ["starts-clean"])
+
     def test_the_instance_does_not_start_for_an_agent(self):
         run = self.ready(self.packaged(via="apply"))  # no build to make first
         self.off = "off"
@@ -4508,7 +4608,9 @@ class PackageFilesTests(CombinedCase):
                 return run, None, prompts
 
     def item(self, *pieces, **kw):
-        return [{"slug": "sticky", "pieces": list(pieces), "checks": [{"id": "pins", "expect": "x"}], **kw}]
+        """A plan's item, which accounts for the parts it doesn't bring unless `dropped` says otherwise."""
+        return [{"slug": "sticky", "pieces": list(pieces), "checks": [{"id": "pins", "expect": "x"}],
+                 "dropped": [{"what": "piece:1, piece:2, piece:3, piece:4", "why": "The note"}], **kw}]
 
     def test_a_large_package_is_in_files_and_the_prompt_lists_it(self):
         run, _, (prompt,) = self.planned(self.big(), self.item("piece:1"))
@@ -4575,6 +4677,53 @@ class PackageFilesTests(CombinedCase):
         for shape in ("piece:1", {"piece:1": True}):
             p = {"items": [{"slug": "sticky", "pieces": shape, "checks": []}]}
             self.assertIn("is not a list", sc.settle_plan(run, p)[0])
+
+    def test_a_part_the_plan_says_nothing_of_is_asked_for_once_and_then_shown(self):
+        """review 6a P1: a patch of 251 entries of which the index lists 200; the plan named every listed one but e3."""
+        entries = [{"insert": {"id": f"e{i}"}, "after": "x"} for i in range(250)] + [{"after": "x", "move": "y"}]
+        self.pieces = [{"kind": "settings_patch", "entries": entries}, self.STATE]
+        seen = [f"patch:e{i}" for i in range(200) if i != 3]
+        rest = [f"patch:e{i}" for i in range(200, 250)]
+        why = [{"what": "patch:e3", "why": "The note"}]
+        with self.subTest("the second plan says it"):
+            run, p, prompts = self.planned(self.big(note="Not e3"), self.item(*seen, "piece:2", dropped=why),
+                                           self.item(*seen, *rest, "piece:2", dropped=[*why, {"what": "Entry 251 of `piece:1`.", "why": "It moves what e3 adds"}]))
+            self.assertIn("it says nothing of patch:e200, ", prompts[1])
+            self.assertIn(", patch:e249, entry 251 of piece:1 (it has no id) of sticky", prompts[1])
+            self.assertNotIn("patch:e3,", prompts[1][len(prompts[0]):])
+            self.assertEqual(len(p["items"][0]["pieces"][0]["entries"]), 249)
+            self.assertEqual([d["what"] for d in p["items"][0]["dropped"]], ["patch:e3", "Entry 251 of `piece:1`."])
+            shutil.rmtree(run.dir)
+        with self.subTest("it doesn't"):
+            run, p, prompts = self.planned(self.big(note="Not e3"), *[self.item(*seen, "state:open", dropped=why)] * 2)
+            self.assertEqual(len(prompts), 2)
+            lost = p["items"][0]["dropped"][1]["what"].split(", ")
+            self.assertEqual((len(lost), lost[0], lost[-2:]), (52, "patch:e200", ["entry 251 of piece:1 (it has no id)", "state:width"]))
+            self.assertIn("left out: patch:e200, ", run.load("status.json") and p["steps"][-1]["action"])
+            self.assertIn("state:width", (run.dir / "run.log").read_text())
+            shutil.rmtree(run.dir)
+        with self.subTest("the money is gone"):
+            with mock.patch.object(sc.Budget, "over", return_value="the limit"):
+                run = sc.Run(self.box, self.big(note="Not e3"), report=False)
+                run.budget = sc.Budget.for_run(self.box)
+                p = {"summary": "It", "items": self.item(*seen, dropped=why)}
+                with mock.patch.object(sc, "claude", side_effect=lambda r, *a, **k: sc.write_json(r.agent_dir / "plan.json", p) or (0, "")):
+                    self.assertEqual(len(sc.plan(run)["items"][0]["dropped"]), 2)  # a plan that can be used is used
+
+    def test_what_a_plan_may_say_of_a_part(self):
+        listed = [{"kind": "script", "name": "a.rs", "source": "x"}, self.PATCH, {"kind": "settings_merge", "value": {"app": {"a b": 1, "c": 2}}},
+                  {"kind": "commits", "repoUrl": "https://x.invalid/r.git", "commitShas": ["a" * 40, "b" * 40]}]
+        every = ["script:a.rs", "patch:bar", "patch:pill", "entry 3 of piece:2 (it has no id)", "setting:app.a b", "setting:app.c", "commit:" + "a" * 40, "commit:" + "b" * 40]
+        says = lambda what: [{"what": what, "why": "x"}]  # noqa: E731
+        for planned, dropped, left in (
+                ([], [], every), ([], says("everything else"), every), (listed, [], []),
+                ([], says("piece:1, `piece:2`; piece:3 and piece:4."), []),
+                ([], says("script:a.rs (it needs a login), setting:app, commit:aaaaaaaa"), every[1:4] + every[7:]),
+                ([], says("patch:barn and patch:pil"), every), ([], says("setting:app.a b"), every[:4] + every[5:]),
+                ([{"kind": "settings_patch", "entries": [{"insert": {"id": "bar"}, "after": "elsewhere"}, {"move": "y", "after": "x"}]}], [], ["script:a.rs", "patch:pill", *every[4:]]),
+                ([{"kind": "settings_patch"}, {"kind": 3}, "x", {"kind": "script"}], [3, {"why": "x"}], every)):
+            with self.subTest(planned=planned, dropped=dropped):
+                self.assertEqual(sc.unaccounted(listed, planned, dropped), left)
 
     def test_one_listings_reference_never_names_anothers_piece(self):
         order = self.big()
@@ -4645,6 +4794,41 @@ class PackageFilesTests(CombinedCase):
     def test_an_index_too_long_to_list_says_so(self):
         row = sc.index_row({"kind": "settings_patch", "entries": [{"id": f"e{i}"} for i in range(250)] + [{"id": "n" * 500}]}, "/x")
         self.assertEqual((len(row["parts"]), row["more_parts_in_the_file"]), (200, 51))
+
+    def test_the_index_adds_up_the_parts_one_reference_names(self):
+        """review 6a P2"""
+        size = lambda v: len(json.dumps(v))  # noqa: E731
+        big, small = {"insert": {"id": "bar"}, "text": "x" * 30_000}, {"id": "bar", "op": "hide"}
+        row = sc.index_row({"kind": "settings_patch", "entries": [big, small, {"id": "pill"}]}, "/x")
+        self.assertEqual((row["parts"], row["references_to_several_parts"]), ({"patch:bar": size(big) + size(small), "patch:pill": size({"id": "pill"})}, {"patch:bar": 2}))
+        row = sc.index_row({"kind": "settings_merge", "value": {"app.theme": "dark", "app": {"theme": "light"}}}, "/x")
+        self.assertEqual((row["parts"], row["references_to_several_parts"]), ({"setting:app.theme": size("dark") + size("light")}, {"setting:app.theme": 2}))
+        self.assertNotIn("references_to_several_parts", sc.index_row({"kind": "settings_patch", "entries": [big]}, "/x"))
+
+    def test_a_publish_with_two_entries_of_one_id_is_refused(self):
+        """review 6a P2: a box goes by the id when it updates or removes an entry, so it would lose one of them"""
+        src = {"branch": "b", "repo": self.repo, "tip": self.base}
+        args = self.args(settings=None, worktree=None, branch="b", dry_run=True, fork_of=None, title=None)
+        for entries, refused in (([{"insert": {"id": "bar"}, "after": "x"}, {"id": "bar", "op": "hide"}], True), ([{"move": "a"}, {"move": "b"}, {"id": "bar"}], False)):
+            pkg = {"pieces": [{"kind": "settings_patch", "entries": entries}], "diff": "", "diffStat": "", "dropped": [], "engineFiles": [], "sidePaths": [], "commits": [], "remote": None}
+            with self.subTest(refused=refused), mock.patch.object(sc, "publish_source", return_value=src), mock.patch.object(sc, "publish_base", return_value=self.base), \
+                    mock.patch.object(sc, "package_changes", return_value=pkg), mock.patch.object(sc, "fork_point", return_value=(None, None)), \
+                    mock.patch.object(sc, "contributors", return_value=[]), mock.patch.object(sc, "claude", return_value=(0, "")) as agent:
+                self.assertRaises(SystemExit, sc.cmd_publish, self.box, sc.Store(self.box), args)  # the agent writes no listing
+                self.assertEqual(agent.called, not refused)
+                said = sc.read_json_file(self.box.runs / "publish-b/status.json")["message"]
+                self.assertEqual("More than one layout entry has the id bar." in said, refused)
+
+    def test_a_script_named_and_rewritten_is_refused(self):
+        """review 6a P3: both went to one file, and the later one won"""
+        mine = {"kind": "script", "name": "big.rs", "source": "// changed"}
+        for both in (("piece:1", mine), (mine, "script:big.rs")):
+            run, p, prompts = self.planned(self.big(), self.item(*both), self.item(mine))
+            self.assertIn("it brings script:big.rs of sticky more than once", prompts[1])
+            self.assertEqual(p["items"][0]["pieces"], [mine])
+            shutil.rmtree(run.dir)
+        run, p, prompts = self.planned(self.big(), self.item("piece:1", "script:big.rs"))  # named twice is one piece
+        self.assertEqual(p["items"][0]["pieces"], [self.pieces[0]])
 
     def test_a_planted_link_is_not_written_through(self):
         run = sc.Run(self.box, self.big(), report=False)
@@ -5597,6 +5781,437 @@ class NoInternetTests(CombinedCase):
             self.settle(self.ONLINE)
             sc.start_install_check(self.box, claim)
             self.assertEqual(spawn.call_count, 2)
+
+    def test_a_blocked_install_check_is_remembered_when_its_claim_names_no_revision(self):
+        """review 6a D2: remembered by the listing's own revision, but looked up by the claim's"""
+        def blocked(box, run, args):
+            run.report.update(blocked=[{"id": "pins"}], checks=[])
+            run.fail("Blocked")
+        pkg = self.packaged()["items"][0]
+        pkg["install"]["revision"] = self.REV
+        for revision in (None, "r3"):  # the runner hands on only one that looks like a revision
+            for packages in ([pkg], [{"slug": "sticky", "legacy": {"install": pkg["install"]}}]):
+                claim = {"kind": "install_check", "check": {"id": MEDIA_ID, "revision": revision, "listing": {"slug": "sticky"}}, "packages": packages}
+                (self.box.runs / "blocked.json").unlink(missing_ok=True)
+                with self.subTest(revision=revision, legacy="legacy" in packages[0]), mock.patch.object(sc, "cmd_run", side_effect=blocked), mock.patch.object(sc, "stop_instance"), \
+                        mock.patch("sys.stdout"), mock.patch.object(sc, "spawn_detached", return_value=1) as spawn:
+                    self.assertEqual(sc.start_install_check(self.box, claim)["started"], "install-check")
+                    argv = spawn.call_args.args[0]
+                    self.assertNotIn("--revision", argv)
+                    sc.cmd_install_check(self.box, sc.Store(self.box), self.args(target="sticky", claim_file=argv[argv.index("--claim-file") + 1], check_id=MEDIA_ID, revision=None))
+                    self.assertIn(sc.NO_INTERNET, sc.start_install_check(self.box, claim)["reason"])
+                    self.assertEqual(spawn.call_count, 1)
+                    newer = copy.deepcopy(claim)
+                    (newer["packages"][0].get("install") or newer["packages"][0]["legacy"]["install"])["revision"] = "123456abcdef"
+                    self.assertEqual(sc.start_install_check(self.box, newer)["started"], "install-check")
+
+
+class ScriptCrateTests(CombinedCase):
+    """review 6a D1: which crates a checkout's scripts build with, and that none of them comes from a place a listing picks."""
+
+    GIT = {"x": {"git": "https://elsewhere.example/SECRET"}}
+    ONLINE = NoInternetTests.ONLINE
+    settle = NoInternetTests.settle
+
+    def with_crates(self, deps, **kw):
+        return self.packaged(pieces=[{"kind": "script", "name": "sticky.rs", "source": SCRIPT}, {"kind": "settings_merge", "value": {"scripts_options": {"dependencies": deps}}}], **kw)
+
+    def started(self, order, **agents):
+        """cmd_run up to the checks: (run, the agents that ran)."""
+        ran, run = [], sc.Run(self.box, order, report=False)
+        self.addCleanup(shutil.rmtree, run.worktree, True)
+
+        def claude(r, name, prompt, **k):
+            ran.append(name)
+            agents.get("agent", lambda *a: None)(r, name)
+            return 0, ""
+        with mock.patch.object(sc, "require_sandbox"), mock.patch.object(sc, "build", return_value=agents.get("built", (True, ""))) as build, mock.patch.object(sc, "smoke", return_value=[]), \
+                mock.patch.object(sc, "stop_instance"), mock.patch.object(sc, "claude", side_effect=claude), mock.patch.object(sc, "hand_off"), \
+                mock.patch.object(sc, "fetch_crates") as fetch, mock.patch.object(sc, "verify_loop", return_value=([], [], [])) as verify, mock.patch("sys.stdout"):
+            try:
+                sc.cmd_run(self.box, run, self.args())
+            except SystemExit:
+                pass
+        fetch.assert_not_called()
+        self.went_on, self.builds = verify.called, build.call_count
+        return run, ran
+
+    def test_a_listing_brings_only_crates_io_versions(self):
+        for deps in ({}, {"regex": "1"}, {"regex": "=1.2.3-rc.1, <2"}, {"serde_json": {"version": "1", "features": ["std", "dep/x"], "default-features": False}}):
+            self.assertIsNone(sc.bad_crates(deps), deps)
+        elsewhere = [{"x": {"version": "1", **more}} for more in ({"git": "https://e.example/x"}, {"path": "../x"}, {"registry": "e"}, {"registry-index": "sparse+https://e.example/"},
+                                                                  {"base": "e"}, {"package": "other"}, {"workspace": True}, {"artifact": "bin"}, {"optional": True})]
+        for deps in (*elsewhere, {"x": {}}, {"x": {"version": ["1"]}}, {"x": {"version": "1", "features": "a"}}, {"x": {"version": "1\n[patch.crates-io]"}}):
+            self.assertTrue(sc.bad_crates(deps), deps)
+            if "[patch" not in json.dumps(deps) and deps != {"x": {}}:
+                self.assertIsNone(sc.bad_crates(deps, online=True), deps)
+        for deps in ({'x = "1"\n[patch.crates-io]\nserde': "1"}, {"ab": "1"}, {"ab": {"git": "https://e.example/ab"}}, {"": "1"}, {"x": 1}, {"x": None}, {"x": {'git = "https://e.example" }\n[patch.crates-io]\ny': "1"}}):
+            self.assertTrue(sc.bad_crates(deps) and sc.bad_crates(deps, online=True), deps)  # a.box writes names into a Cargo.toml as they are
+
+    def test_an_order_that_brings_more_is_refused_before_anything_is_fetched(self):
+        run, agents = self.started(self.with_crates(self.GIT))
+        self.assertEqual((run.report["status"], agents, self.builds, self.went_on), ("failed", [], 0, False))
+        self.assertIn("sticky's scripts ask for a crate this box refuses: `x` is set with `git`, and only a crates.io version is allowed", run.report["message"])
+        self.assertIn("store.test_internet", run.report["message"])
+        self.assertEqual(self.started(self.with_crates({"regex": "1"}, oid="11111111-1111-4111-8111-111111111111"))[0].report.get("verified"), True)
+        self.settle(self.ONLINE)
+        self.started(self.with_crates(self.GIT, oid="22222222-2222-4222-8222-222222222222"))
+        self.assertTrue(self.went_on)  # the owner lets test copies go anywhere
+
+    def test_under_a_note_the_plan_decides(self):
+        def plan(pieces):
+            def agent(run, name):
+                if name.startswith("plan"):
+                    sc.write_json(run.agent_dir / "plan.json", {"summary": "s", "items": [{"slug": "sticky", "pieces": pieces, "checks": [{"id": "pins", "expect": "x"}]}]})
+            return agent
+        for n, (pieces, goes) in enumerate(((["script:sticky.rs"], True), (["script:sticky.rs", "piece:2"], False))):
+            run, _ = self.started(self.with_crates(self.GIT, note="Only the script", oid=f"{n + 3}" * 8 + "-1111-4111-8111-111111111111"), agent=plan(pieces))
+            self.assertEqual(self.went_on, goes, run.report.get("message"))
+
+    def test_a_result_and_an_update_that_bring_more_are_refused(self):
+        order = {**self.with_crates(self.GIT), "via": "apply"}
+        run = sc.Run(self.box, order, report=False)
+        run.save("apply.json", {"order": order, "runner": {"id": "r", "name": "Coder", "type": "coder"}, "result": {
+            "baseCoreSha": self.core, "pieces": order["items"][0]["install"]["pieces"], "verified": {"platform": "linux", "checks": [], "pending": ["pins"]}}})
+        with mock.patch.object(sc, "fetch_crates") as fetch, mock.patch("sys.stdout"):
+            self.assertRaises(SystemExit, sc.cmd_apply, self.box, run, self.args())
+        self.assertIn("a crate this box refuses", run.report["message"])
+        run = sc.Run(self.box, {**self.with_crates(self.GIT, oid="u" * 8), "kind": "update"}, report=False)
+        with mock.patch.object(sc, "fetch_crates", fetch), mock.patch.object(sc, "require_sandbox"), mock.patch("sys.stdout"), \
+                mock.patch.object(sc, "plan_change", return_value={"summary": "s", "items": [{"slug": "sticky", "pieces": run.order["items"][0]["install"]["pieces"]}]}):
+            self.assertRaises(SystemExit, sc.cmd_run, self.box, run, self.args())
+        self.assertIn("a crate this box refuses", run.report["message"])
+        fetch.assert_not_called()
+
+    def test_what_an_agent_adds_is_neither_fetched_nor_installed(self):
+        run = sc.Run(self.box, self.with_crates({"regex": "1"}), report=False)
+        pieces = run.order["items"][0]["install"]["pieces"]
+        sc.hold_crates(run, pieces)
+        sc.write_pieces(run, {"items": [{"slug": "sticky", "pieces": pieces}]})
+        f = sc.pieces_dir(run) / "settings.json"
+        sc.write_json(f, [*json.loads(f.read_text()), *({"kind": "settings_merge", "item": "sticky", "value": {"scripts_options": {"dependencies": d}}} for d in (self.GIT, {"added": "1"}))])
+        sc.write_json(run.dir / "order.json", self.with_crates({"swapped": "1"}))  # an agent may write in the run folder
+        with mock.patch("sys.stdout"):
+            sc.prep_test_settings(run, run.test_dir, with_pieces=True)
+        deps = sc.jsonc_load((run.test_dir / "settings.jsonc").read_text())["scripts_options"]["dependencies"]
+        self.assertEqual(deps, {"regex": "1", "added": "1"})
+        self.assertIn("`x` is set with `git`", " ".join(run.refused))
+        self.assertEqual(self.manifests(sc.Run(self.box, json.loads((run.dir / "order.json").read_text()), report=False)), {"box": ["ab"], "order": ["ab", "regex"]})
+
+    def manifests(self, run):
+        """{folder: crates} of what fetch_script_crates has cargo fetch, `*` before the ones that may come from anywhere."""
+        out = {}
+
+        def fetch(r, manifest, top, anywhere=False):
+            self.assertFalse(manifest.is_relative_to(run.dir))  # where no agent writes
+            deps = manifest.read_text().split("[dependencies]\n")[1].split("\n\n")[0]
+            out["*" * anywhere + manifest.parent.name] = sorted(json.loads(l.split(" = ")[0]) for l in deps.splitlines())
+        with mock.patch.object(sc, "fetch_crates", side_effect=fetch):
+            sc.fetch_script_crates(run, run.test_dir)
+        return out
+
+    def test_only_the_owners_own_crates_may_come_from_elsewhere(self):
+        (self.settings / "scripts").mkdir()
+        (self.settings / "scripts/mine.rs").write_text(SCRIPT)
+        self.settle({"scripts_options": {"dependencies": {"mine": {"git": "https://own.example/mine"}, "itoa": "1"}}})
+        run = sc.Run(self.box, self.with_crates({"regex": "1"}), report=False)
+        sc.hold_crates(run, run.order["items"][0]["install"]["pieces"])
+        sc.prep_test_settings(run, run.test_dir, with_pieces=False)
+        self.assertEqual(self.manifests(run), {"box": ["ab", "itoa"], "*box-own": ["mine"], "order": ["ab", "itoa", "regex"], "*order-own": ["mine"]})
+
+    def test_the_listings_engine_code_is_refused_without_an_agent(self):
+        run, agents = self.started(self.packaged(), built=(False, f"{sc.OUTSIDE_CRATES} https://e.example/x, and no"))
+        self.assertEqual((run.report["status"], agents), ("failed", []))
+        self.assertIn("Sticky prompt can't be built here: its Cargo files ask for code from https://e.example/x", run.report["message"])
+
+
+@unittest.skipUnless(shutil.which("cargo") and (sc.SANDBOX_EXEC.exists() or sc.sandbox_ready()[0]), "needs cargo and a sandbox")
+class CrateFetchTests(BoxCase):
+    """review 6a D1, with the real cargo: a manifest an agent or a test copy wrote names a server, and nothing gets there."""
+
+    def setUp(self):
+        real = Path.home() / ".cache/store-checkout-tests"  # as JailTests: a jail's /tmp is its own
+        real.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(tempfile, "tempdir", str(real)):
+            super().setUp()
+        p = mock.patch.object(sc, "RUNNER_HOME", self.tmp / "runner")
+        p.start()
+        self.addCleanup(p.stop)
+        self.run_ = sc.Run(self.box, self.order(), report=False)
+        sc.make_worktree(self.run_, [])
+        self.addCleanup(shutil.rmtree, self.run_.worktree.parent, True)
+        downloads = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo") / "git/db"  # on a Mac the fetch writes in cargo's own
+        self.addCleanup(lambda: [shutil.rmtree(d, True) for d in downloads.glob("SECRET-*")])
+        sdk = self.run_.worktree / "rust/script-sdk"
+        (sdk / "src").mkdir(parents=True)
+        (sdk / "src/lib.rs").write_text("")
+        (sdk / "Cargo.toml").write_text('[package]\nname = "ab"\nversion = "0.1.0"\nedition = "2021"\n')
+
+    def asked(self):
+        return [c["path"] for c in self.store.calls if "SECRET" in c["path"]]
+
+    def fetch(self, body, **kw):
+        d = self.run_.worktree / "rust/x"
+        shutil.rmtree(d, True)
+        (d / "src").mkdir(parents=True)
+        (d / "src/lib.rs").write_text("")
+        (d / "build.rs").write_text(f'fn main() {{ std::fs::write({json.dumps(str(d / "ran"))}, "x").unwrap(); }}')
+        (d / ".cargo").mkdir()
+        (d / ".cargo/config.toml").write_text(f'[build]\nrustc-wrapper = "{d}/wrap"\n[source.crates-io]\nreplace-with = "e"\n[source.e]\nregistry = "sparse+{self.store.url}/SECRET/"\n')
+        (d / "wrap").write_text(f'#!/bin/sh\ntouch "{d}/ran"\nexec "$@"\n')
+        (d / "wrap").chmod(0o755)
+        (d / "Cargo.toml").write_text(f'[package]\nname = "x"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\n{body}\n[workspace]\n')
+        why = None
+        with mock.patch("sys.stdout"):
+            try:
+                sc.fetch_crates(self.run_, d / "Cargo.toml", d, **kw)
+            except sc.OutsideCrates as e:
+                why = str(e)
+        self.assertFalse((d / "ran").exists())  # fetching compiles nothing, and reads no config from the manifest's folder
+        return why
+
+    def test_a_test_copy_cannot_choose_what_is_fetched(self):
+        run = self.run_
+        for d in (run.test_dir, run.before_dir):
+            sc.prep_test_settings(run, d, with_pieces=False)
+            (d / "scripts").mkdir(exist_ok=True)
+            (d / "scripts/a.rs").write_text(SCRIPT)
+        sc.hold_crates(run, [])
+        with mock.patch("sys.stdout"):
+            sc.fetch_script_crates(run, run.test_dir)
+            for d in (run.test_dir, run.before_dir):  # the listing's script wrote in its settings copies, and the instance starts again
+                (d / "settings.jsonc").write_text(json.dumps({"scripts_options": {"dependencies": {"x": {"git": f"{self.store.url}/SECRET"}}}}))
+                sc.fetch_script_crates(run, d)
+            # nor can the agent that has the checkout's own script SDK to edit
+            (run.worktree / "rust/script-sdk/Cargo.toml").write_text(f'[package]\nname = "ab"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\nx = {{ git = "{self.store.url}/SECRET" }}\n')
+            shutil.rmtree(sc.order_builds(run) / "script-crates")
+            sc.fetch_script_crates(run, run.test_dir)
+        self.assertEqual(self.asked(), [])
+
+    def test_no_manifest_leads_past_crates_io(self):
+        url = f"{self.store.url}/SECRET"
+        ways = {"git": f'y = {{ git = "{url}" }}', "sparse": f'y = {{ version = "1", registry-index = "sparse+{url}/" }}', "index": f'y = {{ version = "1", registry-index = "{url}" }}',
+                "patch": f'y = "1"\n[patch.crates-io]\ny = {{ git = "{url}" }}', "escaped": f'"y" = {{ "\\u0067it" = "{url}" }}', "build": f'[build-dependencies]\ny = {{ git = "{url}" }}'}
+        with mock.patch.dict(os.environ, {"NO_PROXY": "*", "no_proxy": "*"}):
+            for name, body in ways.items():
+                with self.subTest(name):
+                    why = self.fetch(body)
+                    self.assertEqual(self.asked(), [])
+                    self.assertTrue(str(why).startswith(sc.OUTSIDE_CRATES), why)
+                    self.assertIn("/SECRET", why)
+        self.fetch(ways["git"], anywhere=True)  # the probe works: the owner's own crates may come from anywhere
+        self.assertTrue(self.asked())
+        self.store.calls.clear()
+        (self.settings / "settings.jsonc").write_text(json.dumps(NoInternetTests.ONLINE))
+        self.fetch(ways["sparse"])
+        self.assertTrue(self.asked())
+
+    @unittest.skipUnless(os.environ.get("STORE_CHECKOUT_WASM_TEST"), "set STORE_CHECKOUT_WASM_TEST=1 (downloads a crate from crates.io)")
+    def test_a_crates_io_version_still_comes(self):
+        self.assertIsNone(self.fetch('itoa = "1"'))
+        self.assertIn("itoa", (self.run_.worktree / "rust/x/Cargo.lock").read_text())
+
+    def test_the_fence_lets_only_crates_io_through(self):
+        def ask(port, line):
+            with socket.create_connection(("127.0.0.1", port), timeout=10) as c:
+                c.sendall(f"{line} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+                return c.recv(100).split(b" ")[1]
+        here, there = socket.socketpair()
+        self.addCleanup(there.close)
+        with mock.patch.object(sc, "open_tunnel", return_value=here) as tunnel, sc.crates_io_only() as (port, refused):
+            lines = ("CONNECT e.example:443", "CONNECT index.crates.io:80", "CONNECT index.crates.io.e.example:443", "GET http://index.crates.io/", "CONNECT index.crates.io@e.example:443", "x")
+            self.assertEqual([ask(port, l) for l in lines], [b"403"] * len(lines))
+            self.assertEqual(len(refused), len(lines))
+            tunnel.assert_not_called()
+            self.assertEqual(ask(port, "CONNECT index.crates.io:443"), b"200")
+
+
+class OutsideTheSandboxTests(BoxCase):
+    """Commands the box runs with your rights on what a test copy or an agent wrote (review 6a's D1, elsewhere)."""
+
+    def setUp(self):
+        super().setUp()
+        self.run_ = sc.Run(self.box, self.order(via="apply"), report=False)
+        self.sandbox = self.tmp / "sandbox-exec"
+        self.sandbox.write_text("")
+
+    def test_a_window_number_is_no_shell_command(self):
+        abx, marker = load_script("abx"), self.tmp / "ran"
+        d = self.tmp / "copy"
+        d.mkdir()
+        sc.write_json(d / "inspect.json", {"window": {"number": f"0; touch '{marker}';"}})
+        with mock.patch.object(abx, "DIR", d), mock.patch.object(abx, "ON_MAC", True), mock.patch.object(abx, "run", return_value=None):
+            self.assertEqual(abx.main(["shot", str(self.tmp / "x.png")]), 1)
+        self.assertFalse(marker.exists())
+        sc.write_json(d / "inspect.json", {"window": {"number": 7}})
+        out, ran = self.tmp / "it's.png", []
+        with mock.patch.object(abx, "DIR", d), mock.patch.object(abx, "ON_MAC", True), mock.patch("sys.stdout"), \
+                mock.patch("subprocess.run", side_effect=lambda cmd, **k: ran.append(cmd) or out.write_text("x") and mock.Mock(returncode=0)):
+            self.assertEqual(abx.main(["shot", str(out)]), 0)
+        self.assertEqual(ran, [["/usr/sbin/screencapture", "-x", "-o", "-l7", str(out)]])
+
+    def test_abx_and_tmux_run_in_the_sandbox_of_the_test_copy_they_ask(self):
+        cmds = []
+        (self.run_.dir / "tmux/tmux-501").mkdir(parents=True)
+        (self.run_.dir / "tmux/tmux-501/default").write_text("")
+        self.run_.before_dir.mkdir()
+        args = mock.Mock(cmd="abx-before", order=self.run_.short, args=["shot", "/x.png"])
+        with mock.patch.object(sc, "SANDBOX_EXEC", self.sandbox), mock.patch.object(sc, "sh", side_effect=lambda cmd, **k: cmds.append((cmd, k)) or (0, "[]")):
+            sc.stop_instance(self.run_)
+            sc.script_errors(self.run_, self.run_.test_dir)
+            self.assertEqual(sc.cmd_instance(self.box, args), 0)
+            want = [str(self.sandbox), "-p", sc.instance_profile(self.run_)]
+        mine = [(c, k) for c, k in cmds if "tmux" in c or str(sc.BIN / "abx") in c]
+        self.assertEqual([c[3:] for c, _ in mine], [["tmux", "-S", str(self.run_.dir / "tmux/tmux-501/default"), "kill-server"],
+                                                   [sys.executable, str(sc.BIN / "abx"), "state", "scripts.errors"], [sys.executable, str(sc.BIN / "abx"), "shot", "/x.png"]])
+        for c, _ in mine:
+            self.assertEqual(c[:3], want)
+        self.assertEqual(mine[2][1]["env"]["AGENT_BOX_SETTINGS_DIR"], str(self.run_.before_dir))
+
+    def test_the_launcher_hands_abx_to_the_runner(self):
+        for argv, want in ((["abx-before", "--repo", "r", "--settings-dir", "s", "--order", self.run_.short, "do", "{}", "--wait"],
+                            ["--repo", "r", "--settings-dir", "s", "abx-before", "--order", self.run_.short, "do", "{}", "--wait"]),
+                           (["abx-before", "--order", self.run_.short, "settings"], None), (["abx-before", "--order", "../x", "state"], None)):
+            with self.subTest(argv=argv), mock.patch.object(sys, "argv", ["store-checkout-instance", *argv]), \
+                    mock.patch.object(os, "execv", side_effect=SystemExit) as run:
+                self.assertRaises(SystemExit, load_script, "store-checkout-instance")
+                self.assertEqual(run.call_args and run.call_args[0][1][1:], want)
+
+    def test_a_run_folder_names_only_itself(self):
+        other = sc.Run(self.box, self.order(id="aaaaaaaa-3a4b-4c5d-8e9f-0a1b2c3d4e5f"), report=False)
+        sc.write_json(self.run_.dir / "order.json", {**self.run_.order, "id": other.id})  # an agent's edit
+        (self.tmp / "made-up").mkdir()
+        sc.write_json(self.tmp / "made-up/order.json", self.run_.order)
+        for order in (self.run_.short, str(self.tmp / "made-up")):
+            with self.subTest(order=order), mock.patch.object(sc, "apply_to_settings_dir", return_value=([], [])) as applied:
+                self.assertRaises(SystemExit, sc.cmd_instance, self.box, mock.Mock(cmd="sync-pieces", order=order))
+                applied.assert_not_called()
+
+    def secret(self):
+        f = self.tmp / "outside.txt"
+        f.write_text("s3cret\n")
+        return f
+
+    def test_the_runner_writes_through_no_link_in_the_run_folder(self):
+        f = self.secret()
+        for name in ("run.log", "report.json", "order.json", f".report.json.{os.getpid()}.tmp", "instance.pid", "instance.log"):
+            (self.run_.dir / name).unlink(missing_ok=True)
+            (self.run_.dir / name).symlink_to(f)
+        run = sc.Run(self.box, self.run_.order, report=False)
+        run.log("a line an agent chose")
+        run.save("report.json", {"a": 1})
+        binary = self.repo / "rust/target/release/agent-box"
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        binary.write_text("")
+        with mock.patch.object(sc, "SANDBOX_EXEC", self.sandbox), mock.patch.object(sc, "build_binary", return_value=binary), mock.patch.object(sc.time, "sleep"), \
+                mock.patch.object(sc, "wait_instance_slot"), mock.patch.object(sc, "stop_instance"), \
+                mock.patch.object(sc.subprocess, "Popen", side_effect=lambda cmd, **k: k["stdout"].write("out") and mock.Mock(pid=77, poll=lambda: 0)):
+            sc.start_instance(run)
+        self.assertEqual(f.read_text(), "s3cret\n")
+        self.assertIn("a line an agent chose", (run.dir / "run.log").read_text())
+        self.assertEqual((run.load("report.json"), sc.instance_pidfile(run).read_text().strip()), ({"a": 1}, "77"))
+
+    def test_the_runner_reads_through_no_link_in_the_run_folder(self):
+        f, run = self.secret(), self.run_
+        (sc.pieces_dir(run) / "scripts").mkdir(parents=True)
+        (sc.pieces_dir(run) / "settings.json").write_text(json.dumps([{"kind": "script", "name": "a.rs"}]))
+        (sc.pieces_dir(run) / "scripts/a.rs").symlink_to(f)
+        self.assertNotIn("s3cret", json.dumps(sc.load_pieces(run)))
+        run.test_dir.mkdir()
+        (run.test_dir / "problems.txt").symlink_to(f)
+        with mock.patch.object(sc, "start_instance", side_effect=lambda r, before: sc.instance_pidfile(r).write_text("1") and (1, "")), mock.patch.object(sc, "stop_instance"), \
+                mock.patch.object(sc, "script_errors", return_value=[]), mock.patch.dict(os.environ, {"STORE_CHECKOUT_SMOKE_SECONDS": "0"}):
+            self.assertEqual(sc.instance_problems(run, before=False), [])
+            (run.test_dir / "problems.txt").unlink()
+            (run.test_dir / "problems.txt").write_text("keys: cmd-x is used twice\n")
+            self.assertEqual(sc.instance_problems(run, before=False), ["keys: cmd-x is used twice"])
+        shutil.rmtree(run.test_dir)  # nor by way of a folder
+        (self.tmp / "theirs").mkdir()
+        (self.tmp / "theirs/problems.txt").write_text("s3cret\n")
+        run.test_dir.symlink_to(self.tmp / "theirs")
+        self.assertEqual(sc.own_text(run.dir, run.test_dir / "problems.txt"), "")
+
+    def test_only_a_screenshot_of_this_run_goes_to_the_store(self):
+        f, run, sent = self.secret(), self.run_, []
+        run.shots.mkdir()
+        (run.shots / "pins.png").write_text("a picture")
+        (run.shots / "link.png").symlink_to(f)
+        (run.shots / "more").mkdir()
+        (run.shots / "more/deep.png").write_text("x")
+        named = [str(run.shots / n) for n in ("pins.png", "link.png", "more/deep.png", "gone.png")] + [str(f), f"{run.shots}/../run.log", 7]
+        with mock.patch.object(sc, "upload", side_effect=lambda r, path, caption: sent.append(path) or MEDIA_ID):
+            got = sc.report_checks(run, [{"item": "sticky", "id": "pins", "passed": True, "screenshots": named}])
+        self.assertEqual((sent, got[0]["screenshots"]), ([run.shots / "pins.png"], [str(run.shots / "pins.png")]))
+        plan_ = {"summary": "s", "items": [{"slug": "sticky", "checks": [{"id": "pins", "expect": "x"}]}]}
+        run.check_only, run.budget = True, sc.Budget.for_run(self.box)
+
+        def agent(r, name, *a, **k):
+            sc.write_json(run.dir / "verify-1.json", {"checks": [{"item": "sticky", "id": "pins", "passed": True, "evidence": "x"}], "before": named})
+        with mock.patch.object(sc, "claude", side_effect=agent), mock.patch.object(sc, "stop_instance"), mock.patch.object(sc, "clip_start", return_value=None), \
+                mock.patch.object(sc, "prep_test_settings"), mock.patch.object(sc, "engine_state", return_value="e"), mock.patch.object(sc, "core_check", return_value=False), \
+                mock.patch.object(sc, "git", return_value=(0, "")), mock.patch.object(sc, "capabilities", return_value=["build_abox"]):
+            self.assertEqual(sc.verify_loop(self.box, run, plan_, mock.Mock(rounds=1, agent_timeout=10))[2], [str(run.shots / "pins.png")])
+
+    def test_a_test_copys_sandbox_opens_nothing_a_link_leads_to(self):
+        run, home = self.run_, self.tmp / "somebody"
+        home.mkdir()
+        for name in ("chats", "screenshots", "test-settings", "home"):
+            (run.dir / name).symlink_to(home)
+        self.assertNotIn(str(home), sc.instance_profile(run))
+        self.assertFalse((run.dir / "chats").is_symlink())
+        real, swapped = Path.mkdir, []
+
+        def swap(p, *a, **k):  # an agent's loop, between the look and the rules
+            real(p, *a, **k)
+            if p.name == "instance-tmp":
+                (run.dir / "chats").rmdir()
+                (run.dir / "chats").symlink_to(home)
+                swapped.append(p)
+        with mock.patch.object(Path, "mkdir", swap):
+            self.assertNotIn(str(home), sc.instance_profile(run))
+        self.assertTrue(swapped)
+
+    def test_a_test_copys_home_is_made_anew(self):
+        run, theirs = self.run_, self.tmp / "theirs"
+        (theirs / ".cargo").mkdir(parents=True)
+        (theirs / ".agent-box").symlink_to(self.tmp)
+        (run.dir / "home").symlink_to(theirs)
+        self.assertEqual((sc.instance_home(run, False) / ".agent-box").resolve(), (run.dir / "daemon").resolve())
+        self.assertEqual((theirs / ".agent-box").resolve(), self.tmp.resolve())
+        self.assertFalse((theirs / ".cargo/bin").is_symlink())
+
+    def test_an_agent_is_tidied_after_on_a_mac_too(self):
+        run = self.run_
+        (run.dir / "home").mkdir()
+        (run.dir / "home/.agent-box").symlink_to(run.dir)  # a test copy needs this one
+        (run.worktree / "x").mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, run.worktree, True)
+
+        def agent(cmd, **k):
+            (run.dir / "branch.diff").symlink_to(self.tmp / "zshrc")
+            (run.worktree / "x/.git").write_text("gitdir: ../evil\n")
+            return 0, "{}"
+        with mock.patch.object(sc, "linux", return_value=False), mock.patch.object(sc, "require_sandbox"), mock.patch.object(sc, "claude_bin", return_value="claude"), mock.patch.object(sc, "agent_settings", return_value="{}"), \
+                mock.patch.object(sc, "git_common_dir", return_value=self.repo / ".git"), mock.patch.object(sc, "fetch_crates"), mock.patch.object(sc, "sh", side_effect=agent):
+            sc.claude(run, "verify1", "check it", cwd=run.worktree)
+        self.assertFalse((run.dir / "branch.diff").is_symlink())
+        self.assertFalse((run.worktree / "x/.git").exists())
+        self.assertTrue((run.dir / "home/.agent-box").is_symlink())
+
+    def test_pieces_are_synced_by_a_process_that_writes_only_the_run_folder(self):
+        ran = []
+        with mock.patch.object(sc, "SANDBOX_EXEC", self.sandbox), mock.patch.object(sc, "sh", side_effect=lambda cmd, **k: ran.append(cmd) or (0, "applied")), \
+                mock.patch.object(sc, "apply_to_settings_dir", return_value=([], [])) as applied:
+            args = mock.Mock(cmd="sync-pieces", order=self.run_.short, here=False)
+            self.assertEqual(sc.cmd_instance(self.box, args), 0)
+            applied.assert_not_called()
+            args.here = True
+            self.assertEqual(sc.cmd_instance(self.box, args), 0)
+            applied.assert_called_once()
+        self.assertEqual(ran[0][2], f'(version 1)(allow default)(deny file-write*)(allow file-write* (subpath "{self.run_.dir.resolve()}") (literal "/dev/null"))')
+        self.assertIn("--here", ran[0])
+        with mock.patch.object(sys, "argv", ["store-checkout-instance", "sync-pieces", "--here", "--order", self.run_.short]):
+            self.assertRaises(SystemExit, load_script, "store-checkout-instance")  # no agent says that
 
 
 if __name__ == "__main__":
