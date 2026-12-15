@@ -619,6 +619,20 @@ fn transcript_loop(shared: &Arc<Shared>) {
     }
 }
 
+/** What a terminal is sent: keys, the scroll that must end before them, its size and its end. */
+fn in_order(call: &Call) -> bool {
+    matches!(call, Call::TermInput { .. } | Call::TermScroll { .. } | Call::TermResize { .. } | Call::TermClose { .. })
+}
+
+fn answer(shared: &Arc<Shared>, conn: &Arc<Conn>, req: Request) {
+    let id = req.id;
+    let (result, error) = match handle(shared, conn, id, req.call) {
+        Ok(v) => (Some(v), None),
+        Err(e) => (None, Some(e)),
+    };
+    let _ = conn.tx.send(encode(&ServerMessage::Response(Response { id, result, error })));
+}
+
 fn serve(shared: Arc<Shared>, stream: UnixStream) {
     let (tx, rx) = channel::<String>();
     let Ok(mut out) = stream.try_clone() else { return };
@@ -640,6 +654,17 @@ fn serve(shared: Arc<Shared>, stream: UnixStream) {
         dirty_acks: AtomicBool::new(false),
     });
     shared.conns.lock().unwrap().push(conn.clone());
+    // Each request has a thread of its own, so a slow one holds up no other; a terminal's go one at a time, in the
+    // order they came, or keys typed close together could reach the shell swapped.
+    let (term_tx, term_rx) = channel::<Request>();
+    {
+        let (shared, conn) = (shared.clone(), conn.clone());
+        std::thread::spawn(move || {
+            for req in term_rx {
+                answer(&shared, &conn, req);
+            }
+        });
+    }
     for line in BufReader::new(stream).lines() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
@@ -657,16 +682,12 @@ fn serve(shared: Arc<Shared>, stream: UnixStream) {
                 continue;
             }
         };
+        if in_order(&req.call) {
+            let _ = term_tx.send(req);
+            continue;
+        }
         let (shared, conn) = (shared.clone(), conn.clone());
-        std::thread::spawn(move || {
-            let id = req.id;
-            let res = handle(&shared, &conn, id, req.call);
-            let (result, error) = match res {
-                Ok(v) => (Some(v), None),
-                Err(e) => (None, Some(e)),
-            };
-            let _ = conn.tx.send(encode(&ServerMessage::Response(Response { id, result, error })));
-        });
+        std::thread::spawn(move || answer(&shared, &conn, req));
     }
     shared.conns.lock().unwrap().retain(|c| !Arc::ptr_eq(c, &conn));
     for (_, t) in conn.terms.lock().unwrap().drain() {
@@ -1620,6 +1641,47 @@ fn start_detached() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /** Keys sent as fast as a person's burst (or a paste) reach the shell in the order they were typed. */
+    #[test]
+    fn typing_reaches_a_terminal_in_order() {
+        let shared = Arc::new(Shared {
+            conns: Mutex::new(vec![]),
+            model: Mutex::new(None),
+            states: Mutex::new(HashMap::new()),
+            last_seq: AtomicI64::new(0),
+            model_rev: AtomicU64::new(0),
+            wake: (Mutex::new((false, false)), Condvar::new()),
+            caches: Arc::new(model::Caches::default()),
+            next_term: AtomicU64::new(1),
+            host_exec_waiters: Mutex::new(HashMap::new()),
+            next_host_exec: AtomicU64::new(1),
+        });
+        let (mut app, daemon) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn({
+            let shared = shared.clone();
+            move || serve(shared, daemon)
+        });
+        while shared.conns.lock().unwrap().is_empty() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let typed = Arc::new(Mutex::new(Vec::new()));
+        let conn = shared.conns.lock().unwrap()[0].clone();
+        conn.terms.lock().unwrap().insert(7, term::Term::recording(typed.clone()));
+        drop(conn);
+        let text: String = (0..2000).map(|i| char::from(b'a' + (i * 7 % 26) as u8)).collect();
+        let lines: String = text.chars().enumerate().map(|(i, c)| encode(&Request { id: i as u64, call: Call::TermInput { term_id: 7, data: c.into() } })).collect();
+        app.write_all(lines.as_bytes()).unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(60);
+        while typed.lock().unwrap().len() < text.len() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(String::from_utf8(typed.lock().unwrap().clone()).unwrap() == text, "keys arrived out of order");
+        drop(app);
+        server.join().unwrap();
+    }
+
     #[test]
     fn a_sent_image_rides_along_with_its_call() {
         let dir = std::env::temp_dir().join(format!("abx-sent-{}", std::process::id()));

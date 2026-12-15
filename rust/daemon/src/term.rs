@@ -55,6 +55,24 @@ pub fn open(term_id: u64, session: &str, cols: u16, rows: u16, tx: Sender<String
 }
 
 impl Term {
+    /** A terminal whose input is only written down. */
+    #[cfg(test)]
+    pub fn recording(typed: std::sync::Arc<std::sync::Mutex<Vec<u8>>>) -> Term {
+        struct Pen(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for Pen {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let pair = native_pty_system().openpty(PtySize { rows: 2, cols: 2, pixel_width: 0, pixel_height: 0 }).unwrap();
+        let child = pair.slave.spawn_command(CommandBuilder::new("cat")).unwrap();
+        Term { master: pair.master, writer: Box::new(Pen(typed)), child, session: "sh-test".into() }
+    }
+
     pub fn is_chat(&self) -> bool {
         self.session.starts_with("chat-")
     }
