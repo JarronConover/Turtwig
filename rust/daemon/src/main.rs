@@ -3,6 +3,7 @@
 
 mod agents;
 mod antigravity;
+mod bridge;
 mod codex;
 mod config;
 mod db;

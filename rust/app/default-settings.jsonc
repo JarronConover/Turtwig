@@ -5026,10 +5026,12 @@
     "logs": { "boxd": "~/.agent-box/boxd.log", "agent-box": "~/.agent-box/log/agent-box.log", "supervisor": "~/.agent-box/log/supervisor.log",
               "boxd-build": "~/.agent-box/log/boxd-build.log", "dashboard": "~/.agent-box/log/dashboard.log", "ttyd": "~/.agent-box/log/ttyd.log",
               "phone": "~/.agent-box/log/phone.log", "ts": "~/.agent-box/log/ts.log",
-              "factory-ingest": "~/.agent-box/log/factory-ingest.log" },
+              "factory-ingest": "~/.agent-box/log/factory-ingest.log", "bridge": "~/.agent-box/log/bridge.log" },
     "log_tail_lines": 200, "hook_events_limit": 1000, "subscribe_replay_max": 1000,
     "app_files": ["inspect.json", "activity.log", "problems.txt", "snapshot.png"],
     "exec_allowed": true,                // the exec call (any shell command on this host)
+    // host_exec through an app: try the next app when one doesn't ack in this long; a strike ranks it last this long.
+    "host_exec_ack_ms": 5000, "host_exec_strike_secs": 300,
     "usage_size_bounds": [100000, 128000, 200000, 272000, 400000, 1000000],
     // Timeouts (seconds) and polls.
     "exec_timeout_secs": 120, "sc_timeout_secs": 600, "sc_list_timeout_secs": 60, "chat_new_timeout_secs": 900,

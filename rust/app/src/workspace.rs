@@ -4577,7 +4577,7 @@ impl Workspace {
             o.entry("ssh_host").or_insert_with(|| json!(ssh));
         }
         let app = settings::dir().to_string_lossy().into_owned();
-        self.remote_for_host(host).send(Call::Configure { options, own: Some(own), app: Some(app) });
+        self.remote_for_host(host).send(Call::Configure { options, own: Some(own), app: Some(app), host_exec: agent_box_protocol::HOST_EXEC_ACKS });
     }
 
     /** Whether a reply asks you something: it ends with one of `chat.asks_endings` ("?"). */
