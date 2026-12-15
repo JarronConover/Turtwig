@@ -8195,18 +8195,22 @@ def box_facts(box):
             "settingsPatchIds": list(dict.fromkeys(box.settings_summary().get("patch_ids", [])))[:500]}
 
 
+REPORTING = threading.Lock()  # the live link reports from more than one thread: facts read first must not arrive last
+
+
 def report_box(box, store, force=False):
     """Sends this box's facts when they changed, or every 5 minutes; returns the store's box record or None."""
-    f = box.runs / "box-facts.json"
-    last = read_json_file(f) or {}
-    facts = {**box_facts(box), "agent": store_turn.facts(box, designer_agent(box))}
-    digest = json.dumps(facts, sort_keys=True)
-    if not force and last.get("digest") == digest and time.time() - last.get("sentAt", 0) < 300:
-        return last.get("box")
-    r = store.action("report_box", facts=facts)
-    box.runs.mkdir(parents=True, exist_ok=True)
-    f.write_text(json.dumps({"digest": digest, "sentAt": time.time(), "box": r.get("box")}) + "\n")
-    return r.get("box")
+    with REPORTING:
+        f = box.runs / "box-facts.json"
+        last = read_json_file(f) or {}
+        facts = {**box_facts(box), "agent": store_turn.facts(box, designer_agent(box))}
+        digest = json.dumps(facts, sort_keys=True)
+        if not force and last.get("digest") == digest and time.time() - last.get("sentAt", 0) < 300:
+            return last.get("box")
+        r = store.action("report_box", facts=facts)
+        box.runs.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps({"digest": digest, "sentAt": time.time(), "box": r.get("box")}) + "\n")
+        return r.get("box")
 
 
 def archive_stale(box, order):
@@ -8783,6 +8787,13 @@ def cmd_listen(box, args):
     def log(msg):
         print(f"{now()} {msg}", flush=True)
 
+    agent = agent_at = None
+
+    def settings_at():
+        with contextlib.suppress(OSError):
+            at = (box.settings / "settings.jsonc").stat()
+            return at.st_mtime_ns, at.st_size, at.st_ino
+
     turns = store_turn.Turns(box, lambda: designer_agent(box), lambda store: report_box(box, store), log)
 
     def drop(state, **kv):
@@ -8836,6 +8847,7 @@ def cmd_listen(box, args):
                 attempt, retry_hint = 0, None
                 save(state="live", since=now(), box=payload.get("box") or st.get("box"), lastError=None, nextRetryAt=None)
                 log(f"live as {(payload.get('box') or {}).get('label')}")
+                agent_at, agent = settings_at(), designer_agent(box)
                 try:
                     last = read_json_file(box.runs / "box-facts.json") or {}
                     report_box(box, store, force=t - last.get("sentAt", 0) > 30)
@@ -8881,6 +8893,11 @@ def cmd_listen(box, args):
         if st["state"] == "live" and last_word and t - last_word > 45:
             drop("offline", lastError="no word from the store for 45s", nextRetryAt=t)
             next_try = t
+        if st["state"] == "live" and settings_at() != agent_at:  # the person may have connected another agent
+            was, agent_at, agent = agent, settings_at(), designer_agent(box)
+            if agent != was:
+                log("another agent is connected" if agent else "no agent is connected")
+                turns.look(store)
         if st["state"] == "live" and not pending and t - last_claim > 300:
             pending, pending_why, pending_at = True, {"event": "sweep"}, t  # a missed hint never waits long
             turns.look(store)
