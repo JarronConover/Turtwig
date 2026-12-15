@@ -1579,6 +1579,8 @@ def agent_settings(run, phase):
     mine = order_mirrors(run)
     deny += [f"Read(/{d}/**)" for d in (sorted(mirrors().iterdir()) if mirrors().is_dir() else []) if d not in mine]
     deny += [f"Edit(/{package_dir(run)}{tail})" for tail in ("", "/**")]
+    if engine_held(run):
+        deny += [f"Edit(/{run.worktree}/**)"]
     if getattr(run, "src", None):  # a publish reads the source checkout, never writes it
         deny += [f"Edit(/{run.src['repo']}/**)"]
     sandbox = {"enabled": True, "autoAllowBashIfSandboxed": True, "allowUnsandboxedCommands": False,
@@ -1910,6 +1912,8 @@ def agent_jail(run, phase, cwd, dirs):
     writes = {"plan": [getattr(run, "agent_dir", run.dir)], "publish": [run.dir],
               "adapt": [getattr(run, "agent_dir", run.dir), pieces_dir(run), getattr(run, "worktree", run.dir), build_dir(run) / "target"]}.get(
                   phase, [run.dir, getattr(run, "worktree", run.dir)])
+    if engine_held(run):
+        writes = [w for w in writes if w != run.worktree]
     for w in [*writes, RUNNER_HOME / "cache/cargo", package_dir(run)]:  # the last is there so no agent can make it
         Path(w).mkdir(parents=True, exist_ok=True)
     snapshots = HOME / ".claude/shell-snapshots"  # the shell state claude's Bash tool saves and reads back
@@ -1976,7 +1980,7 @@ def claude(run, name, prompt, cwd, add_dirs=(), timeout=3600, phase=None):
     require_sandbox(run)
     env = child_env(for_claude=True, AGENT_BOX_SETTINGS_DIR=run.test_dir,  # a bare `abx` never reaches the real app
                     STORE_CHECKOUT_BOX=f"{run.box.repo}\n{run.box.settings}",  # the only box its test instance may be of
-                    **({"CARGO_TARGET_DIR": agent_target(run)} if phase in ("adapt", "verify") else {}))
+                    **({"CARGO_TARGET_DIR": agent_target(run)} if phase in ("adapt", "verify") and not engine_held(run) else {}))
     # Not bypassPermissions: it approves every domain the sandbox asks about; acceptEdits keeps the allowlist.
     # No project settings or MCP servers: a checkout's .claude/settings.json hooks and .mcp.json would run unsandboxed.
     cmd = [claude_cli, "-p", "--permission-mode", "acceptEdits", "--output-format", "json",
@@ -1987,7 +1991,7 @@ def claude(run, name, prompt, cwd, add_dirs=(), timeout=3600, phase=None):
         with open(Path(claude_cli).resolve(), "rb") as f:
             if f.read(4) != b"\x7fELF":
                 run.fail("This runner's claude is not the native build, which its sandbox needs (`claude install`); no agent could run")
-        if phase == "adapt" and (run.worktree / "rust/Cargo.toml").exists():
+        if phase == "adapt" and (run.worktree / "rust/Cargo.toml").exists() and not engine_held(run):
             fetch_crates(run, run.worktree / "rust/Cargo.toml", run.worktree)
         var, secret, left = wait_for_login(run)
         login_ends = time.time() + left
@@ -2820,6 +2824,77 @@ def engine_changed(run, against=None):
             or bool(git(wt, "ls-files", "--others", "--exclude-standard", "--", "rust")[1].strip()))
 
 
+def may_bring_engine(order, core):
+    """Whether any listing of the order brings engine code (commits), by its package as the box holds it: never by what an
+    agent wrote. A listing with no recorded pieces (from before packages, or a fork) may: only its plan can say."""
+    return any(not (it.get("install") or {}).get("pieces") or any(p.get("kind") == "commits" for p in published(it, core)[0])
+               for it in order.get("items") or [{}])
+
+
+def without_their_engine(run, plan_, core):
+    """The plan without commits an agent put in for an order whose listings have none."""
+    for it in [] if may_bring_engine(run.order, core) else plan_["items"]:
+        theirs = [p for p in it.get("pieces") or [] if p.get("kind") == "commits"]
+        if theirs:
+            it["pieces"] = [p for p in it["pieces"] if p not in theirs]
+            it["dropped"] = [*(it.get("dropped") or []), {"what": "engine code the plan added", "why": "none of the order's listings brings any"}]
+            run.log(f"left out engine code the plan added for {it.get('slug')}: the listing brings none")
+            run.save("plan.json", plan_)
+    return plan_
+
+
+def brings_engine(run, plan_, core):
+    """Whether this order puts engine code in the box: its listings bring some, and the plan keeps it (a note can leave it
+    out). One listing that does is enough."""
+    return may_bring_engine(run.order, core) and any(p.get("kind") == "commits" for it in plan_["items"] for p in [*(it.get("pieces") or []), *(it.get("code") or [])])
+
+
+def hold_engine(run, bring):
+    """Once an order's code is in its checkout: when it brings none, the checkout stays as it is now. It is read-only for
+    the agents, and what one changes all the same is put back (put_back_engine). The commit it stays at is kept where no
+    agent writes."""
+    run.report["engineHeld"] = not bring
+    (order_builds(run) / "engine-at").unlink(missing_ok=True)
+    if not bring:
+        if not (order_builds(run) / "run").exists():
+            mark_builds(run)
+        (order_builds(run) / "engine-at").write_text(git(run.worktree, "rev-parse", "HEAD")[1])
+
+
+def runs_here(run):
+    """Whether this machine runs the order in a test instance. A runner that is not the order's box has no build of that
+    box's core, and compiles none for an order without engine code: its checks stay for the box, which runs them anyway."""
+    return "build_abox" in capabilities(run.box.repo) and not (run.order.get("runnerBase") and run.report.get("engineHeld"))
+
+
+def engine_held(run):
+    """The commit the checkout stays at while agents work on an order without engine code, else None."""
+    f = order_builds(run) / "engine-at"
+    return f.read_text().strip() if f.exists() else None
+
+
+def put_back_engine(run):
+    """The paths agents changed in the checkout of an order without engine code since the last look, all put back: what is
+    changed now, and what starting the test instance found (cmd_instance)."""
+    found = order_builds(run) / "engine-put-back"
+    paths = [*(read_json_file(found) or []), *(revert_core_changes(run, engine_held(run)) if engine_held(run) else [])]
+    found.unlink(missing_ok=True)
+    if paths:
+        run.log(f"an agent changed a.box's own code, which this order doesn't bring; put back: {', '.join(paths[:5])}")
+    return list(dict.fromkeys(paths))
+
+
+def stuck_on_engine(run, said, last, results=()):
+    """Ends an order without engine code once its agents say in two passes running, or in the last, that it can't work
+    without an engine change."""
+    said = clean_text("; ".join(dict.fromkeys(str(x) for x in said if x)), 600) if engine_held(run) else ""
+    before, run.engine_said = getattr(run, "engine_said", ""), said
+    if said and (last or before):
+        run.report["checks"] = report_checks(run, results)
+        run.fail(f"It can't work on your box without a change to a.box's own code, which {order_title(run.order)} doesn't bring: {said.rstrip('.')}. "
+                 "Nothing in your box changed.")
+
+
 def build_command(run):
     if "build_abox" in capabilities(run.box.repo):
         return f"`cargo build --release -p agent-box-app` in {run.worktree}/rust"
@@ -2957,13 +3032,18 @@ def build_engine(run):
     """Builds the checkout where a.box can run; elsewhere type-checks it for macOS and compiles its scripts to wasm.
     A checkout with no engine change against the box's main uses the box's own build."""
     caps = capabilities(run.box.repo)
-    if "build_abox" not in caps:
+    if not runs_here(run):
         if engine_changed(run, run.report.get("baseCommitSha") if run.order.get("runnerBase") else None):
             return check_elsewhere(run, caps)
         run.log("no engine change; the box's own build serves")
         return compile_scripts(run)
     if use_box_build(run):
         return True, ""
+    if run.report.get("engineHeld") and not engine_changed(run, run.report.get("rebasedOntoEngineSha") or run.report.get("baseCommitSha")):
+        why = "your agent-box main moved meanwhile" if (run.box.repo / "rust/target/release/agent-box").exists() else \
+            f"{run.box.repo}/rust/target/release has no build of your own a.box"
+        run.fail(f"{order_title(run.order)} brings no engine code, so it is checked on your own build and compiles none, but {why}. "
+                 "Nothing in your box changed. Build a.box there if it isn't, then Try again in the store.")
     wt, target = run.worktree, target_dir(run)
     rel = target / "release"
     if target.parent.is_symlink() or target.is_symlink():  # the sandbox would let the build write wherever it points
@@ -3464,6 +3544,10 @@ def checks_of(plan_):
 
 
 def adapt_prompt(run, plan_, applied, failed, build_err, round_no, max_rounds, base_sha):
+    code_steps = f"""2. Change only those pieces. {engine_rule(run)}
+   When no change to the pieces can make it work, put the engine change it needs in `needs_engine` in the file below.
+3. Don't build a.box: the runner tries the pieces itself after you.""" if engine_held(run) else f"""2. Bring in failed commits' intent by editing the worktree (stage what you change; do not commit, the runner does).
+3. Make {build_command(run)} pass (the target dir is warm; run it)."""
     build_note = ("The build fails:\n" + build_err) if build_err else ""
     fix = run.order.get("fix") or {}
     if fix:  # what the box's check agent saw can carry listing text, so it stays inside the untrusted block
@@ -3512,17 +3596,16 @@ What to do:
 1. Make every piece work on this core: read the scripts against the core's script SDK
    ({run.worktree}/rust/script-sdk/src/lib.rs) and inspect.json shape, fix wrong assumptions (above), and port or
    drop fork-only dependencies. Keep the behavior the plan's checks describe.
-2. Bring in failed commits' intent by editing the worktree (stage what you change; do not commit, the runner does).
-3. Make {build_command(run)} pass (the target dir is warm; run it).
+{code_steps}
 4. Keep changes minimal and in the style of the code around them.
 5. Write {run.agent_dir}/adapt-{round_no}.json: {{"pieces_changed": [...], "code_changed": [...],
    "adaptations": [{{"item": "<slug>", "note": "what you changed for this core and why"}}],
-   "dropped": [{{"item": "<slug>", "what": "...", "why": "..."}}], "build": "passed" | "failed", "notes": "..."}}
+   "dropped": [{{"item": "<slug>", "what": "...", "why": "..."}}], "build": "passed" | "failed", "notes": "..."{', "needs_engine": ""' if engine_held(run) else ''}}}
 Do not launch a.box, do not touch any settings dir, do not push, do not touch main."""
 
 
 def adapt_pass(run, r, prompt, args):
-    if not linux() and not agent_target(run).exists():
+    if not linux() and not agent_target(run).exists() and not engine_held(run):
         seed_release(run, agent_target(run) / "release")
     claude(run, f"adapt{r}", prompt, cwd=run.worktree, add_dirs=[run.dir, *order_mirrors(run), run.before_dir], timeout=args.agent_timeout, phase="adapt")
 
@@ -3533,6 +3616,11 @@ def core_check(run):
     return bool(run.order.get("partOf")) or order_kind(run.order) == "install_check" or run.check_only
 
 
+def engine_rule(run):
+    return (f"This order brings no engine code, so a.box's own code is not yours to change: {run.worktree} is read-only (no Rust, no scripts "
+            "there), nothing of it is compiled, and a change there is put back.")
+
+
 def core_rule(run):
     if run.check_only:
         return (f"You only check: this result was made by another runner and your box runs the checks it couldn't. Change "
@@ -3541,6 +3629,9 @@ def core_rule(run):
     if core_check(run):
         return (f"This is an install check on core: never change anything in {run.worktree} (no Rust, no scripts there). "
                 "Fix only the pieces; a check that needs a core change fails, and you say what it needs.")
+    if engine_held(run):
+        return (f"{engine_rule(run)} A round that changed it doesn't count. Fix only the pieces. A check that no change to the pieces can make "
+                "pass fails: say in its `note` what you tried, and put the engine change it needs in a `needs_engine` beside it.")
     return ("If you change Rust code, stop the instance and start it again: `start` builds what you changed first (allow it ten "
             "minutes) and prints the errors when it does not build. Never build the instance's binary yourself. After a Rust "
             "change the runner has every check run once more on the new build.")
@@ -4456,7 +4547,7 @@ What to do:
    that id or path) so it is the new version WITH the box's change kept on top (an adaptation to this core, or the
    owner's own edit). Where both changed the same thing, keep the owner's choice unless the new version cannot work
    with it; keep an adaptation unless the new version makes it unnecessary.
-2. Do not change pieces not listed above.
+2. Do not change pieces not listed above.{" " + engine_rule(run) if engine_held(run) else ""}
 3. Write {run.agent_dir}/adapt-{round_no}.json: {{"pieces_changed": [...], "code_changed": [],
    "adaptations": [{{"item": "<slug>", "note": "what of the owner's change you kept and how"}}], "notes": "..."}}
 Do not launch a.box, do not touch any settings dir, do not push, do not touch main."""
@@ -4510,6 +4601,7 @@ def run_change(box, run, args):
         if why:
             run.fail(f"Could not take out the code {title} put in your box ({why}). Nothing in your box changed.")
     applied, failed = apply_commits(run, plan_) if kind == "update" else ([], [])
+    hold_engine(run, brings_engine(run, plan_, run.report["baseCommitSha"]))
     ok, err = build(run) if not failed else (False, "")
     conflicts, adaptations, adapted = run.report.get("conflicts") or [], [], False
     if kind == "remove" and not ok:
@@ -4529,9 +4621,11 @@ def run_change(box, run, args):
             res = read_json_file(run.agent_dir / f"adapt-{r}.json") or {}
             adaptations += [a for a in res.get("adaptations") or []]
             run.report["forcedUnits"] = conflicts
+            put_back_engine(run)
             ok, err = build(run)
             if ok:
                 break
+            stuck_on_engine(run, [res.get("needs_engine")], r == args.rounds)
             if run.budget.over("adapt"):
                 run.fail(f"Stopped adapting: {run.budget.over('adapt')}, and the update still does not build. Nothing in your box changed.")
             failed = []
@@ -4630,7 +4724,8 @@ def cmd_run(box, run, args):
     run.budget = Budget.for_run(box, args.budget, spent={"plan": prior["plan"]} if reuse_plan and prior.get("plan") else None)
     run.report["budget"] = run.budget.report()
     direct = None if (reuse_plan or args.replan or order_kind(run.order) == "install_check") else direct_plan(run)
-    plan_ = direct or plan(run, force=args.replan or unproven)
+    core = run.order.get("runnerBase") or box.core_sha()
+    plan_ = without_their_engine(run, direct or plan(run, force=args.replan or unproven), core)
     max_rounds = args.rounds
     run.set("applying", "Making your branch and applying the pieces", branch=run.branch)
     clean_build_folders(run)
@@ -4645,6 +4740,7 @@ def cmd_run(box, run, args):
     seed = fix_seed(run, plan_) if run.order.get("fix") else None
     if seed:
         plan_ = seed["plan"]
+        seed["branch"] = seed["branch"] and brings_engine(run, plan_, core)  # else it has no code, or an agent's, from before that was put back
         run.fix_from = "branch" if seed["branch"] else "pieces"
     if seed and seed["branch"]:
         base = onto_todays_main(run, reuse_worktree(run, prev_base))
@@ -4662,6 +4758,7 @@ def cmd_run(box, run, args):
     else:
         applied, failed = apply_commits(run, plan_)
         run.report["commitItems"] = {a["as"]: a["items"] for a in applied if a.get("as")}
+    hold_engine(run, brings_engine(run, plan_, core))
     has_scripts = any(p.get("kind") == "script" for it in plan_["items"] for p in it.get("pieces") or [])
     core, applied_at = run.report["baseCommitSha"], git(run.worktree, "rev-parse", "HEAD")[1].strip()
     applied_pieces, unapplied = pieces_digest(run), bool(failed or args.with_branch)
@@ -4671,7 +4768,7 @@ def cmd_run(box, run, args):
     adaptations, adapted = [], False
     same_core = has_scripts and (bool(passed_before) or written_on_core(plan_, run.order, core))
     if has_scripts and not same_core and ok and not failed and plan_.get("direct") and not run.order.get("fix") \
-            and "build_abox" in capabilities(box.repo):
+            and runs_here(run):
         run.set("adapting", "Loading its scripts on your core to see whether they need adapting")
         problems = smoke(run)
         if problems:
@@ -4691,9 +4788,11 @@ def cmd_run(box, run, args):
             adapt_pass(run, r, adapt_prompt(run, plan_, applied, failed, err if not ok else "", r, max_rounds, base), args)
             res = read_json_file(run.agent_dir / f"adapt-{r}.json") or {}
             adaptations += [a for a in res.get("adaptations") or []]
+            put_back_engine(run)
             ok, err = recheck(run)
             if ok:
                 break
+            stuck_on_engine(run, [res.get("needs_engine")], r == max_rounds)
             if run.budget.over("adapt"):
                 last = err.strip().splitlines()[-1][:300] if err.strip() else "see build.log"
                 run.fail(f"Stopped adapting: {run.budget.over('adapt')}, and the checkout still does not build ({last}). Nothing in your box changed.")
@@ -4925,7 +5024,7 @@ def verify_loop(box, run, plan_, args):
     max_rounds = min(args.rounds, 2) if run.check_only else args.rounds
     run.report["settingsHashAtCheck"] = settings_hash(box)
     checks = checks_of(plan_)
-    if checks and "build_abox" not in capabilities(box.repo):
+    if checks and not runs_here(run):
         run.report["pendingChecks"] = list(dict.fromkeys(str(c["id"]) for c in checks))
         run.set("verifying", f"This runner can't run an a.box test instance; the box runs its {len(checks)} check(s) before it goes in")
         return [], [], []
@@ -4960,7 +5059,7 @@ def verify_loop(box, run, plan_, args):
                    if (c.get("item"), c.get("id")) not in kept]
         look = None if any(c.get("look") for c in kept.values()) else looked_over(run, checks, res.get("default_view"), round_started, views)
         results += [look] if look and (results or kept) else []  # with no report at all, that is what there is to say
-        touched = revert_core_changes(run, checked_sha) if core_check(run) else []
+        touched = put_back_engine(run) if engine_held(run) else revert_core_changes(run, checked_sha) if core_check(run) else []
         if run.check_only and pieces_digest(run) != pieces_at:
             write_pieces(run, plan_)
             touched.append("pieces")
@@ -4978,6 +5077,8 @@ def verify_loop(box, run, plan_, args):
             stop_blocked(run, blocked, [c for c in results if not c.get("blocked")])
         missing = [c for c in checks if (c["item"], c["id"]) not in by_id]
         bad = [c for c in results if not c.get("passed")]
+        if not went_off and not run.check_only:
+            stuck_on_engine(run, [c.get("needs_engine") for c in bad], r == max_rounds or run.budget.over("verify"), results)
         changed = engine_state(run) != engine  # what passed, passed on other engine code than would go in
         if not missing and not bad and results and built and not changed:
             break
@@ -5899,12 +6000,21 @@ def cmd_apply(box, run, args):
         head = fetch_bundle(box, run, got, base)
     except (RuntimeError, UnicodeDecodeError) as e:  # a file name that is no text
         run.fail(f"Could not read the runner's result: {e}. Nothing in your box changed.")
+    left = ""
+    if head != base and not may_bring_engine(run.order, base):  # the runner's doing: put back before anything here is built or checked
+        paths = git(box.repo, "diff", "--name-only", base, head)[1].split("\n")
+        left = (f"The changes {runner_name} made to a.box's own code ({clean_text(', '.join(x for x in paths[:5] if x), 300)}) were left out: "
+                f"{order_title(run.order)} brings no engine code")
+        run.log(left)
+        head = base
+        result = {**result, "items": [{**i, "pieces": [x for x in i["pieces"] if not str(x).startswith("commit:")]} if isinstance(i, dict) and isinstance(i.get("pieces"), list) else i
+                                      for i in result.get("items") or []]}
     try:
         pieces, brought = settle_items(run.order, result, pieces, branch_commits(box.repo, base, head))
     except Unsettled as e:
-        send_fix(run, [{"id": "items", "passed": False, "note": str(e)}], f"The result from {runner_name} can't be matched to the order's listings: {e}")
+        send_fix(run, [{"id": "items", "passed": False, "note": str(e)}], f"The result from {runner_name} can't be matched to the order's listings: {e}{'. ' + left if left else ''}")
     try:
-        todo, ran, failed, skipped, still_run, unproven = remote_checks(run, {**result, "pieces": pieces}, brought, own_runner(box, got))
+        todo, ran, failed, skipped, still_run, unproven = remote_checks(run, {**result, "pieces": pieces}, brought, own_runner(box, got) and not left)
     except Refused as e:
         run.fail(f"The result from {runner_name} names a check this box refuses ({e}). Nothing in your box changed.")
     for f in last_failures(run):  # a check of the runner's own that failed here isn't gone because the new result leaves it out
@@ -5942,13 +6052,14 @@ def cmd_apply(box, run, args):
     run.report.update(baseCommitSha=base, branch=run.branch, settingsHashAtCheck=settings_hash(box),
                       diffStat=git(run.worktree, "diff", "--stat", f"{base}..HEAD")[1][-3000:])
     onto_todays_main(run, base)
+    hold_engine(run, head != base)
     for k in ("verified", "before", "after", "undo", "blocked", "notRun"):
         run.report.pop(k, None)
     if pending:
         if "build_abox" not in capabilities(box.repo):
             run.fail(f"{runner_name} left {len(pending)} check(s) for your box, and this machine can't run an a.box test instance. "
                      "Nothing in your box changed.")
-        run.set("verifying", f"Checking it on your box: {len(pending)} check(s) {runner_name} didn't prove")
+        run.set("verifying", f"Checking it on your box: {len(pending)} check(s) {runner_name} didn't prove{'. ' + left if left else ''}")
         ok, err = build(run)
         if not ok:
             send_fix(run, [{"id": c, "passed": False, "note": "The result does not build on this box: " + err[-1500:]} for c in pending],
@@ -5961,7 +6072,7 @@ def cmd_apply(box, run, args):
             e.results = [{**c, "note": f"{c.get('note') or ''} How to see it: {_txt(c['how'], 600)}"} if c.get("how") and not c.get("passed") else c for c in e.results]
             results = [{**c, "note": f"{c.get('note') or ''} (your skip did not hold: {still_run[c['id']]})"} if c.get("id") in still_run else c
                        for c in e.results]
-            send_fix(run, report_checks(run, results), f"{len(e.reasons)} check(s) failed on your box: " + "; ".join(e.reasons)[:600])
+            send_fix(run, report_checks(run, results), f"{left + '. ' if left else ''}{len(e.reasons)} check(s) failed on your box: " + "; ".join(e.reasons)[:600])
         run.check_only = False
         checks = report_checks(run, results)
         run.report.update(checks=runner_checks + [{**c, "note": f"On your box: {c.get('note') or ''}"} for c in checks],
@@ -6692,7 +6803,7 @@ class StackRun:
     store = None
 
     def __init__(self, box, wt):
-        self.box, self.worktree, self.dir, self.order, self.refused = box, wt, box.runs / "restack", {"items": []}, []
+        self.box, self.worktree, self.dir, self.order, self.refused, self.report = box, wt, box.runs / "restack", {"items": []}, [], {}
         self.dir.mkdir(parents=True, exist_ok=True)
         self.test_dir, self.before_dir, self.shots = self.dir / "test-settings", self.dir / "before-settings", self.dir / "screenshots"
 
@@ -8982,7 +9093,12 @@ def cmd_instance(box, args):
     if off:
         print(f"The Mac's display is {off}, so no screenshot can be taken. End here; the runner waits for it and runs the checks again.")
         return 1
-    if not args.before and not core_check(run) and run.order.get("via") != "apply" and not build_is_current(run):
+    if not args.before and engine_held(run):
+        back = put_back_engine(run)
+        if back:  # verify_loop hears of it: the round doesn't count
+            write_json(order_builds(run) / "engine-put-back", back)
+            print(f"Put back, and not built: {', '.join(back[:5])}. {engine_rule(run)} Fix the pieces instead.")
+    elif not args.before and not core_check(run) and run.order.get("via") != "apply" and not build_is_current(run):
         stop_instance(run)
         ok, err = build(run)
         if not ok:

@@ -2,6 +2,7 @@ import http.server
 import copy
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import shlex
@@ -32,6 +33,7 @@ def load_script(name):
 
 
 sc = load_script("store-checkout")
+real_verify_loop = sc.verify_loop
 real_display_off, sc.display_off = sc.display_off, lambda: None  # no test waits for the display of the Mac it runs on
 real_login_out, sc.login_out = getattr(sc, "login_out", None), lambda box: None  # nor goes by the Claude login it runs with
 
@@ -2624,6 +2626,10 @@ class FixRoundTests(BoxCase):
 
     def test_the_fix_run_adapts_the_last_result(self):
         tip = self.last_round()
+        f = self.box.runs / ORDER_ID[:8] / "plan.json"
+        plan_ = json.loads(f.read_text())
+        plan_["items"][0]["pieces"].append({"kind": "commits", "repoUrl": "https://example.invalid/mine", "commitShas": ["a" * 40]})
+        f.write_text(json.dumps(plan_))
         self.store.answers.update({"progress": {"ok": True, "cancel": False}})
         sc.keep_for_fix(self.box, {"id": ORDER_ID})
         order = self.order(via="runner", fix={"round": 1, "maxRounds": 2, "failures": [{"id": "pins", "passed": False, "note": "no bar"}]})
@@ -2998,6 +3004,15 @@ class JailTests(BoxCase):
         sc.pieces_dir(self.run_).mkdir()
         self.assertEqual(self.agent(probe, "plan").split(), ["yes", "no", "no", "no"])
         self.assertEqual(self.agent(probe, "adapt").split(), ["yes", "yes", "yes", "no"])
+
+    def test_the_checkout_of_an_order_without_engine_code_is_read_only(self):
+        sc.pieces_dir(self.run_).mkdir()
+        probe = f"bash -c 'for d in {self.run_.worktree}/rust/app {sc.pieces_dir(self.run_)}; do touch $d/probe 2>/dev/null && echo yes || echo no; done'"
+        for bring, may in ((True, "yes"), (False, "no")):
+            sc.hold_engine(self.run_, bring)
+            for phase in ("adapt", "verify"):
+                self.assertEqual(self.agent(probe, phase).split(), [may, "yes"], phase)
+        self.agent("true", "plan")  # it never writes there
 
     def test_every_agent_reads_the_package_files_and_none_writes_them(self):
         f = sc.package_file(self.run_, "1/1.rs", "// the listing's\n")
@@ -3382,6 +3397,255 @@ class EngineEditTests(CombinedCase):
             start.reset_mock()
             self.assertEqual(sc.cmd_instance(self.box, args), 1)
             start.assert_not_called()
+
+
+class NoEngineCase(CombinedCase):
+    """Whole runs of an order, with only its agents, cargo and the test instance made up."""
+
+    CHECKS = [{"id": "jumps", "title": "Jumps", "expect": "A click goes back"}]
+
+    def setUp(self):
+        super().setUp()
+        mine = self.repo / "rust/target/release/agent-box"
+        mine.parent.mkdir(parents=True)
+        mine.write_text("the box's build\n")
+        self.store.answers["request_fix"] = {"status": "queued", "fixRound": 1}
+
+    def script_only(self, **kw):
+        return self.packaged(checks=copy.deepcopy(self.CHECKS), **kw)
+
+    def edits(self, run, text="// the agent's\n"):
+        (run.worktree / "rust/app/lib.rs").write_text(text)
+
+    def starts(self, run):
+        """What a verify agent's `store-checkout-instance start` does."""
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            code = sc.cmd_instance(self.box, mock.Mock(cmd="instance", op="start", order=run.short, before=False))
+        return code, out.getvalue()
+
+    def says(self, run, name, passed=True, **kw):
+        sc.write_json(run.dir / f"{name.replace('verify', 'verify-')}.json", {"checks": [{"item": "sticky", "id": "jumps", "passed": passed, "note": "seen", "evidence": "state", **kw}]})
+
+    def go(self, order, agent, smoke=(), rounds=3, cmd=None, before=None):
+        """(run, whether it would go in). `agent(run, pass name)` is each agent; `smoke` is each load test's problems."""
+        run = sc.Run(self.box, order, sc.Store(self.box))
+        self.addCleanup(shutil.rmtree, run.worktree, True)
+        if before:
+            before(run)
+        self.prompts, self.ran_on, loads, real = {}, [], iter(smoke), sc.sh
+
+        def claude(r, name, prompt, **k):
+            self.prompts[name] = prompt
+            agent(r, name)
+            return 0, ""
+
+        def start(r, before=False):
+            self.ran_on.append((sc.build_binary(r), (r.worktree / "rust/app/lib.rs").read_text()))
+            return 1, "running"
+        with mock.patch.object(sc, "require_sandbox"), mock.patch.object(sc, "stop_instance"), mock.patch.object(sc, "start_instance", side_effect=start), \
+                mock.patch.object(sc, "smoke", side_effect=lambda r, **k: next(loads, [])), mock.patch.object(sc, "fetch_crates"), \
+                mock.patch.object(sc, "jailed", side_effect=lambda r, c, cwd="/", target=None: ["JAIL", *c]), \
+                mock.patch.object(sc, "sh", side_effect=lambda c, **k: (0, "") if c[0] in ("JAIL", "cp") else real(c, **k)) as sh, \
+                mock.patch.object(sc, "claude", side_effect=claude), mock.patch.object(sc, "hand_off") as hand_off, mock.patch.object(sc, "cmd_adopt") as adopt:
+            try:
+                (cmd or sc.cmd_run)(self.box, run, self.args(rounds=rounds))
+            except SystemExit:
+                pass
+        self.builds = [c[0][0] for c in sh.call_args_list if "cargo" in c[0][0] and "agent-box-app" in c[0][0]]
+        return run, hand_off.called or adopt.called
+
+    def code(self, run):
+        """What the order's branch and its checkout have that main doesn't."""
+        return git(run.worktree, "diff", "--name-only", "main"), git(run.worktree, "status", "--porcelain")
+
+
+class NoEngineTests(NoEngineCase):
+    """Tonight's N6: the check agent of a script-only order edited rust/app/src/ui/trace_view.rs, and starting the test copy
+    ran `cargo build --release`."""
+
+    def test_tonights_order_compiles_nothing_and_brings_no_engine_code(self):
+        def agent(run, name):
+            if name == "verify1":
+                self.edits(run)
+                self.said = self.starts(run)
+            else:
+                (sc.pieces_dir(run) / "scripts/sticky.rs").write_text("// the agent's fix\n")
+                self.starts(run)
+            self.says(run, name)
+        run, went_in = self.go(self.script_only(), agent)
+        self.assertEqual((went_in, self.builds, self.code(run)), (True, [], ("", "")))
+        self.assertEqual(self.ran_on, [(sc.box_copy(run), "// one\n")] * 2)
+        self.assertEqual(sc.load_pieces(run)[0]["source"], "// the agent's fix\n")  # the pieces are its to fix
+        self.assertEqual(self.said[0], 0)
+        self.assertIn("Put back, and not built: rust/app/lib.rs", self.said[1])
+        self.assertEqual(sorted(self.prompts), ["verify1", "verify2"])  # the round it was in doesn't count
+        self.assertIn("the round changed core (rust/app/lib.rs)", self.prompts["verify2"])
+        self.assertIn("put back: rust/app/lib.rs", (run.dir / "run.log").read_text())
+        self.assertIn("a.box's own code is not yours to change", self.prompts["verify1"])
+        self.assertNotIn("If you change Rust code", self.prompts["verify1"])
+
+    def test_an_edit_nobody_started_is_put_back_at_the_end_of_the_round(self):
+        def agent(run, name):
+            if name == "verify1":
+                self.edits(run)
+                (run.worktree / "bin").mkdir()
+                (run.worktree / "bin/new").write_text("x\n")
+                git(run.worktree, "add", "-A")
+                git(run.worktree, "commit", "-q", "-m", "the agent's own commit")
+            self.says(run, name)
+        run, went_in = self.go(self.script_only(), lambda r, n: (self.edits(r), self.says(r, n)))
+        self.assertEqual((went_in, self.builds, self.code(run)), (False, [], ("", "")))  # one that does it every time
+        run, went_in = self.go(self.script_only(), agent)
+        self.assertEqual((went_in, self.builds, self.code(run), len(self.prompts)), (True, [], ("", ""), 2))
+
+    def test_the_adapt_agent_changes_only_the_pieces(self):
+        def agent(run, name):
+            if name.startswith("adapt"):
+                self.held = sc.engine_held(run)
+                self.edits(run)
+                (sc.pieces_dir(run) / "scripts/sticky.rs").write_text("// adapted\n")
+            else:
+                self.says(run, name)
+        with mock.patch.object(sc, "seed_release") as seed:
+            run, went_in = self.go(self.script_only(), agent, smoke=[["sticky.rs: no such field"]])
+        seed.assert_not_called()  # gigabytes, for a build nobody may make
+        self.assertEqual((went_in, self.builds, self.code(run), self.held), (True, [], ("", ""), self.core))
+        self.assertEqual(sc.load_pieces(run)[0]["source"], "// adapted\n")
+        self.assertIn("Don't build a.box", self.prompts["adapt1"])
+        self.assertNotIn("cargo build", self.prompts["adapt1"])
+
+    def test_one_that_cannot_work_without_an_engine_change_fails_with_that_reason(self):
+        def stuck(run, name):
+            self.says(run, name, False, needs_engine="an event when a tile scrolls")
+        run, went_in = self.go(self.script_only(), stuck)
+        self.assertEqual((went_in, len(self.prompts), run.report["status"]), (False, 2, "failed"))  # asked once more, not three times
+        self.assertIn("without a change to a.box's own code, which Sticky prompt doesn't bring: an event when a tile scrolls.", run.report["message"])
+        self.assertEqual([(c["id"], c["passed"]) for c in run.report["checks"]], [("jumps", False)])
+        self.assertFalse(self.go(self.script_only(), stuck, rounds=1)[1])
+        self.assertEqual(len(self.prompts), 1)
+
+        def adapt(run, name):
+            sc.write_json(run.agent_dir / f"{name.replace('adapt', 'adapt-')}.json", {"needs_engine": "a field in the script SDK"})
+        run, went_in = self.go(self.script_only(), adapt, smoke=[["sticky.rs: no such field"]] * 9)
+        self.assertEqual((went_in, sorted(self.prompts)), (False, ["adapt1", "adapt2"]))
+        self.assertIn("a field in the script SDK", run.report["message"])
+
+        def finds_a_way(run, name):
+            (stuck if name == "verify1" else self.says)(run, name)
+        self.assertTrue(self.go(self.script_only(), finds_a_way)[1])
+
+    def listing_commit(self):
+        src = self.tmp / "listing"
+        git(self.tmp, "clone", "-q", str(self.repo), str(src))
+        git(src, "config", "user.email", "l@example.invalid")
+        git(src, "config", "user.name", "L")
+        (src / "rust/app/theirs.rs").write_text("// theirs\n")
+        git(src, "add", "-A")
+        git(src, "commit", "-q", "-m", "theirs")
+        return {"kind": "commits", "repoUrl": str(src), "commitShas": [git(src, "rev-parse", "HEAD")]}
+
+    def test_one_listing_with_engine_code_makes_it_an_engine_order(self):
+        order = self.script_only()
+        order["items"].append({"itemType": "feature", "slug": "theirs", "title": "Theirs", "revision": "1", "install": {
+            "revision": "1", "pieces": [self.listing_commit()], "behaviorChecks": [{"id": "there", "title": "There", "expect": "x"}]}})
+
+        def agent(run, name):
+            if name == "verify1":
+                self.edits(run)
+                self.starts(run)
+            passed = [{"item": i, "id": c, "passed": True, "note": "ok", "evidence": "state"} for i, c in (("sticky", "jumps"), ("theirs", "there"))]
+            sc.write_json(run.dir / f"{name.replace('verify', 'verify-')}.json", {"checks": passed})
+        run, went_in = self.go(order, agent)
+        self.assertTrue(went_in)
+        self.assertGreaterEqual(len(self.builds), 2)
+        self.assertEqual(self.code(run)[0].split(), ["rust/app/lib.rs", "rust/app/theirs.rs"])
+        self.assertIn("If you change Rust code", self.prompts["verify1"])
+
+    def test_what_a_plan_says_makes_no_engine_order(self):
+        code = self.listing_commit()
+        order = self.script_only(note="make it quick")
+
+        def planned(run, pieces):
+            sc.write_json(run.dir / "plan.json", {"summary": "s", "items": [{"slug": "sticky", "pieces": pieces, "checks": self.CHECKS}]})
+        script = order["items"][0]["install"]["pieces"][0]
+        run, went_in = self.go(order, lambda r, n: (self.edits(r), self.starts(r), self.says(r, n)), before=lambda r: planned(r, [script, code]), rounds=1)
+        self.assertEqual((went_in, self.builds, self.code(run)), (False, [], ("", "")))
+        self.assertEqual([p["kind"] for p in run.load("plan.json")["items"][0]["pieces"]], ["script"])
+        self.assertIn("none of the order's listings brings any", json.dumps(run.load("plan.json")["items"][0]["dropped"]))
+        theirs = self.script_only(oid="1" + ORDER_ID[1:], note="without its engine code", pieces=[script, code])  # nor does a listing whose code the note leaves out
+        run, went_in = self.go(theirs, lambda r, n: self.says(r, n), before=lambda r: planned(r, [script]))
+        self.assertEqual((went_in, sc.engine_held(run)), (True, self.core))
+
+    def test_a_fix_round_does_not_go_on_from_an_engine_edit(self):
+        """The last result is from before such edits were put back."""
+        def last_round(run):
+            sc.make_worktree(run, [])
+            self.edits(run)
+            git(run.worktree, "commit", "-q", "-am", "Fixes from verifying")
+            run.report["baseCommitSha"] = self.core
+            run.save("pieces.final.json", [{"kind": "script", "name": "sticky.rs", "source": "// its last\n", "item": "sticky"}])
+        order = self.script_only(via="runner", fix={"round": 1, "maxRounds": 2, "failures": [{"id": "jumps", "passed": False, "note": "no card"}]})
+
+        def agent(run, name):
+            if name.startswith("verify"):
+                self.says(run, name)
+                self.says(run, name, redone=None)
+                sc.write_json(run.dir / "verify-1.json", {k: json.loads((run.dir / "verify-1.json").read_text())["checks"] for k in ("checks", "redone")})
+        run, went_in = self.go(order, agent, before=last_round)
+        self.assertEqual((went_in, self.builds, self.code(run)), (True, [], ("", "")))
+        self.assertEqual(sc.load_pieces(run)[0]["source"], "// its last\n")
+
+    def test_without_the_boxs_own_build_it_fails_and_compiles_none(self):
+        (self.repo / "rust/target/release/agent-box").unlink()
+        run, went_in = self.go(self.script_only(), self.says)
+        self.assertEqual((went_in, self.builds, self.prompts), (False, [], {}))
+        self.assertIn("has no build of your own a.box", run.report["message"])
+
+    def test_another_macs_runner_leaves_the_checks_to_the_box(self):
+        """It has no build of the buyer's core."""
+        with mock.patch.object(sc, "run_base", return_value=self.core), mock.patch.object(sc, "for_someone_elses_box"):
+            run, went_in = self.go(self.script_only(runnerBase=self.core, runnerBox={"settingsSummary": {"scripts": [], "settingsPatchIds": []}}), lambda r, n: None)
+        self.assertEqual((went_in, self.builds, run.report["pendingChecks"]), (True, [], ["jumps"]))
+
+    def test_on_a_mac_the_checkout_is_read_only_for_its_agents(self):
+        run, seen = sc.Run(self.box, self.script_only(), report=False), {}
+        run.budget = sc.Budget.for_run(self.box)
+        sc.make_worktree(run, [])
+        self.addCleanup(shutil.rmtree, run.worktree, True)
+        rule = f"Edit(/{run.worktree}/**)"
+        with mock.patch.object(sc, "linux", return_value=False), mock.patch.object(sc, "require_sandbox"), mock.patch.object(sc, "claude_bin", return_value="/x/claude"), \
+                mock.patch.object(sc, "sh", side_effect=lambda cmd, **k: (seen.update(cmd=cmd, **k), (0, "{}"))[1]):
+            for bring in (True, False):
+                sc.hold_engine(run, bring)
+                for phase in ("adapt", "verify"):
+                    sc.claude(run, f"{phase}1", "x", cwd=run.worktree, phase=phase)
+                    deny = json.loads(seen["cmd"][seen["cmd"].index("--settings") + 1])["permissions"]["deny"]
+                    self.assertEqual((rule in deny, seen["env"].get("CARGO_TARGET_DIR") == str(sc.agent_target(run))), (not bring, bring), phase)
+
+
+class NoEngineUpdateTests(ListingRecordCase):
+    def test_an_update_of_a_script_brings_no_engine_code(self):
+        self.install(two=self.item("two", pieces=[self.TWO, self.code(self.c2)]))
+        self.remove("two")
+        self.items = [self.item("three", pieces=[{**self.TWO, "name": "three.rs"}])]
+        lib = (self.repo / "rust/app/lib.rs").read_text()
+
+        def agent(run, name, prompt, **k):
+            if name == "verify1":
+                (run.worktree / "rust/app/lib.rs").write_text("// the agent's\n")
+            sc.write_json(run.dir / f"{name.replace('verify', 'verify-')}.json", {"checks": [{"item": "three", "id": "three-shows", "passed": True, "note": "ok", "evidence": "x"}]})
+        with mock.patch.object(sc, "verify_loop", real_verify_loop), mock.patch.object(sc, "claude", side_effect=agent) as claude:
+            run = sc.Run(self.box, self.order(id="2" + ORDER_ID[1:]), None)
+            self.addCleanup(shutil.rmtree, run.worktree, True)
+            sc.cmd_run(self.box, run, self.args(rounds=3))
+            self.assertEqual((self.status(run), claude.call_count), ("adopted", 2))
+            claude.reset_mock()
+            newer = self.item("three", pieces=[{**self.TWO, "name": "three.rs", "source": "fn init() { /* newer */ }\n"}])
+            with mock.patch.object(self, "args", lambda **kw: ListingRecordCase.args(self, rounds=3, **kw)):
+                self.change("update", newer)
+            self.assertEqual(claude.call_count, 2)
+        self.assertEqual((self.repo / "rust/app/lib.rs").read_text(), lib)
+        self.assertIn("newer", self.state()[1]["three.rs"])
 
 
 class DisplayTests(CombinedCase):
@@ -4494,6 +4758,30 @@ class OlderBaseTests(BoxCase):
         run, cargo, seen = self.checked(self.bundle("rust/app/new.rs", "// theirs\n"))
         self.assertEqual((len(cargo), seen["engine"]), (1, "// one\n"))
         self.assertEqual(git(run.worktree, "rev-parse", "HEAD^"), self.made_on)
+
+    def script_only(self):
+        """The order's listing has a recorded package, without engine code."""
+        o = BoxCase.order(self, via="apply")
+        o["items"][0]["install"]["pieces"] = [{"kind": "script", "name": "sticky.rs", "source": "fn init() {}\n"}]
+        self.order = lambda **kw: o
+
+    def test_engine_code_a_runner_added_to_a_script_only_order_is_left_out(self):
+        """Tonight's N6, by another runner's agent."""
+        self.script_only()
+        run, cargo, seen = self.checked(self.bundle("rust/app/lib.rs", "// the runner's agent\n"))
+        self.assertEqual((cargo, seen["engine"], seen["binary"]), ([], "// an a.box update\n", sc.box_copy(run)))
+        self.assertTrue(self.adopted)  # on what the box's own checks say of the pieces alone
+        self.assertEqual(git(run.worktree, "diff", "--name-only", "main"), "")
+        self.assertIn("a.box's own code (rust/app/lib.rs) were left out", (run.dir / "run.log").read_text())
+
+    def test_the_runner_hears_that_its_engine_code_was_left_out(self):
+        self.script_only()
+        run = self.apply_run(self.bundle("rust/app/lib.rs", "// the runner's agent\n"))
+        with mock.patch.object(sc, "verify_loop", side_effect=sc.ChecksFailed([{"item": "sticky", "id": "pins", "passed": False, "note": "no card"}], ["pins: no card"])), \
+                mock.patch.object(sc, "stop_instance"), self.assertRaises(SystemExit):
+            sc.cmd_apply(self.box, run, self.args())
+        sent = next(c["body"] for c in self.store.calls if c["body"] and c["body"].get("action") == "request_fix")
+        self.assertIn("Sticky prompt brings no engine code. 1 check(s) failed on your box", sent["message"])
 
     def test_files_your_main_changed_too_stop_it_before_any_check(self):
         (self.repo / "README").write_text("mine\n")
