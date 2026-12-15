@@ -30,6 +30,9 @@ class Status(CoreCase):
         (self.settings / "inspect.json").write_text(json.dumps({"build": {"sha": self.core}, "capabilities": ["ui:focus"]}))
         s = self.run_core(box, "status")
         self.assertEqual((s["layers"], s["running"]), (["abox-classic"], {"sha": self.core, "capabilities": ["ui:focus"]}))
+        package = box / "packages/abox-classic/package.json"
+        package.write_text(json.dumps({**json.loads(package.read_text()), "extensions": ["map"]}))
+        self.assertEqual(self.run_core(box, "status")["extensions"], ["map", "terminal"], "and what its layers bring")
 
     def test_a_checkout_without_a_core_remote_says_how_to_add_one(self):
         fork = self.clone(self.old_url, "fork")
