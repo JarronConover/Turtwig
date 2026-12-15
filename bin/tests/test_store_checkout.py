@@ -5139,6 +5139,12 @@ class OutsideTheSandboxTests(BoxCase):
         with mock.patch.object(abx, "DIR", d), mock.patch.object(abx, "ON_MAC", True), mock.patch.object(abx, "run", return_value=None):
             self.assertEqual(abx.main(["shot", str(self.tmp / "x.png")]), 1)
         self.assertFalse(marker.exists())
+        sc.write_json(d / "inspect.json", {"window": {"number": 7}})
+        out, ran = self.tmp / "it's.png", []
+        with mock.patch.object(abx, "DIR", d), mock.patch.object(abx, "ON_MAC", True), mock.patch("sys.stdout"), \
+                mock.patch("subprocess.run", side_effect=lambda cmd, **k: ran.append(cmd) or out.write_text("x") and mock.Mock(returncode=0)):
+            self.assertEqual(abx.main(["shot", str(out)]), 0)
+        self.assertEqual(ran, [["/usr/sbin/screencapture", "-x", "-o", "-l7", str(out)]])
 
     def test_abx_and_tmux_run_in_the_sandbox_of_the_test_copy_they_ask(self):
         cmds = []

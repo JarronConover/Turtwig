@@ -339,7 +339,6 @@ def main(argv):
     elif cmd == "defaults":
         print(os.environ.get("AGENT_BOX_DEFAULTS", Path.home() / "dev/agent-box/rust/app/default-settings.jsonc"))
     elif cmd in ("opus", "claude", "neon", "ask", "bridge"):
-        import subprocess
         bridge = Path(__file__).resolve().parent / "agent-bridge"
         if cmd == "bridge":
             argv = [sys.executable, str(bridge), *rest]
@@ -352,7 +351,6 @@ def main(argv):
             argv = [sys.executable, str(bridge), "run", "--agent", cmd, *rest]
         return subprocess.run(argv).returncode
     elif cmd in ("mac", "box", "on", "hosts"):
-        import subprocess
         hexec = Path(__file__).resolve().parent / "host-exec"
         if cmd == "hosts":
             argv = [sys.executable, str(hexec), "hosts"]
