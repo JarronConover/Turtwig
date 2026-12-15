@@ -1296,19 +1296,6 @@ def mirrors():
     return CACHE / "mirrors"
 
 
-def bring_warm_build():
-    """Moves the shared build folder out of the state repo once, so the first build after the move is not a cold one.
-    The mirrors there are left: git dropped parts of them, and they are fetched again."""
-    old, new = OLD_CACHE / "checkout-build", CACHE / "checkout-build"
-    if CACHE != DEFAULT_CACHE or new.exists() or old.is_symlink() or not old.is_dir():
-        return
-    CACHE.mkdir(parents=True, exist_ok=True)
-    try:
-        os.rename(old, new)
-    except OSError as e:
-        print(f"store-checkout: the old build folder stays at {old} ({e}); the next build starts cold", file=sys.stderr)
-
-
 def drop_stale_remotes(repo):
     """The `store-*` remotes earlier checkouts left that point at a mirror which moved or is gone."""
     for line in git(repo, "config", "--get-regexp", r"^remote\.store-.*\.url$")[1].splitlines():
@@ -2524,10 +2511,16 @@ def build_command(run):
 
 
 def target_dir(run):
-    """Where a checkout's engine builds go. This box's own checkouts share one cargo target, so a build reuses the last
-    one's work; another runner's result keeps to its worktree, so nothing it builds is taken for a later order's. Both
-    keep rust/target/release in the path, which instance guards match."""
-    return run.worktree / "rust/target" if run.order.get("via") == "apply" else CACHE / "checkout-build/rust/target"
+    """Where a checkout's engine builds go: a folder of this order's own. A build script can date its files in the future,
+    and cargo then takes them as up to date, so in a shared folder a later order would be tested on an earlier one's engine.
+    Keeps rust/target/release in the path, which instance guards match, and sits where no agent writes."""
+    if run.order.get("via") == "apply":
+        return run.worktree / "rust/target"
+    return builds_dir() / f"{run.short}-{hashlib.sha256(str(run.dir).encode()).hexdigest()[:8]}" / "rust/target"
+
+
+def builds_dir():
+    return CACHE / "checkout-build"
 
 
 def agent_target(run):
@@ -2536,8 +2529,8 @@ def agent_target(run):
 
 
 def seed_release(run, rel):
-    """Starts a cargo release folder from the warmest one here (a copy-on-write clone on macOS)."""
-    for src in (target_dir(run) / "release", run.box.repo / "rust/target/release", DEFAULT_REPO / "rust/target/release"):
+    """Starts a cargo release folder from the box's own build (a copy-on-write clone on macOS), never from an order's."""
+    for src in (run.box.repo / "rust/target/release", DEFAULT_REPO / "rust/target/release"):
         if src.is_dir() and not src.is_symlink() and src != rel:
             rel.parent.mkdir(parents=True, exist_ok=True)
             sh(["cp", "-cR", str(src), str(rel)], timeout=1800)
@@ -2545,11 +2538,16 @@ def seed_release(run, rel):
 
 
 def clean_build_folders(run):
-    """Before a run does anything: no binary an earlier order left in the shared build folder, so one can't stand in for
-    this run's, and no build folders of finished runs."""
-    bring_warm_build()
-    (target_dir(run) / "release/agent-box").unlink(missing_ok=True)
+    """Before a run does anything: nothing an earlier run of this order built, so it can't stand in for this run's, and no
+    build folders of finished runs."""
     (run.dir / "built-engine").unlink(missing_ok=True)
+    mine = target_dir(run)
+    if run.order.get("via") == "apply":
+        (mine / "release/agent-box").unlink(missing_ok=True)
+    else:
+        shutil.rmtree(mine.parents[1], ignore_errors=True)
+        mine.mkdir(parents=True)
+        (mine.parents[1] / "run").write_text(str(run.dir))  # says whose it is, for prune_builds
     prune_builds(run.box, keep=run)
 
 
@@ -2674,7 +2672,7 @@ def check_elsewhere(run, caps):
     cmd = [str(script)] if script.exists() else cargo("check", "-p", "agent-box-app", "--message-format", "short")
     require_sandbox(run)
     fetch_crates(run, run.worktree / "rust/Cargo.toml", run.worktree)
-    target = Path(os.environ.get("CARGO_TARGET_DIR") or HOME / ".cache/abox-target-mac")
+    target = build_dir(run) / "target"  # the jail's own; on a Mac without a.box's toolchain too
     cmd, env = jailed(run, cmd, cwd=run.worktree / "rust", target=target), build_env(run, target)
     run.log(f"type-checking ({'check-mac.sh' if script.exists() else 'cargo check'})")
     code, out = sh(cmd, cwd=run.worktree / "rust", env=env, timeout=3600)
@@ -7798,13 +7796,23 @@ def cmd_runner_install(args):
 
 
 def prune_builds(box, keep=None):
-    """A finished run's build folder goes (gigabytes after an engine change); a fix round builds again."""
+    """A finished run's build folders go (gigabytes after an engine change); a fix round builds again."""
+    def finished(d):
+        s = read_json_file(d / "status.json") or {}
+        return not (keep and d == keep.dir) and (s.get("status") not in ACTIVE or not alive(s.get("pid")))
     for d in box.runs.glob("*/build"):
-        if keep and d.parent == keep.dir:
-            continue
-        s = read_json_file(d.parent / "status.json") or {}
-        if s.get("status") not in ACTIVE or not alive(s.get("pid")):
+        if finished(d.parent):
             shutil.rmtree(d, ignore_errors=True)
+    for d in builds_dir().glob("*"):
+        whose = d / "run"  # another settings dir's run can be at work here too; a folder without one was every order's
+        run_dir = Path(whose.read_text()) if whose.is_file() else None
+        if d.is_dir() and not d.is_symlink() and (run_dir is None or finished(run_dir)):
+            if run_dir:
+                (run_dir / "built-engine").unlink(missing_ok=True)
+            shutil.rmtree(d, ignore_errors=True)
+    old = OLD_CACHE / "checkout-build"  # the shared one from before the cache moved
+    if CACHE == DEFAULT_CACHE and old.is_dir() and not old.is_symlink():
+        shutil.rmtree(old, ignore_errors=True)
 
 
 def cmd_runner_loop(box, store, args):

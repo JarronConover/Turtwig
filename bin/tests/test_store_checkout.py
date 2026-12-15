@@ -1876,20 +1876,32 @@ class CacheTests(BoxCase):
         self.assertFalse(sc.DEFAULT_CACHE.is_relative_to(sc.DEFAULT_SETTINGS.parent))
         self.assertTrue(str(sc.target_dir(sc.Run(self.box, self.order(), None)) / "release/agent-box").endswith("rust/target/release/agent-box"))
 
-    def test_the_warm_build_folder_moves_once_and_the_mirrors_stay(self):
-        old = sc.OLD_CACHE / "checkout-build/rust/target/release"
-        old.mkdir(parents=True)
-        (old / "warm").write_text("x")
-        (sc.OLD_CACHE / "a.git").mkdir()
-        sc.bring_warm_build()
-        self.assertTrue(old.exists())  # only the real cache takes over the real old one
+    def test_the_old_shared_build_folders_go_and_the_mirrors_stay(self):
+        """review 4 R4: what any order could leave there is not reused."""
+        shared = [d / "checkout-build/rust/target/release/agent-box" for d in (sc.OLD_CACHE, sc.CACHE)]
+        for f in (*shared, sc.OLD_CACHE / "a.git/HEAD"):
+            f.parent.mkdir(parents=True)
+            f.write_text("x")
+        sc.prune_builds(self.box)
+        self.assertEqual([f.exists() for f in shared], [True, False])  # only the real cache cleans up the real old one
         with mock.patch.object(sc, "DEFAULT_CACHE", sc.CACHE):
-            sc.bring_warm_build()
-            self.assertEqual((sc.CACHE / "checkout-build/rust/target/release/warm").read_text(), "x")
-            self.assertEqual([d.name for d in sc.OLD_CACHE.iterdir()], ["a.git"])
-            old.mkdir(parents=True)
-            sc.bring_warm_build()  # a run from an older branch made it again; the one in use stays
-        self.assertTrue((sc.CACHE / "checkout-build/rust/target/release/warm").exists())
+            sc.prune_builds(self.box)
+        self.assertEqual([d.name for d in sc.OLD_CACHE.iterdir()], ["a.git"])
+
+    def test_a_build_folder_goes_when_its_own_run_is_over(self):
+        other = sc.Box(self.repo, self.tmp / "other/settings")
+        runs = [sc.Run(b, {**self.order(), "id": n + ORDER_ID[1:]}, report=False) for b, n in ((self.box, "1"), (self.box, "2"), (other, "2"))]
+        for run, status in zip(runs, ("failed", "verifying", "verifying")):
+            sc.clean_build_folders(run)
+            (run.dir / "built-engine").write_text("x")
+            run.save("status.json", {"status": status, "pid": os.getpid()})
+        self.assertEqual(len({sc.target_dir(r) for r in runs}), 3)  # the same order in another settings dir too
+        sc.prune_builds(self.box)
+        self.assertEqual([sc.target_dir(r).exists() for r in runs], [False, True, True])
+        self.assertEqual([(r.dir / "built-engine").exists() for r in runs], [False, True, True])  # no binary, so not built
+        shutil.rmtree(runs[2].dir)
+        sc.prune_builds(self.box)
+        self.assertEqual([sc.target_dir(r).exists() for r in runs], [False, True, False])
 
     def test_remotes_at_a_mirror_that_moved_or_went_are_removed(self):
         here = sc.mirrors() / "here.git"
@@ -2661,14 +2673,16 @@ class EngineEditTests(CombinedCase):
         sc.commit_all(self.run_, "x")
         self.assertEqual(sc.engine_state(self.run_), edited)
 
-    def test_a_run_never_starts_with_an_earlier_orders_binary(self):
-        shared = sc.CACHE / "checkout-build/rust/target/release/agent-box"
-        shared.parent.mkdir(parents=True)
-        shared.write_text("order A's engine\n")
+    def test_a_run_never_starts_with_an_earlier_build(self):
+        order = self.packaged(oid="1" + ORDER_ID[1:])
+        mine = sc.target_dir(sc.Run(self.box, order, report=False)) / "release"
+        (mine / "deps").mkdir(parents=True)
+        for f in ("agent-box", "deps/dated-in-the-future"):
+            (mine / f).write_text("from the order's last run\n")
         stale = self.box.runs / "finished/build"
         stale.mkdir(parents=True)
-        self.checkout(self.packaged(oid="1" + ORDER_ID[1:]))  # its build is made up, so nothing writes one
-        self.assertFalse(shared.exists())
+        self.checkout(order)  # its build is made up, so nothing writes one
+        self.assertFalse(mine.exists())
         self.assertFalse(stale.exists())
 
     def test_starting_the_instance_builds_what_the_agent_changed(self):
@@ -2801,6 +2815,7 @@ class BoxBuildTests(CombinedCase):
         with mock.patch.object(sc, "jailed", side_effect=lambda r, cmd, cwd="/", target=None: ["JAIL", *cmd]), mock.patch.object(sc, "fetch_crates"), \
                 mock.patch.object(sc, "sh", side_effect=lambda cmd, **k: (0, "") if cmd[0] in ("JAIL", "cp") else real(cmd, **k)) as sh:
             self.assertEqual(sc.build(run), (True, ""))
+        self.sh = sh
         return run, [c for c in sh.call_args_list if "cargo" in c[0][0]]
 
     def test_scripts_and_settings_compile_nothing(self):
@@ -2817,14 +2832,28 @@ class BoxBuildTests(CombinedCase):
         self.assertEqual(cargo[0][1]["env"]["CARGO_TARGET_DIR"], str(run.worktree / "rust/target"))
         self.assertEqual(sc.build_binary(run), run.worktree / "rust/target/release/agent-box")
         mine, cargo = self.built(True, oid="1" + ORDER_ID[1:])
-        self.assertEqual(cargo[0][1]["env"]["CARGO_TARGET_DIR"], str(self.tmp / "cache/checkout-build/rust/target"))
+        self.assertEqual(cargo[0][1]["env"]["CARGO_TARGET_DIR"], str(sc.target_dir(mine)))
+        self.assertTrue(sc.target_dir(mine).is_relative_to(self.tmp / "cache/checkout-build"))
 
-    def test_a_failed_build_leaves_no_earlier_orders_binary(self):
-        shared = self.tmp / "cache/checkout-build/rust/target/release/agent-box"
-        shared.parent.mkdir(parents=True)
-        shared.write_text("another order's build\n")
+    def test_every_order_builds_in_its_own_folder_from_the_boxs_build(self):
+        """review 4 R4: a build script can date its files in the future, and cargo takes them for up to date."""
+        seeds = []
+        with mock.patch.object(sc, "DEFAULT_REPO", self.tmp / "none"):
+            for n in "12":
+                run, cargo = self.built(True, oid=n + ORDER_ID[1:])
+                seeds += [[Path(x) for x in c[0][0][2:]] for c in self.sh.call_args_list if c[0][0][0] == "cp"]
+                self.assertEqual(cargo[0][1]["env"]["CARGO_TARGET_DIR"], str(sc.target_dir(run)))
+                (sc.target_dir(run) / "release").mkdir(parents=True, exist_ok=True)  # what this order leaves behind
+        self.assertEqual([src for src, _ in seeds], [self.mine.parent] * 2)
+        self.assertEqual(len({to for _, to in seeds}), 2)
+
+    def test_a_failed_build_leaves_no_earlier_binary(self):
+        run = sc.Run(self.box, self.packaged(), report=False)
+        earlier = sc.target_dir(run) / "release/agent-box"
+        earlier.parent.mkdir(parents=True)
+        earlier.write_text("an earlier round's build\n")
         self.built(True)
-        self.assertFalse(shared.exists())
+        self.assertFalse(earlier.exists())
 
 
 class RemoteResultStaysCheckedTests(ApplyTests):
