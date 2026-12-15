@@ -826,6 +826,17 @@ class SandboxTests(BoxCase):
         for k in ("ABOX_RUNNER_TOKEN", "GITLAB_TOKEN", "SSH_AUTH_SOCK"):
             self.assertNotIn(k, env)
 
+    def test_build_errors_leave_out_the_sandboxs_own_noise(self):
+        run = sc.Run(self.box, self.order(via="apply"), None)
+        sc.make_worktree(run, [])
+        self.addCleanup(shutil.rmtree, run.worktree, True)
+        (run.worktree / "rust/app/lib.rs").write_text("// changed\n")
+        out = "cc: error: couldn't create cache file '/var/folders/x/T/xcrun_db-1' (errno=Operation not permitted)\nsrc/lib.rs:1:1: error: boom"
+        real = sc.sh
+        with mock.patch.object(sc, "jailed", side_effect=lambda r, cmd, **k: ["JAIL", *cmd]), mock.patch.object(sc, "fetch_crates"), \
+                mock.patch.object(sc, "sh", side_effect=lambda cmd, **k: (1, out) if cmd[0] == "JAIL" else (0, "") if cmd[0] == "cp" else real(cmd, **k)):
+            self.assertEqual(sc.build(run), (False, "src/lib.rs:1:1: error: boom"))
+
     def test_scripts_compile_in_the_run_folder_from_a_readable_one(self):
         """cargo stops when it can't see its working folder, and a shared build folder would carry files to the next order"""
         run = sc.Run(self.box, self.order(), None)
