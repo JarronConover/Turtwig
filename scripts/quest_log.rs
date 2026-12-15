@@ -184,6 +184,13 @@ fn abandoned(l: &Value, now: f64) -> bool {
     s(l, "phase") == "drift" && s(l, "claim_owner").is_empty() && now - l["phase_since"].as_f64().unwrap_or(now) > BROKEN_AFTER_SECS
 }
 
+/** Whether the quest went on after this part broke: its orchestrator wrote its status, or another part moved. Then
+the part is one that was left behind, not a quest that's broken. */
+fn went_on(l: &Value, legs: &[&Value], written_at: Option<f64>) -> bool {
+    let broke = l["phase_since"].as_f64().unwrap_or(f64::MAX);
+    written_at.is_some_and(|a| a > broke) || legs.iter().any(|o| s(o, "phase") != "drift" && o["phase_since"].as_f64().is_some_and(|a| a > broke))
+}
+
 /** A quest's progress bar: how full, one state that sets its color, and the words beside it. The fill comes
 from bin/quest-brief, which keeps it from slipping back; a quest split off another averages its own parts. */
 fn bar(card: &Value, legs: &[&Value], objs: &[Value], paused: bool, completed: bool, yours: bool, broken: bool) -> Value {
@@ -337,7 +344,7 @@ fn journal(f: Option<&Value>, q: &Value, legs: &[&Value], objs: &[Value], names:
                 let o = objs.iter().find(|o| s(o, "state") == "yours").or(objs.iter().find(|o| s(o, "state") == "active")).or(objs.first());
                 match o.map(|o| (s(o, "state"), s(o, "title"))) {
                     Some(("yours", t)) => (format!("{t} is waiting for your answer."), true),
-                    Some(("active", t)) => (format!("We're working on “{t}”."), false),
+                    Some(("active", _)) => ("We're working on it now.".to_string(), false),
                     _ => ("Nothing is running right now.".to_string(), false),
                 }
             }
@@ -431,7 +438,7 @@ struct Ctx<'a> {
 
 #[allow(clippy::too_many_arguments)]
 fn quest(id: &str, name: &str, main_id: &str, legs: &[&Value], c: &Ctx, branched_from: Option<&str>, extra: &[Value], over: Value, f: Option<&Value>) -> Value {
-    let card = &c.cards[main_id];
+    let card = if over["card"].is_object() { &over["card"] } else { &c.cards[main_id] };
     let paused = card["paused"].as_bool() == Some(true);
     let fq = f.map(|f| f["quest"].clone()).unwrap_or(Value::Null);
     let names = |l: &Value| -> String {
@@ -449,8 +456,9 @@ fn quest(id: &str, name: &str, main_id: &str, legs: &[&Value], c: &Ctx, branched
                 o["line"] = json!(t);
             }
             if !paused && abandoned(l, c.now) && s(&o, "state") == "active" {
-                o["state"] = json!("broken");
-                o["line"] = json!("Something broke, and nobody is on it yet.");
+                let (state, line) = if went_on(l, legs, written_at) { ("todo", "Stopped before it finished.") } else { ("broken", "Something broke, and nobody is on it yet.") };
+                o["state"] = json!(state);
+                o["line"] = json!(line);
             }
             if paused {
                 pause(&mut o, l, c.need_legs.iter().any(|n| n == s(l, "id")));
@@ -469,8 +477,9 @@ fn quest(id: &str, name: &str, main_id: &str, legs: &[&Value], c: &Ctx, branched
     let total = objs.len();
     let done = objs.iter().filter(|o| s(o, "state") == "done").count();
     let dropped = legs.iter().filter(|l| canceled(l)).count();
-    let completed = done > 0 && done + dropped == total;
-    let asks = (paused && !completed).then(|| paused_asks(legs, c.need_legs, &names));
+    let busy = extra.iter().any(|o| matches!(s(o, "state"), "active" | "yours"));
+    let completed = done > 0 && done + dropped == if busy { total } else { legs.len() };
+    let asks = (paused && !completed).then(|| if legs.is_empty() { vec!["Open its chat to pick it back up.".to_string()] } else { paused_asks(legs, c.need_legs, &names) });
     let j = journal(f, &fq, legs, &objs, &names, total, asks);
     let broken = objs.iter().any(|o| s(o, "state") == "broken");
     let bar = bar(card, legs, &objs, paused, completed, j.yours, broken);
@@ -526,7 +535,7 @@ fn quest(id: &str, name: &str, main_id: &str, legs: &[&Value], c: &Ctx, branched
         "repo": "",
     });
     if let (Some(m), Some(o)) = (q.as_object_mut(), over.as_object()) {
-        m.extend(o.iter().filter(|(k, _)| *k != "kind").map(|(k, v)| (k.clone(), v.clone())));
+        m.extend(o.iter().filter(|(k, _)| !matches!(k.as_str(), "kind" | "card")).map(|(k, v)| (k.clone(), v.clone())));
     }
     q
 }
@@ -613,7 +622,7 @@ fn wt_sub(w: &Value, dirs: &Dirs, strip: &str) -> Value {
         Some(b) => b,
         None => ("todo", "No chat yet"),
     };
-    let branch = s(w, "branch");
+    let branch = Some(s(w, "branch")).filter(|b| !b.is_empty()).unwrap_or_else(|| s(w, "path").rsplit('/').next().unwrap_or(""));
     let tail = branch.strip_prefix("tj/").unwrap_or(branch);
     let tail = tail.strip_prefix(strip).and_then(|x| x.strip_prefix(['/', '-'])).unwrap_or(tail);
     let title = tail.replace(['-', '_', '/'], " ");
@@ -649,8 +658,36 @@ fn push_group(out: &mut Vec<Value>, id: &str, name: &str, legs: &[&Value], subs:
     }
 }
 
-/** Sections that are not features, loose worktrees and loose chats, as quests; plus each feature's extra worktrees. */
-fn work_quests(ctx: &Value, c: &Ctx, branches: &Value, quests: &mut Vec<Value>, feature_extra: &mut std::collections::HashMap<String, Vec<Value>>) {
+/** Quests in the agent-box repo whose worktrees are told by a word in their branch, for the ones nothing else links:
+the feature's id or the section's name, its words, and for a section what it is (a feature says that itself). */
+const KNOWN: &[(&str, &[&str], &str)] = &[
+    ("t3-code", &["t3"], ""),
+    ("ade-store", &["store", "runner", "publish", "ade"], ""),
+    ("a.box core", &["core"], "The engine every a.box app is built on: the bare app, its settings and its designer."),
+    ("a.system", &["asystem"], "A whole desktop inside a.box: browser, files, mail, messages, music, notes and more."),
+];
+
+/** A worktree's branch without whose it is or which machine made the copy: `tj/ade-land` and `cloud-tj-ade-land` are
+both `ade-land`. A detached worktree goes by its folder. */
+fn stem(w: &Value) -> String {
+    let branch = s(w, "branch");
+    let full = if branch.is_empty() { s(w, "path").rsplit('/').next().unwrap_or("") } else { branch };
+    let t = full.strip_prefix("cloud-").unwrap_or(full);
+    t.strip_prefix("tj/").or(t.strip_prefix("tj-")).unwrap_or(t).replace('/', "-").to_lowercase()
+}
+
+/** Where a worktree nobody put in a quest belongs. */
+enum Home {
+    /** Another copy of a branch the quest already lists. */
+    Copy(String),
+    /** A piece of its own, told by its name. */
+    Named(String),
+}
+
+/** Sections that are not features, loose worktrees and loose chats, as quests; plus each feature's extra worktrees.
+Loose ones that belong to a quest go inside it. The rest are kept for their tabs and actions, and not listed. Returns
+the quest of each folder that went inside one. */
+fn work_quests(ctx: &Value, c: &Ctx, branches: &Value, quests: &mut Vec<Value>, feature_extra: &mut std::collections::HashMap<String, Vec<Value>>) -> Vec<(String, String)> {
     let features = ctx["factory"]["features"].as_array().cloned().unwrap_or_default();
     let legs = ctx["factory"]["legs"].as_array().cloned().unwrap_or_default();
     let claimed: Vec<&str> = legs.iter().map(|l| s(l, "worktree_path")).filter(|p| !p.is_empty()).collect();
@@ -658,12 +695,20 @@ fn work_quests(ctx: &Value, c: &Ctx, branches: &Value, quests: &mut Vec<Value>, 
     let members = &ctx["state"]["quest_member_of"];
     let mut in_sections: Vec<String> = vec![];
     let mut groups: Vec<(String, String, Vec<Value>)> = vec![];
+    let mut stems: std::collections::HashMap<(String, String), String> = Default::default();
+    for l in legs.iter().filter(|l| !s(l, "branch").is_empty()) {
+        stems.insert((s(l, "repo").to_string(), stem(l)), s(l, "feature_id").to_string());
+    }
     for sec in ctx["sections"].as_array().into_iter().flatten() {
         let name = s(sec, "name");
         let items: Vec<&Value> = sec["items"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
         in_sections.extend(items.iter().map(|w| s(w, "path").to_string()));
         let subs: Vec<Value> = items.iter().filter(|w| !orch(w) && !claimed.contains(&s(w, "path"))).map(|w| wt_sub(w, c.dirs, &slug(name))).collect();
         let feat = features.iter().find(|f| s(f, "section_id") == s(sec, "id") || s(f, "name").eq_ignore_ascii_case(name));
+        let home = feat.map(|f| s(f, "id").to_string()).or_else(|| groups.iter().find(|g| g.1.eq_ignore_ascii_case(name)).map(|g| g.0.clone())).unwrap_or_else(|| format!("section:{}", s(sec, "id")));
+        for w in &items {
+            stems.entry((s(w, "repo").to_string(), stem(w))).or_insert_with(|| home.clone());
+        }
         match feat {
             Some(f) => feature_extra.entry(s(f, "id").to_string()).or_default().extend(subs),
             None => match groups.iter_mut().find(|g| g.1.eq_ignore_ascii_case(name)) {
@@ -689,15 +734,54 @@ fn work_quests(ctx: &Value, c: &Ctx, branches: &Value, quests: &mut Vec<Value>, 
             }
         }
     }
+    let home = |w: &Value, groups: &[(String, String, Vec<Value>)]| -> Option<Home> {
+        let stem = stem(w);
+        if let Some(q) = stems.get(&(s(w, "repo").to_string(), stem.clone())) {
+            return Some(Home::Copy(q.clone()));
+        }
+        let quest = |key: &str| features.iter().find(|f| s(f, "id") == key).map(|f| s(f, "id").to_string()).or_else(|| groups.iter().find(|g| g.1.eq_ignore_ascii_case(key)).map(|g| g.0.clone()));
+        let word = || stem.split(['-', '_']).find_map(|w| KNOWN.iter().find(|k| k.1.contains(&w)).and_then(|k| quest(k.0)));
+        let under = || features.iter().map(|f| s(f, "id")).find(|id| stem.strip_prefix(&id.to_lowercase()).is_some_and(|rest| rest.starts_with('-'))).map(str::to_string);
+        under().or_else(|| (s(w, "repo") == "agent-box").then(word).flatten()).map(Home::Named)
+    };
+    let mut folded: Vec<(String, String)> = vec![];
+    let mut listed: Vec<(String, String)> = vec![];
+    for w in &wts {
+        let path = s(w, "path");
+        if w["is_primary"].as_bool() == Some(true) || orch(w) || in_sections.iter().any(|p| p == path) || claimed.contains(&path) {
+            continue;
+        }
+        let Some(home) = home(w, &groups) else { continue };
+        let (Home::Copy(quest) | Home::Named(quest)) = &home;
+        folded.push((path.to_string(), quest.clone()));
+        let key = (quest.clone(), stem(w));
+        let synced = s(w, "branch").is_empty() && s(w, "path").rsplit('/').next().is_some_and(|f| f.starts_with("cloud-"));
+        if matches!(home, Home::Copy(_)) || synced || listed.contains(&key) {
+            continue;
+        }
+        listed.push(key);
+        let part = wt_sub(w, c.dirs, "");
+        match groups.iter_mut().find(|g| g.0 == *quest) {
+            Some(g) => g.2.push(part),
+            None => feature_extra.entry(quest.clone()).or_default().push(part),
+        }
+    }
     for (id, name, subs) in groups {
+        if subs.is_empty() {
+            continue;
+        }
+        let running = subs.iter().filter_map(|o| c.dirs.get(s(o, "path"))).flatten().any(|ch| s(ch, "status") == "running");
+        let chats = subs.iter().any(|o| !s(o, "chat").is_empty());
+        let about = KNOWN.iter().find(|k| k.0.eq_ignore_ascii_case(&name)).map(|k| k.2).unwrap_or("");
+        let card = json!({ "paused": chats && !running, "summary": about });
         let main = c.main_chats[&id].as_str().map(str::to_string).unwrap_or_else(|| section_chat(&name, &subs, c.dirs));
         let dir = subs.first().map(|o| s(o, "path").to_string()).unwrap_or_default();
-        let over = json!({ "source": "section", "kind": "main", "main_chat": main, "main_dir": dir, "name": name });
+        let over = json!({ "source": "section", "kind": "main", "main_chat": main, "main_dir": dir, "name": name, "card": card });
         push_group(quests, &id, &name, &[], subs, over, c, branches);
     }
     for w in &wts {
         let path = s(w, "path");
-        if w["is_primary"].as_bool() == Some(true) || orch(w) || in_sections.iter().any(|p| p == path) || claimed.contains(&path) {
+        if w["is_primary"].as_bool() == Some(true) || orch(w) || in_sections.iter().any(|p| p == path) || claimed.contains(&path) || folded.iter().any(|(p, _)| p == path) {
             continue;
         }
         let chats = c.dirs.get(path).cloned().unwrap_or_default();
@@ -727,6 +811,12 @@ fn work_quests(ctx: &Value, c: &Ctx, branches: &Value, quests: &mut Vec<Value>, 
                            "what": if meta { "One chat for every quest.".to_string() } else { format!("A chat in {where_}.") } });
         quests.push(quest(&format!("chat:{}", s(&ch, "id")), &name, "", &[], c, None, &[chat_sub(&ch)], over, None));
     }
+    folded
+}
+
+/** Whether this is a quest, and not a loose worktree or chat: those stay out of the journal's list. */
+fn is_quest(q: &Value) -> bool {
+    !matches!(s(q, "source"), "worktree" | "chat") || q["virtual"].as_bool() == Some(true)
 }
 
 
@@ -784,11 +874,14 @@ struct Links {
     orchs: Vec<String>,
 }
 
-fn links(quests: &[Value], legs: &[Value], ctx: &Value) -> Links {
+fn links(quests: &[Value], legs: &[Value], folded: &[(String, String)], ctx: &Value) -> Links {
     let primary: Vec<&str> = ctx["worktrees"].as_array().into_iter().flatten().filter(|w| w["is_primary"].as_bool() == Some(true)).map(|w| s(w, "path")).collect();
     let mut dirs: std::collections::HashMap<String, String> = Default::default();
     for l in legs.iter().filter(|l| !s(l, "worktree_path").is_empty()) {
         dirs.insert(s(l, "worktree_path").to_string(), s(l, "feature_id").to_string());
+    }
+    for (path, quest) in folded {
+        dirs.entry(path.clone()).or_insert_with(|| quest.clone());
     }
     let own: Vec<&Value> = quests.iter().filter(|q| s(q, "source") != "chat").collect();
     for q in &own {
@@ -997,7 +1090,7 @@ fn publish(ctx: &Value) {
     };
     let mut feature_extra: std::collections::HashMap<String, Vec<Value>> = Default::default();
     let mut others: Vec<Value> = vec![];
-    work_quests(ctx, &c, &branches, &mut others, &mut feature_extra);
+    let folded = work_quests(ctx, &c, &branches, &mut others, &mut feature_extra);
 
     let mut sorted = features.clone();
     sorted.sort_by_key(|f| order.iter().position(|o| o == s(f, "id")).unwrap_or(usize::MAX));
@@ -1044,17 +1137,17 @@ fn publish(ctx: &Value) {
     if !local.is_empty() {
         quests.sort_by_key(|q| local.iter().position(|o| o == s(q, "id")).unwrap_or(usize::MAX));
     }
-    ORDER.with(|o| *o.borrow_mut() = quests.iter().map(|q| (s(q, "id").to_string(), format!("{}/{}", tab_of(q), q["is_main"]))).collect());
+    ORDER.with(|o| *o.borrow_mut() = quests.iter().filter(|q| is_quest(q)).map(|q| (s(q, "id").to_string(), format!("{}/{}", tab_of(q), q["is_main"]))).collect());
 
     let tab = match s(state, "questlog_tab") {
         t @ ("tracking" | "untracked" | "completed") => t,
-        _ if quests.iter().any(|q| tab_of(q) == "tracking") => "tracking",
+        _ if quests.iter().any(|q| is_quest(q) && tab_of(q) == "tracking") => "tracking",
         _ => "untracked",
     };
-    let (mains, sides): (Vec<&Value>, Vec<&Value>) = quests.iter().filter(|q| tab_of(q) == tab).partition(|q| q["is_main"].as_bool() == Some(true));
+    let (mains, sides): (Vec<&Value>, Vec<&Value>) = quests.iter().filter(|q| is_quest(q) && tab_of(q) == tab).partition(|q| q["is_main"].as_bool() == Some(true));
     let current = quests.iter().find(|q| !open.is_empty() && s(q, "id") == open);
     let views = &state["quest_view"];
-    let (of, strips) = strips(&quests, &links(&quests, &legs, ctx), ctx);
+    let (of, strips) = strips(&quests, &links(&quests, &legs, &folded, ctx), ctx);
     let mut pages = json!({});
     let mut showing: Vec<String> = views.as_object().into_iter().flat_map(|m| m.values()).filter_map(Value::as_str).map(str::to_string).collect();
     for q in quests.iter().filter(|q| s(state, "quest_view_next") == s(q, "id")) {
@@ -1084,7 +1177,7 @@ fn publish(ctx: &Value) {
             "is_open": current.is_some(),
             "of": of,
             "strips": strips,
-            "targets": quests.iter().filter(|q| s(q, "source") != "chat" && q["completed"].as_bool() != Some(true) && q["virtual"].as_bool() != Some(true)).map(|q| json!({ "id": q["id"], "name": q["name"] })).collect::<Vec<_>>(),
+            "targets": quests.iter().filter(|q| is_quest(q) && q["completed"].as_bool() != Some(true) && q["virtual"].as_bool() != Some(true)).map(|q| json!({ "id": q["id"], "name": q["name"] })).collect::<Vec<_>>(),
             "pages": pages,
         }),
     );
