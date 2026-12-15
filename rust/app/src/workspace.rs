@@ -584,6 +584,8 @@ pub struct Workspace {
     pub(crate) diff_geom: std::rc::Rc<std::cell::RefCell<Value>>,
     pub(crate) diff_scroll: HashMap<String, crate::ui::diff_view::DiffScroll>,
     focus: FocusHandle,
+    /** A look due at the `image` pictures held off screen (`trim_image_nodes`). */
+    pub(crate) image_trim: Option<Task<()>>,
     _tasks: Vec<Task<()>>,
     pub(crate) _subscriptions: Vec<Subscription>,
 }
@@ -919,6 +921,7 @@ impl Workspace {
             diff_geom: Default::default(),
             diff_scroll: HashMap::new(),
             focus: cx.focus_handle(),
+            image_trim: None,
             _tasks: [watch, env_push, liveness_loop, designer_listen, usage_loop, system_loop, update_loop].into_iter().chain(clicks).collect(),
             _subscriptions: vec![],
             live_md: HashMap::new(),
@@ -5519,6 +5522,7 @@ impl Workspace {
             "transcript_items": self.transcripts.values().map(|t| t.items.len()).sum::<usize>(),
             "images": self.thumbs.len(),
             "images_kb": self.thumbs.kb(),
+            "image_nodes": crate::ui::thumbs::nodes_inspect(),
             "terminals": self.terminals.len(),
             "regions": self.regions.len(),
             "kept": self.kept.values().map(|k| k.clickables.len() + k.menus.len() + k.tooltips.len() + k.drops.len() + k.hovers.len() + k.keys.len()).sum::<usize>(),
@@ -7260,13 +7264,13 @@ pub(crate) fn image_element(src: &str, fit: &str) -> Img {
         "none" => ObjectFit::None,
         _ => ObjectFit::Cover,
     };
-    let el = if src.starts_with("http://") || src.starts_with("https://") {
-        img(SharedUri::from(src.to_string()))
+    let source = if src.starts_with("http://") || src.starts_with("https://") {
+        Resource::Uri(SharedUri::from(src.to_string()))
     } else {
         let p = std::path::PathBuf::from(crate::script::expand(src));
-        img(if p.is_absolute() { p } else { settings::dir().join(p) })
+        Resource::Path((if p.is_absolute() { p } else { settings::dir().join(p) }).into())
     };
-    el.object_fit(fit)
+    crate::ui::thumbs::bounded(source).object_fit(fit)
 }
 
 /** `app.path` when unset. */
