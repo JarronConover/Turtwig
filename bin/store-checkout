@@ -3789,13 +3789,15 @@ def fix_seed(run, plan_):
     and whether its branch is still here on a base the box still has, to adapt on rather than start over."""
     final = read_json_file(run.dir / "pieces.final.json")  # the last round on this runner, with each piece's item
     prev = run.load("previous-result.json") or {}
-    if isinstance(final, list) and final:
-        pieces = final
-    else:
-        first = plan_["items"][0]["slug"] if plan_.get("items") else "order"
-        pieces = [{**p, "item": first} for p in prev.get("pieces") or [] if isinstance(p, dict)]
-    refused = []
-    pieces = checked_pieces(pieces, refused, "last result: ")
+    mine = isinstance(final, list) and bool(final)
+    pieces = checked_pieces(final if mine else prev.get("pieces"), [], "last result: ")
+    if not mine:  # another runner made it (disconnected since): its `items` say whose each piece is
+        theirs = [r[7:] for i in prev.get("items") or [] if isinstance(i, dict) for r in i.get("pieces") or [] if str(r).startswith("commit:")]
+        try:
+            pieces = settle_items(run.order, prev, pieces, theirs)[0]
+        except Unsettled as e:
+            run.log(f"the last result doesn't say whose each piece is ({e}); going by the listings' own")
+            pieces = [{**p, "item": listing_of(run.order, p)} for p in pieces]
     if not pieces and not prev:
         run.log("fix round: no earlier result on this runner; starting from the listing")
         return None
@@ -4641,7 +4643,8 @@ def send_fix(run, results, message):
     if status == "failed":
         run.set("failed", f"{message}. It still failed after the runner's fixes; nothing in your box changed.", local=True)
     else:
-        run.set("fix_requested", f"{message}. Sent back to {run.report.get('ranOn') or 'its runner'} to fix (round {r.get('fixRound') or 1}); "
+        to = clean_text((r.get("order") or {}).get("runnerName") or run.report.get("ranOn") or "its runner", 80)  # the fallback when its own is gone
+        run.set("fix_requested", f"{message}. Sent back to {to} to fix (round {r.get('fixRound') or 1}); "
                 "nothing in your box changed.", local=True)
     sys.exit(2)
 

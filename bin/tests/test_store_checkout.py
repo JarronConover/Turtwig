@@ -381,6 +381,16 @@ class ApplyTests(BoxCase):
         self.assertEqual(self.last_report()["status"], "verifying")  # the box said it was checking; the fix moved it on
         self.assertFalse((self.settings / "scripts/sticky.rs").exists())
 
+    def test_a_fix_names_the_runner_it_went_to(self):
+        for order, to in (({"runnerName": "My box"}, "My box"), (None, "Coder: tj-agents")):
+            with self.subTest(to):
+                self.store.answers.update({"report_checkout": {"order": {}}, "request_fix": {"status": "queued", "fixRound": 1, "order": order}})
+                run = self.apply_run(self.result())
+                run.report["ranOn"] = "Coder: tj-agents"
+                with mock.patch.object(sc, "stop_instance"), self.assertRaises(SystemExit):
+                    sc.send_fix(run, [{"id": "pins", "passed": False}], "1 check(s) failed on your box")
+                self.assertIn(f"Sent back to {to} to fix", run.report["message"])
+
     def test_passing_pending_checks_adopt(self):
         self.store.answers["report_checkout"] = {"order": {}}
         run = self.apply_run(self.result())
@@ -1476,6 +1486,19 @@ class FixRoundTests(BoxCase):
         self.assertIn("no bar", prompts[0])
         self.assertIn("your last result as it was", prompts[0])
 
+    def test_a_fallback_runner_keeps_each_listings_pieces_apart(self):
+        bar, clock = ({"kind": "script", "name": f"{n}.rs", "source": f"// {n}, adapted\n"} for n in ("bar", "clock"))
+        items = [{"itemType": "feature", "slug": n, "install": {"pieces": [{"kind": "script", "name": f"{n}.rs", "source": "// listing\n"}]}}
+                 for n in ("bar", "clock")]
+        own = [{"slug": n, "itemType": "feature", "pieces": [f"script:{n}.rs"]} for n in ("bar", "clock")]
+        own[0]["pieces"].append("commit:" + "a" * 40)  # in the other runner's bundle, which only the box can read
+        for prev in ({"pieces": [bar, clock], "items": own}, {"pieces": [bar, clock]}):
+            with self.subTest(items="items" in prev):
+                run = sc.Run(self.box, self.order(items=items, fix={"round": 1}), None)
+                run.save("previous-result.json", prev)
+                seed = sc.fix_seed(run, {"items": [{"slug": n, "pieces": [], "checks": []} for n in ("bar", "clock")]})
+                self.assertFalse(seed["branch"])
+                self.assertEqual([i["pieces"] for i in seed["plan"]["items"]], [[bar], [clock]])
 
     def test_a_listing_the_box_found_unproven_is_planned_again(self):
         for failed, again in (("pins", False), ("proof", True)):
