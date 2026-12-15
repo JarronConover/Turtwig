@@ -155,7 +155,8 @@ impl Workspace {
             self.agents_changed(cx);
         }
         // The picker has its list ready. Looking only asks each program its version.
-        if self.agents.designer.is_none() && self.agents.found.is_none() && self.agents.busy.is_none() {
+        let picking = self.agents.designer.is_none() || self.state.get("agent_picker") == Some(&Value::Bool(true));
+        if picking && self.agents.found.is_none() && self.agents.busy.is_none() {
             self.find_agents(cx);
         }
     }

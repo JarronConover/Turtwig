@@ -13,7 +13,8 @@
   abx type TEXT [--send] [--chat ID]   put text in the message box (selected chat, or ID / designer)
   abx log [N]             the last N actions run (default 30), by you or anyone
   abx problems            settings problems, or "No problems."
-  abx settings            print the user settings file path; abx defaults: the live defaults file
+  abx settings            print the user settings file path; abx defaults: the live defaults
+                          files (core's, then each of this box's layers'; all merged: abxcfg.py app-defaults)
   abx opus|claude|neon|ask [ARGS...]   delegate across subscriptions via bin/agent-bridge (Opus <-> Neon)
   abx mac|box|on [HOST] [ARGS...]      run commands across Mac <-> Coder Box seamlessly via bin/host-exec
 
@@ -337,7 +338,11 @@ def main(argv):
     elif cmd == "settings":
         print(DIR / "settings.jsonc")
     elif cmd == "defaults":
-        print(os.environ.get("AGENT_BOX_DEFAULTS", Path.home() / "dev/agent-box/rust/app/default-settings.jsonc"))
+        core = Path(os.environ.get("AGENT_BOX_DEFAULTS", Path.home() / "dev/agent-box/rust/app/default-settings.jsonc"))
+        print(core)
+        for name in abxcfg.box_layers(DIR):
+            if len(core.parents) > 2:
+                print(core.parents[2] / "packages" / name / "settings.jsonc")
     elif cmd in ("opus", "claude", "neon", "ask", "bridge"):
         bridge = Path(__file__).resolve().parent / "agent-bridge"
         if cmd == "bridge":

@@ -558,6 +558,15 @@ impl Workspace {
             }
             "inbox.post" => {
                 if let Some(title) = s("title") {
+                    // No layer keeps an inbox here: say it now, with a banner when you're looking elsewhere.
+                    if self.settings.get("daemon.inbox_host").is_none() {
+                        let text = s("text").unwrap_or_default();
+                        self.run_action(&json!({"do": "notify", "title": title, "text": text}), window, cx);
+                        if !self.focused {
+                            self.run_action(&json!({"do": "notify.system", "title": title, "text": text}), window, cx);
+                        }
+                        return;
+                    }
                     let force = a.get("force").and_then(Value::as_bool).unwrap_or(false);
                     let call = agent_box_protocol::Call::InboxPost { title, text: s("text").unwrap_or_default(), chat: s("chat"), source: s("source"), key: s("key"), force };
                     self.inbox_post(call, cx)

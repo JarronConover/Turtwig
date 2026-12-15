@@ -252,8 +252,13 @@ pub fn undo() -> bool {
     files.sort();
     let Some(last) = files.pop() else { return false };
     let now = std::fs::read_to_string(settings::path()).unwrap_or_default();
-    let Ok(before) = std::fs::read_to_string(&last) else { return false };
-    std::fs::write(settings::path(), keep_agents(&before, &now)).is_ok() && std::fs::remove_file(last).is_ok()
+    let made = last.file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse().ok()).unwrap_or(i64::MAX);
+    if crate::first_start::restore(&last, made).is_err() {
+        return false;
+    }
+    let back = std::fs::read_to_string(settings::path()).unwrap_or_default();
+    let kept = keep_agents(&back, &now);
+    (kept == back || std::fs::write(settings::path(), kept).is_ok()) && std::fs::remove_file(last).is_ok()
 }
 
 /** `text` with the agent choices of `now`. */

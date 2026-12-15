@@ -347,6 +347,8 @@ pub struct Workspace {
     queue_sent: HashMap<String, std::time::Instant>,
     pub(crate) settings: std::rc::Rc<Settings>,
     pub(crate) settings_error: Option<String>,
+    /** What the first start on this settings folder couldn't do (`first_start`). */
+    start_problems: Vec<String>,
     pub(crate) remote: Remote,
     pub(crate) connected: bool,
     pub(crate) status: String,
@@ -614,21 +616,25 @@ impl Workspace {
         set_upload_options(&settings);
         crate::designer::configure(&settings.designer, &crate::behavior::path_env(&settings.strings("app.path", DEFAULT_PATH), &std::env::var("HOME").unwrap_or_default()));
         let watch = Self::watch_settings(window, cx);
-        // Usage and plan limits: refreshed every `usage.refresh_secs`.
+        // Usage and plan limits: refreshed every `usage.refresh_secs` (no `usage` settings, as in core alone: never).
         let usage_loop = cx.spawn(async move |this, cx| loop {
             let every = this.update(cx, |ws, cx| {
-                ws.refresh_usage(false, None, cx);
+                if ws.settings.get("usage").is_some() {
+                    ws.refresh_usage(false, None, cx);
+                }
                 ws.settings.num("usage.refresh_secs", 120.).max(ws.settings.num("usage.min_refresh_secs", 15.))
             });
             let Ok(every) = every else { break };
             cx.background_executor().timer(Duration::from_secs_f64(every)).await;
         });
-        // System meters: every `system.poll_secs`, or `system.open_poll_secs` with the busiest processes while
+        // System meters (with `system` settings): every `system.poll_secs`, or `system.open_poll_secs` with the busiest processes while
         // their panel is open.
         let system_loop = cx.spawn(async move |this, cx| loop {
             let every = this.update(cx, |ws, cx| {
                 let open = ws.state.get("system_open").and_then(Value::as_bool) == Some(true);
-                ws.refresh_system(open, cx);
+                if ws.settings.get("system").is_some() {
+                    ws.refresh_system(open, cx);
+                }
                 if open { ws.settings.num("system.open_poll_secs", 2.) } else { ws.settings.num("system.poll_secs", 5.) }.max(1.)
             });
             let Ok(every) = every else { break };
@@ -721,7 +727,7 @@ impl Workspace {
         transcripts.entry(crate::designer::CHAT_ID.into()).or_default().append(0, &crate::designer::setup().past_entries());
         let mut user_state = load_state();
         // A fresh install opens the setup guide (the Setup component); the palette's "Set up a.box" reopens it.
-        if fresh && !user_state.contains_key("setup_step") {
+        if fresh && settings.components.contains_key("Setup") && !user_state.contains_key("setup_step") {
             user_state.insert("setup_step".into(), json!("welcome"));
             let _ = std::fs::write(settings::dir().join("ui-state.json"), serde_json::to_string_pretty(&user_state).unwrap_or_default());
         }
@@ -780,6 +786,7 @@ impl Workspace {
             layout_val: Default::default(),
             settings: std::rc::Rc::new(settings),
             settings_error,
+            start_problems: crate::first_start::run(),
             remote: Remote::detached(),
             connected: false,
             status: connecting,
@@ -1126,22 +1133,17 @@ impl Workspace {
         }
         self.script_generation += 1;
         let mut scripts_map = self.settings.scripts.clone();
-        let has_custom_quest = scripts_map.contains_key("quest_rail.rs")
-            || scripts_map.contains_key("quest_rail")
-            || crate::script::scripts_dir().join("quest_rail.rs").exists();
-        if !has_custom_quest && self.settings.get("factory.quest_rail").and_then(Value::as_bool) != Some(false) {
-            scripts_map.insert(
-                "quest_rail.rs".into(),
-                Value::String(include_str!("../../../scripts/quest_rail.rs").into()),
-            );
+        // A script of yours with a built-in one's name runs in its place.
+        let custom = |map: &Map<String, Value>, name: &str| map.contains_key(name) || map.contains_key(name.trim_end_matches(".rs")) || crate::script::scripts_dir().join(name).exists();
+        let context = crate::ui::expr::with(&crate::ui::expr::to_val(&json!({})), vec![("settings".into(), crate::ui::expr::to_val(&self.settings.raw))]);
+        for s in self.settings.layers.iter().flat_map(|l| &l.scripts) {
+            if !custom(&scripts_map, &s.name) && s.when.as_ref().is_none_or(|w| self.exprs.truthy(w, &context)) {
+                scripts_map.insert(s.name.clone(), Value::String(s.source.clone()));
+            }
         }
         let held = self.scripts.as_mut().map(|s| s.take_held()).unwrap_or_default();
-        let has_custom_store = scripts_map.contains_key("store_orders.rs") || crate::script::scripts_dir().join("store_orders.rs").exists();
-        if !has_custom_store && self.settings.get("store.orders").and_then(Value::as_bool) != Some(false) {
+        if !custom(&scripts_map, "store_orders.rs") && self.settings.get("store.orders").and_then(Value::as_bool) != Some(false) {
             scripts_map.insert("store_orders.rs".into(), Value::String(include_str!("../../../scripts/store_orders.rs").into()));
-        }
-        if self.settings.get("quest_journal.enabled").and_then(Value::as_bool) == Some(true) && !crate::script::scripts_dir().join("quest_log.rs").exists() {
-            scripts_map.entry("quest_log.rs").or_insert_with(|| Value::String(include_str!("../../../scripts/quest_log.rs").into()));
         }
         self.scripts = crate::script::Scripts::load(&scripts_map, self.script_options(), self.script_generation);
         if let Some(s) = self.scripts.as_mut() {
@@ -1722,11 +1724,17 @@ impl Workspace {
         let defaults = settings::live_defaults_path();
         let defaults_name = defaults.as_ref().and_then(|p| p.file_name()).map(|n| n.to_owned());
         let defaults_dir = defaults.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf());
+        let layers = crate::layers::folder();
+        let layers_dir = layers.clone();
         let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             if let Ok(ev) = res {
                 for p in &ev.paths {
                     if p.file_name().map(|n| n.to_owned()) == name || (defaults_name.is_some() && p.file_name().map(|n| n.to_owned()) == defaults_name) {
                         let _ = tx.send(false);
+                    } else if layers.as_ref().is_some_and(|d| p.starts_with(d)) {
+                        if !matches!(ev.kind, notify::EventKind::Access(_)) && p.extension().is_some_and(|e| e == "json" || e == "jsonc" || e == "rs") {
+                            let _ = tx.send(false);
+                        }
                     } else if p.extension().is_some_and(|e| e == "svg") {
                         let _ = tx.send(false);
                     } else if p.extension().is_some_and(|e| e == "rs") && p.parent().is_some_and(|d| d.ends_with("scripts")) {
@@ -1745,6 +1753,9 @@ impl Workspace {
             }
             if let Some(d) = &defaults_dir {
                 let _ = watcher.watch(d, RecursiveMode::NonRecursive);
+            }
+            if let Some(d) = &layers_dir {
+                let _ = watcher.watch(d, RecursiveMode::Recursive);
             }
             let scripts = crate::script::scripts_dir();
             let _ = std::fs::create_dir_all(&scripts);
@@ -1847,6 +1858,7 @@ impl Workspace {
     }
 
     pub(crate) fn reload_settings(&mut self, cx: &mut Context<Self>) {
+        self.start_problems = crate::first_start::run();
         crate::ui::docs::write_reference();
         self.settings_rev += 1;
         match settings::load() {
@@ -2047,7 +2059,14 @@ impl Workspace {
                 let action = self.exprs.resolve_action(&action, &ctx);
                 self.run_action(&action, window, cx);
             }
-            None => self.fire_event("notification.click", extra, window, cx),
+            None if self.settings.events.contains_key("notification.click") => self.fire_event("notification.click", extra, window, cx),
+            // Nothing says what a click does: come to the front, with the designer open if it was the one calling.
+            None => {
+                self.run_action(&json!("app.activate"), window, cx);
+                if chat_id == crate::designer::CHAT_ID {
+                    self.show_chat(&chat_id, window, cx);
+                }
+            }
         }
         cx.notify();
     }
@@ -2146,6 +2165,7 @@ impl Workspace {
     /** problems.txt lets an agent that just edited settings see what broke. */
     fn write_problems(&mut self) {
         let mut lines: Vec<String> = self.settings_error.iter().cloned().collect();
+        lines.extend(self.start_problems.iter().cloned());
         lines.extend(self.settings.warnings.iter().cloned());
         lines.extend(self.scripts.iter().flat_map(|s| s.errors.iter().cloned()));
         lines.extend(self.exprs.errors.borrow().iter().cloned());
@@ -5977,7 +5997,7 @@ impl Workspace {
             let (editor, view) = (editor.clone(), view.clone());
             let ws = view.read(cx);
             let error = ws.settings_error.clone();
-            let errors = ws.exprs.errors.borrow().clone();
+            let errors: Vec<String> = ws.start_problems.iter().chain(&ws.settings.warnings).cloned().chain(ws.exprs.errors.borrow().iter().cloned()).collect();
             let docs = settings::dir().join("SETTINGS.md");
             sheet
                 .title(ws.tr("settings_title", "Settings", &[]))

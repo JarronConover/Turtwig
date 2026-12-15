@@ -10,18 +10,24 @@ use serde_json::{json, Value};
 const GUIDE: &str = r##"# a.box settings reference
 
 a.box is a container plus data: **everything you see and every button's behavior is defined in
-settings**. The built-in look (super.engineering's) is itself just the default settings, printed in
+settings**, in three parts that go over each other: core's defaults (a bare window, the designer, the
+palette, the store), then this box's **layers** (what turns it into something: `abox-classic` is chats,
+worktrees and the sidebar), then your settings file. Core's defaults and this box's layers are printed in
 full at the end of this file. Change anything by overriding it in your settings file.
 
 - Your file: `~/.agent-box/state/settings/settings.jsonc` (JSON with comments). Edit it in the app
   (⌘, or the gear) or with any editor; the app reloads on save.
-- It is merged over the defaults: objects merge key by key, `null` removes a default key, other arrays
-  replace the default, except `keys` (merged by `key`) and `commands` (merged by `label`).
+- It is merged over the defaults (core's with the layers on them): objects merge key by key, `null` removes
+  a default key, other arrays replace the default, except `keys` (merged by `key`) and `commands` (merged
+  by `label`), whose new entries go at the end, or in front of the entry that a lone `{"before": "cmd-q"}`
+  before them names (by `id`, `key` or `label`).
+- `layers` in your file names the box's layers in order; see Layers. Your settings never need to change
+  when a layer does.
 - Problems (bad JSON, failing expressions, unknown actions) show at the top of the settings panel and
   are written to `problems.txt` next to the settings file (it says `No problems.` when all is well).
   Agents: read it after each save.
 - The designer (the palette button at the top left, ⌘⇧D) is a chat with an agent that edits this file
-  while you watch. Each request first snapshots the file into `history/`; `settings.undo` restores.
+  while you watch. It is the agent you connect: the first time, the panel lists the ones on this machine. Each request first snapshots the file into `history/`; `settings.undo` restores.
 - Scripts and agents can drive the app: write an action (or a list of actions) to `run.json` next to
   the settings file, or to `run.d/<id>.json` (any number at once, run oldest first); the app runs each
   once and deletes the file. A request in `run.d` (or `{"id": "...", "action": ..., "read": jq}` in
@@ -43,14 +49,35 @@ full at the end of this file. Change anything by overriding it in your settings 
   (`ui.focus`, `ui.hover`, `ui.key`), tooltips, menus with their items, and drop targets (`ui.drop`).
   `layout` lists every node with an `id`, moving or not. `.app.notifications`,
   `.app.dialog`, `.app.focus_area` and `.app.palette_open` are in the context itself.
-- The built-in defaults are read live from `default-settings.jsonc` in the source checkout when it
-  exists, so editing them hot-reloads too; only changes to the app's Rust code need a restart.
+- Core's defaults and the layers are read live from the source checkout when it exists
+  (`rust/app/default-settings.jsonc`, `packages/<layer>/`), so editing them hot-reloads too; only changes to the app's Rust code need a restart.
 - UI state (selection, toggles, sizes) persists in `ui-state.json` next to the settings file.
+
+## Layers
+
+A layer is a package: a folder `packages/<name>` in a.box's checkout with a `package.json`
+`{"name", "title", "about", "settings": "settings.jsonc", "scripts": [...], "extensions": [...]}` and a
+settings file written like yours. `"layers": ["abox-classic"]` in your settings file puts them on this box,
+in that order; a box with none is core alone. What a layer may do:
+
+- Its settings go over core's and the layers before it by the rules above. A `null` for a key nothing below
+  it has is that key's default.
+- Its `patch` runs once every layer is on and before your settings, so your own `patch` still has the last word.
+- Its `scripts` run while it is on: a path in its folder, or `{"file", "if"}` with a jq condition on
+  `.settings`. A script of yours with the same name runs in its place.
+- Its `extensions` are the compiled-in ones it needs.
+
+A layer that isn't there, doesn't parse, or needs an extension this app lacks shows as a settings problem,
+and the box runs without what is missing. `box.json` beside your settings file remembers the box's first
+start: one that was in use before layers got `"layers": ["abox-classic"]`, so it stayed as it was.
 
 ## Top-level keys
 
+Those of core and of `abox-classic` together: a section a box has no layer for does nothing there.
+
 | key | what it is |
 | --- | --- |
+| `layers` | This box's layers, by name, in order. Only your settings file can say (a layer or a store listing can't). See Layers. |
 | `patch` | Edits to default nodes by `id` (move, set, insert, replace, remove). **Prefer this to copying a component**: a copy freezes it, so later improvements to the defaults stop reaching you. See Patch. |
 | `views` | Root nodes by name. `views.main` is the window. |
 | `components` | Reusable nodes; use one as `{"type": "Name", "props": {...}}` and read props inside as `.props.x`. |
@@ -76,7 +103,9 @@ full at the end of this file. Change anything by overriding it in your settings 
 | `input` | `press_dedupe_ms` (50): how long one press counts as the same press for every node under it. `mods_hold_ms` (200): how long the same modifier keys stay down, with no other key pressed, before `.app.mods.held` turns on (⌘ held for jump hints, ⌃ held for a switcher). |
 | `scripts_options` | `context_cache_ms`, `min_timer_ms`, `keep_data` (true: `.data` survives a script reload). |
 | `setup` | The setup guide a fresh install opens with (components `Setup`, state `setup_step`): `command` (null: `bin/setup` in `app.source_dir`), `welcome`, `tools` (the CLIs it checks for), `tour` (its stops: `{id, title, text}`). "Set up a.box…" in the palette reopens it. |
-| `settings_agent` | `command`: the `settings.agent` run (`{dir}`, `{claude}`, `$REQUEST`; null: the built-in one). |
+| `agent` | The agent you connected, `{kind: claude \| codex \| command, name, command: [program, ..args]}`. Absent or null: none, and there is no default. The designer, `settings.agent` and the store use it. The designer's panel, the palette and `bin/agent connect` write it; only your settings file counts (a layer or a store listing can't set it). |
+| `designer` | `command`: an agent of its own, shaped like `agent` (null: the connected one). `prompt` (null: the built-in one), `add_dirs` (folders it may read besides this one). For Claude Code: `tools`, `permission_mode`, `sessions_dir`, `extra_args`, `hooks`. Codex runs in its own sandbox instead: it changes this folder only, reads this and `add_dirs`, and has no internet. A `command` gets its instructions and your messages as Claude Code's stream-json on stdin and answers the same way on stdout; nothing limits it. `claude` (a path) is from before agents were connected and still counts while nothing else is set. |
+| `settings_agent` | `command`: the `settings.agent` run (`{dir}`, `{agent}` the connected agent's command, `$REQUEST`; null: the built-in one, for any agent). An older one with `{claude}` runs only while Claude Code is connected. |
 
 ## Logo
 
@@ -249,6 +278,7 @@ Examples:
 | `.chats[]` | every chat: `{id, name, kind, agent, host, status, dir, branch, rc_url, alive, state, waiting_on, last_activity, age_text, active, tmux, skip_permissions}`. `state` is idle, working, waiting, or stopped; `host` is box or mac; `agent` is the CLI it runs (a key of `.agents`); `activity` is a short line on what a working agent is doing now ("Reading settings.jsonc", "Thinking", "Writing"), empty otherwise (filled for chats whose transcript is open); `status_line` is the agent's own working line read from its pane, `{verb, since, tokens, changed_at, notes}` or null (`changed_at`: when the token count last moved); `orchestrator` is whether it leads its section (`chat.orchestrator`); `model_used` is the model its newest reply came from (else the `model` it was started with, else null: the agent's default); `skip_permissions` is whether the chat skips tool permission prompts. |
 | `.agents` | settings `daemon.agents`: each agent CLI a chat can run (`{name, icon, color, ...}` by key, e.g. `.agents[.c.agent].icon`) |
 | `.designer` | `{working, activity, has_messages}` for the designer chat |
+| `.connected_agent` | `{known, designer, store, found, busy, error}`: the agent the designer and the store are connected to (`{kind, name, command, slot_override}`, or null: none; `known` is false until the app has looked), the ones on this machine (`found`, null until `agent.find` ran: `[{kind, name, command, version, signed_in, limits}]`), what is running (find, connect, disconnect) and what went wrong |
 | `.selected.worktree` | the selected worktree (or null) |
 | `.selected.chat` | its active chat (or null) |
 | `.selected.chats` | all chats in the selected worktree |
@@ -347,7 +377,8 @@ main column in the row's `children`.
 pub fn write_reference() {
     let dir = settings::dir();
     let _ = std::fs::create_dir_all(&dir);
-    let defaults = settings::defaults_value();
+    let (layers, _) = settings::box_layers();
+    let (defaults, _) = crate::layers::defaults(settings::core_value(), &layers);
     let mut md = String::from(GUIDE);
     md.push_str("\n## Node types\n\n| type | what it is |\n| --- | --- |\n");
     for (t, d) in all_node_types() {
@@ -384,9 +415,19 @@ pub fn write_reference() {
         }
     }
     md.push_str(RECIPES);
-    md.push_str("\n## The complete default settings\n\n```jsonc\n");
+    md.push_str("\n## This box's layers\n\n");
+    for l in &layers {
+        md.push_str(&format!("- `{}`: {}\n", l.name, l.about));
+    }
+    if layers.is_empty() {
+        md.push_str("None: this box is core alone.\n");
+    }
+    md.push_str("\n## Core's complete default settings\n\n```jsonc\n");
     md.push_str(&settings::defaults_text());
     md.push_str("\n```\n");
+    for l in &layers {
+        md.push_str(&format!("\n## The complete settings of the layer `{}`\n\n```jsonc\n{}\n```\n", l.name, l.text.trim_end()));
+    }
     let _ = std::fs::write(dir.join("SETTINGS.md"), md);
     let _ = std::fs::write(dir.join("settings.schema.json"), serde_json::to_string_pretty(&schema()).unwrap_or_default());
     let p = settings::path();
@@ -452,6 +493,7 @@ fn schema() -> Value {
             ]}
         },
         "properties": {
+            "layers": {"type": "array", "items": {"type": "string"}, "description": "This box's layers, in order (packages/<name>)"},
             "views": {"type": "object", "additionalProperties": {"$ref": "#/definitions/node"}},
             "components": {"type": "object", "additionalProperties": {"$ref": "#/definitions/node"}},
             "theme": {"type": "object"},
