@@ -551,6 +551,12 @@ pub struct FactoryFeature {
     pub status_since: f64,
     #[serde(default)]
     pub leg_nodes: Vec<FactoryFeatureLegNode>,
+    /** The quest journal's text, written by the orchestrator: `{at, title, summary, status, yours, next, done, names, subs, log}`. */
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quest: Option<Value>,
+    /** What `bin/quest-brief` reads from the design file: `{what, summary, reward: {value, basis} | null, titles, sig}`. */
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quest_card: Option<Value>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

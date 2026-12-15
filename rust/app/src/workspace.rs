@@ -1033,6 +1033,9 @@ impl Workspace {
         if !has_custom_store && self.settings.get("store.orders").and_then(Value::as_bool) != Some(false) {
             scripts_map.insert("store_orders.rs".into(), Value::String(include_str!("../../../scripts/store_orders.rs").into()));
         }
+        if self.settings.get("quest_journal.enabled").and_then(Value::as_bool) == Some(true) && !crate::script::scripts_dir().join("quest_log.rs").exists() {
+            scripts_map.entry("quest_log.rs").or_insert_with(|| Value::String(include_str!("../../../scripts/quest_log.rs").into()));
+        }
         self.scripts = crate::script::Scripts::load(&scripts_map, self.script_options(), self.script_generation);
         self.pending_script.push(json!({"type": "event", "name": "start", "payload": null}));
     }
