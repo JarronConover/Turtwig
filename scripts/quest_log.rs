@@ -827,7 +827,7 @@ fn quest_of(chat: &Value, links: &Links) -> Option<String> {
 }
 
 /** Each quest's tabs: its main chat, then its other open chats in the order they were opened (`quest_tabs`). A closed
-chat that a pane still shows is in there too, marked not open. The rest of its closed chats are under its clock. */
+chat that a pane still shows is in there too, marked not open. All its closed chats are under its clock. */
 fn strips(quests: &[Value], links: &Links, ctx: &Value) -> (Value, Value) {
     let state = &ctx["state"];
     let mut order = state["quest_tabs"].as_object().cloned().unwrap_or_default();
@@ -853,8 +853,9 @@ fn strips(quests: &[Value], links: &Links, ctx: &Value) -> (Value, Value) {
         }
         chats.sort_by(|a, b| s(a, "created_at").cmp(s(b, "created_at")));
         let is_main = |c: &Value| main.as_deref() == Some(s(c, "id"));
-        let (mut tabs, mut closed): (Vec<&Value>, Vec<&Value>) =
-            chats.into_iter().partition(|c| c["open"].as_bool() == Some(true) || shown.contains(&s(c, "id")));
+        let open = |c: &&Value| c["open"].as_bool() == Some(true);
+        let mut closed: Vec<&Value> = chats.iter().copied().filter(|c| !open(c)).collect();
+        let mut tabs: Vec<&Value> = chats.into_iter().filter(|c| open(c) || shown.contains(&s(c, "id"))).collect();
         let before = order.get(id).map(ids).unwrap_or_default();
         let mut now: Vec<String> = before.iter().filter(|o| tabs.iter().any(|c| s(c, "id") == *o)).cloned().collect();
         now.extend(tabs.iter().map(|c| s(c, "id").to_string()).filter(|c| !before.contains(c)));
@@ -1228,6 +1229,16 @@ fn init() {
         let tabs = log["strips"][s(&log["of"], chat)]["tabs"].as_array().cloned().unwrap_or_default();
         let open: Vec<&str> = tabs.iter().filter(|c| c["open"].as_bool() == Some(true) || s(c, "id") == chat).map(|c| s(c, "id")).collect();
         let next = open.iter().position(|c| *c == chat).and_then(|i| open.get(i + 1).or_else(|| i.checked_sub(1).and_then(|p| open.get(p))));
+        // A tile moves on to the quest's next chat first: closing the chat it shows would open the worktree's next one
+        // in a tile of its own.
+        let tiles: Vec<&Value> = ctx["state"]["tiles"].as_array().into_iter().flatten().filter(|_| tiles_on(&ctx)).collect();
+        if let Some(tile) = tiles.iter().find(|t| s(t, "chat") == chat) {
+            let free = |c: &&&str| **c != chat && !tiles.iter().any(|t| s(t, "chat") == **c);
+            let at = open.iter().position(|c| *c == chat).unwrap_or(0);
+            if let Some(next) = open[at..].iter().find(free).or_else(|| open[..at].iter().rev().find(free)) {
+                ab::run(json!({ "do": "tiles.switch_chat", "id": tile["id"], "chat": next }));
+            }
+        }
         ab::run(json!({ "do": "chat.close", "chat": chat }));
         if let Some(next) = next.filter(|_| !tiles_on(&ctx) && s(&ctx["selected"]["chat"], "id") == chat) {
             ab::run(json!({ "do": "chat.show", "chat": next }));
