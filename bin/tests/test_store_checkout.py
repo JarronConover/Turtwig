@@ -873,7 +873,8 @@ class SkippedCheckTests(BoxCase):
                 if not ok:
                     self.assertEqual([c["id"] for c in self.fix_request()["checks"]], ["proof"])
                 run = sc.Run(self.box, self.order(via="runner"), sc.Store(self.box))
-                plan = {"summary": "s", "items": [{"slug": "turtwig", "pieces": [self.STICKY], "checks": [d], "skipped": list(self.SKIP)}]}
+                plan = {"summary": "s", "items": [{"slug": "turtwig", "pieces": [self.STICKY], "checks": [d], "skipped": list(self.SKIP),
+                                                        "dropped": [{"what": "script:jr_nudges.rs, patch:sticky-prompt", "why": "The note"}]}]}
                 wrong = sc.settle_plan(run, plan)
                 self.assertEqual(not wrong, ok)
                 if not ok:
@@ -3734,7 +3735,9 @@ class PackageFilesTests(CombinedCase):
                 return run, None, prompts
 
     def item(self, *pieces, **kw):
-        return [{"slug": "sticky", "pieces": list(pieces), "checks": [{"id": "pins", "expect": "x"}], **kw}]
+        """A plan's item, which accounts for the parts it doesn't bring unless `dropped` says otherwise."""
+        return [{"slug": "sticky", "pieces": list(pieces), "checks": [{"id": "pins", "expect": "x"}],
+                 "dropped": [{"what": "piece:1, piece:2, piece:3, piece:4", "why": "The note"}], **kw}]
 
     def test_a_large_package_is_in_files_and_the_prompt_lists_it(self):
         run, _, (prompt,) = self.planned(self.big(), self.item("piece:1"))
@@ -3801,6 +3804,53 @@ class PackageFilesTests(CombinedCase):
         for shape in ("piece:1", {"piece:1": True}):
             p = {"items": [{"slug": "sticky", "pieces": shape, "checks": []}]}
             self.assertIn("is not a list", sc.settle_plan(run, p)[0])
+
+    def test_a_part_the_plan_says_nothing_of_is_asked_for_once_and_then_shown(self):
+        """review 6a P1: a patch of 251 entries of which the index lists 200; the plan named every listed one but e3."""
+        entries = [{"insert": {"id": f"e{i}"}, "after": "x"} for i in range(250)] + [{"after": "x", "move": "y"}]
+        self.pieces = [{"kind": "settings_patch", "entries": entries}, self.STATE]
+        seen = [f"patch:e{i}" for i in range(200) if i != 3]
+        rest = [f"patch:e{i}" for i in range(200, 250)]
+        why = [{"what": "patch:e3", "why": "The note"}]
+        with self.subTest("the second plan says it"):
+            run, p, prompts = self.planned(self.big(note="Not e3"), self.item(*seen, "piece:2", dropped=why),
+                                           self.item(*seen, *rest, "piece:2", dropped=[*why, {"what": "Entry 251 of `piece:1`.", "why": "It moves what e3 adds"}]))
+            self.assertIn("it says nothing of patch:e200, ", prompts[1])
+            self.assertIn(", patch:e249, entry 251 of piece:1 (it has no id) of sticky", prompts[1])
+            self.assertNotIn("patch:e3,", prompts[1][len(prompts[0]):])
+            self.assertEqual(len(p["items"][0]["pieces"][0]["entries"]), 249)
+            self.assertEqual([d["what"] for d in p["items"][0]["dropped"]], ["patch:e3", "Entry 251 of `piece:1`."])
+            shutil.rmtree(run.dir)
+        with self.subTest("it doesn't"):
+            run, p, prompts = self.planned(self.big(note="Not e3"), *[self.item(*seen, "state:open", dropped=why)] * 2)
+            self.assertEqual(len(prompts), 2)
+            lost = p["items"][0]["dropped"][1]["what"].split(", ")
+            self.assertEqual((len(lost), lost[0], lost[-2:]), (52, "patch:e200", ["entry 251 of piece:1 (it has no id)", "state:width"]))
+            self.assertIn("left out: patch:e200, ", run.load("status.json") and p["steps"][-1]["action"])
+            self.assertIn("state:width", (run.dir / "run.log").read_text())
+            shutil.rmtree(run.dir)
+        with self.subTest("the money is gone"):
+            with mock.patch.object(sc.Budget, "over", return_value="the limit"):
+                run = sc.Run(self.box, self.big(note="Not e3"), report=False)
+                run.budget = sc.Budget.for_run(self.box)
+                p = {"summary": "It", "items": self.item(*seen, dropped=why)}
+                with mock.patch.object(sc, "claude", side_effect=lambda r, *a, **k: sc.write_json(r.agent_dir / "plan.json", p) or (0, "")):
+                    self.assertEqual(len(sc.plan(run)["items"][0]["dropped"]), 2)  # a plan that can be used is used
+
+    def test_what_a_plan_may_say_of_a_part(self):
+        listed = [{"kind": "script", "name": "a.rs", "source": "x"}, self.PATCH, {"kind": "settings_merge", "value": {"app": {"a b": 1, "c": 2}}},
+                  {"kind": "commits", "repoUrl": "https://x.invalid/r.git", "commitShas": ["a" * 40, "b" * 40]}]
+        every = ["script:a.rs", "patch:bar", "patch:pill", "entry 3 of piece:2 (it has no id)", "setting:app.a b", "setting:app.c", "commit:" + "a" * 40, "commit:" + "b" * 40]
+        says = lambda what: [{"what": what, "why": "x"}]  # noqa: E731
+        for planned, dropped, left in (
+                ([], [], every), ([], says("everything else"), every), (listed, [], []),
+                ([], says("piece:1, `piece:2`; piece:3 and piece:4."), []),
+                ([], says("script:a.rs (it needs a login), setting:app, commit:aaaaaaaa"), every[1:4] + every[7:]),
+                ([], says("patch:barn and patch:pil"), every), ([], says("setting:app.a b"), every[:4] + every[5:]),
+                ([{"kind": "settings_patch", "entries": [{"insert": {"id": "bar"}, "after": "elsewhere"}, {"move": "y", "after": "x"}]}], [], ["script:a.rs", "patch:pill", *every[4:]]),
+                ([{"kind": "settings_patch"}, {"kind": 3}, "x", {"kind": "script"}], [3, {"why": "x"}], every)):
+            with self.subTest(planned=planned, dropped=dropped):
+                self.assertEqual(sc.unaccounted(listed, planned, dropped), left)
 
     def test_one_listings_reference_never_names_anothers_piece(self):
         order = self.big()

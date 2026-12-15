@@ -2281,6 +2281,37 @@ def named_pieces(planned, listed):
     return [x if i is None else take_parts(listed[i], picked[i]) for i, x in out], unknown
 
 
+def unaccounted(listed, planned, dropped):
+    """The published parts a plan says nothing of, by reference: neither among its pieces nor named by a `dropped` entry.
+    An entry with no id goes by its place in its piece."""
+    have, nameless = set(), set()
+    for p in planned:
+        try:
+            have |= {r for r in part_refs(p) if r}
+            nameless |= {json.dumps(e, sort_keys=True) for e in p.get("entries") or [] if not entry_id(e)}
+        except (AttributeError, KeyError, TypeError):
+            pass  # no piece: check_piece refuses it
+    text = "\n".join(str(d.get("what")) for d in dropped or [] if isinstance(d, dict))
+    said = {w.rstrip(".:") for w in re.findall(r"(?:piece|script|patch|setting|state|commit):[^\s,;`\"')]+", text)}
+    wide = [w for w in have | said if w.startswith(("setting:", "state:", "commit:"))]
+    out = []
+    for i, p in enumerate(listed, 1):
+        if f"piece:{i}" in said:
+            continue
+        for j, ref in enumerate(part_refs(p)):
+            if ref is None:
+                if json.dumps(p["entries"][j], sort_keys=True) not in nameless:
+                    out.append(f"entry {j + 1} of piece:{i} (it has no id)")
+            elif ref not in have and ref not in said and not any(ref_names(w, ref) or ref_names(ref, w) for w in wide) \
+                    and not re.search(re.escape(ref) + r"(?![\w.-])", text):  # a name with a space or a comma in it
+                out.append(ref)
+    return list(dict.fromkeys(out))
+
+
+def some(names, most):
+    return ", ".join(clean_text(n, 80) for n in names[:most]) + (f" and {len(names) - most} more" if len(names) > most else "")
+
+
 # ---------------------------------------------------------------- plan
 
 def direct_plan(run):
@@ -2490,13 +2521,16 @@ Write the plan as JSON to {out}:
              "checks": [{{"id": "kebab-id", "title": "...", "setup": "steps an agent runs against the test instance with abx",
                          "expect": "what must be true or visible", "screenshot": true}}],
              "skipped": [{{"id": "<id of a listing check the user's note leaves out>", "reason": "the part it is about, and that the note leaves it out"}}],
-             "dropped": [{{"what": "...", "why": "..."}}],
+             "dropped": [{{"what": "<references, with a comma between them>", "why": "..."}}],
              "risks": ["what will likely need adapting on this core, and why"]}}]}}
 
 References: "piece:<n>" is that whole piece of the same item. A part is "script:<name>.rs", "patch:<entry id>",
 "setting:<dot.path>" or "state:<dot.path>" (with everything under it), or "commit:<full sha>". The box puts in the listing's own
 text for each, so never write out a piece or part that stays as it is, and don't copy its file. A reference that names
 nothing in that item makes the plan unusable.
+Every part of a `packaged` item is either in `pieces` or named in a `dropped` entry's `what` by its reference; "piece:<n>" there
+stands for every part of that piece you did not bring. When a row says `more_parts_in_the_file` or `entries_with_no_id`, look
+in its file for those. An entry with no id only comes in with its whole piece, or written out.
 
 Piece shapes, for what you change or write: {{"kind":"script","name":"x.rs","source":"<full text>"}} or {{"kind":"script","name":"x.rs",
 "repoUrl":"...","ref":"<ref or sha>","path":"<path in repo>"}}; {{"kind":"settings_patch","entries":[<layout patch
@@ -2530,11 +2564,12 @@ Rules:
         out.unlink(missing_ok=True)
         claude(run, f"plan{attempt}", prompt, cwd=run.worktree, add_dirs=[run.dir, *order_mirrors(run), run.before_dir], timeout=1800, phase="plan")
         p = read_json_file(out)
-        wrong = settle_plan(run, p, core) if p and isinstance(p.get("items"), list) and p.get("summary") else [f"there is no valid plan in {out}"]
+        spent = getattr(run, "budget", None) and run.budget.over("plan")
+        wrong = settle_plan(run, p, core, last=attempt == 2 or bool(spent)) if p and isinstance(p.get("items"), list) and p.get("summary") else [f"there is no valid plan in {out}"]
         if not wrong:
             break
         run.log(f"plan {attempt}: {'; '.join(wrong)}")
-        if getattr(run, "budget", None) and run.budget.over("plan"):
+        if spent:
             run.fail(f"Stopped before a plan was written: {run.budget.over('plan')}. Nothing in your box changed.")
         prompt += f"\n\nThe last attempt did not write a plan that can be used: {'; '.join(wrong)}. Write all of {out} again."
     else:
@@ -2550,11 +2585,12 @@ Rules:
     return p
 
 
-def settle_plan(run, p, core=None):
+def settle_plan(run, p, core=None, last=False):
     """Makes an agent's plan safe to use, in place: references become the listing's own pieces, refused pieces go, check ids
     are ones the store takes, and every listing of the order has an entry. Returns what is still wrong: each listing needs a check that proves it (one of its
     own, or one that covers a piece the plan keeps when the note leaves all of those out), unless the buyer's note leaves
-    the listing out (no pieces, no checks)."""
+    the listing out (no pieces, no checks). A published part the plan says nothing of is wrong too; in the `last` attempt it is
+    left out instead, where the log, the plan and its steps say so."""
     order, wrong = run.order, []
     listings = order.get("items") or []
     p["items"] = [it for it in p["items"] if isinstance(it, dict)]
@@ -2573,10 +2609,18 @@ def settle_plan(run, p, core=None):
         if not isinstance(named, list):
             wrong.append(f"the `pieces` of {src.get('slug')} is not a list")
             continue
-        named, unknown = named_pieces(named, published(src, core or order.get("runnerBase") or run.box.core_sha())[0])
+        listed = published(src, core or order.get("runnerBase") or run.box.core_sha())[0]
+        named, unknown = named_pieces(named, listed)
         if unknown:
             wrong.append(f"{', '.join(json.dumps(x[:80]) for x in unknown[:5])}{f' and {len(unknown) - 5} more' if len(unknown) > 5 else ''} "
                          f"{'names' if len(unknown) == 1 else 'name'} no piece of {src.get('slug')}")
+        lost = unaccounted(listed, named, it.get("dropped")) if (src.get("install") or {}).get("pieces") and (named or not note) else []
+        if lost and not last:
+            wrong.append(f"it says nothing of {some(lost, 60)} of {src.get('slug')}; what doesn't go in has to be named in `dropped`")
+        elif lost:
+            it["dropped"] = [*(it.get("dropped") or []), {"what": ", ".join(lost), "why": "the plan did not say what happens to it"}]
+            p.setdefault("steps", []).append({"item": src.get("slug"), "action": f"left out: {some(lost, 12)}", "why": "The planning agent did not say why, after it was asked."})
+            run.log(f"{src.get('slug')}: left out with no reason given: {some(lost, 60)}")
         for pc in named:
             try:
                 keep.append(check_piece(pc))
