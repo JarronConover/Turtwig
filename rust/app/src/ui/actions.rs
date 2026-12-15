@@ -106,9 +106,12 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("app.snapshot", "{path?, then?}: capture the window to path (default snapshot.png in the settings folder, for agents to look at); then `then` runs with `.path`, and the `app.snapshot_done` event fires"),
     ("drop.preview", "{key, zone: before|inside|after, kind?, value?}: show a drop target's indicator without dragging (for styling), as if `value` were being dragged; cleared by the next drag"),
     ("diff.refresh", "reload the selected worktree's diff now"),
-    ("designer.send", "{text}: ask the designer (a local agent that edits these settings live) for a change"),
+    ("agent.find", "look for agents on this machine (Claude Code and Codex, on PATH and where installers put them), into `.connected_agent.found`"),
+    ("agent.connect", "{kind: claude | codex} or {command, name?}, {slot?: designer | store}: connect the agent the designer and the store use (slot: only that one), once it answers `--version`. Nothing is connected until you do. It is written to your settings file (`bin/agent connect`)"),
+    ("agent.disconnect", "{slot?: designer | store}: forget the connected agent (slot: only that one's own)"),
+    ("designer.send", "{text}: ask the designer (the agent you connected, editing these settings live) for a change; with none connected, its panel asks for one"),
     ("designer.reset", "end the designer conversation and start fresh"),
-    ("designer.history", "reread the designer's past conversations into `.designer.sessions` (newest first: id, title (the latest message), first, messages, age_text, current)"),
+    ("designer.history", "reread the designer's past conversations with this kind of agent into `.designer.sessions` (newest first: id, title (the latest message), first, messages, age_text, current)"),
     ("designer.open", "{id}: show and continue an earlier designer conversation (one from `.designer.sessions`)"),
     ("settings.undo", "put the settings file back as it was before the last designer request (repeatable)"),
     ("settings.open / settings.reload / settings.docs", "edit, reload, or read the settings reference (`views.settings` in settings draws the panel instead: `.app.settings_sheet`)"),
@@ -127,7 +130,7 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("script.suspend", "{name}: free a script's memory (its timers, watches and processes end); its actions wake it again, as does script.resume"),
     ("script.resume", "{name}: start a suspended script again; its `start` handlers get `{resumed: true}`"),
     ("emit", "{event, payload?}: raise an event: settings `events.<event>` handlers run with `.payload`, scripts' `ab.on(event)` get the payload"),
-    ("settings.agent", "{request}: a local Claude Code agent reads SETTINGS.md and edits your settings to do what request says; the app reloads when it saves (`settings_agent.command`)"),
+    ("settings.agent", "{request}: the connected agent reads SETTINGS.md and edits your settings to do what request says, in one run; the app reloads when it saves (`settings_agent.command`)"),
     ("window.move / window.zoom / window.minimize / window.fullscreen / window.close", "drag, zoom, minimize, toggle full screen, or close the window"),
     ("window.resize", "{width, height} (or {w, h}): resize the window, in points"),
     ("app.hide / app.activate / app.quit", "hide the app, bring it to the front, or quit"),
@@ -141,11 +144,39 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("factory.resolve_need / factory.refresh / factory.open_orch / factory.sleep_orch", "optimistic factory status mutations with hitstop and impact frames"),
 ];
 
-/** A one-shot local Claude Code run in the settings folder; it may only read and edit files there
-(`settings_agent.command`: `{dir}` is the settings folder, `{claude}` designer.claude, $REQUEST the request). */
-const SETTINGS_AGENT: &str = r#"cd {dir} && {claude} -p "You are customizing the a.box app for its user. Read SETTINGS.md in this folder first: it documents every setting and holds the full defaults. Then edit settings.jsonc (only that file) to do what the user asks, keeping their existing overrides. The app reloads on save; problems show up in its settings panel, so keep the file valid JSON with comments. When done, reply with one short sentence saying what you changed. The user's request: $REQUEST" --permission-mode acceptEdits --allowedTools Read Edit Write Glob Grep --settings '{"disableAllHooks": true}' 2>&1 | tail -n 1"#;
-
 impl Workspace {
+    /** `settings.agent`: the connected agent does it in one run, or `settings_agent.command` does: a shell command where
+    `{dir}` is the settings folder, `{agent}` the connected agent's command, `{claude}` the same when it is Claude Code
+    (older commands pass it Claude Code's flags), and $REQUEST the request. */
+    fn settings_agent(&mut self, request: String, window: &mut Window, cx: &mut Context<Self>) {
+        let template = self.settings.get("settings_agent.command").and_then(Value::as_str).map(str::to_string);
+        let needs = template.as_ref().is_none_or(|t| t.contains("{agent}") || t.contains("{claude}"));
+        let agent = if needs { self.designer_agent_now(cx) } else { None };
+        if needs && agent.is_none() {
+            self.toast(crate::agent::NO_AGENT.to_string(), window, cx);
+            return self.ask_for_agent(&request, window, cx);
+        }
+        if let Some(t) = template {
+            let agent_kind = agent.as_ref().map_or("", |a| a.kind.as_str());
+            if t.contains("{claude}") && agent_kind != "claude" {
+                let name = agent.map(|a| a.name).unwrap_or_default();
+                return self.toast(format!("settings_agent.command is written for Claude Code, and {name} is connected"), window, cx);
+            }
+            let command = agent.map(|a| a.shell()).unwrap_or_default();
+            let script = t.replace("{dir}", &crate::behavior::sh_quote(&crate::settings::dir().to_string_lossy())).replace("{claude}", &command).replace("{agent}", &command);
+            return self.run_shell(script, vec![("REQUEST".into(), request)], true, window, cx);
+        }
+        let Some(agent) = agent else { return };
+        let (working, done) = (self.tr("working", "Working…", &[]), self.tr("done", "Done", &[]));
+        self.toast(working, window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let said = cx.background_spawn(async move { crate::designer::once(&crate::designer::setup(), &agent, &request) }).await;
+            let text = said.unwrap_or_else(|e| e);
+            this.update_in(cx, |ws, window, cx| ws.toast(if text.is_empty() { done } else { text }, window, cx)).ok();
+        })
+        .detach();
+    }
+
     /** The worktree listed after `target` in its list, skipping `moving`; None when `target` is last. */
     fn worktree_after(&self, target: &str, moving: &str) -> Option<String> {
         let m = &self.model;
@@ -527,6 +558,15 @@ impl Workspace {
             }
             "inbox.post" => {
                 if let Some(title) = s("title") {
+                    // No layer keeps an inbox here: say it now, with a banner when you're looking elsewhere.
+                    if self.settings.get("daemon.inbox_host").is_none() {
+                        let text = s("text").unwrap_or_default();
+                        self.run_action(&json!({"do": "notify", "title": title, "text": text}), window, cx);
+                        if !self.focused {
+                            self.run_action(&json!({"do": "notify.system", "title": title, "text": text}), window, cx);
+                        }
+                        return;
+                    }
                     let force = a.get("force").and_then(Value::as_bool).unwrap_or(false);
                     let call = agent_box_protocol::Call::InboxPost { title, text: s("text").unwrap_or_default(), chat: s("chat"), source: s("source"), key: s("key"), force };
                     self.inbox_post(call, cx)
@@ -1780,14 +1820,14 @@ impl Workspace {
             }
             "designer.send" => {
                 if let Some(t) = s("text") {
-                    self.designer_send(t, cx);
+                    self.designer_send(t, window, cx);
                 }
             }
             "designer.reset" => self.designer_reset(cx),
-            "designer.history" => {
-                self.designer_sessions = crate::designer::sessions();
-                self.ctx_rev += 1;
-            }
+            "designer.history" => self.designer_history(cx),
+            "agent.find" => self.find_agents(cx),
+            "agent.connect" => self.change_agent(true, &Value::Object(a.clone()), cx),
+            "agent.disconnect" => self.change_agent(false, &Value::Object(a.clone()), cx),
             "designer.open" => {
                 if let Some(id) = s("id") {
                     self.designer_open(&id, cx);
@@ -1999,10 +2039,7 @@ impl Workspace {
             }
             "settings.agent" => {
                 if let Some(req) = s("request") {
-                    let claude = crate::script::expand(&self.settings.text_at("designer.claude", "claude"));
-                    let template = self.settings.get("settings_agent.command").and_then(Value::as_str).unwrap_or(SETTINGS_AGENT).to_string();
-                    let script = template.replace("{dir}", &crate::behavior::sh_quote(&crate::settings::dir().to_string_lossy())).replace("{claude}", &crate::behavior::sh_quote(&claude));
-                    self.run_shell(script, vec![("REQUEST".into(), req)], true, window, cx);
+                    self.settings_agent(req, window, cx);
                 }
             }
             "window.move" => window.start_window_move(),

@@ -12,6 +12,7 @@ else "box" when CODER_AGENT_URL is set, else "mac".
   abxcfg.py get KEY [HOST]         a value as JSON: host.KEY (this or HOST's), repos, or an option
   abxcfg.py resolved               every resolved value, as JSON (the daemon's config_get)
   abxcfg.py ignore-store DIR       keep the a.box store's files out of the state repo at DIR (in its info/exclude)
+  abxcfg.py app-defaults [LAYER...]  the app's default settings with this box's layers (or these) on them, as JSON
   abxcfg.py aliases FROM TO FROM_HOME TO_HOME   path pairs to rewrite FROM's paths for TO, longest first
 """
 
@@ -614,6 +615,188 @@ def resolved():
             "logs": get("logs")}
 
 
+# ---------------------------------------------------------------- The app's settings: core's defaults and the box's layers
+
+def jsonc(text):
+    """JSON with comments and trailing commas, parsed."""
+    out = []
+    for m in re.finditer(r'"(?:[^"\\]|\\.)*"|//[^\n]*|/\*.*?\*/|\s+|[^\s"/]|/', text, re.S):
+        part = m.group()
+        if part.isspace() or part.startswith(("//", "/*")):
+            continue
+        if part in "}]" and out and out[-1] == ",":
+            out.pop()
+        out.append(part)
+    return json.loads("".join(out) or "{}")
+
+
+def _same_entry(name, a, b):
+    a, b = (x if isinstance(x, dict) else {} for x in (a, b))
+    if "id" in a and "id" in b:
+        return a["id"] == b["id"]
+    if name == "keys":
+        return "key" in a and a["key"] == b.get("key") and a.get("if") == b.get("if")
+    return name == "commands" and "label" in a and a["label"] == b.get("label")
+
+
+def merge_settings(base, over, path="", layer=False):
+    """`over` laid on `base` (changed in place) as the app does it (settings.rs `merge`): objects key by key, null removes,
+    `keys` and `commands` entry by entry, an event's handler list adds to the one below it, anything else replaces. In a
+    `layer`, a null with nothing to remove stays: it is that setting's default."""
+    name = path.rsplit(".", 1)[-1]
+    if isinstance(over, list) and path.startswith("events.") and len(path) > 7 and base is not None:
+        out = base if isinstance(base, list) else [base]
+        for item in over:
+            at = next((i for i, x in enumerate(out) if _same_entry("", x, item)), None)
+            if at is None:
+                out.append(item)
+            else:
+                out[at] = item
+        return out
+    if isinstance(base, dict) and isinstance(over, dict):
+        for k, v in over.items():
+            if k == "$schema":
+                continue
+            if v is None:
+                if base.pop(k, None) is None and layer:
+                    base[k] = None
+            else:
+                base[k] = merge_settings(base.get(k), v, f"{path}.{k}" if path else k, layer)
+        return base
+    if isinstance(base, list) and isinstance(over, list) and name in ("keys", "commands"):
+        place = None
+        for item in over:
+            if isinstance(item, dict) and list(item) == ["before"]:
+                want = item["before"]
+                place = next((i for i, x in enumerate(base) if want is not None and isinstance(x, dict)
+                              and want in (x.get("id"), x.get("key"), x.get("label"))), None)
+                continue
+            at = next((i for i, x in enumerate(base) if _same_entry(name, x, item)), None)
+            if at is not None:
+                base[at] = item
+            elif place is None:
+                base.append(item)
+            else:
+                base.insert(place, item)
+                place += 1
+        return base
+    return over
+
+
+def _with_id(v, nid):
+    """The first object in `v` with this id, and the list it is in (as (list, index)) when it is in one."""
+    if isinstance(v, dict) and v.get("id") == nid:
+        return v
+    kids = [v[k] for k in sorted(v)] if isinstance(v, dict) else v if isinstance(v, list) else []
+    return next((hit for x in kids if (hit := _with_id(x, nid)) is not None), None)
+
+
+def _in_list(v, nid):
+    if isinstance(v, list):
+        at = next((i for i, x in enumerate(v) if isinstance(x, dict) and x.get("id") == nid), None)
+        if at is not None:
+            return v, at
+    kids = [v[k] for k in sorted(v)] if isinstance(v, dict) else v if isinstance(v, list) else []
+    return next((hit for x in kids if (hit := _in_list(x, nid)) is not None), None)
+
+
+def patch_settings(root, ops):
+    """Runs `patch` ops on merged settings, as the app does (ui/patch.rs); returns what didn't apply."""
+    def set_on(node, over):
+        for k, v in over.items():
+            if v is None:
+                node.pop(k, None)
+            elif isinstance(v, dict):
+                node[k] = set_on(node[k] if isinstance(node.get(k), dict) else {}, v)
+            else:
+                node[k] = v
+        return node
+
+    def need(hit, nid):
+        if hit is None:
+            raise ValueError(f"no node with id `{nid}`")
+        return hit
+
+    def place(node, dest):
+        if isinstance(dest.get("into"), str):
+            parent = need(_with_id(root, dest["into"]), dest["into"])
+            kids = parent.setdefault("children", [])
+            if not isinstance(kids, list):
+                kids = parent["children"] = [kids]
+            at = dest["at"] if isinstance(dest.get("at"), int) else len(kids)
+            kids.insert(max(len(kids) + at + 1, 0) if at < 0 else at, node)
+            return
+        want = dest.get("before") or dest.get("after")
+        if not want:
+            raise ValueError("a destination needs into, before, or after")
+        kids, at = need(_in_list(root, want), want)
+        kids.insert(at if dest.get("before") else at + 1, node)
+
+    problems = []
+    for n, op in enumerate(ops):
+        try:
+            nid = op.get("id")
+            if "insert" in op:
+                place(op["insert"], op)
+            elif not nid:
+                raise ValueError("needs an `id` (or `insert`)")
+            elif "set" in op:
+                set_on(need(_with_id(root, nid), nid), op["set"])
+            elif "replace" in op:
+                node = need(_with_id(root, nid), nid)
+                node.clear()
+                node.update({"id": nid, **op["replace"]})
+            elif op.get("remove") is True or "move" in op:
+                kids, at = need(_in_list(root, nid), nid)
+                node = kids.pop(at)
+                if "move" in op:
+                    place(node, op["move"])
+            else:
+                raise ValueError("needs one of set, replace, remove, move, insert")
+        except ValueError as e:
+            problems.append(f"patch[{n}]: {e}")
+    return problems
+
+
+def app_settings_dir():
+    return Path(os.environ["AGENT_BOX_SETTINGS_DIR"]) if os.environ.get("AGENT_BOX_SETTINGS_DIR") else Path.home() / ".agent-box/state/settings"
+
+
+def box_layers(settings_dir=None):
+    """The layers a box has, in order: `layers` in its settings.jsonc. A box from before layers whose app hasn't started
+    since (no box.json) has what the app will give it."""
+    folder = Path(settings_dir or app_settings_dir())
+    try:
+        settings = jsonc((folder / "settings.jsonc").read_text())
+    except (OSError, ValueError):
+        settings = {}
+    got = settings.get("layers") if isinstance(settings, dict) else None
+    if got is None and not (folder / "box.json").exists() and any((folder / f).exists() for f in ("settings.jsonc", "ui-state.json", "designer-session")):
+        return ["abox-classic"]
+    return [x for x in got if isinstance(x, str)] if isinstance(got, list) else []
+
+
+def app_defaults(root=None, layers=(), read=None):
+    """Core's default settings with these layers on them, as the app has them before a person's own: what
+    rust/app/default-settings.jsonc alone was before layers. `root`: the checkout (default this one); `read`: gets a
+    file's text by its path in the checkout instead (one commit's, say). A layer that isn't there is left out."""
+    read = read or (lambda path: (Path(root or AGENT_BOX_DIR) / path).read_text())
+    out, ops = jsonc(read("rust/app/default-settings.jsonc")), []
+    for name in layers:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name):
+            continue
+        try:
+            package = jsonc(read(f"packages/{name}/package.json"))
+            layer = jsonc(read(f"packages/{name}/{package.get('settings') or 'settings.jsonc'}"))
+        except OSError:
+            continue
+        ops += layer.pop("patch", None) or []
+        layer.pop("layers", None)
+        merge_settings(out, layer, layer=True)
+    patch_settings(out, (out.pop("patch", None) or []) + ops)
+    return out
+
+
 def main(argv):
     if not argv or argv[0] in ("-h", "--help"):
         print(__doc__)
@@ -629,6 +812,8 @@ def main(argv):
         print(json.dumps(resolved()))
     elif cmd == "ignore-store" and len(argv) == 2:
         ignore_store_files(argv[1])
+    elif cmd == "app-defaults":
+        print(json.dumps(app_defaults(layers=argv[1:] or box_layers()), ensure_ascii=False))
     elif cmd == "aliases" and len(argv) == 5:
         for a, b in alias_pairs(*argv[1:5]):
             print(f"{a}\t{b}")

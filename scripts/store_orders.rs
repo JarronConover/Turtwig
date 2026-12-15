@@ -477,6 +477,11 @@ fn init() {
             "then": { "do": "store.connect_code", "code": "{{ .inputs[0] }}", "store": "{{ .inputs[1] }}" }
         }));
     });
+    // The store's page; before this box is connected, connecting is the way in.
+    ab::action("store.browse", |_, _| match store_url() {
+        Some(url) => ab::run(json!({ "do": "open", "url": url })),
+        None => ab::run(json!({ "do": "store.connect" })),
+    });
     ab::action("store.connect_code", |a, _| {
         let code = a["code"].as_str().unwrap_or("").trim().to_string();
         let store = a["store"].as_str().unwrap_or("").trim().to_string();

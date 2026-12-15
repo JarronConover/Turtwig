@@ -1,14 +1,18 @@
 // The UI context is one large json! literal.
 #![recursion_limit = "256"]
 
+mod agent;
 mod behavior;
+mod codex;
 mod completions;
 mod designer;
 mod diff;
 mod dictation;
 mod ext;
+mod first_start;
 mod http_images;
 mod jsonc_edit;
+mod layers;
 mod live_markdown;
 mod logo;
 mod optimistic;
@@ -175,6 +179,9 @@ fn main() {
             std::process::exit(1);
         }
         return;
+    }
+    for problem in first_start::run() {
+        eprintln!("{problem}");
     }
     let app = gpui_kit::application().with_assets(Assets);
     // Clicking the Dock icon (or opening the app again) after closing the window brings it back.

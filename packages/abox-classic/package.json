@@ -1,0 +1,11 @@
+{
+  "name": "abox-classic",
+  "title": "a.box classic",
+  "about": "a.box as a place to run coding agents: chats, worktrees, the sidebar, the terminal, diffs, usage and the quest journal.",
+  "settings": "settings.jsonc",
+  "scripts": [
+    { "file": "scripts/quest_rail.rs", "if": ".settings.factory.quest_rail != false" },
+    { "file": "scripts/quest_log.rs", "if": ".settings.quest_journal.enabled == true" }
+  ],
+  "extensions": []
+}

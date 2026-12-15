@@ -4,6 +4,7 @@ Run: python3 -m unittest discover -s bin/tests"""
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -318,6 +319,57 @@ class Environment(Config):
                     git(*end)
             abxcfg.ignore_store_files(d)
             self.assertNotIn("store.json", git("ls-tree", "-r", "--name-only", "HEAD"))
+
+
+class Layers(unittest.TestCase):
+    """The app's defaults as the app merges them (rust/app/src/settings.rs and layers.rs have the same cases)."""
+
+    def test_jsonc_keeps_strings_and_drops_comments_and_trailing_commas(self):
+        text = '{ // a "quoted" comment\n "a": "// not, ]", /* , } */ "b": [1, 2, /* last */ ], "c": "\\"", }'
+        self.assertEqual(abxcfg.jsonc(text), {"a": "// not, ]", "b": [1, 2], "c": '"'})
+
+    def test_merge_rules(self):
+        base = {"keys": [{"key": "cmd-k", "do": "a"}, {"key": "cmd-q", "do": "q"}], "theme": {"a": 1, "b": 2}, "list": [1, 2],
+                "events": {"x": {"do": "one"}}}
+        out = abxcfg.merge_settings(base, {
+            "$schema": "s", "theme": {"a": None, "c": None}, "list": [3], "events": {"x": [{"id": "mine", "do": "two"}]},
+            "keys": [{"before": "cmd-q"}, {"key": "cmd-n"}, {"key": "cmd-t"}, {"key": "cmd-k", "do": "b"}, {"before": None}, {"key": "cmd-z"}]})
+        self.assertEqual([k["key"] for k in out["keys"]], ["cmd-k", "cmd-n", "cmd-t", "cmd-q", "cmd-z"])
+        self.assertEqual(out["keys"][0]["do"], "b")
+        self.assertEqual((out["theme"], out["list"]), ({"b": 2}, [3]))
+        self.assertEqual(out["events"]["x"], [{"do": "one"}, {"id": "mine", "do": "two"}])
+        self.assertEqual(abxcfg.merge_settings({"a": 1}, {"a": None, "b": None}, layer=True), {"b": None})
+
+    def test_patches(self):
+        root = {"views": {"main": {"children": [{"id": "a", "props": {"x": 1}}, {"id": "b"}, {"id": "c", "children": [{"id": "d"}]}]}}}
+        problems = abxcfg.patch_settings(root, [
+            {"id": "a", "set": {"id": None, "props": {"x": 2}}}, {"id": "d", "move": {"before": "b"}}, {"id": "b", "replace": {"type": "box"}},
+            {"insert": {"id": "e"}, "into": "c", "at": 0}, {"id": "nobody", "remove": True}])
+        self.assertEqual(root["views"]["main"]["children"], [{"props": {"x": 2}}, {"id": "d"}, {"id": "b", "type": "box"}, {"id": "c", "children": [{"id": "e"}]}])
+        self.assertEqual(problems, ["patch[4]: no node with id `nobody`"])
+
+    def test_core_and_classic_merge_as_the_app_merges_them(self):
+        """The same hash the app's own test pins (settings.rs, core_and_classic_are_together_what_they_were)."""
+        merged = abxcfg.app_defaults(layers=["abox-classic"])
+        text = json.dumps(merged, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        now = 0xcbf29ce484222325
+        for b in text.encode():
+            now = (now ^ b) * 0x100000001b3 % 2 ** 64
+        pinned = re.search(r"PINNED: u64 = (\w+);", (BIN.parent / "rust/app/src/settings.rs").read_text())
+        self.assertEqual(hex(now), pinned.group(1))
+
+    def test_a_box_names_its_layers_and_one_from_before_layers_has_classic(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(abxcfg.box_layers(d), [])
+            (Path(d) / "settings.jsonc").write_text('{ "theme": {} }')
+            self.assertEqual(abxcfg.box_layers(d), ["abox-classic"])
+            (Path(d) / "box.json").write_text('{"version": 1, "existing": false}')
+            self.assertEqual(abxcfg.box_layers(d), [])
+            (Path(d) / "settings.jsonc").write_text('{ "layers": ["one", 2, "two"] }')
+            self.assertEqual(abxcfg.box_layers(d), ["one", "two"])
+        bare = abxcfg.app_defaults(layers=["not-here", "../packages/abox-classic"])
+        self.assertNotIn("sidebar", bare)
+        self.assertIn("designer", bare)
 
 
 if __name__ == "__main__":
