@@ -11,13 +11,17 @@ and every chat on it. Two rules, whatever the memory:
 
 As memory fills, one thing at a time, least valuable first (STEPS): leftover servers and idle Bazel servers, then
 cargo builds and the chats' backup push, then test servers, browsers and test runs, then busy Bazel servers, and
-last, just before the limit, Redo's own test runs. Chats, a.box's services and Redo workers are never touched. What was stopped goes to the log, to the stopped command's
+last, just before the limit, test runs in the main project (the default repo). Chats, a.box's services and
+background workers are never touched. What was stopped goes to the log, to the stopped command's
 own error output, and to its chat's inbox.
 """
 import json, os, re, signal, subprocess, sys, time
 from collections import namedtuple
 from datetime import datetime, timezone
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import abxcfg  # noqa: E402
 
 CGROUP = Path(os.environ.get("MEMGUARD_CGROUP", "/sys/fs/cgroup"))
 PROC = Path("/proc")
@@ -32,11 +36,10 @@ KEEP_PATHS = (str(Path.home() / "agent-box") + "/", "/code-server")
 SERVER = re.compile(r"\.output/server/|\bserver/index\.mjs|/vite[@/]|\bvite\b|\bnext (dev|start)\b|-m http\.server"
                     r"|--headless|\bvitest\b|\bjest\b|\bplaywright test\b")
 DATABASE = re.compile(r"(^|/)(postgres|mongod|redis-server|cockroach)\b")
-REDO_WORK = tuple(str(Path.home() / d) for d in ("project", "dev/redo", ".local/state/redo/replays"))
 BACKUP = re.compile(r"\bgit(-core/git)? pack-objects\b")
 
 # What each kind is called, and the share of the limit from which it may be stopped.
-LEFTOVER, IDLE_BAZEL, BUILD, PUSH, TEST, BAZEL, REDO = range(7)
+LEFTOVER, IDLE_BAZEL, BUILD, PUSH, TEST, BAZEL, MAIN = range(7)
 STEPS = {
     LEFTOVER: ("a leftover test server", 0.60),
     IDLE_BAZEL: ("an idle Bazel server", 0.60),
@@ -44,7 +47,7 @@ STEPS = {
     PUSH: ("a backup push", 0.75),
     TEST: ("a test server or test run", 0.78),
     BAZEL: ("a Bazel server", 0.80),
-    REDO: ("a Redo test run", 0.88),
+    MAIN: ("a test run in your main project", 0.88),
 }
 
 Proc = namedtuple("Proc", "pid ppid rss age argv0 cmd pgid sid cpu", defaults=(0, 0, 0))
@@ -219,9 +222,18 @@ def forgotten(procs, live, env=environ, unread=unread_output):
     return out
 
 
-def targets(procs, left=(), listening=listens, before=None, env=environ, where=cwd):
+def main_project():
+    """The folders of the default repo's work: its checkout, its worktrees, and the replays of its workers."""
+    repo = abxcfg.default_repo()
+    checkout = abxcfg.primary(repo) if repo else None
+    if not checkout:
+        return ()
+    return tuple(f"{os.path.realpath(p)}/" for p in (checkout, abxcfg.worktrees_base(repo), abxcfg.factory_dir() / "replays"))
+
+
+def targets(procs, left=(), listening=listens, before=None, env=environ, where=cwd, main=()):
     """What may be stopped as memory fills, in the order to stop it. `left`: what forgotten() found; `before`:
-    {pid: cpu ticks} a moment ago."""
+    {pid: cpu ticks} a moment ago; `main`: main_project()."""
     children = children_of(procs)
     found, taken = [], set()
 
@@ -239,7 +251,7 @@ def targets(procs, left=(), listening=listens, before=None, env=environ, where=c
             add(IDLE_BAZEL if idle else BAZEL, root, [pid], root.argv0)
 
     def test_step(tree):
-        return REDO if any(where(p).startswith(REDO_WORK) for p in tree) else TEST
+        return MAIN if main and any((where(p) + "/").startswith(main) for p in tree) else TEST
 
     for root, tree in parentless(procs):
         server = any(SERVER.search(procs[p].cmd) for p in tree)
@@ -394,7 +406,7 @@ def main():
             time.sleep(poll)
             continue
         procs = processes()
-        found = [t for t in targets(procs, forgotten(procs, sessions(procs)), before=cpu)
+        found = [t for t in targets(procs, forgotten(procs, sessions(procs)), before=cpu, main=main_project())
                  if used >= STEPS[t.step][1] * scale * max_bytes]
         cpu = {p.pid: p.cpu for p in procs.values()}
         if found:

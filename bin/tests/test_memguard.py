@@ -24,9 +24,10 @@ class GuardTests(unittest.TestCase):
         return {r[0]: self.mg.Proc(r[0], r[1], int(r[2] * G), r[3], r[4].split(" ")[0], r[4], *(r[5:] * 2 or (r[0], r[0])))
                 for r in rows}
 
-    def pick(self, *rows, left=(), redo=(), **kw):
+    def pick(self, *rows, left=(), main=(), **kw):
         found = self.mg.targets(self.procs(*rows), left, lambda pids: True, env=lambda pid: {},
-                                where=lambda pid: str(Path.home() / "dev/redo-worktrees/x") if pid in redo else "/tmp", **kw)
+                                where=lambda pid: "/work/app-worktrees/x" if pid in main else "/tmp",
+                                main=("/work/app/", "/work/app-worktrees/"), **kw)
         return [(t.step, t.pids) for t in found]
 
     def test_the_least_valuable_goes_first(self):
@@ -41,9 +42,9 @@ class GuardTests(unittest.TestCase):
             (30, 3, 3.7, 300, "/usr/lib/git-core/git pack-objects --stdout"),
             (40, 3, 2, 300, "node .output/server/index.mjs"),
             (50, 1, 6, 9000, "bash replay.sh"),
-            before={10: -500, 11: 0}, left=(14,), redo=(50,),
+            before={10: -500, 11: 0}, left=(14,), main=(50,),
         ), [(mg.LEFTOVER, [14]), (mg.IDLE_BAZEL, [11]), (mg.BUILD, [23, 24]),
-            (mg.BUILD, [21, 22]), (mg.PUSH, [30]), (mg.TEST, [12, 13]), (mg.TEST, [40]), (mg.BAZEL, [10]), (mg.REDO, [50])])
+            (mg.BUILD, [21, 22]), (mg.PUSH, [30]), (mg.TEST, [12, 13]), (mg.TEST, [40]), (mg.BAZEL, [10]), (mg.MAIN, [50])])
 
     def test_chats_services_and_workers_are_never_stopped(self):
         home = str(Path.home())
