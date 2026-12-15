@@ -1213,7 +1213,7 @@ mod tests {
         upsert_feature(&c, &FeatureUpsert { id: "f1", name: "Email Routing", slug: Some("email"), section_id: None, orch_chat_id: None, orch_state: None, orch_log_entry: None, meta: None }, 100.0).unwrap();
         let (changed1, _) = upsert_leg(&c, &LegUpsert {
             id: "leg-1", feature_id: "f1", title: "sign-in hold", worktree_path: Some("/wt/1"),
-            branch: Some("tj/email/1"), repo: Some("redo"), phase: "building", round: Some(1),
+            branch: Some("me/email/1"), repo: Some("orchard"), phase: "building", round: Some(1),
             mr_number: None, mr_url: None, ci: None, worker: Some("impl"), detail: Some("coding"),
             scenarios_done: None, scenarios_total: None, note: None, meta: None,
         }, 100.0).unwrap();
@@ -1347,18 +1347,18 @@ mod tests {
     #[test]
     fn rich_meta_fields_and_feature_order_persist_and_migrate() {
         let c = mem_db();
-        let fmeta = json!({ "linear_url": "https://linear.app/redo/issue/AIOPSUP-927" });
+        let fmeta = json!({ "linear_url": "https://linear.app/example/issue/ABC-1" });
         upsert_feature(&c, &FeatureUpsert {
-            id: "AIOPSUP-927", name: "Ask Redo Past Answers", slug: Some("past-answers"),
+            id: "ABC-1", name: "Frost alerts", slug: Some("frost-alerts"),
             section_id: None, orch_chat_id: None, orch_state: None, orch_log_entry: None, meta: Some(&fmeta),
         }, 10.0).unwrap();
         let lmeta = json!({
-            "lgtm_url": "https://lgtm.redo.builders/open?url=https%3A%2F%2Fgitlab.com%2Fredo%2F-%2Fmerge_requests%2F88635",
-            "linear_url": "https://linear.app/redo/issue/AIOPSUP-942",
+            "lgtm_url": "https://review.example.com/open?url=https%3A%2F%2Fgitlab.com%2Fexample%2F-%2Fmerge_requests%2F101",
+            "linear_url": "https://linear.app/example/issue/ABC-3",
             "linear_status": "Reviewing",
             "cursor_url": "https://cursor.com/agents/bc-123",
-            "ci_url": "https://lgtm.redo.builders/open?url=https%3A%2F%2Fgitlab.com%2Fredo%2F-%2Fpipelines%2F99",
-            "base_branch": "stacked: AIOPSUP-941",
+            "ci_url": "https://review.example.com/open?url=https%3A%2F%2Fgitlab.com%2Fexample%2F-%2Fpipelines%2F99",
+            "base_branch": "stacked: ABC-2",
             "mr_draft": false,
             "mr_approved": true,
             "review_verdict": "clean",
@@ -1369,23 +1369,23 @@ mod tests {
             "notes": ["Linear 'Reviewing' matches MR", "F3 not_fixed"]
         });
         upsert_leg(&c, &LegUpsert {
-            id: "AIOPSUP-942", feature_id: "AIOPSUP-927", title: "anonymized past ticket index",
-            worktree_path: None, branch: Some("tj/past/1"), repo: Some("redo"), phase: "ready_to_merge",
-            round: Some(2), mr_number: Some(88635), mr_url: Some("https://gitlab.com/redo/-/merge_requests/88635"),
+            id: "ABC-3", feature_id: "ABC-1", title: "warn the night before",
+            worktree_path: None, branch: Some("me/frost/1"), repo: Some("orchard"), phase: "ready_to_merge",
+            round: Some(2), mr_number: Some(101), mr_url: Some("https://gitlab.com/example/-/merge_requests/101"),
             ci: Some("success"), worker: None, detail: Some("ready: approved"),
             scenarios_done: None, scenarios_total: None, note: None, meta: Some(&lmeta),
         }, 20.0).unwrap();
-        reorder_features(&c, &["AIOPSUP-927".into(), "AIOPSUP-500".into()]).unwrap();
+        reorder_features(&c, &["ABC-1".into(), "ABC-9".into()]).unwrap();
 
         let snap = snapshot(&c, 30.0);
-        assert_eq!(snap.feature_order, vec!["AIOPSUP-927", "AIOPSUP-500"]);
-        assert_eq!(snap.features[0].linear_url.as_deref(), Some("https://linear.app/redo/issue/AIOPSUP-927"));
+        assert_eq!(snap.feature_order, vec!["ABC-1", "ABC-9"]);
+        assert_eq!(snap.features[0].linear_url.as_deref(), Some("https://linear.app/example/issue/ABC-1"));
         let leg = &snap.legs[0];
-        assert!(leg.lgtm_url.as_deref().unwrap().starts_with("https://lgtm.redo.builders/open?url="));
-        assert_eq!(leg.linear_url.as_deref(), Some("https://linear.app/redo/issue/AIOPSUP-942"));
+        assert!(leg.lgtm_url.as_deref().unwrap().starts_with("https://review.example.com/open?url="));
+        assert_eq!(leg.linear_url.as_deref(), Some("https://linear.app/example/issue/ABC-3"));
         assert_eq!(leg.linear_status.as_deref(), Some("Reviewing"));
         assert_eq!(leg.cursor_url.as_deref(), Some("https://cursor.com/agents/bc-123"));
-        assert_eq!(leg.base_branch.as_deref(), Some("stacked: AIOPSUP-941"));
+        assert_eq!(leg.base_branch.as_deref(), Some("stacked: ABC-2"));
         assert!(leg.mr_approved);
         assert_eq!(leg.review_verdict.as_deref(), Some("clean"));
         assert_eq!(leg.after_merge_open, 2);
@@ -1393,8 +1393,8 @@ mod tests {
         assert_eq!(leg.notes.len(), 2);
 
         // Delete feature prunes feature_order too
-        delete_feature(&c, "AIOPSUP-927").unwrap();
+        delete_feature(&c, "ABC-1").unwrap();
         let snap2 = snapshot(&c, 40.0);
-        assert_eq!(snap2.feature_order, vec!["AIOPSUP-500"]);
+        assert_eq!(snap2.feature_order, vec!["ABC-9"]);
     }
 }

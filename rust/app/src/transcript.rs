@@ -935,7 +935,7 @@ mod compaction_tests {
         let mut t = Transcript::default();
         t.append(0, &[
             json!({"type": "system", "subtype": "handoff", "content": "Switched from Claude to Antigravity · Gemini 4 Neon"}),
-            json!({"type": "user", "message": {"content": [{"type": "text", "text": "This conversation started in Claude, and you're taking it over. The transcript so far is in /Users/tj/.agent-box/handoffs/abc.md."}]}}),
+            json!({"type": "user", "message": {"content": [{"type": "text", "text": "This conversation started in Claude, and you're taking it over. The transcript so far is in /Users/me/.agent-box/handoffs/abc.md."}]}}),
             json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Caught up."}]}}),
         ]);
         assert!(matches!(&t.items[0], Item::Notice { text, error: false } if text.contains("Gemini 4 Neon")));

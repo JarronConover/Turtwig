@@ -256,7 +256,7 @@ fn titled(line: String) -> Value {
     json!({ "title": named.map(|n| n.1).unwrap_or(""), "text": text })
 }
 
-/** A sub-quest of a quest TJ paused: nothing moves, so only what waits for him still stands out. */
+/** A sub-quest of a quest you paused: nothing moves, so only what waits for you still stands out. */
 fn pause(o: &mut Value, l: &Value, has_need: bool) {
     let phase = s(l, "phase");
     let line = match phase {
@@ -273,7 +273,7 @@ fn pause(o: &mut Value, l: &Value, has_need: bool) {
     }
 }
 
-/** What still waits for TJ on a paused quest, a line per sub-quest. */
+/** What still waits for you on a paused quest, a line per sub-quest. */
 fn paused_asks(legs: &[&Value], need_legs: &[String], names: &dyn Fn(&Value) -> String) -> Vec<String> {
     legs.iter()
         .filter(|l| !SHIPPED.contains(&s(l, "phase")))
@@ -604,7 +604,7 @@ fn sub(id: &str, title: &str, state: &str, label: &str, ts: f64, path: &str, cha
 }
 
 /** A worktree as a sub-quest: titled by its branch, in the state of its liveliest chat. */
-fn wt_sub(w: &Value, dirs: &Dirs, strip: &str) -> Value {
+fn wt_sub(w: &Value, dirs: &Dirs, strip: &str, prefix: &str) -> Value {
     let path = s(w, "path");
     let chats = dirs.get(path).cloned().unwrap_or_default();
     let best = chats.iter().map(chat_state).min_by_key(|(st, _)| match *st { "yours" => 0, "active" => 1, _ => 2 });
@@ -614,7 +614,7 @@ fn wt_sub(w: &Value, dirs: &Dirs, strip: &str) -> Value {
         None => ("todo", "No chat yet"),
     };
     let branch = s(w, "branch");
-    let tail = branch.strip_prefix("tj/").unwrap_or(branch);
+    let tail = branch.strip_prefix(prefix).unwrap_or(branch);
     let tail = tail.strip_prefix(strip).and_then(|x| x.strip_prefix(['/', '-'])).unwrap_or(tail);
     let title = tail.replace(['-', '_', '/'], " ");
     let chat = chats.first().map(|c| s(c, "id")).unwrap_or("");
@@ -651,6 +651,7 @@ fn push_group(out: &mut Vec<Value>, id: &str, name: &str, legs: &[&Value], subs:
 
 /** Sections that are not features, loose worktrees and loose chats, as quests; plus each feature's extra worktrees. */
 fn work_quests(ctx: &Value, c: &Ctx, branches: &Value, quests: &mut Vec<Value>, feature_extra: &mut std::collections::HashMap<String, Vec<Value>>) {
+    let prefix = branch_prefix(ctx);
     let features = ctx["factory"]["features"].as_array().cloned().unwrap_or_default();
     let legs = ctx["factory"]["legs"].as_array().cloned().unwrap_or_default();
     let claimed: Vec<&str> = legs.iter().map(|l| s(l, "worktree_path")).filter(|p| !p.is_empty()).collect();
@@ -662,7 +663,7 @@ fn work_quests(ctx: &Value, c: &Ctx, branches: &Value, quests: &mut Vec<Value>, 
         let name = s(sec, "name");
         let items: Vec<&Value> = sec["items"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
         in_sections.extend(items.iter().map(|w| s(w, "path").to_string()));
-        let subs: Vec<Value> = items.iter().filter(|w| !orch(w) && !claimed.contains(&s(w, "path"))).map(|w| wt_sub(w, c.dirs, &slug(name))).collect();
+        let subs: Vec<Value> = items.iter().filter(|w| !orch(w) && !claimed.contains(&s(w, "path"))).map(|w| wt_sub(w, c.dirs, &slug(name), prefix)).collect();
         let feat = features.iter().find(|f| s(f, "section_id") == s(sec, "id") || s(f, "name").eq_ignore_ascii_case(name));
         match feat {
             Some(f) => feature_extra.entry(s(f, "id").to_string()).or_default().extend(subs),
@@ -702,7 +703,7 @@ fn work_quests(ctx: &Value, c: &Ctx, branches: &Value, quests: &mut Vec<Value>, 
         }
         let chats = c.dirs.get(path).cloned().unwrap_or_default();
         let subs: Vec<Value> = chats.iter().map(|ch| chat_sub(ch)).collect();
-        let name = chats.first().map(|ch| s(ch, "name").to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| s(w, "branch").replace("tj/", ""));
+        let name = chats.first().map(|ch| s(ch, "name").to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| s(w, "branch").replace(prefix, ""));
         let mut over = json!({ "source": "worktree", "kind": "side", "main_chat": chats.first().map(|ch| s(ch, "id")).unwrap_or(""), "main_dir": path, "repo": s(w, "repo"),
                            "what": format!("A worktree in {}.", s(w, "repo")) });
         if chats.is_empty() {
@@ -901,7 +902,7 @@ fn tiles_on(ctx: &Value) -> bool {
     ctx["state"]["tile_mode"].as_bool() != Some(false) && ctx["state"]["tiles"].is_array()
 }
 
-/** Whether TJ can see this chat's pane right now: its tile is on the open tab, or it's the chat that's showing. */
+/** Whether you can see this chat's pane right now: its tile is on the open tab, or it's the chat that's showing. */
 fn on_screen(chat: &str, ctx: &Value) -> bool {
     if !tiles_on(ctx) {
         return s(&ctx["selected"]["chat"], "id") == chat;
@@ -918,10 +919,15 @@ fn default_host(ctx: &Value) -> String {
     ctx["settings"]["worktree"]["default_host"].as_str().or(ctx["app"]["default_host"].as_str()).unwrap_or("box").to_string()
 }
 
+/** What the branches of new quests start with (`quest_journal.branch_prefix`, as "me/"); quest names leave it out. */
+fn branch_prefix(ctx: &Value) -> &str {
+    ctx["settings"]["quest_journal"]["branch_prefix"].as_str().unwrap_or("")
+}
+
 /** A new worktree for a sub-quest, moved into the quest's section, with a chat started in it. */
-fn start_sub(section: &str, quest: &str, name: &str, repo: &str, host: &str) {
+fn start_sub(section: &str, quest: &str, name: &str, repo: &str, host: &str, prefix: &str) {
     let leaf = format!("{}-{}", slug(quest), slug(name)).trim_matches('-').chars().take(48).collect::<String>();
-    ab::run(json!({ "do": "worktree.new", "repo": repo, "host": host, "branch": format!("tj/{leaf}"), "name": leaf, "select": false,
+    ab::run(json!({ "do": "worktree.new", "repo": repo, "host": host, "branch": format!("{prefix}{leaf}"), "name": leaf, "select": false,
         "then": [
             { "do": "section.assign", "path": "{{ .path }}", "section": section },
             { "do": "chat.new", "dir": "{{ .path }}", "name": name },
@@ -929,7 +935,7 @@ fn start_sub(section: &str, quest: &str, name: &str, repo: &str, host: &str) {
 }
 
 /** A sub-quest asked for on a quest that had no section yet starts once that section shows up. A loose
-worktree or chat is a new quest from then on, so what TJ set on the old one moves to it. */
+worktree or chat is a new quest from then on, so what you set on the old one moves to it. */
 fn run_pending_sub(ctx: &Value) {
     let p = &ctx["state"]["quest_pending_sub"];
     let (name, from) = (s(p, "quest"), s(p, "from"));
@@ -961,7 +967,7 @@ fn run_pending_sub(ctx: &Value) {
             ab::set("questlog_open", to);
         }
     }
-    start_sub(s(sec, "id"), name, s(p, "sub"), s(p, "repo"), s(p, "host"));
+    start_sub(s(sec, "id"), name, s(p, "sub"), s(p, "repo"), s(p, "host"), branch_prefix(ctx));
     ab::set("quest_pending_sub", Value::Null);
 }
 
@@ -1358,7 +1364,7 @@ fn init() {
             return;
         }
         let repo = args["repo"].as_str().map(str::trim).filter(|r| !r.is_empty()).map(str::to_string).unwrap_or_else(|| default_repo(&ctx));
-        ab::run(json!({ "do": "worktree.new", "repo": repo, "host": default_host(&ctx), "branch": format!("tj/{leaf}"), "name": leaf, "select": false,
+        ab::run(json!({ "do": "worktree.new", "repo": repo, "host": default_host(&ctx), "branch": format!("{}{leaf}", branch_prefix(&ctx)), "name": leaf, "select": false,
             "then": [
                 { "do": "section.new", "name": name, "assign": "{{ .path }}" },
                 { "do": "chat.new", "dir": "{{ .path }}", "name": format!("Main · {name}") },
@@ -1382,7 +1388,7 @@ fn init() {
         let feature = s(&src, "source") == "feature";
         let section = if feature { feature_section(id, &ctx) } else { id.strip_prefix("section:").map(str::to_string) };
         if let Some(sec) = section {
-            start_sub(&sec, quest, name, repo, host);
+            start_sub(&sec, quest, name, repo, host, branch_prefix(&ctx));
             return;
         }
         let mut new = json!({ "do": "section.new", "name": quest, "host": host });

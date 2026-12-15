@@ -39,6 +39,36 @@ class Config(unittest.TestCase):
         os.environ["AGENT_BOX_OPTIONS"] = json.dumps(o)
 
 
+class ClaudeSettings(Config):
+    """What bin/claude-hooks lays over ~/.claude/settings.json on this machine."""
+
+    def of(self, hid="box"):
+        return abxcfg.host(hid)["claude_settings"]
+
+    def test_a_new_machine_changes_nothing(self):
+        self.assertEqual(self.of(), {})
+        # What `bin/testbox` and a setup by hand write before any app has sent its settings.
+        self.opts(hosts={"box": {"supervise": False}})
+        self.assertEqual(self.of(), {})
+
+    def test_a_box_an_older_app_set_up_keeps_what_it_had_until_a_newer_one_says(self):
+        older = {"label": "box", "detect": {"env": "CODER_AGENT_URL"}, "agent_box_dir": "~/agent-box", "relay_app_actions": True}
+        self.opts(hosts={"box": older})
+        self.assertEqual(self.of()["permissions"], {"defaultMode": "bypassPermissions"})
+        self.assertEqual(self.of("mac"), {})
+        self.opts(hosts={"box": {**older, "claude_settings": {}}})
+        self.assertEqual(self.of(), {})
+        self.opts(hosts={"box": {**older, "claude_settings": {"model": "x"}}})
+        self.assertEqual(self.of(), {"model": "x"})
+
+    def test_the_apps_defaults_say_it_and_its_first_start_writes_the_same_old_value(self):
+        for layers in ([], ["abox-classic"]):
+            self.assertEqual(abxcfg.app_defaults(layers=layers)["daemon"]["hosts"]["box"]["claude_settings"], {})
+        rust = (BIN.parent / "rust/app/src/first_start.rs").read_text()
+        old = re.search(r"let old = json!\((\{.*\})\);", rust)
+        self.assertEqual(json.loads(old.group(1)), abxcfg.OLD_CLAUDE_SETTINGS)
+
+
 class HostIdentity(Config):
     def test_coder_env_is_the_box_and_anything_else_the_mac(self):
         os.environ["CODER_AGENT_URL"] = "https://coder"
@@ -115,10 +145,10 @@ class Repos(Config):
         self.assertIsNone(abxcfg.repo_of(Path.home()))
 
     def test_worktree_paths_follow_the_template(self):
-        self.assertEqual(abxcfg.worktree_path("redo", "tj/x-1"), Path.home() / "dev" / "redo-worktrees" / "tj-x-1")
-        self.assertEqual(abxcfg.worktree_path("redo-data", "tj/x", "sc-abc123"),
+        self.assertEqual(abxcfg.worktree_path("redo", "me/x-1"), Path.home() / "dev" / "redo-worktrees" / "me-x-1")
+        self.assertEqual(abxcfg.worktree_path("redo-data", "me/x", "sc-abc123"),
                          Path.home() / "dev" / "redo-data-worktrees" / "sc-abc123")
-        self.assertEqual(abxcfg.worktree_path("redo-data", "tj/x"), Path.home() / "dev" / "redo-data-worktrees" / "tj-x")
+        self.assertEqual(abxcfg.worktree_path("redo-data", "me/x"), Path.home() / "dev" / "redo-data-worktrees" / "me-x")
         self.assertEqual(abxcfg.worktrees_base("redo"), Path.home() / "dev" / "redo-worktrees")
         self.opts(repos={"app": {"primary": "~/src/app"}})
         self.assertEqual(abxcfg.worktree_path("app", "feat/y"), Path.home() / "src" / "app-worktrees" / "feat-y")

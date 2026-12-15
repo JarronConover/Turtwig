@@ -977,7 +977,9 @@
     "hosts": {
       "box": {
         "label": "box", "detect": { "env": "CODER_AGENT_URL" }, "agent_box_dir": "~/agent-box",
-        "relay_app_actions": true
+        "relay_app_actions": true,
+        // Keep the key: bin/abxcfg.py takes a box without it for one an older app set up.
+        "claude_settings": {}
       },
       "mac": {
         "label": "Mac", "detect": { "os": "darwin" }, "ssh": null, "agent_box_dir": "~/dev/agent-box",

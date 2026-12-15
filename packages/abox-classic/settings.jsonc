@@ -4918,6 +4918,8 @@
   // toggle to its quest log in the same pane. Off: projects and worktrees, as usual. The command palette has both ("Sidebar: …").
   "quest_journal": {
     "enabled": false,
+    // What the branches of new quests start with, such as "me/".
+    "branch_prefix": "",
     "font": "@font_ui",
     "label_font": "@font_ui",
     // Headings, rules, links and the open quest.
