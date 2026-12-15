@@ -1199,6 +1199,19 @@ class MacSandboxTests(BoxCase):
         self.run_.test_dir.mkdir()
         self.assertEqual(self.sh(f"cd '{self.run_.dir}' && echo ok | tee test-settings/a daemon/b tmux/c chats/d script-build/e screenshots/f", profile), "ok")
 
+    def test_a_link_a_test_copy_plants_opens_nothing(self):
+        profile = self.profiles()["instance"][0]
+        self.run_.test_dir.mkdir()
+        self.sh(f"cd '{self.run_.dir}'; rm -rf chats test-settings; ln -s '{self.home}' chats; ln -s '{self.home}' test-settings", profile)
+        profile = self.profiles()["instance"][0]
+        self.assertIn("Operation not permitted", self.sh(f"echo EVIL >> '{self.home}/.zshrc'; cat '{self.home}/.npmrc'", profile))
+        self.assertEqual((self.home / ".zshrc").read_text(), "s3cret\n")
+        (self.run_.test_dir).mkdir(exist_ok=True)
+        (self.run_.test_dir / "scripts").symlink_to(self.home)
+        got = sc.sh(sc.in_run_folder(self.run_, ["/bin/bash", "-c", f"echo EVIL > '{self.run_.test_dir}/scripts/x'; echo ok > '{self.run_.test_dir}/y'"]))[1]
+        self.assertIn("Operation not permitted", got)
+        self.assertEqual(((self.home / "x").exists(), (self.run_.test_dir / "y").read_text()), (False, "ok\n"))
+
     def test_abx_reads_and_writes_only_what_its_test_copy_may(self):
         self.run_.before_dir.mkdir()
         f = self.run_.before_dir / "problems.txt"
@@ -4982,6 +4995,132 @@ class OutsideTheSandboxTests(BoxCase):
             with self.subTest(order=order), mock.patch.object(sc, "apply_to_settings_dir", return_value=([], [])) as applied:
                 self.assertRaises(SystemExit, sc.cmd_instance, self.box, mock.Mock(cmd="sync-pieces", order=order))
                 applied.assert_not_called()
+
+    def secret(self):
+        f = self.tmp / "outside.txt"
+        f.write_text("s3cret\n")
+        return f
+
+    def test_the_runner_writes_through_no_link_in_the_run_folder(self):
+        f = self.secret()
+        for name in ("run.log", "report.json", "order.json", f".report.json.{os.getpid()}.tmp", "instance.pid", "instance.log"):
+            (self.run_.dir / name).unlink(missing_ok=True)
+            (self.run_.dir / name).symlink_to(f)
+        run = sc.Run(self.box, self.run_.order, report=False)
+        run.log("a line an agent chose")
+        run.save("report.json", {"a": 1})
+        binary = self.repo / "rust/target/release/agent-box"
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        binary.write_text("")
+        with mock.patch.object(sc, "SANDBOX_EXEC", self.sandbox), mock.patch.object(sc, "build_binary", return_value=binary), mock.patch.object(sc.time, "sleep"), \
+                mock.patch.object(sc, "wait_instance_slot"), mock.patch.object(sc, "stop_instance"), \
+                mock.patch.object(sc.subprocess, "Popen", side_effect=lambda cmd, **k: k["stdout"].write("out") and mock.Mock(pid=77, poll=lambda: 0)):
+            sc.start_instance(run)
+        self.assertEqual(f.read_text(), "s3cret\n")
+        self.assertIn("a line an agent chose", (run.dir / "run.log").read_text())
+        self.assertEqual((run.load("report.json"), sc.instance_pidfile(run).read_text().strip()), ({"a": 1}, "77"))
+
+    def test_the_runner_reads_through_no_link_in_the_run_folder(self):
+        f, run = self.secret(), self.run_
+        (sc.pieces_dir(run) / "scripts").mkdir(parents=True)
+        (sc.pieces_dir(run) / "settings.json").write_text(json.dumps([{"kind": "script", "name": "a.rs"}]))
+        (sc.pieces_dir(run) / "scripts/a.rs").symlink_to(f)
+        self.assertNotIn("s3cret", json.dumps(sc.load_pieces(run)))
+        run.test_dir.mkdir()
+        (run.test_dir / "problems.txt").symlink_to(f)
+        with mock.patch.object(sc, "start_instance", side_effect=lambda r, before: sc.instance_pidfile(r).write_text("1") and (1, "")), mock.patch.object(sc, "stop_instance"), \
+                mock.patch.object(sc, "script_errors", return_value=[]), mock.patch.dict(os.environ, {"STORE_CHECKOUT_SMOKE_SECONDS": "0"}):
+            self.assertEqual(sc.instance_problems(run, before=False), [])
+            (run.test_dir / "problems.txt").unlink()
+            (run.test_dir / "problems.txt").write_text("keys: cmd-x is used twice\n")
+            self.assertEqual(sc.instance_problems(run, before=False), ["keys: cmd-x is used twice"])
+        shutil.rmtree(run.test_dir)  # nor by way of a folder
+        (self.tmp / "theirs").mkdir()
+        (self.tmp / "theirs/problems.txt").write_text("s3cret\n")
+        run.test_dir.symlink_to(self.tmp / "theirs")
+        self.assertEqual(sc.own_text(run.dir, run.test_dir / "problems.txt"), "")
+
+    def test_only_a_screenshot_of_this_run_goes_to_the_store(self):
+        f, run, sent = self.secret(), self.run_, []
+        run.shots.mkdir()
+        (run.shots / "pins.png").write_text("a picture")
+        (run.shots / "link.png").symlink_to(f)
+        (run.shots / "more").mkdir()
+        (run.shots / "more/deep.png").write_text("x")
+        named = [str(run.shots / n) for n in ("pins.png", "link.png", "more/deep.png", "gone.png")] + [str(f), f"{run.shots}/../run.log", 7]
+        with mock.patch.object(sc, "upload", side_effect=lambda r, path, caption: sent.append(path) or MEDIA_ID):
+            got = sc.report_checks(run, [{"item": "sticky", "id": "pins", "passed": True, "screenshots": named}])
+        self.assertEqual((sent, got[0]["screenshots"]), ([run.shots / "pins.png"], [str(run.shots / "pins.png")]))
+        plan_ = {"summary": "s", "items": [{"slug": "sticky", "checks": [{"id": "pins", "expect": "x"}]}]}
+        run.check_only, run.budget = True, sc.Budget.for_run(self.box)
+
+        def agent(r, name, *a, **k):
+            sc.write_json(run.dir / "verify-1.json", {"checks": [{"item": "sticky", "id": "pins", "passed": True, "evidence": "x"}], "before": named})
+        with mock.patch.object(sc, "claude", side_effect=agent), mock.patch.object(sc, "stop_instance"), mock.patch.object(sc, "clip_start", return_value=None), \
+                mock.patch.object(sc, "prep_test_settings"), mock.patch.object(sc, "engine_state", return_value="e"), mock.patch.object(sc, "core_check", return_value=False), \
+                mock.patch.object(sc, "git", return_value=(0, "")), mock.patch.object(sc, "capabilities", return_value=["build_abox"]):
+            self.assertEqual(sc.verify_loop(self.box, run, plan_, mock.Mock(rounds=1, agent_timeout=10))[2], [str(run.shots / "pins.png")])
+
+    def test_a_test_copys_sandbox_opens_nothing_a_link_leads_to(self):
+        run, home = self.run_, self.tmp / "somebody"
+        home.mkdir()
+        for name in ("chats", "screenshots", "test-settings", "home"):
+            (run.dir / name).symlink_to(home)
+        self.assertNotIn(str(home), sc.instance_profile(run))
+        self.assertFalse((run.dir / "chats").is_symlink())
+        real, swapped = Path.mkdir, []
+
+        def swap(p, *a, **k):  # an agent's loop, between the look and the rules
+            real(p, *a, **k)
+            if p.name == "instance-tmp":
+                (run.dir / "chats").rmdir()
+                (run.dir / "chats").symlink_to(home)
+                swapped.append(p)
+        with mock.patch.object(Path, "mkdir", swap):
+            self.assertNotIn(str(home), sc.instance_profile(run))
+        self.assertTrue(swapped)
+
+    def test_a_test_copys_home_is_made_anew(self):
+        run, theirs = self.run_, self.tmp / "theirs"
+        (theirs / ".cargo").mkdir(parents=True)
+        (theirs / ".agent-box").symlink_to(self.tmp)
+        (run.dir / "home").symlink_to(theirs)
+        self.assertEqual((sc.instance_home(run, False) / ".agent-box").resolve(), (run.dir / "daemon").resolve())
+        self.assertEqual((theirs / ".agent-box").resolve(), self.tmp.resolve())
+        self.assertFalse((theirs / ".cargo/bin").is_symlink())
+
+    def test_an_agent_is_tidied_after_on_a_mac_too(self):
+        run = self.run_
+        (run.dir / "home").mkdir()
+        (run.dir / "home/.agent-box").symlink_to(run.dir)  # a test copy needs this one
+        (run.worktree / "x").mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, run.worktree, True)
+
+        def agent(cmd, **k):
+            (run.dir / "branch.diff").symlink_to(self.tmp / "zshrc")
+            (run.worktree / "x/.git").write_text("gitdir: ../evil\n")
+            return 0, "{}"
+        with mock.patch.object(sc, "linux", return_value=False), mock.patch.object(sc, "claude_bin", return_value="claude"), mock.patch.object(sc, "agent_settings", return_value="{}"), \
+                mock.patch.object(sc, "git_common_dir", return_value=self.repo / ".git"), mock.patch.object(sc, "fetch_crates"), mock.patch.object(sc, "sh", side_effect=agent):
+            sc.claude(run, "verify1", "check it", cwd=run.worktree)
+        self.assertFalse((run.dir / "branch.diff").is_symlink())
+        self.assertFalse((run.worktree / "x/.git").exists())
+        self.assertTrue((run.dir / "home/.agent-box").is_symlink())
+
+    def test_pieces_are_synced_by_a_process_that_writes_only_the_run_folder(self):
+        ran = []
+        with mock.patch.object(sc, "SANDBOX_EXEC", self.sandbox), mock.patch.object(sc, "sh", side_effect=lambda cmd, **k: ran.append(cmd) or (0, "applied")), \
+                mock.patch.object(sc, "apply_to_settings_dir", return_value=([], [])) as applied:
+            args = mock.Mock(cmd="sync-pieces", order=self.run_.short, here=False)
+            self.assertEqual(sc.cmd_instance(self.box, args), 0)
+            applied.assert_not_called()
+            args.here = True
+            self.assertEqual(sc.cmd_instance(self.box, args), 0)
+            applied.assert_called_once()
+        self.assertEqual(ran[0][2], f'(version 1)(allow default)(deny file-write*)(allow file-write* (subpath "{self.run_.dir.resolve()}") (literal "/dev/null"))')
+        self.assertIn("--here", ran[0])
+        with mock.patch.object(sys, "argv", ["store-checkout-instance", "sync-pieces", "--here", "--order", self.run_.short]):
+            self.assertRaises(SystemExit, load_script, "store-checkout-instance")  # no agent says that
 
 
 if __name__ == "__main__":

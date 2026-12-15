@@ -80,6 +80,7 @@ import shutil
 import signal
 import socket
 import socketserver
+import stat
 import tempfile
 import threading
 import subprocess
@@ -1143,7 +1144,7 @@ class Run:
         self.short = short_id(self.id)
         self.dir = box.runs / self.short
         self.dir.mkdir(parents=True, exist_ok=True)
-        (self.dir / "order.json").write_text(json.dumps(order, indent=2) + "\n")
+        write_json(self.dir / "order.json", order)
         self.store = store if (store and store.ok and report and self.id != "local" and not order.get("localOnly")) else None
         self.report = self.load("report.json") or {"teamChanges": []}
         # Claimed through the runner protocol: statuses go to the runner until its result is sent, then to the box.
@@ -1175,7 +1176,7 @@ class Run:
     def log(self, msg):
         line = f"{now()} {msg}"
         print(line, flush=True)
-        with open(self.dir / "run.log", "a") as f:
+        with append(self.dir / "run.log") as f:
             f.write(line + "\n")
 
     def set(self, status, message, local=False, **fields):
@@ -1998,14 +1999,17 @@ def agent_jail(run, phase, cwd, dirs):
 
 def tidy_after_agent(run):
     """What an agent left for the runner to read outside the jail: plain files only (a link could point at anything the
-    runner can read), and no repo nested in the checkout (git would obey its config)."""
-    for top in (getattr(run, "agent_dir", run.dir), pieces_dir(run)):
+    runner can read or write), and no repo nested in the checkout (git would obey its config). Of the run folder itself only
+    what is right in it, on a Mac: a test copy's folders there hold links and sockets it needs."""
+    for top in (getattr(run, "agent_dir", run.dir), pieces_dir(run), run.dir):
         for d, dirs, names in os.walk(top):
             for n in dirs + names:
                 p = Path(d, n)
                 if p.is_symlink() or not (p.is_dir() or p.is_file()):
+                    p.unlink(missing_ok=True)
                     run.log(f"removed {p.relative_to(run.dir)}: not a plain file")
-                    p.unlink()
+            if top == run.dir and not linux():
+                break
     wt = getattr(run, "worktree", None)
     for d, dirs, names in os.walk(wt) if wt and wt.exists() else ():
         if ".git" in dirs + names and Path(d) != wt:
@@ -2084,7 +2088,7 @@ def claude(run, name, prompt, cwd, add_dirs=(), timeout=3600, phase=None):
     code, out = sh(cmd, cwd=cwd, env=env, timeout=timeout, input=prompt, pass_fds=fds)
     if linux():
         os.close(r)
-        tidy_after_agent(run)
+    tidy_after_agent(run)
     (run.dir / f"{name}.out.json").write_text(out)
     result, j = "", {}
     try:
@@ -2107,8 +2111,38 @@ def write_json(path, data):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    tmp.unlink(missing_ok=True)
+    with open(tmp, "x") as f:  # never through a link an agent put there
+        f.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
     os.replace(tmp, path)
+
+
+def append(path):
+    """A file of the run open for appending. Agents write in that folder too, and a link one left there is not followed."""
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW
+    try:
+        return open(os.open(path, flags, 0o644), "a")
+    except OSError:
+        Path(path).unlink(missing_ok=True)
+        return open(os.open(path, flags, 0o644), "a")
+
+
+def own_text(run_dir, path):
+    """What a file under a run folder says, "" when there is none. An agent or a test copy writes there, and may put a link
+    to something only the runner can read in its place at any moment: what counts is where the file that opened really is."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return ""
+    with open(fd, errors="replace") as f:
+        at = os.fsdecode(fcntl.fcntl(fd, 50, bytes(1024)).rstrip(b"\0")) if sys.platform == "darwin" else os.readlink(f"/proc/self/fd/{fd}")  # 50: F_GETPATH
+        mine = Path(at) == Path(run_dir).resolve() / Path(path).relative_to(run_dir)
+        return f.read() if mine and stat.S_ISREG(os.fstat(fd).st_mode) else ""
+
+
+def drop(folder):
+    """Deletes a folder, or the link in its place."""
+    folder.unlink() if folder.is_symlink() else shutil.rmtree(folder, ignore_errors=True)
 
 
 def read_json_file(path):
@@ -2679,11 +2713,15 @@ def load_pieces(run):
     """The current settings-side pieces, scripts with their (maybe adapted) source inline."""
     d = pieces_dir(run)
     out, refused = [], []
-    for p in read_json_file(d / "settings.json") or []:
+    try:
+        listed = json.loads(own_text(run.dir, d / "settings.json") or "[]")
+    except ValueError:
+        listed = []
+    for p in listed or []:
         if p.get("kind") == "script" and isinstance(p.get("name"), str) and SCRIPT_RE.match(p["name"]):
-            f = d / "scripts" / p["name"]
-            if f.exists():
-                p = {**p, "source": f.read_text()}
+            text = own_text(run.dir, d / "scripts" / p["name"])
+            if text:
+                p = {**p, "source": text}
         for p in checked_pieces([p], refused, f"{p.get('item') or 'a piece'}: "):
             why = bad_crates(listing_crates([p]), test_internet(run.box))  # one an agent put in: refuse_crates saw the listing's
             if why:
@@ -3162,8 +3200,7 @@ def stub_agents(run, target):
 def prep_test_settings(run, target, with_pieces):
     """A copy of the box's settings for a test instance: no auto-update, no env push, no store polling, and no ssh to
     the box (whose daemon and inbox are the person's); with AGENT_BOX_HOME per run, its chats live only in the run."""
-    if target.exists():
-        shutil.rmtree(target)
+    drop(target)
     shutil.copytree(run.box.settings, target, ignore=lambda d, names: [n for n in names if Path(d) == run.box.settings
                                                                        and n in SETTINGS_COPY_SKIP])
     f = target / "settings.jsonc"
@@ -3196,8 +3233,12 @@ def hidden_paths(box):
              HOME / ".config/glab-cli", HOME / ".gnupg"], [HOME / ".netrc", HOME / ".git-credentials"])
 
 
+class Exact(str):
+    """A path sb_paths takes as it is: an agent or a test copy can put a link in its place, which would open what it leads to."""
+
+
 def sb_paths(dirs=(), files=()):
-    q = lambda p: json.dumps(str(Path(p).resolve()))  # noqa: E731
+    q = lambda p: json.dumps(p if isinstance(p, Exact) else str(Path(p).resolve()))  # noqa: E731
     return " ".join([f"(subpath {q(d)})" for d in dirs] + [f"(literal {q(f)})" for f in files])
 
 
@@ -3256,9 +3297,12 @@ def confined(run, reads, writes, files=()):
 def instance_writes(run):
     """Where a test instance writes: its own home, settings copies, daemon, tmux, chats, script builds and shots, not the run's own records."""
     dirs = [run.shots, *(run.dir / d for d in ("home", "home-before", "daemon", "daemon-before", "tmux", "transcripts", "chats", "script-build", "instance-tmp"))]
+    for d in (run.test_dir, run.before_dir, *dirs):
+        if d.is_symlink():
+            d.unlink()
     for d in dirs:
         d.mkdir(parents=True, exist_ok=True)
-    return [run.test_dir, run.before_dir, *dirs]
+    return [Exact(d.parent.resolve() / d.name) for d in (run.test_dir, run.before_dir, *dirs)]
 
 
 def instance_profile(run):
@@ -3278,6 +3322,12 @@ def instance_profile(run):
         net = f"(deny network*)(allow network-outbound {sockets})(allow network-bind network-inbound {mine}){FETCH_RULES}"
     return (f"(version 1)(allow default){net}"
             f"{confined(run, reads, writes, ['/dev/ptmx', '/dev/tty'])}")
+
+
+def in_run_folder(run, cmd):
+    """`cmd` writing nowhere but in the run folder, through whatever links a test copy puts in its settings meanwhile."""
+    return sandboxed(cmd, f"(version 1)(allow default)(deny file-write*)(allow file-write* {sb_paths([Exact(run.dir.resolve())], ['/dev/null'])})") \
+        if SANDBOX_EXEC.exists() else cmd
 
 
 def in_instance(run, cmd):
@@ -3428,6 +3478,7 @@ def instance_home(run, before):
     """$HOME of a test instance. Yours is out of its reach, and bin/chat and the sc shim keep their state in ~/.agent-box
     whatever AGENT_BOX_HOME says, so that is its daemon's folder here. Links lead to what it runs under its usual ~ path."""
     home = run.dir / ("home-before" if before else "home")
+    drop(home)  # what the last test copy left in it could lead the links below anywhere
     links = {home / ".agent-box": run.dir / ("daemon-before" if before else "daemon"), home / ".cargo/bin": Path(os.environ.get("CARGO_HOME") or HOME / ".cargo") / "bin"}
     links.update({home / r.relative_to(HOME): r for r in (DEFAULT_REPO, run.box.repo) if r.is_relative_to(HOME)})
     for link, to in links.items():
@@ -3507,18 +3558,19 @@ def start_instance(run, before=False):
                     RUSTUP_HOME=os.environ.get("RUSTUP_HOME") or HOME / ".rustup", TMPDIR=run.dir / "instance-tmp",
                     CARGO_NET_OFFLINE="true", GIT_CONFIG_GLOBAL="/dev/null")
     env.pop("TMUX", None)
-    log = open(run.dir / ("instance-before.log" if before else "instance.log"), "a")
+    logs = run.dir / ("instance-before.log" if before else "instance.log")
+    log = append(logs)
     if not SANDBOX_EXEC.exists():
         return None, "no sandbox for a test instance on this machine"
     fetch_script_crates(run, settings)
     p = subprocess.Popen([str(SANDBOX_EXEC), "-p", instance_profile(run), str(binary)], cwd=run.dir, env=env, stdout=log, stderr=log, start_new_session=True)
-    instance_pidfile(run, before).write_text(str(p.pid))
+    write_json(instance_pidfile(run, before), p.pid)
     for _ in range(120):
         if insp.exists() and p.poll() is None:
             time.sleep(4)  # scripts and the first model arrive just after the first inspect write
             return p.pid, f"running (pid {p.pid}) with AGENT_BOX_SETTINGS_DIR={settings}"
         if p.poll() is not None:
-            return None, f"exited with {p.returncode}; see {log.name}"
+            return None, f"exited with {p.returncode}; see {logs}"
         time.sleep(0.5)
     return p.pid, f"started (pid {p.pid}) but wrote no inspect.json in 60s"
 
@@ -4517,7 +4569,7 @@ def run_change(box, run, args):
     run.budget = Budget.for_run(box, args.budget)
     run.report["budget"] = run.budget.report()
     clean_build_folders(run)
-    shutil.rmtree(run.shots, ignore_errors=True)
+    drop(run.shots)
     for f in [*run.agent_dir.glob("adapt-*.json"), *run.dir.glob("verify-*.json"), run.dir / "undo.json", run.dir / "listings.json"]:
         f.unlink(missing_ok=True)
     for k in ("verified", "checks", "before", "after", "adaptations", "undo", "forcedUnits", "unitOutcomes", "verdict", "pendingChecks", "skipped", "blocked", "notRun"):
@@ -4684,7 +4736,7 @@ def cmd_run(box, run, args):
     max_rounds = args.rounds
     run.set("applying", "Making your branch and applying the pieces", branch=run.branch)
     clean_build_folders(run)
-    shutil.rmtree(run.shots, ignore_errors=True)
+    drop(run.shots)
     for f in [*run.agent_dir.glob("adapt-*.json"), *run.dir.glob("verify-*.json"), run.dir / "undo.json", run.dir / "listings.json"]:
         f.unlink(missing_ok=True)
     for k in ("verified", "checks", "before", "after", "adaptations", "undo", "pendingChecks", "skipped", "asPublished", "blocked", "notRun"):
@@ -5008,7 +5060,7 @@ def verify_loop(box, run, plan_, args):
             results = [{**c, "passed": False, "note": f"Discarded: the round changed core ({', '.join(touched[:3])}), so it did not "
                         "check the pieces on core."} for c in results]
         fixes += res.get("fixed") or []
-        before += res.get("before") or []
+        before += map(str, taken(run, res.get("before")))
         by_id = {(c.get("item"), c.get("id")): c for c in results}
         blocked = [{**c, "note": by_id[c["item"], c["id"]].get("note")} for c in checks if (by_id.get((c["item"], c["id"])) or {}).get("blocked")]
         if blocked:  # nothing lands without it, so nothing more is spent on the others either
@@ -5056,6 +5108,12 @@ def verify_loop(box, run, plan_, args):
     return results, fixes, list(dict.fromkeys(before))
 
 
+def taken(run, paths):
+    """Those of the screenshots an agent names that are plain files of this run's: they go to the store."""
+    at = run.shots.parent.resolve() / run.shots.name
+    return [p for p in (Path(s) for s in paths or [] if isinstance(s, str)) if p.is_file() and p.resolve() == at / p.name]
+
+
 def backed_by_evidence(run, checks, results, since):
     """A pass the verify agent claims counts only when what it recorded backs it. `blocked` (it needs the internet) is
     never a pass, and means nothing where test copies have the internet."""
@@ -5065,8 +5123,7 @@ def backed_by_evidence(run, checks, results, since):
         if c.get("blocked"):
             c = {**c, "passed": False, "blocked": not online}
         if c.get("passed"):
-            shots = [Path(s) for s in c.get("screenshots") or [] if isinstance(s, str)]
-            fresh = [s for s in shots if s.is_file() and s.resolve().parent == run.shots.resolve() and s.stat().st_mtime >= since - 5]
+            fresh = [s for s in taken(run, c.get("screenshots")) if s.stat().st_mtime >= since - 5]
             if wants_shot.get((c.get("item"), c.get("id"))) and not fresh:
                 c = {**c, "passed": False, "note": f"Claimed to pass without a screenshot taken this round ({c.get('note') or ''})"[:500]}
             elif not fresh and not str(c.get("evidence") or "").strip():
@@ -5078,7 +5135,7 @@ def backed_by_evidence(run, checks, results, since):
 def report_checks(run, results):
     out = []
     for c in results:
-        shots = [Path(s) for s in c.get("screenshots") or [] if Path(s).exists()]
+        shots = taken(run, c.get("screenshots"))
         out.append({"item": c.get("item"), "id": c.get("id"), "passed": bool(c.get("passed")), "note": c.get("note"),
                     "mediaIds": list(c.get("mediaIds") or []) + [m for m in (upload(run, s, f"{c.get('id')}: {c.get('note', '')}") for s in shots) if m],
                     "screenshots": [str(s) for s in shots]})
@@ -5937,7 +5994,7 @@ def scripts_settled(settings, names, t0, limit=90):
     cache = Path(os.path.expanduser(build or "~/.agent-box/script-build")) / "cache"
     pending = list(names)
     while pending and time.time() - t0 < limit:
-        problems = (settings / "problems.txt").read_text() if (settings / "problems.txt").exists() else ""
+        problems = own_text(settings.parent, settings / "problems.txt")
         still = []
         for n in pending:
             files = list(cache.glob(f"{script_cache_name(n)}-*.wasm"))
@@ -5980,8 +6037,7 @@ def instance_problems(run, before, scripts=()):
     # From launch, not from the call: waiting for the machine's one instance slot can take many minutes.
     pending = scripts_settled(settings, scripts, instance_pidfile(run, before).stat().st_mtime)
     time.sleep(float(os.environ.get("STORE_CHECKOUT_SMOKE_SECONDS") or 5))
-    f = settings / "problems.txt"
-    text = f.read_text() if f.exists() else ""
+    text = own_text(run.dir, settings / "problems.txt")
     text = one_line_panics(text + "".join(f"\n{e}" for e in script_errors(run, settings) if e.strip() not in text))
     stop_instance(run)
     return [l.strip() for l in text.splitlines() if l.strip() and l.strip() != "No problems."] + \
@@ -6528,7 +6584,7 @@ class StackRun:
         self.test_dir, self.before_dir, self.shots = self.dir / "test-settings", self.dir / "before-settings", self.dir / "screenshots"
 
     def log(self, msg):
-        with open(self.dir / "run.log", "a") as f:
+        with append(self.dir / "run.log") as f:
             f.write(f"{now()} {msg}\n")
 
 
@@ -6817,7 +6873,7 @@ class Publish:
     def log(self, msg):
         line = f"{now()} {msg}"
         print(line, flush=True)
-        with open(self.dir / "run.log", "a") as f:
+        with append(self.dir / "run.log") as f:
             f.write(line + "\n")
 
     def save(self, name, data):
@@ -8753,7 +8809,9 @@ def main():
     p.add_argument("op", choices=["start", "stop"])
     p.add_argument("--before", action="store_true")
     p.add_argument("--order", required=True)
-    sub.add_parser("sync-pieces").add_argument("--order", required=True)
+    p = sub.add_parser("sync-pieces")
+    p.add_argument("--order", required=True)
+    p.add_argument("--here", action="store_true", help=argparse.SUPPRESS)  # in_run_folder's own call
     p = sub.add_parser("abx-before")
     p.add_argument("--order", required=True)
     p.add_argument("args", nargs=argparse.REMAINDER)
@@ -8805,6 +8863,11 @@ def cmd_instance(box, args):
         if not SANDBOX_EXEC.exists() or not run.before_dir.is_dir():
             die("there is no before-instance here")
         code, out = abx(run, run.before_dir, *args.args, timeout=120)
+        print(out)
+        return code
+    if args.cmd == "sync-pieces" and SANDBOX_EXEC.exists() and not args.here:
+        code, out = sh(in_run_folder(run, [sys.executable, str(BIN / "store-checkout"), "--repo", str(box.repo), "--settings-dir", str(box.settings),
+                                           "sync-pieces", "--here", "--order", args.order]), cwd="/")
         print(out)
         return code
     if args.cmd == "sync-pieces":
