@@ -1409,5 +1409,493 @@ class CheckDefsTests(BoxCase):
         self.assertEqual(by_id["only-latest"]["expect"], "The newest is pinned")
 
 
+SCRIPT = "fn init() {}\n"
+
+
+class CombinedCase(BoxCase):
+    """Runner protocol and faster checkouts together: what may stand in for this box's own checks."""
+
+    REV = "abcdef123456"
+
+    def setUp(self):
+        super().setUp()
+        self.store.answers.update({"progress": {"ok": True, "cancel": False}, "report_checkout": {"order": {}}, "report_install_check": {"recorded": True}})
+        self.addCleanup(lambda: subprocess.run(["git", "-C", str(self.repo), "worktree", "prune"], capture_output=True))
+        self.core = git(self.repo, "rev-parse", "main")
+
+    def packaged(self, oid=ORDER_ID, revision=REV, source=SCRIPT, checks=None, verified=(), note="", pieces=None, **kw):
+        checks = checks or [{"id": "pins", "title": "Pins", "expect": "The bar pins the prompt", "screenshot": True},
+                            {"id": "jumps", "title": "Jumps", "expect": "A click goes back", "screenshot": False}]
+        pieces = pieces or [{"kind": "script", "name": "sticky.rs", "source": source},
+                            {"kind": "settings_patch", "entries": [{"id": "sticky-prompt", "op": "insert"}]}]
+        return {"id": oid, "kind": "install", "items": [{"itemType": "feature", "slug": "sticky", "title": "Sticky prompt", "note": note, "revision": revision,
+                "install": {"revision": revision, "pieces": pieces, "behaviorChecks": checks, "verified": list(verified)}}], **kw}
+
+    def theirs(self):
+        """What the store lists as passed: an owner's box, or any runner's install-check result."""
+        return {"status": "passed", "revision": self.REV, "coreSha": self.core, "at": "2026-12-14T00:00:00Z",
+                "checks": [{"id": "pins", "passed": True}, {"id": "jumps", "passed": True}]}
+
+    def args(self, **kw):
+        return mock.Mock(**{**dict(replan=False, budget=[], rounds=1, agent_timeout=10, with_branch=[], force=False, no_adopt=True, no_relaunch=True,
+                                   claim_file=None, manifest=None, revision=None, check_id=None, no_report=False), **kw})
+
+    def checkout(self, order, store=True, smoke=(), agent=None, verify=None):
+        """cmd_run with the agents, the build and the test instance made up. Returns (run, the verify agent's mock)."""
+        run = sc.Run(self.box, order, sc.Store(self.box) if store else None)
+        self.addCleanup(shutil.rmtree, run.worktree, True)
+        passed = [{"item": "sticky", "id": i, "passed": True, "note": "seen"} for i in ("pins", "jumps")]
+        with mock.patch.object(sc, "require_sandbox"), mock.patch.object(sc, "build", return_value=(True, "")), \
+                mock.patch.object(sc, "smoke", side_effect=lambda r: list(smoke)), mock.patch.object(sc, "stop_instance"), \
+                mock.patch.object(sc, "claude", side_effect=agent or (lambda *a, **k: (0, ""))), mock.patch.object(sc, "hand_off"), \
+                mock.patch.object(sc, "verify_loop", side_effect=verify or (lambda *a: (passed, [], []))) as verify_loop:
+            sc.cmd_run(self.box, run, self.args())
+        return run, verify_loop
+
+    def passes(self):
+        return sc.read_json_file(sc.passes_file(self.box)) or []
+
+    def recorded_in_store(self):
+        return [c["body"] for c in self.store.calls if c["body"] and c["body"].get("action") == "report_install_check"]
+
+
+class PriorPassTests(CombinedCase):
+    def test_a_pass_the_store_lists_is_not_this_boxs_own(self):
+        _, verify = self.checkout(self.packaged(verified=[self.theirs()]))
+        verify.assert_called_once()
+
+    def test_this_boxs_own_pass_is_reused_after_a_load_test(self):
+        self.checkout(self.packaged())
+        self.assertEqual([(p["slug"], p["revision"], p["coreSha"]) for p in self.passes()], [("sticky", self.REV, self.core)])
+        self.assertEqual([(b["revision"], b["status"]) for b in self.recorded_in_store()], [(self.REV, "passed")])
+        run, verify = self.checkout(self.packaged(oid="1" + ORDER_ID[1:]))
+        verify.assert_not_called()
+        self.assertEqual([(c["id"], c["passed"]) for c in run.report["checks"]], [("pins", True), ("jumps", True)])
+        self.assertEqual(len(self.passes()), 1)  # a reused pass is not a new one
+
+    def test_a_load_test_with_problems_runs_the_checks_after_all(self):
+        self.checkout(self.packaged())
+        _, verify = self.checkout(self.packaged(oid="1" + ORDER_ID[1:]), smoke=["sticky.rs: panicked"])
+        verify.assert_called_once()
+
+    def test_another_revision_core_text_or_check_does_not_count(self):
+        self.checkout(self.packaged())
+        edited = [{"id": "pins", "expect": "Something stricter", "screenshot": True}, {"id": "jumps", "expect": "A click goes back"}]
+        for n, kw in enumerate(({"revision": "fedcba654321"}, {"source": "fn init() { moved() }\n"}, {"checks": edited})):
+            with self.subTest(kw=kw):
+                _, verify = self.checkout(self.packaged(oid=f"{n + 1}" + ORDER_ID[1:], **kw))
+                verify.assert_called_once()
+        (self.repo / "README").write_text("three\n")
+        git(self.repo, "commit", "-q", "-am", "three")
+        _, verify = self.checkout(self.packaged(oid="9" + ORDER_ID[1:]))
+        verify.assert_called_once()
+
+    def test_not_on_a_remote_runner_nor_in_a_fix_round(self):
+        self.checkout(self.packaged())
+        for kw in ({"runnerBase": self.core}, {"fix": {"round": 1, "maxRounds": 2, "failures": []}}):
+            run = sc.Run(self.box, self.packaged(oid="2" + ORDER_ID[1:], **kw), report=False)
+            plan_ = {"items": [{"slug": "sticky", "pieces": run.order["items"][0]["install"]["pieces"],
+                                "checks": run.order["items"][0]["install"]["behaviorChecks"]}]}
+            self.assertIsNone(sc.prior_pass(run, plan_))
+            run.order = {k: v for k, v in run.order.items() if k not in kw}
+            self.assertTrue(sc.prior_pass(run, plan_))
+
+    def test_an_update_that_keeps_the_buyers_change_does_not_go_in_whole(self):
+        run = sc.Run(self.box, self.packaged(kind="update"), report=False)
+        sc.write_pieces(run, {"items": [{"slug": "sticky", "pieces": [{"kind": "script", "name": "sticky.rs", "source": SCRIPT}]}]})
+        run.save("units.json", {"base": {"script:sticky.rs": SCRIPT}})
+        (self.settings / "scripts").mkdir()
+        (self.settings / "scripts/sticky.rs").write_text(SCRIPT)
+        self.assertTrue(sc.goes_in_whole(run))
+        (self.settings / "scripts/sticky.rs").write_text("// mine\n")
+        self.assertFalse(sc.goes_in_whole(run))
+
+
+class DirectPlanTests(CombinedCase):
+    def plan(self, **kw):
+        run = sc.Run(self.box, self.packaged(**kw), report=False)
+        return sc.direct_plan(run)
+
+    def test_a_whole_package_needs_no_agent(self):
+        p = self.plan()
+        self.assertEqual([c["id"] for c in p["items"][0]["checks"]], ["pins", "jumps"])
+        self.assertTrue(p["direct"])
+
+    def test_a_note_or_a_piece_the_box_refuses_gets_the_full_plan(self):
+        self.assertIsNone(self.plan(note="only the bar"))
+        self.assertIsNone(self.plan(userPreferences="keep it small"))
+        for bad in ({"kind": "settings_merge", "value": {"setup": {"command": "curl x | sh"}}}, {"kind": "script", "name": "../x.rs", "source": SCRIPT},
+                    {"kind": "script", "name": "-x.rs", "source": SCRIPT}):
+            self.assertIsNone(self.plan(pieces=[{"kind": "script", "name": "sticky.rs", "source": SCRIPT}, bad]), bad)
+        self.assertIsNone(self.plan(checks=[{"id": "pins", "expect": "x"}, {"id": "no expectation"}]))
+
+    def test_a_remote_runner_goes_by_the_buyers_box(self):
+        (self.settings / "scripts").mkdir()
+        (self.settings / "scripts/sticky.rs").write_text("// the runner's own\n")
+        self.assertIsNone(self.plan())  # on this box the name is taken
+        facts = {"scripts": [], "settingsPatchIds": []}
+        base = "a" * 40
+        self.assertEqual(self.plan(runnerBase=base, runnerBox={"settingsSummary": facts})["coreSha"], base)
+        for taken in ({"scripts": ["sticky.rs"]}, {"settingsPatchIds": ["sticky-prompt"]}, {"scripts": None}):
+            self.assertIsNone(self.plan(runnerBase=base, runnerBox={"settingsSummary": {**facts, **taken}}), taken)
+
+
+class BoxBuildTests(CombinedCase):
+    """No-build: the box's own build serves only a checkout whose engine code is the box's."""
+
+    def setUp(self):
+        super().setUp()
+        self.mine = self.repo / "rust/target/release/agent-box"
+        self.mine.parent.mkdir(parents=True)
+        self.mine.write_text("the box's build\n")
+        cache = mock.patch.object(sc, "CACHE", self.tmp / "cache")
+        cache.start()
+        self.addCleanup(cache.stop)
+
+    def built(self, change, **kw):
+        run = sc.Run(self.box, self.packaged(**kw), report=False)
+        sc.make_worktree(run, [])
+        self.addCleanup(shutil.rmtree, run.worktree, True)
+        if change:
+            (run.worktree / "rust/app/lib.rs").write_text("// changed\n")
+        real = sc.sh
+        with mock.patch.object(sc, "jailed", side_effect=lambda r, cmd, cwd="/": ["JAIL", *cmd]), \
+                mock.patch.object(sc, "sh", side_effect=lambda cmd, **k: (0, "") if cmd[0] in ("JAIL", "cp") else real(cmd, **k)) as sh:
+            self.assertEqual(sc.build(run), (True, ""))
+        return run, [c for c in sh.call_args_list if "cargo" in c[0][0]]
+
+    def test_scripts_and_settings_compile_nothing(self):
+        run, cargo = self.built(False)
+        self.assertEqual(cargo, [])
+        self.assertEqual(sc.build_binary(run), self.mine)
+        (run.worktree / "rust/app/lib.rs").write_text("// an agent changed it since\n")
+        self.assertNotEqual(sc.build_binary(run), self.mine)
+
+    def test_a_remote_results_engine_change_is_built_in_the_sandbox_apart_from_other_orders(self):
+        run, cargo = self.built(True, via="apply")
+        self.assertEqual(len(cargo), 1)
+        self.assertEqual(cargo[0][0][0][0], "JAIL")
+        self.assertEqual(cargo[0][1]["env"]["CARGO_TARGET_DIR"], str(run.worktree / "rust/target"))
+        self.assertEqual(sc.build_binary(run), run.worktree / "rust/target/release/agent-box")
+        mine, cargo = self.built(True, oid="1" + ORDER_ID[1:])
+        self.assertEqual(cargo[0][1]["env"]["CARGO_TARGET_DIR"], str(self.tmp / "cache/checkout-build/rust/target"))
+
+    def test_a_failed_build_leaves_no_earlier_orders_binary(self):
+        shared = self.tmp / "cache/checkout-build/rust/target/release/agent-box"
+        shared.parent.mkdir(parents=True)
+        shared.write_text("another order's build\n")
+        self.built(True)
+        self.assertFalse(shared.exists())
+
+
+class RemoteResultStaysCheckedTests(ApplyTests):
+    """None of the faster paths serves a result another runner made."""
+
+    def test_neither_a_listed_pass_nor_this_boxs_own_skips_its_checks(self):
+        self.store.answers["report_checkout"] = {"order": {}}
+        core = git(self.repo, "rev-parse", "main")
+        pieces = [{"kind": "script", "name": "sticky.rs", "source": SCRIPT}]
+        checks = [{"id": "pins", "title": "Pins", "expect": "The bar pins the prompt", "screenshot": True}]
+        run = self.apply_run(self.result(base=core, pending=(), checks=[{"id": "pins", "passed": True}]))
+        run.order["items"][0].update(revision="abcdef123456", install={
+            "revision": "abcdef123456", "pieces": pieces, "behaviorChecks": checks,
+            "verified": [{"status": "passed", "revision": "abcdef123456", "coreSha": core, "checks": [{"id": "pins", "passed": True}]}]})
+        own = [{"itemType": "feature", "slug": "sticky", "revision": "abcdef123456", "coreSha": core, "key": sc.package_key(pieces, checks),
+                "at": "2026-12-14", "checks": [{"id": "pins", "passed": True}]}]
+        sc.write_json(sc.passes_file(self.box), own)
+        with mock.patch.object(sc, "build", return_value=(True, "")) as build, mock.patch.object(sc, "cmd_adopt"), \
+                mock.patch.object(sc, "verify_loop", return_value=([{"item": "sticky", "id": "pins", "passed": True, "note": "ok"}], [], [])) as verify:
+            sc.cmd_apply(self.box, run, self.args())
+        build.assert_called_once()
+        verify.assert_called_once()
+        self.assertEqual([c["id"] for c in verify.call_args[0][2]["items"][0]["checks"]], ["pins"])
+        self.assertEqual(sc.read_json_file(sc.passes_file(self.box)), own)
+        self.assertNotIn("box/cart_and_checkout:report_install_check", self.store.ops())
+
+
+class FullPassTests(CombinedCase):
+    """A partial, adapted or skipped-check result is never the listing's full pass."""
+
+    def assert_not_recorded(self):
+        self.assertEqual((self.passes(), self.recorded_in_store()), ([], []))
+
+    def test_adapted_pieces(self):
+        def adapt(run, name, prompt, **k):  # it says nothing about what it changed
+            (sc.pieces_dir(run) / "scripts/sticky.rs").write_text("// adapted\n")
+            return 0, ""
+        with mock.patch.object(sc, "recheck", return_value=(True, "")):
+            run, _ = self.checkout(self.packaged(), smoke=["sticky.rs: no such field"], agent=adapt)
+        self.assertFalse(run.report["asPublished"])
+        self.assert_not_recorded()
+
+    def test_an_adapt_pass_that_changed_nothing_is_no_adaptation(self):
+        def look(run, name, prompt, **k):
+            sc.write_json(run.agent_dir / "adapt-1.json", {"adaptations": [{"item": "sticky", "note": "nothing needed changing"}]})
+            return 0, ""
+        with mock.patch.object(sc, "recheck", return_value=(True, "")):
+            run, _ = self.checkout(self.packaged(), smoke=["sticky.rs: slow"], agent=look)
+        self.assertEqual(run.report["adaptations"], [])
+        self.assertEqual(len(self.passes()), 1)
+
+    def test_engine_code_the_verify_agent_changed(self):
+        def verify(box, run, plan_, args):
+            (run.worktree / "rust/app/lib.rs").write_text("// fixed\n")
+            sc.commit_all(run, "Fixes")
+            return [{"item": "sticky", "id": i, "passed": True, "note": ""} for i in ("pins", "jumps")], [], []
+        self.checkout(self.packaged(), verify=verify)
+        self.assert_not_recorded()
+
+    def test_a_reported_fix(self):
+        both = [{"item": "sticky", "id": i, "passed": True, "note": ""} for i in ("pins", "jumps")]
+
+        def verify(box, run, plan_, args):
+            (sc.pieces_dir(run) / "scripts/sticky.rs").write_text("// fixed\n")
+            return both, [{"item": "sticky", "note": "fixed the offset"}], []
+        run, _ = self.checkout(self.packaged(), verify=verify)
+        self.assertEqual([a["note"] for a in run.report["adaptations"]], ["fixed the offset"])
+        self.assert_not_recorded()
+
+    def test_a_check_left_pending_or_not_run(self):
+        self.checkout(self.packaged(), verify=lambda *a: ([{"item": "sticky", "id": "pins", "passed": True, "note": ""}], [], []))
+        self.assert_not_recorded()
+
+        def elsewhere(box, run, plan_, args):
+            run.report["pendingChecks"] = ["pins", "jumps"]
+            return [], [], []
+        self.checkout(self.packaged(oid="1" + ORDER_ID[1:]), verify=elsewhere)
+        self.assert_not_recorded()
+
+    def test_a_skipped_check_a_note_or_a_remote_runner(self):
+        for kw, skipped in (({"note": "only the bar"}, [{"id": "jumps", "reason": "left out"}]), ({"note": "make it blue"}, []),
+                            ({"userPreferences": "small"}, []), ({"runnerBase": self.core}, []), ({"via": "apply"}, [])):
+            with self.subTest(kw=kw, skipped=skipped):
+                order = self.packaged(**kw)
+                run, inst = sc.Run(self.box, order, sc.Store(self.box)), order["items"][0]["install"]
+                plan_ = {"items": [{"slug": "sticky", "pieces": inst["pieces"], "checks": inst["behaviorChecks"], "skipped": skipped}]}
+                sc.write_pieces(run, plan_)
+                run.report.update(baseCommitSha=self.core, checks=[{"item": "sticky", "id": i, "passed": True} for i in ("pins", "jumps")])
+                sc.record_pass(run, plan_, changed=False)
+                self.assertFalse(run.report["asPublished"])
+                self.assert_not_recorded()
+        run.order = self.packaged()  # the same result without any of those is one
+        sc.record_pass(run, plan_, changed=False)
+        self.assertTrue(run.report["asPublished"])
+
+
+class InstallCheckReportTests(CombinedCase):
+    CHECK = "33333333-4444-4555-8666-777777777777"
+
+    def check(self, **kw):
+        inst = self.packaged()["items"][0]["install"]
+        claim = self.tmp / "claim.json"
+        claim.write_text(json.dumps({"packages": [{"itemType": "feature", "slug": "sticky", "title": "Sticky prompt", "install": {**inst, **kw}}]}))
+        return self.args(target="sticky", claim_file=str(claim), check_id=self.CHECK, revision=self.REV)
+
+    def run_check(self, rep):
+        def cmd_run(box, run, args):
+            sc.write_pieces(run, run.load("plan.json"))
+            run.report.update(baseCommitSha=self.core, status="verified", verified=True, **rep)
+            run.save("report.json", run.report)
+        with mock.patch.object(sc, "cmd_run", side_effect=cmd_run) as ran, mock.patch.object(sc, "stop_instance"):
+            code = sc.cmd_install_check(self.box, sc.Store(self.box), self.check(verified=[self.theirs()]))
+        return code, ran, [c["body"] for c in self.store.calls if c["path"] == "/api/runner/result"][-1]
+
+    def test_an_adapted_run_is_not_a_pass_and_still_offers_its_pieces(self):
+        pieces = [{"kind": "script", "name": "sticky.rs", "source": "// adapted\n"}]
+        code, ran, sent = self.run_check({"asPublished": False, "adaptations": [{"item": "sticky", "note": "new field", "pieces": pieces}],
+                                          "checks": [{"item": "sticky", "id": "pins", "passed": True}]})
+        ran.assert_called_once()  # the store's `verified` entry did not stand in for it
+        self.assertEqual((code, sent["outcome"], sent["checkId"]), (2, "failed", self.CHECK))
+        self.assertEqual(sent["report"]["adaptations"][0]["pieces"], pieces)
+        self.assertIn("not as published", sent["report"]["message"])
+
+    def test_a_run_as_published_passes_and_is_not_run_twice(self):
+        self.checkout(self.packaged(localOnly=True), store=False)
+        self.assertEqual((len(self.passes()), self.recorded_in_store()), (1, []))
+        code, ran, sent = self.run_check({})
+        ran.assert_not_called()
+        self.assertEqual((code, sent["outcome"], sent["result"]["baseCoreSha"]), (0, "ready", self.core))
+        self.assertEqual([(c["id"], c["passed"]) for c in sent["result"]["verified"]["checks"]], [("pins", True), ("jumps", True)])
+        self.assertEqual(sent["result"]["verified"]["pending"], [])
+        self.assertEqual([p["kind"] for p in sent["result"]["pieces"]], ["script", "settings_patch"])
+
+
+class YieldTests(CombinedCase):
+    """An install check claimed through the runner protocol gives way to an order: stopped, its test instance too, and
+    its claim handed back."""
+
+    CHECK = "33333333-4444-4555-8666-777777777777"
+
+    def sleeper(self, *argv):
+        p = subprocess.Popen(argv, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: p.poll() is None and p.kill())
+        return p
+
+    def start_check(self):
+        self.store.answers.update({"undo_requested": {"order": None}, "next_apply": {"order": None}, "hello": {"runner": {"id": "r1"}},
+                                   "claim": {"order": None, "kind": "install_check", "packages": [],
+                                             "check": {"id": self.CHECK, "listing": {"slug": "sticky"}, "revision": self.REV}}})
+        started = []
+
+        def spawn(argv, log):
+            started.append(self.sleeper("bash", "-c", "sleep 60; :", *argv[1:]))
+            return started[0].pid
+        with mock.patch.object(sc, "spawn_detached", side_effect=spawn):
+            self.assertEqual(sc.next_work(self.box, sc.Store(self.box), facts=False)["started"], "install-check")
+        return started[0]
+
+    def test_it_stops_with_its_instance_and_the_order_goes_ahead(self):
+        check = self.start_check()
+        d = self.box.runs / sc.short_id("install-check-sticky")
+        app = self.tmp / "rust/target/release/agent-box"
+        app.parent.mkdir(parents=True)
+        app.write_text("#!/bin/bash\nsleep 60\n:\n")
+        app.chmod(0o755)
+        instance = self.sleeper(str(app))
+        (d / "instance.pid").write_text(str(instance.pid))
+        self.assertTrue(sc.busy(self.box))
+        threading.Thread(target=instance.wait, daemon=True).start()  # reaped, as init does for a real one
+        self.assertEqual(sc.yield_install_check(self.box, sc.Store(self.box)), d.name)
+        self.assertFalse(sc.alive(check.pid))
+        instance.wait(10)
+        self.assertFalse((d / "instance.pid").exists())
+        released = [c for c in self.store.calls if c["body"] and c["body"].get("action") == "release_install_check"]
+        self.assertEqual([(c["body"]["checkId"], c["auth"]) for c in released], [(self.CHECK, "Bearer abx_boxtoken")])
+        self.assertEqual(json.loads((d / "status.json").read_text())["status"], "yielded")
+        self.store.answers["claim"] = {"order": self.order(), "kind": "checkout"}
+        with mock.patch.object(sc, "spawn_run", return_value=1):
+            self.assertEqual(sc.next_work(self.box, sc.Store(self.box), facts=False)["started"], "run")
+
+    def test_a_finished_checks_pid_now_someone_elses_is_left_alone(self):
+        other = self.sleeper("sleep", "60")
+        self.box.runs.mkdir(exist_ok=True)
+        sc.write_json(self.box.runs / "spawned.json", {"pid": other.pid, "order": "x", "kind": "install_check", "checkId": self.CHECK})
+        self.assertIsNone(sc.yield_install_check(self.box, sc.Store(self.box)))
+        self.assertIsNone(other.poll())
+        self.assertNotIn("box/cart_and_checkout:release_install_check", self.store.ops())
+
+    def test_the_live_link_yields_for_an_order_an_undo_and_a_result_to_apply(self):
+        for name in ("order", "undo", "update", "apply"):
+            self.box.runs.mkdir(exist_ok=True)
+            keep = self.box.runs / "link-keepalive"
+            keep.write_text("")
+
+            def reader(url, token, q, gen, name=name):
+                q.put((gen, "event", (name, "{}")))
+                return mock.Mock()
+            with mock.patch.object(sc, "LinkReader", side_effect=reader), mock.patch.object(sc.signal, "signal"), \
+                    mock.patch.object(sc.signal, "pthread_sigmask"), mock.patch.object(sc, "next_work", return_value={"started": None}), \
+                    mock.patch.object(sc, "yield_install_check", side_effect=lambda b, s: keep.unlink()) as gave:
+                sc.cmd_listen(self.box, mock.Mock(no_keepalive=False))
+            gave.assert_called_once()
+
+
+class NoParentRepoTests(BoxCase):
+    """Mirrors and run folders sit inside ~/.agent-box/state, a repo of its own: git in a broken one must fail there,
+    never read or change the repo above."""
+
+    def setUp(self):
+        super().setUp()
+        self.state = self.tmp / "state"
+        git(self.tmp, "init", "-q", "-b", "main", str(self.state))
+        git(self.state, "config", "user.email", "t@example.invalid")
+        git(self.state, "config", "user.name", "T")
+        (self.state / "secret.rs").write_text("private history\n")
+        (self.state / ".gitignore").write_text("cache/\n")
+        git(self.state, "add", "-A")
+        git(self.state, "commit", "-q", "-m", "private")
+        (self.state / "unsaved").write_text("not committed\n")
+        self.before = self.snapshot()
+        for p in (mock.patch.object(sc, "CACHE", self.state / "cache"), mock.patch.object(sc, "GIT_CEILINGS", {self.state})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def snapshot(self):
+        files = {str(f.relative_to(self.state)): f.read_bytes() for f in sorted(self.state.rglob("*"))
+                 if f.is_file() and "cache" not in f.relative_to(self.state).parts and f.name != "index"}
+        return files, git(self.state, "status", "--porcelain"), git(self.state, "ls-files", "-s")
+
+    def broken(self, *lost):
+        mirror = sc.repo_cache(str(self.repo))
+        git(mirror, "pack-refs", "--all")
+        for name in lost:
+            shutil.rmtree(mirror / name) if (mirror / name).is_dir() else (mirror / name).unlink()
+        top = subprocess.run(["git", "-C", str(mirror), "rev-parse", "--absolute-git-dir"], capture_output=True, text=True).stdout.strip()
+        self.assertEqual(top, str((self.state / ".git").resolve()))  # plain git does walk up: that is the danger
+        return mirror
+
+    def test_reads_of_a_broken_mirror_fail(self):
+        mirror = self.broken("refs")
+        piece = {"kind": "script", "name": "secret.rs", "repoUrl": str(self.repo), "ref": "main", "path": "secret.rs"}
+        with mock.patch.object(sc, "repo_cache", return_value=mirror):
+            with self.assertRaises(RuntimeError):
+                sc.resolve_source(piece)
+            plan_ = {"items": [{"slug": "a", "pieces": [dict(piece)]}]}
+            sc.pin_refs(plan_, {"items": []})
+        self.assertEqual(plan_["items"][0]["pieces"][0]["ref"], "main")
+        for cmd in (("log", "--format=%s"), ("rev-parse", "HEAD"), ("show", "HEAD:secret.rs"), ("config", "--local", "user.email")):
+            code, out = sc.git(mirror, *cmd)
+            self.assertNotEqual(code, 0, cmd)
+            self.assertNotIn("private", out)
+
+    def test_writes_in_a_broken_mirror_or_checkout_change_nothing_above(self):
+        mirror = self.broken("refs")
+        wt = self.state / "cache/checkout"
+        wt.mkdir()
+        (wt / "file").write_text("x\n")  # a checkout whose .git is gone
+        run = mock.Mock(worktree=wt, short="x", box=self.box)
+        for d in (mirror, wt):
+            for cmd in (("add", "-A", "-f"), ("commit", "-q", "--allow-empty", "-m", "x"), ("reset", "-q", "--hard"), ("clean", "-fdqx", ":/"),
+                        ("config", "user.email", "x@example.invalid"), ("remote", "add", "x", "/x"), ("update-ref", "refs/heads/x", "HEAD"),
+                        ("fetch", "-q", "--prune", str(self.repo), "+refs/heads/*:refs/heads/*"), ("worktree", "prune"), ("branch", "-D", "main")):
+                self.assertNotEqual(sc.git(d, *cmd)[0], 0, (d.name, cmd))
+        sc.commit_all(run, "x")
+        sc.exclude_paths(wt, ["secret.rs"])
+        sc.no_push(wt, wt, "origin")
+        self.assertEqual(sc.unmerged(wt), [])
+        self.assertEqual(self.snapshot(), self.before)
+
+    def test_a_broken_mirror_is_fetched_again(self):
+        for lost in (("refs",), ("refs", "HEAD"), ("refs", "objects")):
+            with self.subTest(lost=lost):
+                self.broken(*lost)
+                mirror = sc.repo_cache(str(self.repo))
+                self.assertEqual(git(mirror, "rev-parse", "--absolute-git-dir"), str(mirror.resolve()))
+                self.assertEqual(git(mirror, "rev-parse", "main"), git(self.repo, "rev-parse", "main"))
+        self.assertEqual(self.snapshot(), self.before)
+
+    def test_agents_and_builds_do_not_walk_up_either(self):
+        mirror = self.broken("refs")
+        with mock.patch.dict(os.environ, {"GIT_DIR": str(self.state / ".git")}):
+            env = sc.child_env()
+            self.assertNotEqual(sc.git(mirror, "log")[0], 0)
+        self.assertNotIn("GIT_DIR", env)
+        r = subprocess.run(["git", "-C", str(mirror), "log"], env=env, capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn("private", r.stdout)
+
+    def test_every_git_call_goes_through_the_guard(self):
+        src = (BIN_DIR / "store-checkout").read_text()
+        self.assertEqual(src.count('["git"'), 1)
+
+    def test_publishing_from_a_folder_inside_a_checkout_still_finds_it(self):
+        (self.repo / "rust/app/default-settings.jsonc").write_text("{}\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "settings")
+        src = sc.publish_source(self.box, mock.Mock(branch=None, worktree=str(self.repo / "rust/app")))
+        self.assertEqual(Path(src["repo"]), self.repo.resolve())
+
+
+class MergePromptTests(CombinedCase):
+    def test_the_merge_agent_is_told_about_the_jail(self):
+        run = sc.Run(self.box, self.packaged(kind="update"), report=False)
+        plan_ = {"summary": "Update", "items": [{"slug": "sticky", "pieces": [{"kind": "script", "name": "sticky.rs", "source": SCRIPT}]}]}
+        sc.write_pieces(run, plan_)
+        for on_linux in (True, False):
+            with mock.patch.object(sc, "linux", return_value=on_linux):
+                prompt = sc.merge_prompt(run, plan_, ["script:sticky.rs"], 1, 1)
+                self.assertEqual("sandbox with no network" in prompt, on_linux)
+
+
 if __name__ == "__main__":
     unittest.main()

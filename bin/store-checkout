@@ -80,6 +80,7 @@ import threading
 import subprocess
 import sys
 import time
+import types
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
@@ -155,8 +156,20 @@ def sh(cmd, cwd=None, env=None, timeout=None, input=None, pass_fds=()):
         return 127, str(e)
 
 
-def git(repo, *args, timeout=600):
-    return sh(["git", "-C", str(repo), *args], timeout=timeout)
+# Folders no git started by a child process looks above (Box adds its own): TJ's settings history is a repo at
+# ~/.agent-box/state, right above the mirrors and the run folders.
+GIT_CEILINGS = {DEFAULT_SETTINGS.parent, RUNNER_HOME}
+GIT_REPO_ENV = {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                "GIT_NAMESPACE", "GIT_PREFIX"}
+
+
+def git(repo, *args, timeout=600, input=None, walk_up=False):
+    """git in `repo` itself. A mirror or checkout that lost part of its own .git is an error here, never the repo above
+    it; `walk_up` is for a folder the user names, which may be inside their checkout."""
+    env = {k: v for k, v in os.environ.items() if k not in GIT_REPO_ENV}
+    if not walk_up:
+        env["GIT_CEILING_DIRECTORIES"] = str(Path(repo).resolve().parent)
+    return sh(["git", "-C", str(repo), *args], timeout=timeout, input=input, env=env)
 
 
 def slugify(s, n=48):
@@ -869,6 +882,7 @@ class Box:
         self.runs = self.settings.parent / "store-checkouts"
         if not (self.repo / ".git").exists():
             die(f"{self.repo} is not an agent-box checkout")
+        GIT_CEILINGS.update((self.settings.parent, self.repo.parent))
 
     def main_branch(self):
         for b in ("main", "master"):
@@ -1281,11 +1295,13 @@ def repo_cache(url):
     CACHE.mkdir(parents=True, exist_ok=True)
     d = mirror_path(url)
     if (d / "HEAD").exists():
-        (d / "refs").mkdir(exist_ok=True)  # a mirror that lost this empty folder is no repo, and git walks up to one that is
+        (d / "refs").mkdir(exist_ok=True)  # a mirror that lost this empty folder is no repo
+    if d.exists() and git(d, "rev-parse", "--git-dir")[0]:
+        shutil.rmtree(d)  # damaged past that: fetch it again
     if d.exists():
         git(d, "fetch", "-q", "--prune", "origin", timeout=600)
     else:
-        code, out = sh(["git", "clone", "-q", "--mirror", "--", url, str(d)], timeout=900)
+        code, out = git(CACHE, "clone", "-q", "--mirror", "--", url, str(d), timeout=900)
         if code:
             raise RuntimeError(f"could not fetch {url}: {out[-300:]}")
     return d
@@ -1368,8 +1384,7 @@ def pin_refs(plan_, order):
             if src.get("commitSha") and SHA_RE.match(str(src["commitSha"])) and p["repoUrl"] == item_repo(src) and ref in (src.get("ref") or "main", "HEAD"):
                 sha = src["commitSha"]
             else:
-                code, out = sh(["git", "-C", str(repo_cache(safe_url(p["repoUrl"]))), "rev-parse", "--verify", "-q", "--end-of-options",
-                                f"{safe_ref(ref)}^{{commit}}"])
+                code, out = git(repo_cache(safe_url(p["repoUrl"])), "rev-parse", "--verify", "-q", "--end-of-options", f"{safe_ref(ref)}^{{commit}}")
                 sha = out.strip() if code == 0 else None
             if sha:
                 p["pinnedFrom"], p["ref"] = ref, sha
@@ -1394,10 +1409,11 @@ def child_env(for_claude=False, **extra):
             if for_claude and k in CLAUDE_ENV_KEEP:
                 env[k] = v
             continue
-        if SECRET_ENV_RE.search(k) and not k.startswith("GIT_CONFIG_"):
+        if k in GIT_REPO_ENV or SECRET_ENV_RE.search(k) and not k.startswith("GIT_CONFIG_"):
             continue
         env[k] = v
-    env.update(GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1", PATH=f"{BIN}:{RUNNER_BIN}:{HOME}/.cargo/bin:{env.get('PATH', '')}")
+    env.update(GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1", GIT_CEILING_DIRECTORIES=os.pathsep.join(sorted(map(str, {*GIT_CEILINGS, CACHE}))),
+               PATH=f"{BIN}:{RUNNER_BIN}:{HOME}/.cargo/bin:{env.get('PATH', '')}")
     env.update({k: str(v) for k, v in extra.items()})
     return env
 
@@ -1754,7 +1770,8 @@ def claude(run, name, prompt, cwd, add_dirs=(), timeout=3600, phase=None):
     if not claude_cli:
         run.fail("This box's runner can't find the claude CLI (not on PATH or in ~/.local/bin), so no agent could run")
     require_sandbox(run)
-    env = child_env(for_claude=True, AGENT_BOX_SETTINGS_DIR=run.test_dir)  # a bare `abx` never reaches the real app
+    env = child_env(for_claude=True, AGENT_BOX_SETTINGS_DIR=run.test_dir,  # a bare `abx` never reaches the real app
+                    **({"CARGO_TARGET_DIR": target_dir(run)} if phase in ("adapt", "verify") else {}))
     # Not bypassPermissions: it approves every domain the sandbox asks about; acceptEdits keeps the allowlist.
     # No project settings or MCP servers: a checkout's .claude/settings.json hooks and .mcp.json would run unsandboxed.
     cmd = [claude_cli, "-p", "--permission-mode", "acceptEdits", "--output-format", "json",
@@ -1827,6 +1844,142 @@ def read_json_file(path):
 
 
 # ---------------------------------------------------------------- plan
+
+def direct_plan(run):
+    """The plan without the planning agent when the order leaves nothing to decide: every item has a recorded package
+    with behavior checks, no note, nothing refused, and no script or patch entry the box already has. Else None. A remote
+    runner goes by the box facts in its claim, never its own settings."""
+    box, order = run.box, run.order
+    if (order.get("userPreferences") or "").strip():
+        return None
+    core = order.get("runnerBase") or box.core_sha()
+    if order.get("runnerBase"):
+        facts = (order.get("runnerBox") or {}).get("settingsSummary") or {}
+        have = [facts.get("scripts"), facts.get("settingsPatchIds")]
+        if not all(isinstance(x, list) for x in have):
+            return None
+    else:
+        have = [box.scripts(), box.settings_summary().get("patch_ids") or []]
+    have_scripts, have_ids = (set(map(str, x)) for x in have)
+    items, steps = [], []
+    for it in order.get("items") or []:
+        pieces, checks, pkg = published(it, core)
+        if not pkg["packaged"] or pkg["refused"] or not pieces or not checks or len(checks) != len(pkg["behaviorChecks"]) \
+                or (it.get("note") or "").strip():
+            return None
+        ids = {entry_id(e) for pc in pieces if pc.get("kind") == "settings_patch" for e in pc.get("entries") or []} - {None}
+        if any(pc.get("kind") == "script" and pc.get("name") in have_scripts for pc in pieces) or ids & have_ids:
+            return None
+        items.append({"slug": it.get("slug"), "pieces": pieces, "checks": checks, "dropped": [], "risks": [],
+                      **({"writtenOn": pkg["variant"]["coreSha"]} if pkg["variant"] else {})})
+        steps.append({"item": it.get("slug"), "action": "apply its pieces as published", "why": "its package says exactly what to apply"})
+    if not items:
+        return None
+    for it in items:
+        it["pieces"] = [check_piece(pc) for pc in it["pieces"]]
+    titles = ", ".join(str(it.get("title") or it.get("slug")) for it in order.get("items") or [])
+    says = " ".join(str(item_package(it, core)["behaviorSummary"]) for it in order.get("items") or []).strip()
+    p = {"summary": f"This box gets {titles}" + (f": {says}" if says else ""), "steps": steps, "items": items, "direct": True}
+    try:
+        pin_refs(p, order)
+    except RuntimeError as e:  # a repo it can't fetch: the full plan says so
+        run.log(f"no direct plan: {e}")
+        return None
+    p["coreSha"] = core
+    run.save("plan.json", p)
+    run.log("planned from the listing's package (no planning agent)")
+    run.set("plan_ready", p["summary"][:600], plan={"summary": p["summary"][:600], "steps": steps})
+    return p
+
+
+def published(item, core):
+    """(pieces, checks, package) of a listing as published for this core: its accepted variant's pieces, else its own."""
+    pkg = item_package(item, core)
+    return (pkg["variant"] or {}).get("pieces") or pkg["pieces"], plan_checks(pkg["behaviorChecks"]), pkg
+
+
+def package_key(pieces, checks):
+    """What a pass is a pass of: the pieces as they go in (scripts by their text, since a branch can move under one
+    revision) and what each check asks for (an owner can edit checks without a new revision)."""
+    rows = [{k: v for k, v in p.items() if k not in ("item", "pinnedFrom", *(("ref", "path", "repoUrl") if p.get("kind") == "script" else ()))}
+            for p in with_sources(pieces)]
+    rows += [{"check": c.get("id"), "setup": c.get("setup") or "", "expect": c.get("expect"), "screenshot": bool(c.get("screenshot"))} for c in checks]
+    return sha256_text("\n".join(sorted(json.dumps(r, sort_keys=True) for r in rows)))
+
+
+def passes_file(box):
+    """Every full pass this box proved itself. Nothing a listing or another runner sends is ever written here."""
+    return box.runs / "passes.json"
+
+
+def planned_item(plan_, item):
+    return next((i for i in plan_.get("items") or [] if i.get("slug") == item.get("slug")), {})
+
+
+def prior_pass(run, plan_):
+    """(slug, pass) per item when this box itself already passed every check of exactly this plan's pieces, at this
+    revision and on this core (passes.json); else None. The store's `verified` runs never count: they are what some
+    runner or other box said. Nor does anything on a remote runner, or in a fix round (the box saw those checks fail)."""
+    if run.order.get("runnerBase") or run.order.get("fix") or skipped_of(plan_):
+        return None
+    core, out = run.report.get("baseCommitSha") or run.box.core_sha(), []
+    for it in run.order.get("items") or []:
+        mine = planned_item(plan_, it)
+        try:
+            want = [it.get("itemType"), it.get("slug"), str(item_revision(it) or ""), core, package_key(mine.get("pieces") or [], mine.get("checks") or [])]
+        except RuntimeError:
+            return None
+        hit = next((v for v in read_json_file(passes_file(run.box)) or [] if [v.get(k) for k in ("itemType", "slug", "revision", "coreSha", "key")] == want), None)
+        if noted(run.order, it) or not want[2] or not mine.get("checks") or not hit:
+            return None
+        out.append((it.get("slug"), hit))
+    return out or None
+
+
+def record_pass(run, plan_, changed):
+    """After the checks passed here: when an item went through whole and exactly as published, that is a full pass of
+    its revision on this core. It goes in passes.json, so this box needn't run those checks again, and to the store as
+    the listing's check (which it keeps only from the listing owner's box). `changed` says an agent adapted or fixed
+    something. An adapted, partial or skipped-check result is none, and neither is another runner's."""
+    order, box, core = run.order, run.box, run.report.get("baseCommitSha")
+    run.report["asPublished"] = False
+    if changed or not core or order.get("runnerBase") or order.get("fix") or run.check_only or order.get("via") == "apply" \
+            or run.report.get("pendingChecks") or skipped_of(plan_):
+        return run.save("report.json", run.report)
+    ran = [c for c in run.report.get("checks") or [] if c.get("passed") is True]
+    final, whole = load_pieces(run), []
+    for it in order.get("items") or []:
+        slug, (pieces, checks, pkg), mine = it.get("slug"), published(it, core), planned_item(plan_, it)
+        ids = {c["id"] for c in checks}
+        went_in = [p for p in final if p.get("item") == slug] + [p for p in mine.get("pieces") or [] if p.get("kind") == "commits"]
+        try:
+            key = package_key(pieces, checks)
+            same = key == package_key(went_in, [c for c in mine.get("checks") or [] if c.get("id") in ids])
+        except RuntimeError:
+            key, same = None, False
+        full = [c for c in ran if c.get("item") == slug and (c.get("id") in ids or not ids)]
+        if noted(order, it) or pkg["refused"] or (pkg["packaged"] and not same) or not full or ids - {c.get("id") for c in full}:
+            run.log(f"not a full pass of {slug} as published, so it is not recorded as one")
+            continue
+        whole.append(slug)
+        rev, kind = item_revision(it), it.get("itemType")
+        if not (rev and same and ids and pkg["packaged"] and kind in ("feature", "engine_update")):
+            continue
+        rec = {"itemType": kind, "slug": slug, "revision": str(rev), "coreSha": core, "key": key, "at": now(), "order": run.id,
+               "checks": [{"id": c["id"], "passed": True, "note": _txt(c.get("note"), 2000), "mediaIds": c.get("mediaIds") or []} for c in full]}
+        write_json(passes_file(box), [*(read_json_file(passes_file(box)) or []), rec][-200:])
+        if not (run.store and run.store.token) or order.get("localOnly"):
+            continue
+        try:
+            r = run.store.action("report_install_check", listing={"itemType": kind, "slug": slug}, revision=str(rev), coreSha=core, status="passed",
+                                 checks=[{"id": c["id"], "passed": True, "note": c["note"], **({"mediaId": c["mediaIds"][0]} if c["mediaIds"] else {})}
+                                         for c in rec["checks"]])
+            run.log(f"recorded as {slug}'s check on {core[:12]}: {'kept' if (r or {}).get('recorded') else (r or {}).get('note', 'not kept')}")
+        except Exception as e:  # noqa: BLE001
+            run.log(f"could not record the check: {e}")
+    run.report["asPublished"] = len(whole) == len(order.get("items") or []) > 0
+    run.save("report.json", run.report)
+
 
 def plan(run, force=False):
     existing = run.load("plan.json")
@@ -2015,7 +2168,7 @@ def resolve_source(piece):
         return piece["source"]
     check_piece(piece)
     mirror = repo_cache(piece["repoUrl"])
-    code, out = sh(["git", "-C", str(mirror), "show", "--end-of-options", f"{piece.get('ref') or 'HEAD'}:{piece['path']}"])
+    code, out = git(mirror, "show", "--end-of-options", f"{piece.get('ref') or 'HEAD'}:{piece['path']}")
     if code:
         raise RuntimeError(f"{piece['path']} is not in {piece['repoUrl']} at {piece.get('ref')}")
     return out + ("\n" if not out.endswith("\n") else "")
@@ -2162,11 +2315,12 @@ def already_in(wt, sha):
     code, diff = git(wt, "diff", "--binary", "--end-of-options", f"{safe_sha(sha)}^1", sha, "--")
     if code or not diff.strip():
         return False
-    return sh(["git", "-C", str(wt), "apply", "--check", "-R", "-"], input=diff + "\n")[0] == 0
+    return git(wt, "apply", "--check", "-R", "-", input=diff + "\n")[0] == 0
 
 
 def unmerged(wt):
-    return [x for x in git(wt, "diff", "--name-only", "--diff-filter=U")[1].splitlines() if x]
+    code, out = git(wt, "diff", "--name-only", "--diff-filter=U")
+    return [] if code else [x for x in out.splitlines() if x]
 
 
 def apply_commits(run, plan_):
@@ -2223,11 +2377,10 @@ def apply_commits(run, plan_):
     return applied, failed
 
 
-def engine_changed(run):
-    """Whether the checkout changes engine code against the box's own build (else that build serves its checks)."""
+def engine_changed(run, against=None):
+    """Whether the checkout's engine code differs from `against` (by default the box's main, which its own build is of)."""
     wt = run.worktree  # the working tree, not HEAD: adaptation agents stage their edits and the runner commits later
-    ref = (run.report.get("baseCommitSha") if run.order.get("runnerBase") else None) or run.box.main_branch()
-    return (git(wt, "diff", "--quiet", ref, "--", "rust")[0] != 0
+    return (git(wt, "diff", "--quiet", against or run.box.main_branch(), "--", "rust")[0] != 0
             or bool(git(wt, "ls-files", "--others", "--exclude-standard", "--", "rust")[1].strip()))
 
 
@@ -2237,26 +2390,56 @@ def build_command(run):
     return f"`{run.worktree}/rust/check-mac.sh` (a macOS type-check from Linux; this runner can't build a.box)"
 
 
+def target_dir(run):
+    """Where a checkout's engine builds go. This box's own checkouts share one cargo target, so a build reuses the last
+    one's work; another runner's result keeps to its worktree, so nothing it builds is taken for a later order's. Both
+    keep rust/target/release in the path, which instance guards match."""
+    return run.worktree / "rust/target" if run.order.get("via") == "apply" else CACHE / "checkout-build/rust/target"
+
+
+def build_binary(run):
+    """The agent-box binary the test instance runs: the box's own build while the checkout changes no engine code."""
+    if (run.dir / "box-build").exists() and not engine_changed(run):
+        return run.box.repo / "rust/target/release/agent-box"
+    return target_dir(run) / "release/agent-box"
+
+
+def use_box_build(run):
+    """No engine change against the box's main: the test instance runs the box's own build, and nothing compiles. Read
+    from the worktree, not from what a plan or another runner says it changed."""
+    if not (run.box.repo / "rust/target/release/agent-box").exists() or engine_changed(run):
+        return False
+    (run.dir / "box-build").write_text(run.box.core_sha() + "\n")
+    run.log(f"no engine change: testing on this box's own build of {run.box.core_sha()[:12]} (nothing to compile)")
+    return True
+
+
 def build(run):
     """Builds the checkout where a.box can run; elsewhere type-checks it for macOS and compiles its scripts to wasm.
     A checkout with no engine change against the box's main uses the box's own build."""
     caps = capabilities(run.box.repo)
-    if not engine_changed(run) and ("build_abox" not in caps or (run.box.repo / "rust/target/release/agent-box").exists()):
-        run.log("no engine change; the box's own build serves")
-        return compile_scripts(run) if "build_abox" not in caps else (True, "")
+    (run.dir / "box-build").unlink(missing_ok=True)
     if "build_abox" not in caps:
-        return check_elsewhere(run, caps)
-    wt = run.worktree
-    rel = wt / "rust/target/release"
+        if engine_changed(run, run.report.get("baseCommitSha") if run.order.get("runnerBase") else None):
+            return check_elsewhere(run, caps)
+        run.log("no engine change; the box's own build serves")
+        return compile_scripts(run)
+    if use_box_build(run):
+        return True, ""
+    wt, target = run.worktree, target_dir(run)
+    rel = target / "release"
     if not rel.exists():
         src = next((p for p in (run.box.repo / "rust/target/release", DEFAULT_REPO / "rust/target/release") if p.exists()), None)
         if src:
-            (wt / "rust/target").mkdir(parents=True, exist_ok=True)
+            target.mkdir(parents=True, exist_ok=True)
             sh(["cp", "-cR", str(src), str(rel)], timeout=1800)
-    env = child_env()
+    (rel / "agent-box").unlink(missing_ok=True)  # a build that fails leaves no binary, rather than an earlier order's
+    env = child_env(CARGO_TARGET_DIR=target)
     run.log("building (cargo build --release -p agent-box-app)")
+    t0 = time.time()
     code, out = sh(jailed(run, cargo("build", "--release", "-p", "agent-box-app", "--message-format", "short"), cwd=wt / "rust"), cwd=wt / "rust",
                    env=env, timeout=3600)
+    run.log(f"build {'ok' if code == 0 else 'failed'} in {time.time() - t0:.0f}s")
     (run.dir / "build.log").write_text(out)
     errors = "\n".join(l for l in out.splitlines() if "error" in l)[-6000:] or out[-4000:]
     return code == 0, errors
@@ -2404,14 +2587,15 @@ def sb_paths(dirs=(), files=()):
 
 def instance_profile(run):
     """sandbox-exec rules for a test instance: the listing code under test (scripts, shell actions) runs as you, but
-    can't read your settings dir (store.json), backups or credentials, nor write your agent-box checkout."""
-    return f"(version 1)(allow default)(deny file-read* file-write* {sb_paths(*hidden_paths(run.box))})(deny file-write* {sb_paths([run.box.repo])})"
+    can't read your settings dir (store.json), backups or credentials, nor write your agent-box checkout or the box's record of passed checks."""
+    return (f"(version 1)(allow default)(deny file-read* file-write* {sb_paths(*hidden_paths(run.box))})"
+            f"(deny file-write* {sb_paths([run.box.repo], [passes_file(run.box)])})")
 
 
 def build_profile(run):
     """sandbox-exec rules for building a checkout (build scripts and proc macros run as you): what a test instance may
     not touch, and no writes to shell startup files, LaunchAgents or git config either."""
-    rc = [HOME / f for f in (".zshrc", ".zprofile", ".zshenv", ".zlogin", ".bashrc", ".bash_profile", ".profile", ".gitconfig")]
+    rc = [passes_file(run.box)] + [HOME / f for f in (".zshrc", ".zprofile", ".zshenv", ".zlogin", ".bashrc", ".bash_profile", ".profile", ".gitconfig")]
     return (f"(version 1)(allow default)(deny file-read* file-write* {sb_paths(*hidden_paths(run.box))})"
             f"(deny file-write* {sb_paths([run.box.repo, HOME / 'Library/LaunchAgents', HOME / '.config/git'], rc)})")
 
@@ -2444,9 +2628,7 @@ def wait_instance_slot(run):
 def start_instance(run, before=False):
     stop_instance(run)
     wait_instance_slot(run)
-    binary = (run.box.repo if before else run.worktree) / "rust/target/release/agent-box"
-    if not before and not binary.exists() and not engine_changed(run):
-        binary = run.box.repo / "rust/target/release/agent-box"  # scripts and settings only: the box's own build
+    binary = run.box.repo / "rust/target/release/agent-box" if before else build_binary(run)
     settings = run.before_dir if before else run.test_dir
     if not binary.exists():
         return None, f"no build at {binary}"
@@ -2727,7 +2909,7 @@ def merge_text(ours, base, theirs):
         for name, text in (("ours", ours), ("base", base), ("theirs", theirs)):
             (Path(d) / name).write_text(text)
             paths.append(str(Path(d) / name))
-        code, out = sh(["git", "merge-file", "-p", *paths])
+        code, out = git(d, "merge-file", "-p", *paths)
     return out.rstrip() + "\n" if code == 0 else None
 
 
@@ -3045,7 +3227,7 @@ Settings-side pieces of the NEW version (edit these files; they are what gets in
 A copy of the box's settings (read only, for reference): {run.before_dir}  (SETTINGS.md there documents settings, actions, script API)
 
 {UNTRUSTED_NOTE}
-
+{jail_note(run)}
 <untrusted_listing_data>
 The update: {json.dumps({k: plan_[k] for k in ('summary', 'items') if k in plan_}, indent=2)[:20000]}
 </untrusted_listing_data>
@@ -3065,6 +3247,13 @@ What to do:
 Do not launch a.box, do not touch any settings dir, do not push, do not touch main."""
 
 
+def goes_in_whole(run):
+    """Whether an update leaves the listing's pieces in the box as published, with no change of the buyer's kept in them."""
+    base, theirs = (run.load("units.json") or {}).get("base") or {}, piece_units(load_pieces(run))[0]
+    ours = ours_units(run.box.settings, theirs)
+    return all(ours[k] in (v, base.get(k, MISSING)) for k, v in theirs.items())
+
+
 def run_change(box, run, args):
     """An update or remove order: planned without an agent, merged per piece, checked, adopted as an install is."""
     kind = order_kind(run.order)
@@ -3076,7 +3265,7 @@ def run_change(box, run, args):
     run.budget = Budget.for_run(box, args.budget)
     run.report["budget"] = run.budget.report()
     shutil.rmtree(run.shots, ignore_errors=True)
-    for f in [*run.agent_dir.glob("adapt-*.json"), *run.dir.glob("verify-*.json"), run.dir / "undo.json"]:
+    for f in [*run.agent_dir.glob("adapt-*.json"), *run.dir.glob("verify-*.json"), run.dir / "undo.json", run.dir / "box-build"]:
         f.unlink(missing_ok=True)
     for k in ("verified", "checks", "before", "after", "adaptations", "undo", "forcedUnits", "unitOutcomes", "verdict", "pendingChecks"):
         run.report.pop(k, None)
@@ -3098,11 +3287,14 @@ def run_change(box, run, args):
             run.fail(f"Could not take out the code {title} put in your box ({why}). Nothing in your box changed.")
     applied, failed = apply_commits(run, plan_) if kind == "update" else ([], [])
     ok, err = build(run) if not failed else (False, "")
-    conflicts, adaptations = run.report.get("conflicts") or [], []
+    conflicts, adaptations, adapted = run.report.get("conflicts") or [], [], False
     if kind == "remove" and not ok:
         last = err.strip().splitlines()[-1][:300] if err.strip() else "see build.log"
         run.fail(f"Without {title} your box no longer builds ({last}). Nothing in your box changed.")
     if conflicts or failed or not ok:
+        adapted = True
+        prep_test_settings(run, run.before_dir, with_pieces=False)
+        run.agent_dir.mkdir(exist_ok=True)
         mine = [k for k in conflicts if k not in (run.report.get("ownConflicts") or [])]
         run.set("adapting", "Merging the new version with your changes" if mine else
                 "Carrying this box's adaptation into the new version" if conflicts else "Adapting the new version to your box")
@@ -3122,7 +3314,12 @@ def run_change(box, run, args):
         else:
             run.fail(f"The update does not build after {args.rounds} adaptation rounds. Nothing in your box changed.")
         commit_all(run, f"Adapt store order {run.short} to this box\n\n" + "\n".join(f"- {a.get('item')}: {a.get('note')}" for a in adaptations))
-    if checks_of(plan_):
+    passed = prior_pass(run, plan_) if kind == "update" and checks_of(plan_) and not adapted and not args.with_branch and goes_in_whole(run) else None
+    reused = reuse_checks(box, run, passed) if passed else None
+    if reused is not None:
+        results, fixes, before = reused, [], []
+        commit_all(run, f"Store order {run.short}: {plan_['summary']}")
+    elif checks_of(plan_):
         results, fixes, before = verify_loop(box, run, plan_, args)
     else:  # nothing the listing asks to see: the box must still build and start clean
         run.report["settingsHashAtCheck"] = settings_hash(box)
@@ -3201,13 +3398,14 @@ def cmd_run(box, run, args):
     prior = (run.report.get("budget") or {}).get("spent") or {}
     run.budget = Budget.for_run(box, args.budget, spent={"plan": prior["plan"]} if reuse_plan and prior.get("plan") else None)
     run.report["budget"] = run.budget.report()
-    plan_ = plan(run, force=args.replan)
+    direct = None if (reuse_plan or args.replan or order_kind(run.order) == "install_check") else direct_plan(run)
+    plan_ = direct or plan(run, force=args.replan)
     max_rounds = args.rounds
     run.set("applying", "Making your branch and applying the pieces", branch=run.branch)
     shutil.rmtree(run.shots, ignore_errors=True)
-    for f in [*run.agent_dir.glob("adapt-*.json"), *run.dir.glob("verify-*.json"), run.dir / "undo.json"]:
+    for f in [*run.agent_dir.glob("adapt-*.json"), *run.dir.glob("verify-*.json"), run.dir / "undo.json", run.dir / "box-build"]:
         f.unlink(missing_ok=True)
-    for k in ("verified", "checks", "before", "after", "adaptations", "undo", "pendingChecks", "skipped"):
+    for k in ("verified", "checks", "before", "after", "adaptations", "undo", "pendingChecks", "skipped", "asPublished"):
         run.report.pop(k, None)
     if skipped_of(plan_):
         run.report["skipped"] = skipped_of(plan_)
@@ -3228,19 +3426,35 @@ def cmd_run(box, run, args):
         run.fail(str(e))
     applied, failed = apply_commits(run, plan_) if not (seed and seed["branch"]) else ([], [])
     has_scripts = any(p.get("kind") == "script" for it in plan_["items"] for p in it.get("pieces") or [])
+    core, applied_at = run.report["baseCommitSha"], git(run.worktree, "rev-parse", "HEAD")[1].strip()
+    applied_pieces, unapplied = pieces_digest(run), bool(failed or args.with_branch)
+    passed_before = prior_pass(run, plan_) if plan_.get("direct") and not args.with_branch else None
     ok, err = build(run) if not failed else (False, "")
-    adaptations = []
-    same_core = has_scripts and written_on_core(plan_, run.order, box.core_sha())
+    adaptations, adapted = [], False
+    same_core = has_scripts and (bool(passed_before) or written_on_core(plan_, run.order, core))
+    if has_scripts and not same_core and ok and not failed and plan_.get("direct") and not run.order.get("fix") \
+            and "build_abox" in capabilities(box.repo):
+        run.set("adapting", "Loading its scripts on your core to see whether they need adapting")
+        problems = smoke(run)
+        if problems:
+            err = "The scripts load with these problems on this core:\n" + "\n".join(problems)[:4000]
+            ok = False  # the adapt agent gets them as the error to fix; the build itself is fine
+        else:
+            run.log("the scripts load cleanly on this core: no adaptation needed")
+            same_core = True
     if same_core and ok and not failed:
-        run.log(f"skipping adaptation: the scripts were written on this core ({box.core_sha()[:12]}) and it builds")
+        run.log(f"skipping adaptation: the scripts work on this core ({core[:12]}) and it builds")
     if failed or not ok or (has_scripts and not same_core) or run.order.get("fix"):
+        adapted = True
         run.set("adapting", "Adapting the pieces to your box" + (f" ({len(failed)} commit(s) did not apply cleanly)" if failed else ""))
+        prep_test_settings(run, run.before_dir, with_pieces=False)
+        run.agent_dir.mkdir(exist_ok=True)
         for r in range(1, max_rounds + 1):
             claude(run, f"adapt{r}", adapt_prompt(run, plan_, applied, failed, err if not ok else "", r, max_rounds, base),
                    cwd=run.worktree, add_dirs=[run.dir, CACHE, run.before_dir], timeout=args.agent_timeout, phase="adapt")
             res = read_json_file(run.agent_dir / f"adapt-{r}.json") or {}
             adaptations += [a for a in res.get("adaptations") or []]
-            ok, err = build(run)
+            ok, err = recheck(run)
             if ok:
                 break
             if run.budget.over("adapt"):
@@ -3252,8 +3466,18 @@ def cmd_run(box, run, args):
             run.fail(f"The checkout does not build after {max_rounds} adaptation rounds: {err.strip().splitlines()[-1][:300] if err.strip() else 'see build.log'}")
         commit_all(run, f"Adapt store order {run.short} to this box\n\n" + "\n".join(f"- {a.get('item')}: {a.get('note')}" for a in adaptations))
 
-    results, fixes, before = verify_loop(box, run, plan_, args)
+    reused = reuse_checks(box, run, passed_before) if passed_before and not adapted else None
+    if reused is not None:
+        results, fixes, before = reused, [], []
+    else:
+        results, fixes, before = verify_loop(box, run, plan_, args)
+    code, head = git(run.worktree, "rev-parse", "HEAD")
+    code_moved = code != 0 or head.strip() != applied_at
+    if not run.order.get("fix") and not (unapplied or code_moved or pieces_digest(run) != applied_pieces):
+        adaptations, fixes = [], []  # the agent looked and left everything as published
     finish_verified(run, plan_, results, adaptations + fixes, before)
+    if reused is None:
+        record_pass(run, plan_, changed=unapplied or code_moved or bool(adaptations or fixes))
     hand_off(box, run, args)
 
 
@@ -3302,6 +3526,33 @@ def reuse_worktree(run, base):
     git(wt, "clean", "-fdq")
     no_push(box.repo, wt)
     return base
+
+
+def reuse_checks(box, run, passed):
+    """This box already passed the checks for this revision on this core (prior_pass): no verify agent, only the agent-free load test (the
+    pieces start in a test copy of today's box with no new problems). None when that test finds problems."""
+    run.report["settingsHashAtCheck"] = settings_hash(box)
+    run.set("verifying", "Its checks already passed on this core; loading it in a test copy of your box")
+    problems = smoke(run)
+    if problems:
+        run.log(f"load test found problems, so running the checks after all: {'; '.join(problems)[:300]}")
+        return None
+    run.log("reused the checks that passed on this core: " + ", ".join(f"{slug} ({v.get('at')})" for slug, v in passed))
+    return [{"item": slug, "id": c.get("id"), "passed": True,
+             "note": (f"Passed on core {str(v.get('coreSha'))[:12]} for this revision ({str(v.get('at'))[:10]}); "
+                      f"it loads cleanly in your box. " + str(c.get("note") or ""))[:2000],
+             "mediaIds": c.get("mediaIds") or []}
+            for slug, v in passed for c in v.get("checks") or [] if isinstance(c, dict)]
+
+
+def recheck(run):
+    """After an adaptation round: a build, and when that is the box's own build (no engine change) the pieces' load
+    test on it, which is what sent a scripts-and-settings order to the agent."""
+    ok, err = build(run)
+    if not ok or not (run.dir / "box-build").exists():
+        return ok, err
+    problems = smoke(run)
+    return not problems, "\n".join(problems)
 
 
 def written_on_core(plan_, order, core):
@@ -3491,7 +3742,7 @@ def report_checks(run, results):
     for c in results:
         shots = [Path(s) for s in c.get("screenshots") or [] if Path(s).exists()]
         out.append({"item": c.get("item"), "id": c.get("id"), "passed": bool(c.get("passed")), "note": c.get("note"),
-                    "mediaIds": [m for m in (upload(run, s, f"{c.get('id')}: {c.get('note', '')}") for s in shots) if m],
+                    "mediaIds": list(c.get("mediaIds") or []) + [m for m in (upload(run, s, f"{c.get('id')}: {c.get('note', '')}") for s in shots) if m],
                     "screenshots": [str(s) for s in shots]})
     return out
 
@@ -4663,20 +4914,32 @@ def cmd_install_check(box, store, args):
             ("commitSha", "commitShas", "codeLocations", "settingsPatch", "scriptSource", "install") if k in listing}}
     order = {"id": f"install-check-{slugify(slug, 30)}", "items": [item], "userPreferences": "", "localOnly": True, "kind": "install_check"}
     shutil.rmtree(box.runs / short_id(order["id"]), ignore_errors=True)
+    inst = item.get("install") or {}
     run = Run(box, order, store=None)
     run.activity_store = store if store.ok else None
-    inst = item.get("install") or {}
     refused = []
     pieces = checked_pieces(inst.get("pieces"), refused)
-    if pieces and inst.get("behaviorChecks") and not refused:
-        seed_plan(run, item, pieces, inst["behaviorChecks"], "for its owner")
+    checks, done = plan_checks(inst.get("behaviorChecks")), None
+    if pieces and checks and not refused:
+        seed_plan(run, item, pieces, checks, "for its owner")
+        if getattr(args, "revision", None) in (None, inst.get("revision")) and not args.with_branch:
+            done = prior_pass(run, run.load("plan.json"))
     args.no_adopt = True
-    try:
-        cmd_run(box, run, args)
-    except SystemExit:
-        pass
+    if done:  # this box already passed this revision on this core: close the check with that run instead of another
+        write_pieces(run, run.load("plan.json"))
+        run.report.update(verified=True, asPublished=True, baseCommitSha=box.core_sha(), checks=[{**c, "item": slug} for c in done[0][1]["checks"]])
+        run.set("verified", f"This box already passed it on core {box.core_sha()[:12]} ({done[0][1]['at']})", local=True)
+    else:
+        try:
+            cmd_run(box, run, args)
+        except SystemExit:
+            pass
     rep = run.load("report.json") or {}
-    passed = bool(rep.get("verified")) and rep.get("status") != "failed"
+    # Only a run of everything as published passes: one that had to be adapted says the published revision needs it, and
+    # goes to the owner as a variant.
+    passed = bool(rep.get("verified")) and rep.get("status") != "failed" and bool(rep.get("asPublished"))
+    if rep.get("verified") and not passed:
+        rep["message"] = "Its checks passed, but not as published: " + ("it was adapted to this core" if rep.get("adaptations") else "not all of it ran here")
     print(json.dumps({"listing": slug, "status": rep.get("status"), "message": rep.get("message")}, indent=2))
     if claim is not None and store.runner() and not args.no_report:
         report_install_check_result(box, store.runner(), run, rep, passed, args.check_id)
@@ -4877,7 +5140,7 @@ def publish_source(box, args):
         src = {"repo": box.repo, "dir": None, "branch": args.branch, "tip": tip}
     else:
         d = Path(args.worktree or os.getcwd()).expanduser().resolve()
-        code, top = git(d, "rev-parse", "--show-toplevel")
+        code, top = git(d, "rev-parse", "--show-toplevel", walk_up=True)
         if code:
             raise Refused(f"{d} is not a git checkout")
         top = Path(top.strip())
@@ -4993,7 +5256,7 @@ def src_text(src, path, at=None):
     if at is None and src.get("dir"):
         f = Path(src["dir"]) / path
         return f.read_text() if f.is_file() else None
-    code, out = sh(["git", "-C", str(src["repo"]), "show", "--end-of-options", f"{at or src['tip']}:{path}"])
+    code, out = git(src["repo"], "show", "--end-of-options", f"{at or src['tip']}:{path}")
     return out if code == 0 else None
 
 
@@ -5755,6 +6018,38 @@ def publish_waiting(box):
     return False
 
 
+def yield_install_check(box, store):
+    """A background install check gives way to a person's order or Undo: it stops, its test instance with it, and its
+    claim goes back to the store's queue at its old place, so it runs again once the box is free."""
+    s = read_json_file(box.runs / "spawned.json") or {}
+    pid = int(s.get("pid") or 0)
+    if s.get("kind") != "install_check" or not alive(pid) or " install-check " not in sh(["ps", "-o", "command=", "-p", str(pid)])[1]:
+        return None  # nothing to give way, or a record of a finished check whose pid is another process by now
+    try:
+        os.killpg(pid, signal.SIGTERM)
+        for _ in range(40):
+            if not alive(pid):
+                break
+            time.sleep(0.25)
+        else:
+            os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    d = box.runs / str(s.get("order") or "")
+    if s.get("order") and d.is_dir():
+        stop_instance(types.SimpleNamespace(dir=d, box=box))
+        st = read_json_file(d / "status.json") or {}
+        write_json(d / "status.json", {**st, "status": "yielded", "message": "Gave way to your order; it runs again once the box is free",
+                                       "at": now()})
+    if s.get("checkId"):
+        try:
+            store.action("release_install_check", checkId=s["checkId"])
+        except Exception as e:  # noqa: BLE001
+            print(f"store-checkout: release_install_check: {e}", file=sys.stderr)
+    (box.runs / "spawned.json").unlink(missing_ok=True)
+    return s.get("order")
+
+
 def next_work(box, store, facts=True):
     """One claim-and-start. As a box (box token): an undo the store asked for, else a runner's result to apply
     (`next_apply`). Then as this box's runner (runner token): `claim` the next order or install check assigned to it.
@@ -5849,7 +6144,7 @@ def start_install_check(box, c):
     rev = ["--revision", check["revision"]] if re.match(r"^[0-9a-f]{6,64}$", str(check.get("revision"))) else []
     pid = spawn_detached(runner_argv(box) + ["install-check", slug, "--check-id", check["id"], "--claim-file", str(claim_file), *rev],
                          box.runs / short / "runner.log")
-    write_json(box.runs / "spawned.json", {"pid": pid, "order": short, "kind": "install_check", "at": now()})
+    write_json(box.runs / "spawned.json", {"pid": pid, "order": short, "kind": "install_check", "at": now(), "checkId": check["id"]})
     return {"started": "install-check", "listing": slug, "pid": pid}
 
 
@@ -6243,6 +6538,13 @@ def cmd_listen(box, args):
             elif name in ("order", "undo", "update", "apply"):
                 pending, pending_why, pending_at = True, {"event": name, "orderId": payload.get("orderId")}, t
                 log(f"event {name} {payload.get('orderId') or ''}")
+                try:
+                    gave = yield_install_check(box, store) if store is not None else None
+                except Exception as e:  # noqa: BLE001
+                    gave = None
+                    log(f"yield: {e}")
+                if gave:
+                    log(f"install check {gave} gave way to the {name}")
                 save(lastEventAt=now())
             elif name == "revoked":
                 drop("revoked", lastError="Disconnected from store: this box's token was revoked")
@@ -6321,8 +6623,8 @@ def core_clone(dest, source=None):
         return "kept"
     dest.parent.mkdir(parents=True, exist_ok=True)
     local = source and (Path(source) / ".git").exists()
-    code, out = sh(["git", "clone", "-q", "--no-checkout", *(["--local", str(source)] if local else [CORE_REPO_URL]), str(dest)],
-                   timeout=1800)
+    code, out = git(dest.parent, "clone", "-q", "--no-checkout", *(["--local", str(Path(source).resolve())] if local else [CORE_REPO_URL]), str(dest),
+                    timeout=1800)
     if code:
         die(f"could not clone agent-box core into {dest}: {out[-300:]}")
     git(dest, "remote", "set-url", "origin", CORE_REPO_URL)
