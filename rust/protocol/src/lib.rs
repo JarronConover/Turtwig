@@ -7,6 +7,9 @@ use std::collections::HashMap;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/** `Configure.host_exec` from an app that answers `Event::HostExecOffer` with `Call::HostExecAck`. */
+pub const HOST_EXEC_ACKS: u32 = 1;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {
     pub id: u64,
@@ -100,6 +103,8 @@ pub enum Call {
         #[serde(default)]
         env: Option<HashMap<String, String>>,
     },
+    /** An app can take the offered `req_id` (`Event::HostExecOffer`); the daemon then sends it the request. */
+    HostExecAck { req_id: String },
     /** Reply from `a.box.app` carrying the completed result of an `Event::HostExecRequest`. */
     HostExecReply {
         req_id: String,
@@ -137,6 +142,9 @@ pub enum Call {
         own: Option<Value>,
         #[serde(default)]
         app: Option<String>,
+        /** `HOST_EXEC_ACKS` from an app that answers `Event::HostExecOffer`; 0 from older apps. */
+        #[serde(default)]
+        host_exec: u32,
     },
     /** Scrolls a terminal's tmux history without tmux mouse mode: positive lines go back (entering copy
     mode), negative come forward; 0 leaves copy mode. */
@@ -436,6 +444,9 @@ pub enum Event {
     TermExit { term_id: u64 },
     /** An action an agent on this machine asked the app to run (its settings folder's run.json). */
     AppAction { action: Value },
+    /** Asks an app whether it can take request `req_id`, before the command itself goes to one app only. Sent
+    only to apps that answer it (`Configure.host_exec`). */
+    HostExecOffer { req_id: String },
     /** Cross-host command execution request relayed through the connected `a.box` app. */
     HostExecRequest {
         req_id: String,

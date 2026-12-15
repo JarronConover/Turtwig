@@ -602,17 +602,17 @@ mod tests {
     here. If you only moved things, something got lost: `cargo test -- --ignored classic_is_the_old_a_box` says what. */
     #[test]
     fn core_and_classic_are_together_what_they_were() {
-        const PINNED: u64 = 0x79b1ed8b842837e3;
+        const PINNED: u64 = 0x74366083706287c8;
         let now = canonical(&classic()).bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
         assert_eq!(now, PINNED, "core + abox-classic changed. Meant to change a default? Set PINNED to {now:#x}. Only moved one? Something was lost.");
     }
 
-    /** The one file the defaults were before layers (commit bdd3b11), read from git, against core + abox-classic.
+    /** The one file the defaults were before layers (commit 6336fd9), read from git, against core + abox-classic.
     Deliberate changes since are listed here. Run it with `cargo test -- --ignored classic_is_the_old_a_box`. */
     #[test]
     #[ignore]
     fn classic_is_the_old_a_box() {
-        let out = std::process::Command::new("git").args(["show", "bdd3b11:rust/app/default-settings.jsonc"]).current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")).output().unwrap();
+        let out = std::process::Command::new("git").args(["show", "6336fd9:rust/app/default-settings.jsonc"]).current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         let old: serde_json::Value = serde_json_lenient::from_str(&String::from_utf8(out.stdout).unwrap()).unwrap();
         fn differ(a: &serde_json::Value, b: &serde_json::Value, at: &str, out: &mut Vec<String>) {

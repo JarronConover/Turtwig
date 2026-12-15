@@ -1830,7 +1830,9 @@ impl Workspace {
                 if let Some(Value::Object(m)) = a.get("values") {
                     writes.extend(m.iter().map(|(k, v)| (keys(&Value::String(k.clone())), v.clone())));
                 }
-                let failed: Vec<String> = writes.iter().filter_map(|(k, v)| crate::settings::set_value(k, v).err().map(|e| format!("settings.set {}: {e:#}", k.join(".")))).collect();
+                let failed: Vec<String> = crate::workspace::OwnWrite::during(|| {
+                    writes.iter().filter_map(|(k, v)| crate::settings::set_value(k, v).err().map(|e| format!("settings.set {}: {e:#}", k.join(".")))).collect()
+                });
                 for e in &failed {
                     self.exprs.note(e.clone());
                 }
