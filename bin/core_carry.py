@@ -6,6 +6,7 @@ edit goes to the one place that still has the lines around it. What has no such 
 """
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -90,9 +91,9 @@ class Scratch:
         common = Path(git(checkout, "rev-parse", "--git-common-dir"))
         common = common if common.is_absolute() else checkout / common
         index = self.path / f"snapshot-{os.getpid()}"
-        index.write_bytes((gitdir / "index").read_bytes() if (gitdir / "index").exists() else b"")
-        if not index.stat().st_size:
-            index.unlink()
+        index.unlink(missing_ok=True)
+        if (gitdir / "index").exists():
+            shutil.copy2(gitdir / "index", index)  # with its time: git goes by it to tell a file that was just edited
         exclude = (common / "info/exclude").read_text() if (common / "info/exclude").exists() else ""
         new = git(checkout, "ls-files", "-o", "--exclude-standard", "-z", raw=True, GIT_OPTIONAL_LOCKS="0").decode(errors="surrogateescape").split("\0")
         big = [p for p in new if p and not (checkout / p).is_symlink() and (checkout / p).is_file() and (checkout / p).stat().st_size > BIG]
@@ -198,18 +199,22 @@ class Carry:
             marked = text
             if path == LOCKFILE:
                 return self.notes.append("rust/Cargo.lock comes from core; the build adds what your changes need to it.")
-        kept = dict(self.now)
-        lost = self.by_edit(path, to if core is not None else None, old, new) if old else [None]
-        if not lost:
+        lost = self.by_edit(path, to if core is not None else None, old, new) if old else None
+        if lost == []:
             return None
-        self.now = kept
-        self._texts = {}
-        self.moves.pop(path, None)
-        lines = [f"{h['at']}" for h in lost if h]
         why = "core changed the same lines" if core is not None else "core took this file apart, and these lines aren't in any one place now"
-        self.conflict(path, why + (f" (around your line{'s' if len(lines) > 1 else ''} {', '.join(lines[:6])})" if lines else ""), old, new, to=to,
-                      marked=self.s.put(marked) if marked is not None else None)
+        if lost:  # the edits that went in stay in; only the rest is left to settle
+            why += f" (around your line{'s' if len(lost) > 1 else ''} {', '.join(str(h['at']) for h in lost[:6])})"
+            new = (new[0], self.s.put(with_edits(was, lost)))
+            here_now = [h for h in lost if core is not None and self.is_in(h, to)]
+            marked = self.three_way(self.s.blob(self.at(to)[1]), was, with_edits(was, here_now))[1] if here_now else None
+        self.conflict(path, why, old, new, to=to, marked=self.s.put(marked) if marked is not None else None)
         return None
+
+    def is_in(self, hunk, path):
+        """Whether the lines an edit is about are in this file at all, so markers there make sense."""
+        want = [t.strip() for k, t in hunk["rows"] if k != "+" and len(t.strip()) > 3]
+        return not want or sum(t in self.lines(path)[1] for t in want) * 2 >= len(want)
 
     def three_way(self, core, was, mine):
         files = []
@@ -234,7 +239,7 @@ class Carry:
         lost, was = [], self.s.blob(old[1])
         for h in hunks(self.s.git("diff", "--no-color", "-U3", old[1], new[1], ok=(0, 1))):
             if here:  # this edit alone, where the file still is
-                clean, text = self.three_way(self.s.blob(self.at(here)[1]), was, alone(was, h))
+                clean, text = self.three_way(self.s.blob(self.at(here)[1]), was, with_edits(was, [h]))
                 if clean:
                     self.set(here, (self.at(here)[0], self.s.put(text)))
                     self.went(path, here)
@@ -314,13 +319,15 @@ def lead(text):
     return text[:len(text) - len(text.lstrip())]
 
 
-def alone(was, hunk):
-    """A file (bytes) with only this edit in it."""
+def with_edits(was, some):
+    """A file (bytes) with only these of its edits in it."""
     rows = was.split(b"\n")
-    new = [t.encode(errors="surrogateescape") for k, t in hunk["rows"] if k != "-"]
-    n = sum(1 for k, _ in hunk["rows"] if k != "+")
-    at = max(hunk["from"] - (1 if n else 0), 0)
-    return b"\n".join(rows[:at] + new + rows[at + n:])
+    for hunk in sorted(some, key=lambda h: -h["from"]):
+        new = [t.encode(errors="surrogateescape") for k, t in hunk["rows"] if k != "-"]
+        n = sum(1 for k, _ in hunk["rows"] if k != "+")
+        at = max(hunk["from"] - (1 if n else 0), 0)
+        rows[at:at + n] = new
+    return b"\n".join(rows)
 
 
 def hunks(patch):

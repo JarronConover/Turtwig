@@ -397,7 +397,7 @@ def split(box, args):
             if sha not in g["commits"]:
                 g["commits"].append(sha)
             kind, name = kinds[p]
-            touched.setdefault("settings" if kind == "script" else f"{kind}:{name}" if name else kind, []).append(p)
+            touched.setdefault(f"{kind}:{name}" if kind in ("extension", "package") else {"script": "settings", "yours": "other"}.get(kind, kind), []).append(p)
         real = {k: v for k, v in touched.items() if k != "generated"}
         if len(real) > 1:
             out["mixedCommits"].append({"sha": sha, "title": git(box.repo, "log", "-1", "--format=%s", sha), "parts": real})
