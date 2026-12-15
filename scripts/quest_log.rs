@@ -240,6 +240,22 @@ fn untitled(text: String) -> Value {
     json!({ "title": "", "text": text })
 }
 
+/** A sentence built here about one part, as its name over the rest: "The “X” part is live." is X, "Live." */
+fn titled(line: String) -> Value {
+    let named = line.split_once('“').and_then(|(before, rest)| rest.split_once('”').map(|(name, after)| (before.trim(), name, after.trim())));
+    let text = match named {
+        Some(("The", _, after)) => {
+            let after = after.strip_prefix("part ").unwrap_or(after);
+            let after = ["is ", "was "].iter().find_map(|w| after.strip_prefix(w)).unwrap_or(after);
+            let mut c = after.chars();
+            c.next().map(|first| first.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+        }
+        Some((before, _, after)) => format!("{}{after}", before.trim_end_matches(" about")),
+        None => return untitled(line),
+    };
+    json!({ "title": named.map(|n| n.1).unwrap_or(""), "text": text })
+}
+
 /** A sub-quest of a quest TJ paused: nothing moves, so only what waits for him still stands out. */
 fn pause(o: &mut Value, l: &Value, has_need: bool) {
     let phase = s(l, "phase");
@@ -329,7 +345,7 @@ fn journal(f: Option<&Value>, q: &Value, legs: &[&Value], objs: &[Value], names:
     };
     let next = match (fresh, list("next")) {
         (true, Some(v)) => v,
-        _ if paused.is_some() => paused.filter(|v| !v.is_empty()).unwrap_or_else(|| vec!["It picks up where it left off when you unpause it.".to_string()]).into_iter().map(untitled).collect(),
+        _ if paused.is_some() => paused.filter(|v| !v.is_empty()).unwrap_or_else(|| vec!["It picks up where it left off when you unpause it.".to_string()]).into_iter().map(titled).collect(),
         _ => {
             let mut v: Vec<String> = by.iter().filter(|l| !SHIPPED.contains(&s(l, "phase")) && s(l, "phase") != "queued").take(3).map(|l| named_line(l, &names(l))).collect();
             if let Some(l) = by.iter().find(|l| s(l, "phase") == "queued" && !s(l, "detail").to_lowercase().contains("cancel")) {
@@ -338,7 +354,7 @@ fn journal(f: Option<&Value>, q: &Value, legs: &[&Value], objs: &[Value], names:
                 }
             }
             v.retain(|x| *x != status);
-            v.into_iter().map(untitled).collect()
+            v.into_iter().map(titled).collect()
         }
     };
     let done = list("done").unwrap_or_else(|| {
@@ -364,7 +380,7 @@ fn journal(f: Option<&Value>, q: &Value, legs: &[&Value], objs: &[Value], names:
         if n > 5 {
             out.push(format!("And {} more finished pieces.", n - 5));
         }
-        out.into_iter().map(untitled).collect()
+        out.into_iter().map(titled).collect()
     });
     let mut log: Vec<(f64, String)> = q["log"]
         .as_array()
@@ -729,6 +745,48 @@ fn source_of(q: &Value, ctx: &Value) -> Value {
             "repo": pick(&[s(q, "repo"), s(&first, "repo"), &default_repo(ctx)]), "host": host })
 }
 
+/** The main chat `factory.open_main` goes to for a feature: scoped to it, not its orchestrator, running ones first. */
+fn feature_chat(fid: &str, ctx: &Value) -> Option<String> {
+    let scope = format!("feature:{fid}");
+    let features = ctx["factory"]["features"].as_array()?;
+    let orch = features.iter().find(|f| s(f, "id") == fid).map(|f| s(f, "orch_chat_id")).unwrap_or("");
+    let chats = ctx["chats"].as_array()?;
+    chats
+        .iter()
+        .filter(|c| (orch.is_empty() || s(c, "id") != orch) && s(c, "scope").split(',').any(|p| p.trim() == scope))
+        .max_by_key(|c| (c["alive"].as_bool() == Some(true), (c["last_activity"].as_f64().unwrap_or(0.0) * 1000.0) as i64))
+        .map(|c| s(c, "id").to_string())
+}
+
+/** A quest's main chat, if it has one. */
+fn quest_chat(id: &str, src: &Value, ctx: &Value) -> Option<String> {
+    let chat = if s(src, "source") == "feature" { feature_chat(&main_feature(id, ctx), ctx) } else { Some(s(src, "main_chat").to_string()) };
+    chat.filter(|c| !c.is_empty())
+}
+
+/** `quest_view` is the quest whose log shows in place of each chat, by chat id. Chats not in it show as chats. */
+fn set_view(chat: &str, quest: Option<&str>, ctx: &Value) {
+    let mut views = ctx["state"]["quest_view"].as_object().cloned().unwrap_or_default();
+    match quest {
+        Some(q) => views.insert(chat.to_string(), json!(q)),
+        None => views.remove(chat),
+    };
+    ab::set("quest_view", Value::Object(views));
+}
+
+fn tiles_on(ctx: &Value) -> bool {
+    ctx["state"]["tile_mode"].as_bool() != Some(false) && ctx["state"]["tiles"].is_array()
+}
+
+/** Whether TJ can see this chat's pane right now: its tile is on the open tab, or it's the chat that's showing. */
+fn on_screen(chat: &str, ctx: &Value) -> bool {
+    if !tiles_on(ctx) {
+        return s(&ctx["selected"]["chat"], "id") == chat;
+    }
+    let tab = s(&ctx["state"], "tile_active_tab");
+    ctx["state"]["tiles"].as_array().is_some_and(|a| a.iter().any(|t| s(t, "chat") == chat && s(t, "tab") == tab))
+}
+
 fn default_repo(ctx: &Value) -> String {
     ctx["settings"]["worktree"]["default_repo"].as_str().unwrap_or("redo").to_string()
 }
@@ -872,6 +930,26 @@ fn publish(ctx: &Value) {
     };
     let (mains, sides): (Vec<&Value>, Vec<&Value>) = quests.iter().filter(|q| tab_of(q) == tab).partition(|q| q["is_main"].as_bool() == Some(true));
     let current = quests.iter().find(|q| !open.is_empty() && s(q, "id") == open);
+    let views = &state["quest_view"];
+    let mut by_chat = json!({});
+    let mut pages = json!({});
+    let mut showing: Vec<String> = views.as_object().into_iter().flat_map(|m| m.values()).filter_map(Value::as_str).map(str::to_string).collect();
+    for q in quests.iter().filter(|q| s(q, "source") != "chat") {
+        let id = s(q, "id");
+        let Some(chat) = SRC.with(|m| m.borrow().get(id).and_then(|src| quest_chat(id, src, ctx))) else { continue };
+        // A part branched off a feature shares its main chat; the toggle goes to the feature's own log.
+        if q["virtual"].as_bool() != Some(true) || by_chat[&chat].is_null() {
+            by_chat[&chat] = json!(id);
+        }
+        if s(state, "quest_view_next") == id {
+            set_view(&chat, Some(id), ctx);
+            ab::set("quest_view_next", Value::Null);
+            showing.push(id.to_string());
+        }
+    }
+    for q in quests.iter().filter(|q| showing.iter().any(|id| id == s(q, "id"))) {
+        pages[s(q, "id")] = q.clone();
+    }
     ab::data(
         "questlog",
         json!({
@@ -887,6 +965,8 @@ fn publish(ctx: &Value) {
             },
             "quest": current,
             "is_open": current.is_some(),
+            "by_chat": by_chat,
+            "pages": pages,
         }),
     );
 }
@@ -919,41 +999,67 @@ fn init() {
         publish(&ctx);
     });
     ab::on("model", |_, ctx| publish(&ctx));
-    // Going to another chat puts the quest page away, so it never covers what TJ just opened.
-    ab::on("select", |_, ctx| {
-        if ctx["state"]["quest_pane_open"].as_bool() == Some(true) {
-            ab::set("quest_pane_open", false);
-        }
-    });
-
     ab::action("questlog.tab", |args, _| {
         if let Some(t) = args["tab"].as_str() {
             ab::set("questlog_tab", t);
         }
         publish(&ab::context());
     });
-    // Opens the quest's main chat, or with `page_only` its page over the chat pane.
+    // Goes to the quest's main chat, in its own tile when tiles are on. `log` true shows its quest log there,
+    // false its chat. Without it the chat shows, unless that pane is already on screen, which keeps what it shows.
     ab::action("questlog.open", |args, ctx| {
         let id = args["id"].as_str().unwrap_or("").to_string();
-        let page_only = args["page_only"].as_bool() == Some(true);
+        let log = args["log"].as_bool() == Some(true);
+        let keep = args["log"].is_null();
         ab::set("questlog_open", id.as_str());
-        ab::set("quest_pane_open", page_only);
         let src = SRC.with(|m| m.borrow().get(&id).cloned()).unwrap_or(Value::Null);
-        if !page_only && !src.is_null() && s(&src, "source") != "feature" {
-            if !s(&src, "main_chat").is_empty() {
-                let ch = s(&src, "main_chat");
-                ab::run(json!([{ "do": "chat.open", "chat": ch }, { "do": "chat.show", "chat": ch }]));
-            } else if !s(&src, "main_dir").is_empty() {
-                ab::run(json!({ "do": "chat.new", "dir": s(&src, "main_dir"), "name": format!("Main · {}", s(&src, "name")) }));
+        let chat = quest_chat(&id, &src, &ctx);
+        let feature = s(&src, "source") == "feature";
+        let fid = main_feature(&id, &ctx);
+        let name = if feature {
+            ctx["factory"]["features"].as_array().and_then(|a| a.iter().find(|f| s(f, "id") == fid)).map(|f| s(f, "name").to_string()).unwrap_or_default()
+        } else {
+            s(&src, "name").to_string()
+        };
+        if let Some(chat) = &chat {
+            if log {
+                set_view(chat, Some(&id), &ctx);
+            } else if !keep || !on_screen(chat, &ctx) {
+                set_view(chat, None, &ctx);
             }
-        } else if !page_only {
-            let fid = main_feature(&id, &ctx);
-            let name = ctx["factory"]["features"].as_array().and_then(|a| a.iter().find(|f| s(f, "id") == fid)).map(|f| s(f, "name").to_string()).unwrap_or_default();
-            if !fid.is_empty() {
+            if feature {
                 ab::run(json!({ "do": "factory.open_main", "feature": fid, "name": name }));
+            } else {
+                ab::run(json!([{ "do": "chat.open", "chat": chat }, { "do": "chat.show", "chat": chat }]));
+            }
+            // Its tile was closed while it stayed the selected chat, so going to it alone would change nothing.
+            if tiles_on(&ctx) && s(&ctx["selected"]["chat"], "id") == chat {
+                ab::run(json!({ "do": "tiles.open", "chat": chat }));
+            }
+        } else {
+            let start = if feature {
+                json!({ "do": "factory.open_main", "feature": fid, "name": name })
+            } else {
+                json!({ "do": "chat.new", "dir": s(&src, "main_dir"), "name": format!("Main · {name}") })
+            };
+            if feature || !s(&src, "main_dir").is_empty() {
+                let next = if log { json!(id) } else { Value::Null };
+                ab::run(json!({ "do": "confirm", "title": "Start a chat for this quest?", "text": "It doesn't have a main chat yet.", "confirm": "Start a chat", "cancel": "Not now",
+                    "then": [{ "do": "state.set", "key": "quest_view_next", "value": next }, start] }));
             }
         }
         publish(&ab::context());
+    });
+    // The toggle in a quest's pane: its chat, or its log in the same place.
+    ab::action("questlog.view", |args, ctx| {
+        let chat = s(&args, "chat");
+        if chat.is_empty() {
+            return;
+        }
+        let quest = s(&args, "quest");
+        set_view(chat, Some(quest).filter(|q| !q.is_empty()), &ctx);
+        publish(&ab::context());
+        ab::run(if quest.is_empty() { json!({ "do": "focus", "area": "composer", "chat": chat }) } else { json!({ "do": "focus", "area": "none" }) });
     });
     ab::action("questlog.track", |args, ctx| {
         let Some(id) = args["id"].as_str().or_else(|| args["dragged"].as_str()) else { return };
@@ -1031,7 +1137,6 @@ fn init() {
         } else {
             ab::run(json!({ "do": "select", "worktree": path }));
         }
-        ab::set("quest_pane_open", false);
     });
     // New quest: a section with that name, a worktree in it, and its main chat; it starts out tracked.
     ab::action("questlog.new", |args, ctx| {
