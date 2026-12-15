@@ -404,6 +404,8 @@ def moved_report(rows):
         ref = m.get("ref") if isinstance(m.get("ref"), dict) else {}
         if UUID_RE.fullmatch(str(ref.get("contributionId"))):
             ref = {"contributionId": ref["contributionId"]}
+        elif UUID_RE.fullmatch(str(ref.get("draftId"))):  # what `publish_listing {draft: true}` answered
+            ref = {"draftId": ref["draftId"]}
         elif ref.get("itemType") in ("feature", "engine_update") and sc.LISTING_SLUG_RE.match(str(ref.get("slug"))):
             ref = {"itemType": ref["itemType"], "slug": ref["slug"]}
         else:
@@ -601,9 +603,10 @@ def beside_paths(wt, sha, limits):
     return [f":(literal){p}" for p in commit_files(wt, sha) if not under(p, limits)] if limits else []
 
 
-def put_on(wt, base, shas, keep=None):
+def put_on(wt, base, shas, keep=None, sign=None):
     """Puts commits on `base` in a worktree, oldest first, each with its author and message. `keep` (a commit -> the paths of
-    it that go along) limits them; one with nothing left is left out. Returns the new commits."""
+    it that go along) limits them; one with nothing left is left out. `sign`: the contribution whose line each message ends
+    with. Returns the new commits."""
     in_scratch(wt, "reset", "-q", "--hard")
     code, out = in_scratch(wt, "checkout", "-q", "--detach", "--end-of-options", base)
     if code:
@@ -629,6 +632,8 @@ def put_on(wt, base, shas, keep=None):
         code, out = in_scratch(wt, "commit", "-q", "--no-gpg-sign", "-C", sha)
         if code:
             raise CoreError(f"could not commit {sha[:10]} ({subject}): {last_line(out)}")
+        if sign:
+            sign_commit(wt, sign)
     head = in_scratch(wt, "rev-parse", "HEAD")[1].strip()
     return commits_between(wt, base, head)
 
@@ -908,6 +913,7 @@ def core_job(job):
         if job["kind"] == "open_mr":
             raise sc.Refused("a merge request needs a contribution")
         out["head"] = full_sha(at.get("headSha"), "the core to check")
+        out["templates"] = job.get("templates")
         return out
     if not isinstance(c, dict) or not isinstance(c.get("commitShas"), list) or not 1 <= len(c["commitShas"]) <= 100:
         raise sc.Refused("the contribution names no commits")
@@ -925,6 +931,11 @@ def core_job(job):
         out["includePaths"] = checked_include(paths)
     out["contribution"] = {"id": uuid(c.get("id"), "a contribution's id"), "title": sc.clean_text(c.get("title"), 120) or "A change to a.box core",
                            "summary": sc.clean_text(c.get("summary"), 260), "description": str(c.get("description") or "")[:8000], "head": head, "shas": shas}
+    if c.get("mrUrl") is not None and job["kind"] == "open_mr":
+        if not MR_URL_RE.fullmatch(str(c["mrUrl"])):
+            raise sc.Refused("the contribution's merge request is not one of a.box core")
+        out["contribution"]["mrUrl"] = c["mrUrl"]
+    out["templates"] = job.get("templates")
     return out
 
 
@@ -974,9 +985,9 @@ def fetch_contribution(box, store, job):
         raise CoreError(f"it {why}, which this box refuses")
 
 
-def put_contribution(wt, base, job):
+def put_contribution(wt, base, job, sign=None):
     c, limits = job["contribution"], job.get("includePaths")
-    made = put_on(wt, base, c["shas"], keep=(lambda sha, files: {p for p in files if under(p, limits)}) if limits else None)
+    made = put_on(wt, base, c["shas"], keep=(lambda sha, files: {p for p in files if under(p, limits)}) if limits else None, sign=sign)
     if not made:
         raise CoreError("a.box core already has all of it")
     return made
@@ -987,12 +998,16 @@ def branch_for(contribution_id):
     return f"refs/heads/store/{uuid(contribution_id, 'a contribution id')[:8]}"
 
 
-def push_branch(box, wt, sha, contribution_id):
-    """Pushes one commit to a contribution's own branch on the box's core remote. Any other ref is refused, and so is a branch
-    of that name that isn't this contribution's."""
-    ref, remote = branch_for(contribution_id), core_remote(box)
-    if not re.fullmatch(r"refs/heads/store/[0-9a-f]{8}", ref):
-        raise CoreError(f"this box never pushes to {ref}")
+BRANCH_RE = re.compile(r"refs/heads/store/[0-9a-f]{8}")
+
+
+def push_branch(box, wt, sha, contribution_id, ref=None):
+    """Pushes one commit to a contribution's own branch on the box's core remote, or to `ref`, the branch of the merge request it
+    already has (merge_request_of). Any other ref is refused, and so is a branch no box made for a contribution."""
+    own, remote = branch_for(contribution_id), core_remote(box)
+    ref = ref or own
+    if not BRANCH_RE.fullmatch(ref):
+        raise CoreError(f"this box never pushes to {sc.clean_text(ref, 80)}")
     if not remote:
         raise CoreError("this box has no git remote for a.box core")
     code, out = sc.git(box.repo, "ls-remote", "--", remote, ref, timeout=120)
@@ -1001,10 +1016,13 @@ def push_branch(box, wt, sha, contribution_id):
     there = next((l.split()[0] for l in out.splitlines() if l.endswith(f"\t{ref}") and FULL_SHA_RE.fullmatch(l.split()[0])), "")
     if there == sha:
         return ref
-    if there:  # an earlier try of the same contribution
+    if there:  # an earlier try of the same contribution, or the one this replaces
         sc.git(box.repo, "fetch", "-q", "--no-tags", "--no-write-fetch-head", remote, ref, timeout=300)
-        if trailer_of(box.repo, there) != contribution_id:
+        whose = trailer_of(box.repo, there)
+        if whose != contribution_id and (ref == own or not whose or branch_for(whose) != ref):
             raise CoreError(f"a.box core already has a branch {ref.removeprefix('refs/heads/')} that isn't this contribution's")
+    elif ref != own:
+        raise CoreError("the branch of its merge request is gone")
     code, out = in_scratch(wt, "push", "--porcelain", f"--force-with-lease={ref}:{there}", remote, f"{sha}:{ref}", timeout=600)
     if code:
         raise CoreError(f"could not push the branch ({last_line(out)})")
@@ -1017,17 +1035,16 @@ def trailer_of(repo, sha):
     return m.group(1) if m else None
 
 
-def sign_commits(wt, base, contribution_id):
-    """Makes `Core-Contribution: <id>` the last line of the last commit, which is how the store knows it once it is merged. The
-    same line in any of the contributor's own messages would claim another change landed, so it is refused."""
-    if re.search(rf"^\s*{CONTRIBUTION_TRAILER}\s*:", in_scratch(wt, "log", "--format=%B", "--end-of-options", f"{base}..HEAD")[1], re.M | re.I):
-        raise CoreError(f"one of its commit messages has a {CONTRIBUTION_TRAILER} line of its own")
+def sign_commit(wt, contribution_id):
+    """Makes `Core-Contribution: <id>` the last line of the commit just made, which is how the store knows it once it is merged,
+    however many of them GitLab puts on main. The same line in the contributor's own message would claim another change landed,
+    so it is refused."""
     body = in_scratch(wt, "log", "-1", "--format=%B")[1].rstrip()
+    if re.search(rf"^\s*{CONTRIBUTION_TRAILER}\s*:", body, re.M | re.I):
+        raise CoreError(f"one of its commit messages has a {CONTRIBUTION_TRAILER} line of its own")
     code, out = in_scratch(wt, "commit", "-q", "--amend", "--no-gpg-sign", "--cleanup=whitespace", "-F", "-", input=f"{body}\n\n{CONTRIBUTION_TRAILER}: {contribution_id}\n")
-    head = in_scratch(wt, "rev-parse", "HEAD")[1].strip()
-    if code or trailer_of(wt, head) != contribution_id:
-        raise CoreError(f"could not sign the last commit ({last_line(out)})")
-    return head
+    if code or trailer_of(wt, "HEAD") != contribution_id:
+        raise CoreError(f"could not sign a commit ({last_line(out)})")
 
 
 def tool_path():
@@ -1058,16 +1075,41 @@ def gitlab(method, path, body=None):
     return got
 
 
-def open_merge_request(box, store, job, ref):
-    c, branch = job["contribution"], ref.removeprefix("refs/heads/")
-    found = gitlab("GET", f"merge_requests?state=opened&source_branch={urllib.parse.quote(branch, safe='')}")
-    mr = next((m for m in found if isinstance(m, dict) and m.get("target_branch") == "main" and m.get("source_branch") == branch), None) if isinstance(found, list) else None
+def merge_request_of(url):
+    """The merge request a contribution already has, when this box may push to its branch: open, of core itself onto main, and
+    from a branch a box made for a contribution."""
+    mr = gitlab("GET", f"merge_requests/{url.rpartition('/')[2]}")
+    if not isinstance(mr, dict) or mr.get("web_url") != url:
+        raise CoreError("GitLab doesn't know the merge request this change already has")
+    if mr.get("state") != "opened":
+        raise CoreError(f"the merge request this change already has is {'merged' if mr.get('state') == 'merged' else 'closed'}")
+    if mr.get("target_branch") != "main" or not isinstance(mr.get("source_project_id"), int) or mr["source_project_id"] != mr.get("target_project_id") \
+            or not BRANCH_RE.fullmatch(f"refs/heads/{mr.get('source_branch')}"):
+        raise CoreError("the merge request this change already has isn't one a box opened, so this box doesn't push to its branch")
+    return mr
+
+
+def request_text(store, c):
+    """The words of a contribution's merge request. Its last line is how the store finds it."""
+    said = re.sub(rf"(?im)^\s*{CONTRIBUTION_TRAILER}\s*:.*$", "", c["description"]).strip()
+    # "/" at the start of a line is a command to GitLab (`/merge`, `/approve`), which would run as this maintainer.
+    text = "\n".join("\\" + l.lstrip() if l.lstrip().startswith("/") else l for l in "\n\n".join(x for x in (c["summary"], said) if x).splitlines())
+    return {"title": c["title"], "description": f"{text}\n\nApproved in the store: {store.url}\n\n{CONTRIBUTION_TRAILER}: {c['id']}"}
+
+
+def open_merge_request(store, c, ref, mr=None):
+    """Opens the merge request of a pushed branch, or brings the one it has up to date. Its link."""
+    branch = ref.removeprefix("refs/heads/")
     if not mr:
-        said = re.sub(rf"(?im)^\s*{CONTRIBUTION_TRAILER}\s*:.*$", "", c["description"]).strip()
-        # "/" at the start of a line is a command to GitLab (`/merge`, `/approve`), which would run as this maintainer.
-        text = "\n".join("\\" + l.lstrip() if l.lstrip().startswith("/") else l for l in "\n\n".join(x for x in (c["summary"], said) if x).splitlines())
-        mr = gitlab("POST", "merge_requests", {"source_branch": branch, "target_branch": "main", "title": c["title"], "remove_source_branch": True,
-                                               "description": f"{text}\n\nApproved in the store: {store.url}\n\n{CONTRIBUTION_TRAILER}: {c['id']}"})
+        found = gitlab("GET", f"merge_requests?state=opened&source_branch={urllib.parse.quote(branch, safe='')}")
+        mr = next((m for m in found if isinstance(m, dict) and m.get("target_branch") == "main" and m.get("source_branch") == branch), None) if isinstance(found, list) else None
+    if not mr:
+        mr = gitlab("POST", "merge_requests", {"source_branch": branch, "target_branch": "main", "remove_source_branch": True, **request_text(store, c)})
+    elif (str(mr.get("description") or "").strip().splitlines() or [""])[-1].strip() != f"{CONTRIBUTION_TRAILER}: {c['id']}":
+        url = mr.get("web_url")
+        if not MR_URL_RE.fullmatch(str(url)):
+            raise CoreError("GitLab answered with no merge request of a.box core")
+        mr = gitlab("PUT", f"merge_requests/{url.rpartition('/')[2]}", request_text(store, c))
     url = mr.get("web_url") if isinstance(mr, dict) else None
     if not MR_URL_RE.fullmatch(str(url)):
         raise CoreError("GitLab answered with no merge request of a.box core")
@@ -1075,21 +1117,22 @@ def open_merge_request(box, store, job, ref):
 
 
 def do_open_mr(box, store, job):
-    """Puts an approved change on core's newest main, on a branch of its own, and opens its merge request. A person merges it."""
+    """Puts an approved change on core's newest main, on a branch of its own, and opens its merge request; one that has a merge
+    request already goes to that one's branch. A person merges it."""
     if not maintainer(box, store)["maintainer"]:
         raise CoreError("this box's owner may not approve core changes, so it opens no merge request")
-    main = fetch_core(box)
+    main, c = fetch_core(box), job["contribution"]
     if not on_core_main(box, job["base"]):
         raise CoreError("the store names a core that isn't on a.box core's main")
+    mr = merge_request_of(c["mrUrl"]) if c.get("mrUrl") else None
     fetch_contribution(box, store, job)
     wt = scratch(box, "core-merge-request")
     try:
-        put_contribution(wt, main, job)
-        head = sign_commits(wt, main, job["contribution"]["id"])
-        ref = push_branch(box, wt, head, job["contribution"]["id"])
+        head = put_contribution(wt, main, job, sign=c["id"])[-1]
+        ref = push_branch(box, wt, head, c["id"], ref=f"refs/heads/{mr['source_branch']}" if mr else None)
     finally:
         remove_scratch(box, wt)
-    return {"mrUrl": open_merge_request(box, store, job, ref), "head": head}
+    return {"mrUrl": open_merge_request(store, c, ref, mr), "head": head}
 
 
 def check_side(box, wt, name):
@@ -1174,7 +1217,8 @@ def do_check(box, store, job):
         in_scratch(head_wt, "checkout", "-q", "--detach", head)
         report = {"base": job["base"], "head": head}
         base, change = check_side(box, base_wt, "base"), check_side(box, head_wt, "head")
-        for side in (change, base):
+        first = head == job["base"]  # the first core of all has no one before it: one build is both
+        for side in (change,) if first else (change, base):
             sc.clean_build_folders(side)
             ok, err = sc.build(side)
             if not ok and side is base:
@@ -1182,10 +1226,13 @@ def do_check(box, store, job):
             if not ok:
                 return {**report, "status": "failed", "message": scrub(f"It does not build: {err}", 2000), "checks": [
                     {"id": "core-opens", "passed": False, "note": "It does not build"}, {"id": "core-capabilities", "passed": False, "note": "It does not build"}]}
-        was, now_ = look_at(base), look_at(change)
+        was = None if first else look_at(base)
+        now_ = look_at(change)
         if off():
             raise DisplayWentOff
-        if not was["opened"]:
+        if first:
+            was = {**now_, "problems": []}
+        elif not was["opened"]:
             raise CoreError(f"a.box core {job['base'][:12]} itself does not open in a test copy on this box ({scrub(was['why'], 200)})")
         new = [x for x in now_["problems"] if x not in was["problems"]]
         names = {"base": was["capabilities"] or source_capabilities(box.repo, job["base"]), "head": now_["capabilities"]}

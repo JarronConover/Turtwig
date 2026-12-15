@@ -22,6 +22,7 @@ sc, git, ORDER_ID, BUNDLE_ID, MEDIA_ID = base.sc, base.git, base.ORDER_ID, base.
 core = sc.store_core
 CONTRIBUTION = "33333333-4444-4555-8666-777777777777"
 JOB = "44444444-5555-4666-8777-888888888888"
+OLDER = "55555555-6666-4777-8888-999999999999"
 MR = "https://gitlab.com/redo/redoapp/internal/ade/core/-/merge_requests/7"
 
 # bin/core as interfaces.md sections 3 and 4 describe it, doing the git half for real. fake-core.json beside the repo says what
@@ -108,6 +109,8 @@ if sys.argv[1] == "auth":
     sys.exit(say.get("auth", 0))
 if say.get("error"):
     print(say["error"], file=sys.stderr); sys.exit(1)
+if sys.argv[-1].rpartition("/")[2] == "7" and say.get("has") is not None:
+    print(json.dumps(say["has"])); sys.exit(0)
 print(json.dumps({"web_url": say.get("url", "%s")} if body else say.get("open", [])))
 ''' % MR
 
@@ -483,10 +486,12 @@ class MoveTests(OrderCase):
 
     def test_what_went_where_is_bounded(self):
         rows = [{"what": "x" * 900, "to": "core", "ref": {"contributionId": CONTRIBUTION}, "note": "n" * 900}, {"what": "y", "to": "elsewhere"}, "z",
-                {"what": "w", "to": "template", "ref": {"itemType": "feature", "slug": "../x"}}] + [{"what": "a", "to": "kept"}] * 300
+                {"what": "w", "to": "template", "ref": {"itemType": "feature", "slug": "../x"}},
+                {"what": "d", "to": "template", "ref": {"draftId": OLDER, "slug": "x"}}] + [{"what": "a", "to": "kept"}] * 300
         out = core.moved_report(rows)
         self.assertEqual((len(out), len(out[0]["what"]), len(out[0]["note"]), out[0]["ref"]), (200, 200, 400, {"contributionId": CONTRIBUTION}))
         self.assertEqual(out[1], {"what": "w", "to": "template"})
+        self.assertEqual(out[2], {"what": "d", "to": "template", "ref": {"draftId": OLDER}})
 
 
 class ContributeTests(CoreCase):
@@ -678,10 +683,64 @@ class MergeRequestTests(JobCase):
     def test_trying_again_finds_the_one_that_is_open(self):
         job = self.contribution()
         self.do(job)
-        (self.bin / "fake-glab.json").write_text(json.dumps({"open": [{"web_url": MR, "source_branch": "store/33333333", "target_branch": "main"}]}))
+        (self.bin / "fake-glab.json").write_text(json.dumps({"open": [{"web_url": MR, "source_branch": "store/33333333", "target_branch": "main",
+                                                                          "description": f"Words\n\nCore-Contribution: {CONTRIBUTION}"}]}))
         n = len([c for c in self.glab_calls() if c["body"]])
         self.assertEqual(self.do(job)["mrUrl"], MR)
         self.assertEqual(len([c for c in self.glab_calls() if c["body"]]), n)
+
+    def test_every_commit_names_the_contribution(self):
+        """GitLab may put the commits on main without the merge request's own words, and any of them can be the one that is looked at."""
+        first = self.contribution({"rust/app/a.rs": "// a\n"}, "One\n\nWhy: because")["contribution"]["head"]
+        job = self.contribution({"rust/app/b.rs": "// b\n"}, "Two", onto=first)
+        job["contribution"]["commitShas"] = [first, job["contribution"]["head"]]
+        got = self.do(job)
+        self.assertIsNone(got.get("error"))
+        rows = git(self.remote, "log", "--reverse", "--format=%an%x01%B%x00", f"{self.core0}..{got['head']}").split("\0")[:2]
+        self.assertEqual([r.strip().splitlines()[0] for r in rows], ["Up\1One", "Up\1Two"])
+        self.assertEqual([r.strip().splitlines()[-1] for r in rows], [f"Core-Contribution: {CONTRIBUTION}"] * 2)
+        self.assertIn("Why: because", rows[0])
+
+    def has(self, **over):
+        mr = {"web_url": MR, "state": "opened", "source_branch": "store/55555555", "target_branch": "main", "source_project_id": 9, "target_project_id": 9,
+              "description": f"Older words\n\nCore-Contribution: {OLDER}", **over}
+        (self.bin / "fake-glab.json").write_text(json.dumps({"has": mr}))
+        return mr
+
+    def test_a_change_that_has_a_merge_request_goes_to_its_branch(self):
+        theirs = self.core_commit("rust/app/old.rs", message=f"As it was\n\nCore-Contribution: {OLDER}", push=False)
+        git(self.up, "push", "-q", "origin", f"{theirs}:refs/heads/store/55555555")
+        self.has()
+        job = self.contribution()
+        job["contribution"]["mrUrl"] = MR
+        got = self.do(job)
+        self.assertEqual((got.get("error"), got["mrUrl"]), (None, MR))
+        self.assertEqual(self.refs(), ["refs/heads/main", "refs/heads/store/55555555"])
+        self.assertEqual(git(self.remote, "rev-parse", "store/55555555"), got["head"])
+        calls = self.glab_calls()
+        self.assertFalse([c for c in calls if "POST" in c["args"]])
+        put = next(c for c in calls if "PUT" in c["args"])  # its last line has to name this contribution now
+        self.assertTrue([a for a in put["args"] if a.endswith("/merge_requests/7")])
+        self.assertEqual((put["body"]["title"], put["body"]["description"].splitlines()[-1]), ("Faster diffs", f"Core-Contribution: {CONTRIBUTION}"))
+
+    def test_no_other_merge_request_gets_a_push(self):
+        job = self.contribution()
+        job["contribution"]["mrUrl"] = MR
+        git(self.up, "push", "-q", "origin", f"{self.core0}:refs/heads/store/55555555", f"{self.core0}:refs/heads/someones")
+        before = git(self.remote, "for-each-ref")
+        for what, mr, saying in (("someone's own branch", {"source_branch": "someones"}, "isn't one a box opened"), ("main", {"source_branch": "main"}, "isn't one a box opened"),
+                                 ("a branch that only starts like one", {"source_branch": "store/55555555/x"}, "isn't one a box opened"),
+                                 ("a fork", {"source_project_id": 8}, "isn't one a box opened"), ("another target", {"target_branch": "release"}, "isn't one a box opened"),
+                                 ("a merged one", {"state": "merged"}, "is merged"), ("a closed one", {"state": "closed"}, "is closed"),
+                                 ("another number", {"web_url": MR + "1"}, "doesn't know"), ("a branch no box made", {}, "isn't this contribution's"),
+                                 ("a branch that is gone", {"source_branch": "store/66666666"}, "is gone")):
+            with self.subTest(what):
+                self.has(**mr)
+                self.assertIn(saying, self.do(job)["error"])
+                self.assertEqual(git(self.remote, "for-each-ref"), before)
+        for bad in ("https://evil.example/x/-/merge_requests/7", MR + "/../8", 7):
+            with self.subTest(bad):
+                self.assertIn("This box refuses it", self.do({**job, "contribution": {**job["contribution"], "mrUrl": bad}})["error"])
 
     def test_the_bundle_has_to_be_the_one_that_was_reviewed(self):
         job = self.contribution()
@@ -859,12 +918,12 @@ class CheckTests(JobCase):
     def check(self, job, build=lambda side: (True, ""), head=None, base_=None, off=False):
         looks = {"base": {"opened": True, "why": "", "capabilities": ["theme:light"], "problems": ["old one"], "shot": None, **(base_ or {})},
                  "head": {"opened": True, "why": "", "capabilities": ["theme:light", "diff:fast"], "problems": ["old one"], "shot": None, **(head or {})}}
-        self.trees = {}
+        self.trees, self.built = {}, []
 
         def look(side):
             self.trees[side.dir.name.rpartition("-")[2]] = git(side.worktree, "rev-parse", "HEAD")
             return looks[side.dir.name.rpartition("-")[2]]
-        with mock.patch.object(sc, "build", side_effect=build), mock.patch.object(core, "look_at", side_effect=look), \
+        with mock.patch.object(sc, "build", side_effect=lambda side: self.built.append(side.dir.name) or build(side)), mock.patch.object(core, "look_at", side_effect=look), \
                 mock.patch.object(sc, "watch_display", return_value=lambda: off), mock.patch.object(sc, "clean_build_folders"):
             return self.do({**job, "kind": "check"})
 
@@ -888,6 +947,18 @@ class CheckTests(JobCase):
         self.assertEqual((got["base"], got["head"], got["status"]), (self.core0, new, "passed"))
         got = self.check({"id": JOB, "contribution": None, "core": {"baseSha": self.core0, "headSha": "f" * 40}, "bundle": None})
         self.assertIn("isn't on a.box core's main", got["error"])
+
+    def test_the_first_core_is_its_own_base(self):
+        job = {"id": JOB, "contribution": None, "core": {"baseSha": self.core0, "headSha": self.core0}, "bundle": None}
+        got = self.check(job, head={"problems": []})["check"]
+        self.assertEqual((got["base"], got["head"], got["status"], self.built), (self.core0, self.core0, "passed", ["core-check-head"]))
+        self.assertEqual(got["capabilities"]["base"], got["capabilities"]["head"])
+        got = self.check(job)["check"]  # no older build to blame a problem on
+        self.assertEqual((got["status"], got["checks"][0]["note"]), ("failed", "old one"))
+
+    def test_a_pass_has_both_checks_and_what_it_can_do(self):
+        got = self.check(self.contribution(), head={"capabilities": []})["check"]
+        self.assertEqual((got["status"], [c["passed"] for c in got["checks"]]), ("failed", [True, False]))
 
     def test_what_fails_it(self):
         job = self.contribution()
