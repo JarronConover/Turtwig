@@ -8,7 +8,10 @@ While offline: every leg whose next step needs the Mac (Mac claim or worktree, o
 Mac) and has no live box worker gets detail "Waiting for the Mac", phase unchanged. factory-ingest,
 factory-worker and the watchdogs read the same state, so nothing Mac-hosted is marked dead or retried.
 
-On return: details this service set are restored at once for legs whose worker is alive again, and a
+On return from a short drop (under SHORT_DROP: the bridge stalled, nothing on the Mac stopped): every detail
+this service set is restored, and only features with a leg that itself says it waits for the Mac are woken.
+
+On return otherwise: details this service set are restored at once for legs whose worker is alive again, and a
 detached runner wakes each feature that had a Mac-dependent leg, one at a time with a stagger, so the
 orchestrators resume those steps without hammering the Mac.
 
@@ -41,6 +44,7 @@ WAKE_REASON = ("Mac is back: resume steps that were waiting for it. Run Mac buil
 WAKE_STAGGER = float(os.environ.get("MAC_WATCH_WAKE_STAGGER") or 120)
 WAKE_TIMEOUT = 900
 RESTORE_AFTER = 1800
+SHORT_DROP = float(os.environ.get("MAC_WATCH_SHORT_DROP") or 1200)
 
 
 def log(msg):
@@ -205,10 +209,13 @@ def tick(st):
                 gone = int(now - (cur["offline_since"] or now))
                 log(f"Mac is back after {gone // 60} min")
                 snap = snapshot() or {}
-                restore_details(snap, st, only_alive=True)
-                feats = set(st.get("wake_features") or [])
+                short = gone < SHORT_DROP
+                marked = set(st.get("waiting") or {})  # marks of ours, not of an orchestrator or a worker
+                restore_details(snap, st, only_alive=not short)
+                feats = set() if short else set(st.get("wake_features") or [])
                 feats |= {l["feature_id"] for l in snap.get("legs") or []
-                          if (l.get("detail") or "").startswith(macstate.WAITING)}
+                          if (l.get("detail") or "").startswith(macstate.WAITING)
+                          and not (short and l["id"] in marked)}
                 feats &= active_features(snap)
                 st["wake_features"] = []
                 st["last_return_at"] = now
