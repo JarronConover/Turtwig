@@ -386,9 +386,9 @@ impl Workspace {
                 };
                 Some(self.with_message_actions(chat_id, i, &key, text, false, body, theme))
             }
-            Item::Notice { text } => {
-                let props = serde_json::json!({"kind": "notice", "text": text, "index": i, "chat": chat_id, "key": key});
-                self.chat_part("notice", props, &format!("chat:{key}"), window, cx).or_else(|| Some(style::apply(div(), &st("notice"), theme).child(text.clone()).into_any_element()))
+            Item::Notice { text, error } => {
+                let props = serde_json::json!({"kind": "notice", "error": error, "text": text, "index": i, "chat": chat_id, "key": key});
+                self.chat_part("notice", props, &format!("chat:{key}"), window, cx).or_else(|| Some(style::apply(div(), &st(if *error { "notice" } else { "notice_info" }), theme).child(text.clone()).into_any_element()))
             }
             _ => None,
         }
@@ -1168,7 +1168,7 @@ pub(crate) fn inspect(ws: &crate::workspace::Workspace) -> serde_json::Value {
                     Item::User { text } => serde_json::json!({"kind": "user", "text": cut(text)}),
                     Item::Assistant { text } => serde_json::json!({"kind": "assistant", "text": cut(text)}),
                     Item::Thinking { text } => serde_json::json!({"kind": "thinking", "text": cut(text)}),
-                    Item::Notice { text } => serde_json::json!({"kind": "notice", "text": cut(text)}),
+                    Item::Notice { text, error } => serde_json::json!({"kind": "notice", "text": cut(text), "error": error}),
                     Item::Image { media_type, .. } => serde_json::json!({"kind": "image", "media_type": media_type}),
                     Item::Wake => serde_json::json!({"kind": "wake"}),
                     Item::Tool { name, summary, result, is_error, .. } => serde_json::json!({

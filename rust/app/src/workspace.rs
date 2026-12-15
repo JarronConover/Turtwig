@@ -3204,7 +3204,7 @@ impl Workspace {
                 Item::User { text } => json!({"kind": "user", "text": cut(text)}),
                 Item::Assistant { text } => json!({"kind": "assistant", "text": cut(text)}),
                 Item::Thinking { text } => json!({"kind": "thinking", "text": cut(text)}),
-                Item::Notice { text } => json!({"kind": "notice", "text": cut(text)}),
+                Item::Notice { text, error } => json!({"kind": "notice", "text": cut(text), "error": error}),
                 Item::Image { .. } => json!({"kind": "image"}),
                 Item::Wake => json!({"kind": "wake"}),
                 Item::Tool { name, summary, result, is_error, .. } => json!({"kind": "tool", "tool": name, "summary": summary, "text": result.as_deref().map(cut), "is_error": is_error, "done": result.is_some()}),
@@ -6991,7 +6991,7 @@ fn block_sig(items: &[Item], b: &crate::ui::trace_view::Block) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let mut one = |i: usize| match items.get(i) {
         Some(Item::Tool { id, result, is_error, .. }) => (1u8, id.len(), result.as_ref().map(|r| r.len() + 1).unwrap_or(0), *is_error).hash(&mut h),
-        Some(Item::User { text }) | Some(Item::Assistant { text }) | Some(Item::Thinking { text }) | Some(Item::Notice { text }) => (2u8, i, text.len()).hash(&mut h),
+        Some(Item::User { text }) | Some(Item::Assistant { text }) | Some(Item::Thinking { text }) | Some(Item::Notice { text, .. }) => (2u8, i, text.len()).hash(&mut h),
         Some(Item::Image { data, .. }) => (3u8, data.len()).hash(&mut h),
         Some(Item::Wake) => 4u8.hash(&mut h),
         None => 0u8.hash(&mut h),

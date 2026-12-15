@@ -72,8 +72,8 @@
     "danger": "#d8566c",
     "merged": "#8b5cf6",
     "success": "#3fb950",
-    // Icons and text on an accent fill; meters running high; the confirm button; the recording light; a misspelling.
-    "on_accent": "#ffffff", "alarm": "@danger", "confirm": "@danger", "on_confirm": "#ffffff", "recording": "@diff_del", "spelling": "@danger",
+    // Icons and text on an accent fill; meters running high; the confirm button; the recording light; a misspelling; news in a transcript.
+    "on_accent": "#ffffff", "alarm": "@danger", "confirm": "@danger", "on_confirm": "#ffffff", "recording": "@diff_del", "spelling": "@danger", "notice": "@danger",
     // The second line of the drag preview ("Move to …").
     "drag_preview_note": { "font_size": 11.5, "color": "@accent" },
     // Font files to load (absolute, ~/, or in the settings folder); use them by family name in font_family.
@@ -520,8 +520,8 @@
               "for": ".a.value.models", "as": "m", "label": "{{ .m.label // .m.id }}",
               "do": {
                 "do": "if", "cond": "{{ .props.chat.state == \"working\" or .props.chat.state == \"waiting\" }}",
-                "then": { "do": "confirm", "title": "Switch “{{ .props.chat.name }}” to {{ .a.value.name // .a.key }}?", "text": "It's still working. Switching stops it and continues the conversation in a new {{ .a.value.name // .a.key }} chat.", "confirm": "Stop and switch", "cancel": "Keep it running", "then": { "do": "chat.switch_model", "chat": "{{ .props.chat.id }}", "agent": "{{ .a.key }}", "model": "{{ .m.id }}" } },
-                "else": { "do": "chat.switch_model", "chat": "{{ .props.chat.id }}", "agent": "{{ .a.key }}", "model": "{{ .m.id }}" }
+                "then": { "do": "confirm", "title": "Switch “{{ .props.chat.name }}” to {{ .a.value.name // .a.key }}?", "text": "It's still working. Switching stops it and continues the conversation in a new {{ .a.value.name // .a.key }} chat.", "confirm": "Stop and switch", "cancel": "Keep it running", "then": [{ "do": "if", "cond": "{{ (.props.tile // \"\") != \"\" }}", "then": { "do": "tiles.claim_new_chat", "id": "{{ .props.tile }}", "chat": "{{ .props.chat.id }}" } }, { "do": "chat.switch_model", "chat": "{{ .props.chat.id }}", "agent": "{{ .a.key }}", "model": "{{ .m.id }}" }] },
+                "else": [{ "do": "if", "cond": "{{ (.props.tile // \"\") != \"\" }}", "then": { "do": "tiles.claim_new_chat", "id": "{{ .props.tile }}", "chat": "{{ .props.chat.id }}" } }, { "do": "chat.switch_model", "chat": "{{ .props.chat.id }}", "agent": "{{ .a.key }}", "model": "{{ .m.id }}" }]
               }
             }
           ]
@@ -5243,7 +5243,9 @@
     "step_code": { "font_family": "@font_mono", "font_size": 12, "radius": 6, "background": "@code_bg", "padding": [6, 0], "overflow": "hidden", "color": "@age" },
     "image": { "max_width": 360, "max_height": 240, "radius": 10, "margin": [6, 0, 0, 0] },
     "file": { "margin": [6, 0, 0, 0], "padding": [4, 8], "radius": 6, "background": "@pill", "font_size": 12.5, "color": "@age" },
+    // An error in the transcript; and news in it: a background task finished, the chat switched agents.
     "notice": { "font_size": 12.5, "color": "@danger" },
+    "notice_info": { "font_size": 12.5, "color": "@notice" },
     "empty": { "color": "@text_muted", "width": "full", "padding": [0, 32], "text_align": "center", "line_height": 1.5 },
     "waiting": { "padding": 12, "radius": 10, "border": 1, "border_color": "@warning", "background": "@waiting_bg", "font_size": 13 },
     "waiting_option": { "height": 26, "padding": [0, 10], "radius": 13, "border": 1, "border_color": "@line", "background": "@pill", "hover": { "background": "@pill_hover" }, "font_size": 12.5, "align": "center" },
@@ -5552,7 +5554,7 @@
       "text": "#ece9e2", "text_muted": "#bdb8af", "text_faint": "#948f87", "age": "#bdb8af",
       "accent": "#d4c5a0", "warning": "#e2c27e", "success": "#a9a59e", "claude": "#d4c5a0",
       // Red is only for what broke: these would otherwise be red.
-      "on_accent": "#14110b", "alarm": "@warning", "confirm": "@accent", "on_confirm": "#14110b", "recording": "@warning", "spelling": "@text_faint",
+      "on_accent": "#14110b", "alarm": "@warning", "confirm": "@accent", "on_confirm": "#14110b", "recording": "@warning", "spelling": "@text_faint", "notice": "@text_muted",
       "menu": { "danger": "@text" },
       // Around the selected tile.
       "shadows": { "journal_lit": { "color": "#e6cf9a3a", "x": 0, "y": 0, "blur": 14, "spread": 0 } },
