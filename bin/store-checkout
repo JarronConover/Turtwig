@@ -71,6 +71,7 @@ import fcntl
 import hashlib
 import json
 import os
+import plistlib
 import re
 import shlex
 import shutil
@@ -1067,6 +1068,7 @@ class Run:
         # Claimed through the runner protocol: statuses go to the runner until its result is sent, then to the box.
         self.runner = self.store.runner() if self.store and order.get("via") == "runner" and not self.report.get("resultSent") else None
         self.check_only = False
+        self.waiting, self.display_by = None, None  # wait_for_display: what it says, and when it gives up
         self.worktree = box.repo.parent / "agent-box-worktrees" / f"checkout-{self.short}"
         self.branch = f"store/checkout-{self.short}"
         self.test_dir = self.dir / "test-settings"
@@ -1214,6 +1216,19 @@ class Run:
 
     def fail(self, reason):
         self.set("failed", reason)
+        stop_instance(self)
+        sys.exit(2)
+
+    def unchecked(self, why):
+        """Ends a run whose checks could not run: none failed, so none is reported, and nothing goes in. An install check
+        goes back to the queue instead (cmd_install_check)."""
+        if self.report.get("verified"):  # only the last look before it goes in is missing
+            self.report["notRun"] = f"Checks passed, but your box changed since. {why}, so it could not be checked again."
+        else:
+            self.report.update(checks=[], notRun=f"{why}, so its checks could not run. No check failed.")
+        if order_kind(self.order) != "install_check":
+            self.fail(f"{self.report['notRun']} Nothing in your box changed. Try again while the Mac's display is on.")
+        self.set("yielded", f"{self.report['notRun']} It runs again once the display is on.")
         stop_instance(self)
         sys.exit(2)
 
@@ -2893,6 +2908,79 @@ def jailed(run, cmd, cwd="/", target=None):
     return cmd[:i] + linux_jail(run, cwd, writes=[build_dir(run) / "target"]) + cmd[i:]
 
 
+DISPLAY_PROBE = ("import ctypes; g = ctypes.CDLL('/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics'); "
+                 "d = g.CGMainDisplayID(); print(g.CGDisplayIsAsleep(d) if d else '')")
+INSTALL_CHECK_WAIT = 90 * 60  # the store hands a claimed install check to another box after two hours
+
+
+def display_off():
+    """"off" or "locked" while this Mac's screen can't be captured (screencapture: "could not create image from window"),
+    else None, also when neither can be read. A process of its own each time: a long-lived one can keep an old answer."""
+    if sys.platform != "darwin":
+        return None
+    if sh([sys.executable, "-I", "-c", DISPLAY_PROBE], timeout=20)[1].split()[:1] == ["1"]:
+        return "off"
+    try:
+        root = plistlib.loads(sh(["/usr/sbin/ioreg", "-n", "Root", "-d1", "-a"], timeout=20)[1].encode())
+        users = (root[0] if isinstance(root, list) else root).get("IOConsoleUsers") or []
+        return "locked" if any(u.get("CGSSessionScreenIsLocked") and u.get("kCGSSessionUserIDKey") == os.getuid() for u in users) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def wait_for_display(run, status=None):
+    """While the Mac's display is off or locked, waits with the test instance stopped, says so under the run's status
+    (the lease beat goes on), and returns True once it is back. Gives up (`unchecked`) after STORE_CHECKOUT_MAX_WAIT_HOURS,
+    24 by default: a night and the morning after. A claimed install check gives up before its claim would lapse."""
+    off = display_off()
+    if not off or not isinstance(run, Run):  # a restack has nobody to tell, and goes on as it is
+        return False
+    stop_instance(run)
+    status, before = status or run.report.get("status"), (run.report.get("status"), run.report.get("message"))
+    t0, said = time.time(), None
+    run.display_by = run.display_by or t0 + float(os.environ.get("STORE_CHECKOUT_MAX_WAIT_HOURS") or 24) * 3600
+    while off:
+        waited = time.time() - t0
+        if time.time() > run.display_by:
+            run.waiting = None
+            run.unchecked("The Mac's display was off or locked" + (f" for {waited / 3600:.0f} hours" if waited > 2 * 3600 else
+                                                                   f" for {waited / 60:.0f} minutes" if waited > 90 else ""))
+        if off != said:
+            run.waiting = f"Waiting for the Mac's display, which is {off}. The checks need it, and go on by themselves once it is on and unlocked."
+            run.set(status, run.waiting)
+            said = off
+        time.sleep(float(os.environ.get("STORE_CHECKOUT_WAIT_SECONDS") or 30))
+        off = display_off()
+    run.waiting = None
+    run.log(f"the display is back after {(time.time() - t0) / 60:.0f} minutes")
+    if before[0] == status:
+        run.set(*before)
+    return True
+
+
+def watch_display():
+    """Looks at the display while something runs that needs it; the returned function ends that and says whether it was ever off."""
+    off, stop = [], threading.Event()
+
+    def look():
+        while not off:
+            last = stop.is_set()
+            if display_off():
+                off.append(True)
+            elif last:
+                return
+            else:
+                stop.wait(20)
+
+    def ended():
+        stop.set()
+        t.join(60)
+        return bool(off)
+    t = threading.Thread(target=look, daemon=True)
+    t.start()
+    return ended
+
+
 def wait_instance_slot(run):
     """`ABOX_INSTANCE_GATE`, when set, is a shell test that passes once this machine may start a test instance (a
     shared machine allows one at a time); waits for it up to 45 minutes."""
@@ -3144,7 +3232,9 @@ Rules: never start a real agent or chat outside the instance, and never send a m
 SIGTERM within seconds of starting), this machine allows one test instance at a time and another one holds the
 slot: stop yours, wait two or three minutes (`sleep 150`), and start it again, up to five times; if it never stays
 up, report the checks as not checked. Never work around that (no signal handlers, no renamed processes, no edits to
-keep the app alive). `abx do` can print "didn't pick up" even when the
+keep the app alive). If a screenshot can't be taken ("could not create image from window", or `start` says the Mac's
+display is off or locked), stop the instance and end at once, with what you have in the file below: the runner waits for
+the display and runs the checks again. `abx do` can print "didn't pick up" even when the
 action ran: read state back (abx state / inspect.json in the test settings dir) instead of retrying blindly.
 Scripts compile a few seconds after the instance starts: before calling a script's action, wait until it is in
 `abx state scripts.actions`. A person sees "settings error" when problems.txt is not "No problems.", so a check
@@ -3951,7 +4041,7 @@ def run_change(box, run, args):
     shutil.rmtree(run.shots, ignore_errors=True)
     for f in [*run.agent_dir.glob("adapt-*.json"), *run.dir.glob("verify-*.json"), run.dir / "undo.json", run.dir / "listings.json", run.dir / "box-build"]:
         f.unlink(missing_ok=True)
-    for k in ("verified", "checks", "before", "after", "adaptations", "undo", "forcedUnits", "unitOutcomes", "verdict", "pendingChecks", "skipped"):
+    for k in ("verified", "checks", "before", "after", "adaptations", "undo", "forcedUnits", "unitOutcomes", "verdict", "pendingChecks", "skipped", "notRun"):
         run.report.pop(k, None)
     run.report["baseCommitSha"] = git(box.repo, "rev-parse", run_base(run))[1].strip()
     plan_ = plan_change(run)
@@ -4102,7 +4192,7 @@ def cmd_run(box, run, args):
     shutil.rmtree(run.shots, ignore_errors=True)
     for f in [*run.agent_dir.glob("adapt-*.json"), *run.dir.glob("verify-*.json"), run.dir / "undo.json", run.dir / "listings.json", run.dir / "box-build"]:
         f.unlink(missing_ok=True)
-    for k in ("verified", "checks", "before", "after", "adaptations", "undo", "pendingChecks", "skipped", "asPublished"):
+    for k in ("verified", "checks", "before", "after", "adaptations", "undo", "pendingChecks", "skipped", "asPublished", "notRun"):
         run.report.pop(k, None)
     if skipped_of(plan_):
         run.report["skipped"] = skipped_of(plan_)
@@ -4297,7 +4387,7 @@ def clip_start(run):
         last, n = None, 0
         while not stop.wait(CLIP_EVERY):
             num = ((read_json_file(run.test_dir / "inspect.json") or {}).get("window") or {}).get("number")
-            if not isinstance(num, int):
+            if not isinstance(num, int) or not instance_pidfile(run).exists():
                 continue
             f = frames / f"{n:05d}.png"
             if subprocess.run(["/usr/sbin/screencapture", "-x", "-o", f"-l{num}", str(f)], capture_output=True, timeout=20).returncode or not f.exists():
@@ -4382,12 +4472,15 @@ def verify_loop(box, run, plan_, args):
     clip = clip_start(run)
     pieces_at = pieces_digest(run)
     checked_sha = git(run.worktree, "rev-parse", "HEAD")[1].strip()
-    engine, built, r = engine_state(run), True, 0
+    engine, built, r, cut_short = engine_state(run), True, 0, 0
     while r < max_rounds:
+        wait_for_display(run)
         r += 1
-        round_started = time.time()
+        (run.dir / f"verify-{r}.json").unlink(missing_ok=True)
+        round_started, went_off = time.time(), watch_display()
         claude(run, f"verify{r}", verify_prompt(run, plan_, r, max_rounds, prior), cwd=run.worktree,
                add_dirs=[run.dir, *order_mirrors(run), run.test_dir, run.before_dir], timeout=args.agent_timeout, phase="verify")
+        went_off = went_off()
         stop_instance(run)
         res = read_json_file(run.dir / f"verify-{r}.json") or {}
         results = backed_by_evidence(run, checks, res.get("checks") or [], round_started)
@@ -4411,7 +4504,13 @@ def verify_loop(box, run, plan_, args):
         if changed:
             prior.append({"id": "engine", "note": "Engine code changed in the last round, after it was built for these checks; every check runs again on the new build"})
         run.log(f"verify round {r}: {len(bad)} failed, {len(missing)} not checked" + (", engine code changed" if changed else ""))
-        if run.check_only and (r == max_rounds or run.budget.over("verify")):
+        if went_off and (bad or missing):  # nobody could see the screen, so the round says nothing and doesn't count
+            r, cut_short = r - 1, cut_short + 1
+            run.log("the Mac's display went off during that round, so it doesn't count")
+            if cut_short == 3 or run.budget.over("verify"):
+                run.unchecked(f"The Mac's display went off in the middle of {cut_short} check round{'s' if cut_short > 1 else ''}")
+            prior.append({"id": "display", "note": "The Mac's display went off during the last round, so what it could not see is not a failure; it is back on"})
+        elif run.check_only and (r == max_rounds or run.budget.over("verify")):
             raise ChecksFailed(results + [{**c, "passed": False, "note": "not checked"} for c in missing],
                                [f"{c.get('id')}: {c.get('note')}" for c in prior])
         if run.budget.over("verify"):
@@ -4435,7 +4534,7 @@ def verify_loop(box, run, plan_, args):
     out = clip_finish(run, clip)
     if out:
         run.report["clip"] = str(out)
-    return results, fixes, before
+    return results, fixes, list(dict.fromkeys(before))
 
 
 def backed_by_evidence(run, checks, results, since):
@@ -5141,7 +5240,7 @@ def cmd_apply(box, run, args):
                      for c in ran]
     run.report.update(baseCommitSha=base, branch=run.branch, settingsHashAtCheck=settings_hash(box),
                       diffStat=git(run.worktree, "diff", "--stat", f"{base}..HEAD")[1][-3000:])
-    for k in ("verified", "before", "after", "undo"):
+    for k in ("verified", "before", "after", "undo", "notRun"):
         run.report.pop(k, None)
     if pending:
         if "build_abox" not in capabilities(box.repo):
@@ -5344,6 +5443,16 @@ def instance_problems(run, before, scripts=()):
 
 
 def smoke(run):
+    """load_test with the Mac's display on from start to end: an instance can stall with it off."""
+    while True:
+        wait_for_display(run)
+        went_off = watch_display()
+        problems = load_test(run)
+        if not went_off() or not isinstance(run, Run):
+            return problems
+
+
+def load_test(run):
     """The agent-free check: the checkout's build starts with today's settings plus the pieces and loads them with no
     problem that today's box does not already have."""
     prep_test_settings(run, run.test_dir, with_pieces=True)
@@ -5364,6 +5473,8 @@ def reverify(run):
     settings_moved = rep.get("settingsHashAtCheck") not in (None, settings_hash(box))
     if not main_moved and not settings_moved:
         return None
+    if wait_for_display(run, "adopting"):
+        return reverify(run)  # more may have moved meanwhile
     if main_moved:
         n = git(box.repo, "rev-list", "--count", f"{rep.get('rebasedOntoEngineSha') or base}..{head}")[1].strip()
         run.set("adopting", f"Checks passed, but your agent-box main moved {n} commit(s) since; checking again on today's main")
@@ -5914,6 +6025,8 @@ def cmd_install_check(box, store, args):
     inst = item.get("install") or {}
     run = Run(box, order, store=None)
     run.activity_store = store if store.ok else None
+    if claim is not None:
+        run.display_by = time.time() + INSTALL_CHECK_WAIT
     refused = []
     pieces = checked_pieces(inst.get("pieces"), refused)
     checks, done = plan_checks(inst.get("behaviorChecks")), None
@@ -5932,6 +6045,14 @@ def cmd_install_check(box, store, args):
         except SystemExit:
             pass
     rep = run.load("report.json") or {}
+    if rep.get("notRun"):  # says nothing about the listing: no result, and a claimed check goes back to the queue
+        print(json.dumps({"listing": slug, "status": rep.get("status"), "message": rep.get("message")}, indent=2))
+        if claim is not None and store.token and args.check_id:
+            try:
+                store.action("release_install_check", checkId=args.check_id)
+            except Exception as e:  # noqa: BLE001
+                print(f"store-checkout: release_install_check: {e}", file=sys.stderr)
+        return 2
     # Only a run of everything as published passes: one that had to be adapted says the published revision needs it, and
     # goes to the owner as a variant.
     passed = bool(rep.get("verified")) and rep.get("status") != "failed" and bool(rep.get("asPublished"))
@@ -6695,6 +6816,8 @@ def wait_turn(box, pub, store=None, limit=3 * 3600):
             pub.fail(f"Waited {limit // 3600} hours for {s.get('title') or 'another run'} to finish. Nothing was published.")
         pub.set("queued", f"Waiting for {s.get('title') or 'another run'} to finish")
         time.sleep(30)
+        if display_off():  # that run may be waiting for the display, as this one would
+            t0 += 30
 
 
 def cmd_publish(box, store, args):
@@ -6788,6 +6911,8 @@ def cmd_publish(box, store, args):
         if rep.get("verified") and rep.get("status") != "failed":
             pub.save("check-cache.json", {"key": check_key, "report": rep, "behaviorChecks": draft["behaviorChecks"]})
     checks = rep.get("checks") or []
+    if rep.get("notRun"):
+        pub.fail(f"{rep['notRun']} Nothing was published. Publish again while the Mac's display is on.")
     if not rep.get("verified") or rep.get("status") == "failed":
         bad = "; ".join(f"{c.get('id')}: {c.get('note')}" for c in checks if not c.get("passed"))[:600]
         pub.fail(f"It did not pass its checks on core ({bad or rep.get('message') or 'see the run log'}). Nothing was published. "
@@ -7133,15 +7258,16 @@ def claim_work(box, store, checking=None):
         return {"started": None, "reason": "a publish on this box is waiting for its turn"}
     try:
         runner_hello(box, runner)
-        c = runner.claim(install_checks=not checking) or {}
+        off = display_off()  # an install check would only wait for it, and hold the box meanwhile
+        c = runner.claim(install_checks=not checking and not off) or {}
     except Exception as e:  # noqa: BLE001
         return {"started": None, "reason": str(e)[:300], "error": True}
-    if checking and c.get("kind") == "install_check":
+    if (checking or off) and c.get("kind") == "install_check":
         try:
             store.action("release_install_check", checkId=(c.get("check") or {}).get("id"))
         except Exception as e:  # noqa: BLE001
             print(f"store-checkout: release_install_check: {e}", file=sys.stderr)
-        return {"started": None, "reason": "an install check is already running"}
+        return {"started": None, "reason": "an install check is already running" if checking else f"the Mac's display is {off}; install checks wait"}
     if c.get("kind") == "install_check":
         return start_install_check(box, c)
     order = c.get("order")
@@ -7421,6 +7547,8 @@ def report_activity(store, run, status):
         checks = run.report.get("checks") or []
         if status == "verifying" and checks:
             act.update(done=sum(1 for c in checks if c.get("passed")), total=len(checks))
+    if act and getattr(run, "waiting", None):
+        act["label"] = clean_text(run.waiting, 160)
     try:
         store.api("report_activity", {"activity": act}, timeout=5)
     except Exception as e:  # noqa: BLE001
@@ -8018,6 +8146,10 @@ def cmd_instance(box, args):
         stop_instance(run)
         print("stopped")
         return 0
+    off = display_off()
+    if off:
+        print(f"The Mac's display is {off}, so no screenshot can be taken. End here; the runner waits for it and runs the checks again.")
+        return 1
     if not args.before and not core_check(run) and run.order.get("via") != "apply" and not build_is_current(run):
         stop_instance(run)
         ok, err = build(run)
