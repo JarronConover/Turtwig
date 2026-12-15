@@ -938,6 +938,11 @@ def owner_setting(box, key):
     return mine.get(key) if isinstance(mine, dict) else None
 
 
+def test_internet(box):
+    """Whether test copies of this box may reach the internet: off unless its owner set `store.test_internet` to true."""
+    return owner_setting(box, "test_internet") is True
+
+
 class Store:
     def __init__(self, box, url=None):
         cfg = {}
@@ -1287,6 +1292,8 @@ def wire_report(rep):
     if "skipped" in rep:
         out["skipped"] = [{"item": _txt(c.get("item"), 200), "id": _txt(c.get("id"), 80), "title": _txt(c.get("title"), 160),
                            "reason": _txt(c.get("reason"), 300)} for c in rep["skipped"] or [] if isinstance(c, dict)][:100]
+    if rep.get("blocked"):
+        out["blocked"] = [{k: _txt(c.get(k), n) for k, n in (("item", 200), ("id", 80), ("title", 160), ("reason", 300))} for c in rep["blocked"]][:100]
     for k in ("before", "after"):
         if k in rep:
             out[k] = [m for m in rep[k] if isinstance(m, str) and len(m) <= 120 and "/" not in m][:20]
@@ -1890,6 +1897,7 @@ def claude(run, name, prompt, cwd, add_dirs=(), timeout=3600, phase=None):
         run.fail("This box's runner can't find the claude CLI (not on PATH or in ~/.local/bin), so no agent could run")
     require_sandbox(run)
     env = child_env(for_claude=True, AGENT_BOX_SETTINGS_DIR=run.test_dir,  # a bare `abx` never reaches the real app
+                    STORE_CHECKOUT_BOX=f"{run.box.repo}\n{run.box.settings}",  # the only box its test instance may be of
                     **({"CARGO_TARGET_DIR": agent_target(run)} if phase in ("adapt", "verify") else {}))
     # Not bypassPermissions: it approves every domain the sandbox asks about; acceptEdits keeps the allowlist.
     # No project settings or MCP servers: a checkout's .claude/settings.json hooks and .mcp.json would run unsandboxed.
@@ -2859,6 +2867,11 @@ SERVICE_RULES = ('(deny lsopen appleevent-send user-preference-write)(deny signa
                  '(deny mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd.xpc"))')
 
 
+# System services that look names up or fetch URLs for a process, outside its sandbox.
+FETCH_RULES = ('(deny mach-lookup (global-name "com.apple.dnssd.service") (global-name-prefix "com.apple.nsurlsessiond")'
+               ' (xpc-service-name-prefix "com.apple.WebKit.Networking"))')
+
+
 def above(paths):
     """Every folder above these paths, and every link on the way to them, as sandbox-exec names them."""
     out = set()
@@ -2903,13 +2916,20 @@ def instance_writes(run):
 
 def instance_profile(run):
     """sandbox-exec rules for a test instance: the listing code under test (scripts, shell actions) runs as you, but sees
-    only what a build does plus the box's own build, and writes only to the run's scratch folders. Scripts may call the
-    internet (`http`), but nothing on this Mac: no local port, and no socket but its own daemon's and tmux's."""
+    only what a build does plus the box's own build, and writes only to the run's scratch folders. It reaches no network:
+    no socket but its own daemon's and tmux's, no name lookup, and no system service that fetches for it. Where the box's
+    owner allows the internet (test_internet), that opens, but still nothing on this Mac."""
     writes = instance_writes(run)
     reads = [*checkout_reads(run), BIN, *(r / d for r in (run.box.repo, DEFAULT_REPO) for d in ("bin", "lib", "rust", "scripts", "shim", "web")), target_dir(run) / "release", HOME / "Library/Fonts"]
-    sockets = " ".join(f"(remote unix-socket {r})" for r in (sb_paths([w]) for w in writes))
-    return (f"(version 1)(allow default)(deny network-outbound (remote ip \"localhost:*\") (remote unix-socket))"
-            f"(allow network-outbound {sockets} (remote unix-socket (literal \"/private/var/run/mDNSResponder\")))"
+    own = [sb_paths([w]) for w in writes]
+    sockets = " ".join(f"(remote unix-socket {r})" for r in own)
+    if test_internet(run.box):
+        net = ('(deny network-outbound (remote ip "localhost:*") (remote unix-socket))'
+               f'(allow network-outbound {sockets} (remote unix-socket (literal "/private/var/run/mDNSResponder")))')
+    else:
+        mine = " ".join(f"(local unix-socket {r})" for r in own)
+        net = f"(deny network*)(allow network-outbound {sockets})(allow network-bind network-inbound {mine}){FETCH_RULES}"
+    return (f"(version 1)(allow default){net}"
             f"{confined(run, reads, writes, ['/dev/ptmx', '/dev/tty'])}")
 
 
@@ -3185,6 +3205,17 @@ def revert_core_changes(run, sha):
     return changed
 
 
+def offline_rule(run):
+    """What a verify agent does about the internet in a test instance."""
+    if test_internet(run.box):
+        return "The test instance can reach the internet, but nothing else on this machine."
+    return ("The test instance has no internet, on purpose: a script's `http` call gets `ok: false` with curl's error, and so does any command "
+            "it runs. When a check can't be done for that reason alone, it is blocked, not failed: write it with `\"passed\": false, \"blocked\": "
+            "true` and what needed the internet in `note`. Don't fix the listing for it, don't fetch the data yourself or make it up, and never pass "
+            "such a check. A \"settings error\" that is only a script of the box itself missing the internet (the box without this order has it "
+            "too) is not this order's. Do the checks that don't need it as usual.")
+
+
 def verify_prompt(run, plan_, round_no, max_rounds, prior):
     INSTANCE = BIN / "store-checkout-instance"  # by full path: only that exact command runs outside the sandbox
     out = run.dir / f"verify-{round_no}.json"
@@ -3216,6 +3247,7 @@ slot: stop yours, wait two or three minutes (`sleep 150`), and start it again, u
 up, report the checks as not checked. Never work around that (no signal handlers, no renamed processes, no edits to
 keep the app alive). `abx do` can print "didn't pick up" even when the
 action ran: read state back (abx state / inspect.json in the test settings dir) instead of retrying blindly.
+{offline_rule(run)}
 Scripts compile a few seconds after the instance starts: before calling a script's action, wait until it is in
 `abx state scripts.actions`. A person sees "settings error" when problems.txt is not "No problems.", so a check
 whose screenshot shows it does not pass until you know the cause and it is gone.
@@ -4021,7 +4053,7 @@ def run_change(box, run, args):
     shutil.rmtree(run.shots, ignore_errors=True)
     for f in [*run.agent_dir.glob("adapt-*.json"), *run.dir.glob("verify-*.json"), run.dir / "undo.json", run.dir / "listings.json", run.dir / "box-build"]:
         f.unlink(missing_ok=True)
-    for k in ("verified", "checks", "before", "after", "adaptations", "undo", "forcedUnits", "unitOutcomes", "verdict", "pendingChecks", "skipped"):
+    for k in ("verified", "checks", "before", "after", "adaptations", "undo", "forcedUnits", "unitOutcomes", "verdict", "pendingChecks", "skipped", "blocked"):
         run.report.pop(k, None)
     run.report["baseCommitSha"] = git(box.repo, "rev-parse", run_base(run))[1].strip()
     plan_ = plan_change(run)
@@ -4172,7 +4204,7 @@ def cmd_run(box, run, args):
     shutil.rmtree(run.shots, ignore_errors=True)
     for f in [*run.agent_dir.glob("adapt-*.json"), *run.dir.glob("verify-*.json"), run.dir / "undo.json", run.dir / "listings.json", run.dir / "box-build"]:
         f.unlink(missing_ok=True)
-    for k in ("verified", "checks", "before", "after", "adaptations", "undo", "pendingChecks", "skipped", "asPublished"):
+    for k in ("verified", "checks", "before", "after", "adaptations", "undo", "pendingChecks", "skipped", "asPublished", "blocked"):
         run.report.pop(k, None)
     if skipped_of(plan_):
         run.report["skipped"] = skipped_of(plan_)
@@ -4420,6 +4452,24 @@ def clip_finish(run, clip):
         shutil.rmtree(frames, ignore_errors=True)
 
 
+NO_INTERNET = "needs the internet, which test copies don't have"
+# What curl (a script's `http` call) says when the sandbox lets it reach nothing.
+NO_NET_RE = re.compile(r"curl: \((5|6|7)\)|could(n't| not) resolve (host|proxy)|couldn't connect to server|failed to connect to \S+ port", re.I)
+
+
+def stop_blocked(run, blocked, checks=(), also=""):
+    """Ends a run with a check that can't be done without the internet: the order doesn't go in, and says why. It is no
+    fault of the listing, so it isn't among the failed checks, goes back to no runner, and no agent is paid to fix it."""
+    names = "; ".join(dict.fromkeys(f"{clean_text(b.get('title') or b.get('id'), 160)} {NO_INTERNET}" for b in blocked))
+    run.report["checks"] = report_checks(run, checks)
+    run.report["blocked"] = [{"item": b.get("item"), "id": b.get("id"), "title": b.get("title") or b.get("id"), "reason": NO_INTERNET,
+                              **({"note": _txt(b["note"], 2000)} if b.get("note") else {})} for b in blocked]
+    bad = "; ".join(f"{c['id']}: {c.get('note')}" for c in run.report["checks"] if not c["passed"])[:500]
+    also = also or (f"Also failing: {bad}" if bad else "No check failed")
+    run.fail(f"Blocked: {names[:900]}. {also.rstrip('.')}. Nothing in your box changed. The box's owner can let test copies use the internet "
+             "with `store.test_internet` in settings.jsonc.")
+
+
 class ChecksFailed(Exception):
     """Check-only verification (the box checking another runner's result) ended with failing checks."""
 
@@ -4472,6 +4522,10 @@ def verify_loop(box, run, plan_, args):
         fixes += res.get("fixed") or []
         before += res.get("before") or []
         by_id = {(c.get("item"), c.get("id")): c for c in results}
+        blocked = [{**c, "note": by_id[c["item"], c["id"]].get("note")} for c in checks if (by_id.get((c["item"], c["id"])) or {}).get("blocked")]
+        if blocked:  # nothing lands without it, so nothing more is spent on the others either
+            commit_all(run, f"Fixes from verifying store order {run.short}")
+            stop_blocked(run, blocked, [c for c in results if not c.get("blocked")])
         missing = [c for c in checks if (c["item"], c["id"]) not in by_id]
         bad = [c for c in results if not c.get("passed")]
         changed = engine_state(run) != engine  # what passed, passed on other engine code than would go in
@@ -4509,10 +4563,13 @@ def verify_loop(box, run, plan_, args):
 
 
 def backed_by_evidence(run, checks, results, since):
-    """A pass the verify agent claims counts only when what it recorded backs it."""
+    """A pass the verify agent claims counts only when what it recorded backs it. `blocked` (it needs the internet) is
+    never a pass, and means nothing where test copies have the internet."""
     wants_shot = {(c["item"], c["id"]): bool(c.get("screenshot")) for c in checks}
-    out = []
+    out, online = [], test_internet(run.box)
     for c in (x for x in results if isinstance(x, dict)):
+        if c.get("blocked"):
+            c = {**c, "passed": False, "blocked": not online}
         if c.get("passed"):
             shots = [Path(s) for s in c.get("screenshots") or [] if isinstance(s, str)]
             fresh = [s for s in shots if s.is_file() and s.resolve().parent == run.shots.resolve() and s.stat().st_mtime >= since - 5]
@@ -5211,7 +5268,7 @@ def cmd_apply(box, run, args):
                      for c in ran]
     run.report.update(baseCommitSha=base, branch=run.branch, settingsHashAtCheck=settings_hash(box),
                       diffStat=git(run.worktree, "diff", "--stat", f"{base}..HEAD")[1][-3000:])
-    for k in ("verified", "before", "after", "undo"):
+    for k in ("verified", "before", "after", "undo", "blocked"):
         run.report.pop(k, None)
     if pending:
         if "build_abox" not in capabilities(box.repo):
@@ -5397,6 +5454,21 @@ def scripts_settled(settings, names, t0, limit=90):
     return pending
 
 
+def one_line_panics(text):
+    """problems.txt with each script panic on one line: the app writes the trap's backtrace, then the panic and its message."""
+    text = re.sub(r"^script (\S+): error while executing at wasm backtrace:\n(?:[ \t].*\n)+(?=script \1: panicked at )", "", text, flags=re.M)
+    return re.sub(r"(: panicked at [^\n]*:)\n", r"\1 ", text)
+
+
+def script_errors(settings):
+    """What went wrong in a running test instance's scripts, asked of it: problems.txt is only written when its window draws."""
+    code, out = sh([sys.executable, str(BIN / "abx"), "state", "scripts.errors"], env=child_env(AGENT_BOX_SETTINGS_DIR=settings), timeout=30)
+    try:
+        return [e for e in json.loads(out) if isinstance(e, str)] if not code else []
+    except (ValueError, TypeError):
+        return []
+
+
 def instance_problems(run, before, scripts=()):
     """Starts a test instance, waits for its scripts to build, and returns problems.txt's lines."""
     pid, msg = start_instance(run, before=before)
@@ -5408,6 +5480,7 @@ def instance_problems(run, before, scripts=()):
     time.sleep(float(os.environ.get("STORE_CHECKOUT_SMOKE_SECONDS") or 5))
     f = settings / "problems.txt"
     text = f.read_text() if f.exists() else ""
+    text = one_line_panics(text + "".join(f"\n{e}" for e in script_errors(settings) if e.strip() not in text))
     stop_instance(run)
     return [l.strip() for l in text.splitlines() if l.strip() and l.strip() != "No problems."] + \
         [f"{n} did not finish building in 90s" for n in pending]
@@ -5415,13 +5488,18 @@ def instance_problems(run, before, scripts=()):
 
 def smoke(run):
     """The agent-free check: the checkout's build starts with today's settings plus the pieces and loads them with no
-    problem that today's box does not already have."""
+    problem that today's box does not already have. One that is only a script missing the internet ends the run as blocked."""
     prep_test_settings(run, run.test_dir, with_pieces=True)
     after = instance_problems(run, before=False, scripts=[p["name"] for p in load_pieces(run) if p["kind"] == "script"])
     if after and (run.box.repo / "rust/target/release/agent-box").exists():
         prep_test_settings(run, run.before_dir, with_pieces=False)
         known = set(instance_problems(run, before=True))
         after = [l for l in after if l not in known]
+    offline = [] if test_internet(run.box) else [l for l in after if NO_NET_RE.search(l)]
+    if offline and isinstance(run, Run):
+        rest = [l for l in after if l not in offline]
+        stop_blocked(run, [{"id": "starts-clean", "title": "Loading it in a test copy", "note": "; ".join(offline)[:1500]}],
+                     also="It also loads with problems: " + "; ".join(rest)[:400] if rest else "")
     return after
 
 
@@ -6008,7 +6086,10 @@ def cmd_install_check(box, store, args):
     if rep.get("verified") and not passed:
         rep["message"] = "Its checks passed, but not as published: " + ("it was adapted to this core" if rep.get("adaptations") else "not all of it ran here")
     print(json.dumps({"listing": slug, "status": rep.get("status"), "message": rep.get("message")}, indent=2))
-    if claim is not None and store.runner() and not args.no_report:
+    if rep.get("blocked"):  # the store knows only passed and failed, and this is neither: it hears nothing, and the claim runs out
+        f = box.runs / "blocked.json"
+        write_json(f, [*(read_json_file(f) or []), blocked_key(box, slug, args.revision or inst.get("revision"))][-200:])
+    elif claim is not None and store.runner() and not args.no_report:
         report_install_check_result(box, store.runner(), run, rep, passed, args.check_id)
     elif store.ok and not args.no_report:
         try:
@@ -6859,6 +6940,8 @@ def cmd_publish(box, store, args):
             pub.save("check-cache.json", {"key": check_key, "report": rep, "behaviorChecks": draft["behaviorChecks"]})
     checks = rep.get("checks") or []
     if not rep.get("verified") or rep.get("status") == "failed":
+        if rep.get("blocked"):
+            pub.fail(f"{str(rep.get('message')).replace('Nothing in your box changed', 'Nothing was published')}")
         bad = "; ".join(f"{c.get('id')}: {c.get('note')}" for c in checks if not c.get("passed"))[:600]
         pub.fail(f"It did not pass its checks on core ({bad or rep.get('message') or 'see the run log'}). Nothing was published. "
                  f"Screenshots: {rep['runDir']}/screenshots")
@@ -7242,12 +7325,19 @@ def claim_work(box, store, checking=None):
     return {"started": "run", "order": run.id, "pid": pid}
 
 
+def blocked_key(box, slug, revision):
+    """What a blocked install check is remembered by: the same one isn't paid for twice."""
+    return [slug, str(revision or ""), box.core_sha()]
+
+
 def start_install_check(box, c):
     """An install check the store gave this box's runner (claim kind `install_check`): `install-check` from the claim."""
     check = c.get("check") or {}
     slug = (check.get("listing") or {}).get("slug")
     if not (LISTING_SLUG_RE.match(str(slug)) and UUID_RE.match(str(check.get("id")))):
         return {"started": None, "reason": "the store sent an install check this runner can't read", "error": True}
+    if not test_internet(box) and blocked_key(box, slug, check.get("revision")) in (read_json_file(box.runs / "blocked.json") or []):
+        return {"started": None, "reason": f"the install check of {slug} {NO_INTERNET}"}
     short = short_id(f"install-check-{slugify(slug, 30)}")
     (box.runs / short).mkdir(parents=True, exist_ok=True)
     claim_file = box.runs / short / "claim.json"
@@ -8090,7 +8180,10 @@ def main():
 
 
 def cmd_instance(box, args):
-    """What a verify agent runs (through store-checkout-instance): never reads store.json or the box's settings."""
+    """What a verify agent runs (through store-checkout-instance): never reads store.json, and of the box's settings only
+    whether its owner allows test copies the internet. An agent can't name another box, whose settings it could have written."""
+    if os.environ.get("STORE_CHECKOUT_BOX", f"{box.repo}\n{box.settings}") != f"{box.repo}\n{box.settings}":
+        die("that is not the box of this checkout; run the command exactly as it was given")
     f = box.runs / args.order / "order.json"
     if not f.exists():
         die(f"no run {args.order} in {box.runs}")

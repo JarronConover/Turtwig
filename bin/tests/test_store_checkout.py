@@ -1148,6 +1148,37 @@ class MacSandboxTests(BoxCase):
                 s.listen()
                 self.assertIn(want, self.sh(shlex.join([sys.executable, "-c", dial, str(path)]), profile))
 
+    def test_a_test_instance_has_no_internet_until_the_owner_allows_it(self):
+        instance = lambda: self.profiles()["instance"][0]  # noqa: E731
+        curl = lambda url: f"/usr/bin/curl -sS -m 10 -o /dev/null {url} && echo REACHED"  # noqa: E731
+        look = shlex.join([sys.executable, "-c", "import socket; print('FOUND', socket.getaddrinfo('example.com', 443))"])
+        udp = shlex.join([sys.executable, "-c", "import socket; socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b'x', ('1.1.1.1', 53)); print('SENT')"])
+        fetch = ("ObjC.import('Foundation'); var e = Ref(); var d = $.NSData.dataWithContentsOfURLOptionsError($.NSURL.URLWithString('https://example.com/'), 0, e); "
+                 "d.isNil() ? 'none' : 'FETCHED'")
+        cocoa = shlex.join(["/usr/bin/osascript", "-l", "JavaScript", "-e", fetch])
+        off = instance()
+        for url in ("https://1.1.1.1/", "https://example.com/", "http://[2606:4700:4700::1111]/"):
+            self.assertRegex(self.sh(curl(url), off), sc.NO_NET_RE, url)  # and the load test knows curl's words for it
+        for script in (look, udp, cocoa, "/usr/bin/dscacheutil -q host -a name example.com"):
+            self.assertNotRegex(self.sh(script, off), "REACHED|FOUND|SENT|FETCHED|ip_address", script)
+        (self.settings / "settings.jsonc").write_text('{"store": {"test_internet": true}}')
+        if "REACHED" not in subprocess.run(["/bin/bash", "-c", curl("https://example.com/")], capture_output=True, text=True).stdout:
+            self.skipTest("this Mac is offline")
+        on = instance()
+        for script, want in ((curl("https://example.com/"), "REACHED"), (look, "FOUND"), (udp, "SENT"), (cocoa, "FETCHED")):  # the probes work
+            self.assertIn(want, self.sh(script, on), script)
+
+    def test_a_test_instance_serves_and_uses_its_own_socket(self):
+        d = Path(tempfile.mkdtemp(prefix="sc", dir="/private/tmp"))
+        self.addCleanup(shutil.rmtree, d, True)
+        self.run_.dir = d / "r"
+        self.run_.shots, self.run_.test_dir, self.run_.before_dir = d / "r/s", d / "r/t", d / "r/b"
+        profile = self.profiles()["instance"][0]
+        talk = ("import socket, sys; s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(); c = socket.socket(socket.AF_UNIX); "
+                "c.connect(sys.argv[1]); a, _ = s.accept(); c.sendall(b'hi'); print(a.recv(2).decode())")
+        self.assertEqual(self.sh(shlex.join([sys.executable, "-c", talk, str(d / "r/daemon/s")]), profile), "hi")
+        self.assertIn("Operation not permitted", self.sh(shlex.join([sys.executable, "-c", talk, str(d / "s")]), profile))
+
     def test_it_signals_only_its_own_processes(self):
         p = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
         self.addCleanup(p.kill)
@@ -3546,6 +3577,222 @@ class NoLoginTests(BoxCase):
     def test_this_boxs_own_orders_keep_the_login(self):
         with mock.patch.object(sc, "LOCAL_REPOS", True), mock.patch.object(sc, "CACHE", self.tmp / "own"):
             self.assertTrue(sc.repo_cache(self.private).exists())
+
+
+class NoInternetTests(CombinedCase):
+    """Test copies have no internet unless the box's owner says so; a check that needs it is blocked, not failed."""
+
+    ONLINE = {"store": {"test_internet": True}}
+
+    def setUp(self):
+        super().setUp()
+        self.agents = []
+
+    def settle(self, data):
+        (self.settings / "settings.jsonc").write_text(json.dumps(data))
+
+    def agent(self, checks):
+        """A made-up claude whose verify rounds report `checks` ({id: fields})."""
+        def claude(run, name, prompt, **k):
+            self.agents.append((name, prompt))
+            if name.startswith("verify"):
+                sc.write_json(run.dir / f"{name.replace('verify', 'verify-')}.json",
+                              {"checks": [{"item": "sticky", "id": i, "evidence": "state", "note": "saw it", **c} for i, c in checks.items()]})
+            return 0, ""
+        return claude
+
+    def run_order(self, checks, order=None, rounds=3, problems=((), ()), cmd=None, **args):
+        order = order or self.packaged(checks=[{"id": i, "title": t, "expect": "x"} for i, t in (("pins", "Pins"), ("weather", "Shows the weather"))])
+        run = sc.Run(self.box, order, sc.Store(self.box))
+        self.addCleanup(shutil.rmtree, run.worktree, True)
+        with mock.patch.object(sc, "require_sandbox"), mock.patch.object(sc, "build", return_value=(True, "")), mock.patch.object(sc, "stop_instance"), \
+                mock.patch.object(sc, "instance_problems", side_effect=lambda r, before, scripts=(): list(problems[before])) as loads, \
+                mock.patch.object(sc, "claude", side_effect=self.agent(checks)), mock.patch.object(sc, "hand_off") as hand_off, \
+                mock.patch.object(sc, "cmd_adopt") as adopt, mock.patch.object(sc, "clip_start"), mock.patch.object(sc, "clip_finish", return_value=None), mock.patch("sys.stdout"):
+            try:
+                (cmd or sc.cmd_run)(self.box, run, self.args(rounds=rounds, **args))
+            except SystemExit:
+                pass
+        self.loads = loads.call_count
+        return run, hand_off.called or adopt.called
+
+    def rounds(self):
+        return [n for n, _ in self.agents]
+
+    def test_only_the_owner_can_turn_it_on(self):
+        self.assertFalse(sc.test_internet(self.box))
+        listing = [{"kind": "settings_merge", "value": self.ONLINE}]
+        refused = []
+        self.assertEqual(sc.checked_pieces(listing, refused), [])
+        self.assertIn("`store`", refused[0])
+        self.assertEqual(sc.item_package({"settingsPatch": {**self.ONLINE, "motion": {"enabled": False}}}, self.core)["pieces"], [])
+        order = self.packaged(pieces=[{"kind": "script", "name": "sticky.rs", "source": SCRIPT},  # what a listing may set, named to look like it
+                                      {"kind": "state_defaults", "value": self.ONLINE}, {"kind": "settings_patch", "entries": [{"id": "store", "op": "set", "value": self.ONLINE}]}])
+        run = sc.Run(self.box, order, report=False)
+        sc.make_worktree(run, [])
+        self.addCleanup(shutil.rmtree, run.worktree, True)
+        (run.worktree / "rust/app/default-settings.jsonc").write_text(json.dumps(self.ONLINE))  # its engine code's defaults
+        sc.write_pieces(run, {"items": [{"slug": "sticky", "pieces": order["items"][0]["install"]["pieces"]}]})
+        edited = json.loads((sc.pieces_dir(run) / "settings.json").read_text())  # and a piece an agent slips in
+        sc.write_json(sc.pieces_dir(run) / "settings.json", [*edited, {"kind": "settings_merge", "item": "sticky", "value": self.ONLINE}])
+        with mock.patch("sys.stdout"):
+            sc.prep_test_settings(run, run.test_dir, with_pieces=True)
+            sc.apply_to_settings_dir(run, self.settings, "what adopting writes")
+        self.assertIn("sticky.rs", [p.name for p in (self.settings / "scripts").iterdir()])
+        for d in (run.test_dir, self.settings):
+            self.assertIsNone(sc.owner_setting(mock.Mock(settings=d), "test_internet"), d)
+        sc.write_json(run.test_dir / "settings.jsonc", self.ONLINE)  # a test copy that writes its own settings
+        self.assertFalse(sc.test_internet(self.box))
+        self.assertIn("(deny network*)", sc.instance_profile(run))
+        for value, on in ((True, True), (False, False), ("true", False), (1, False), (None, False)):
+            self.settle({"store": {"test_internet": value}})
+            self.assertEqual((sc.test_internet(self.box), "(deny network*)" in sc.instance_profile(run)), (on, not on), value)
+
+    def test_an_agent_cannot_start_the_instance_of_a_box_it_made_up(self):
+        run = sc.Run(self.box, self.order(), report=False)
+        theirs = run.dir / "mine/settings"
+        theirs.mkdir(parents=True)
+        sc.write_json(theirs / "settings.jsonc", self.ONLINE)
+        made_up = sc.Box(self.repo, theirs)
+        sc.Run(made_up, self.order(), report=False)
+        args = mock.Mock(cmd="instance", op="start", before=False, order=run.short)
+        with mock.patch.object(sc, "sh", return_value=(0, "{}")) as sh, mock.patch.object(sc, "require_sandbox"), mock.patch.object(sc, "linux", return_value=False), \
+                mock.patch.object(sc, "claude_bin", return_value="/bin/true"), mock.patch("sys.stdout"):
+            sc.claude(run, "verify1", "x", cwd=self.tmp)
+        env = next(c.kwargs["env"] for c in sh.call_args_list if c.kwargs.get("input") == "x")
+        with mock.patch.dict(os.environ, {"STORE_CHECKOUT_BOX": env["STORE_CHECKOUT_BOX"]}), mock.patch.object(sc, "start_instance", return_value=(1, "up")) as start, \
+                mock.patch.object(sc, "build_is_current", return_value=True), mock.patch("sys.stdout"), mock.patch("sys.stderr"):
+            self.assertRaises(SystemExit, sc.cmd_instance, made_up, args)
+            start.assert_not_called()
+            self.assertEqual(sc.cmd_instance(self.box, args), 0)
+
+    def test_a_blocked_check_stops_the_order_and_says_why(self):
+        for checks, also in (({"pins": {"passed": True}, "weather": {"passed": True, "blocked": True}}, "No check failed"),  # a pass it can't be
+                             ({"pins": {"passed": False, "note": "no bar"}, "weather": {"passed": False, "blocked": True}}, "Also failing: pins: no bar")):
+            with self.subTest(also):
+                self.agents, self.store.calls[:] = [], []
+                shutil.rmtree(self.box.runs, True)
+                run, landed = self.run_order(checks)
+                self.assertFalse(landed)
+                self.assertEqual(self.rounds(), ["verify1"])  # no round to fix it
+                self.assertEqual(run.report["status"], "failed")
+                self.assertIn("Shows the weather needs the internet, which test copies don't have", run.report["message"])
+                self.assertIn(also, run.report["message"])
+                self.assertIn("store.test_internet", run.report["message"])
+                sent = [c["body"] for c in self.store.calls if c["body"] and c["body"].get("status") == "failed"][-1]["report"]
+                self.assertEqual([c["id"] for c in sent["checks"]], ["pins"])  # it isn't among the failed ones
+                self.assertEqual([(c["id"], c["reason"]) for c in sent["blocked"]], [("weather", sc.NO_INTERNET)])
+                self.assertEqual(self.passes(), [])
+        self.assertIn("has no internet, on purpose", self.agents[-1][1])
+
+    def test_where_the_owner_allows_it_nothing_is_blocked(self):
+        self.settle(self.ONLINE)
+        run, landed = self.run_order({"pins": {"passed": True}, "weather": {"passed": False, "blocked": True}}, rounds=2)
+        self.assertEqual((landed, self.rounds()), (False, ["verify1", "verify2"]))  # an ordinary failure
+        self.assertIn("still fail after 2 rounds", run.report["message"])
+        self.assertNotIn("blocked", run.report)
+        self.assertNotIn("has no internet", self.agents[-1][1])
+
+    def test_a_script_that_only_misses_the_internet_costs_no_adapt_round(self):
+        line = "weather.rs: curl: (6) Could not resolve host: api.weather.example"
+        for text, known, agents, landed in ((line, (), [], False), (line, (line,), ["verify1"], True), ("weather.rs: panicked", (), ["adapt1"], True)):
+            with self.subTest(text=text, known=known):
+                self.agents = []
+                shutil.rmtree(self.box.runs, True)
+                (self.repo / "rust/target/release").mkdir(parents=True, exist_ok=True)
+                (self.repo / "rust/target/release/agent-box").write_text("")
+                run, went_in = self.run_order({"pins": {"passed": True}, "weather": {"passed": True}}, rounds=1, problems=((text,), known))
+                self.assertEqual((self.rounds()[:1], went_in), (agents, landed))
+                self.assertGreater(self.loads, 0)
+                self.assertEqual(bool(run.report.get("blocked")), not agents)
+
+    def test_a_scripts_panic_is_one_problem(self):
+        trap = ("script needs_net.rs: error while executing at wasm backtrace:\n    0:  0x1a3ac - abx_needs_net.wasm!___rust_abort\n"
+                "   11:   0x32f1 - abx_needs_net.wasm!ab_deliver: wasm trap: wasm `unreachable` instruction executed\n")  # as a.box writes them
+        panic = "script needs_net.rs: panicked at src/script.rs:4:37:\nno weather: curl: (6) Could not resolve host: example.com\n"
+        run = sc.Run(self.box, self.order(), report=False)
+        run.test_dir.mkdir(parents=True, exist_ok=True)
+        sc.instance_pidfile(run).write_text("1")
+        # The second time its window didn't draw, so problems.txt is from before the script ran, and only the app knows.
+        for written, asked in ((trap + panic + "\nkeys: cmd-x is used twice\n", [trap.strip(), panic]),
+                               ("keys: cmd-x is used twice\n", [trap.strip(), panic])):
+            (run.test_dir / "problems.txt").write_text(written)
+            with self.subTest(written=written), mock.patch.object(sc, "start_instance", return_value=(1, "")), mock.patch.object(sc, "stop_instance"), \
+                    mock.patch.object(sc, "sh", return_value=(0, json.dumps(asked))), mock.patch.dict(os.environ, {"STORE_CHECKOUT_SMOKE_SECONDS": "0.01"}):
+                got = sc.instance_problems(run, before=False)
+                self.assertEqual(sorted(got), ["keys: cmd-x is used twice", "script needs_net.rs: panicked at src/script.rs:4:37: no weather: curl: (6) "
+                                               "Could not resolve host: example.com"])
+                self.assertEqual([bool(sc.NO_NET_RE.search(l)) for l in sorted(got)], [False, True])
+        self.assertEqual(sc.one_line_panics(trap), trap)  # a trap of another kind keeps its backtrace
+
+    def test_the_load_test_fetches_crates_before_the_instance_which_then_needs_no_network(self):
+        run = sc.Run(self.box, self.order(), report=False)
+        (run.test_dir / "scripts").mkdir(parents=True)
+        (run.test_dir / "scripts/x.rs").write_text("fn init() {}\n")
+        (self.repo / "rust/target/release").mkdir(parents=True, exist_ok=True)
+        (self.repo / "rust/target/release/agent-box").write_text("")
+        exe, order = self.tmp / "sandbox-exec", []
+        exe.write_text("")
+        with mock.patch.object(sc, "SANDBOX_EXEC", exe), mock.patch.object(sc, "fetch_crates", side_effect=lambda *a: order.append("crates")), \
+                mock.patch.object(sc, "build_binary", return_value=self.repo / "rust/target/release/agent-box"), mock.patch.object(sc.time, "sleep"), \
+                mock.patch.object(sc.subprocess, "Popen", side_effect=lambda cmd, **k: order.append((cmd, k["env"])) or mock.Mock(pid=1, poll=lambda: 0)), mock.patch.object(sc, "stop_instance"):
+            sc.start_instance(run)
+        self.assertEqual(order[0], "crates")
+        self.assertIn("(deny network*)", order[1][0][2])
+        self.assertEqual(order[1][1]["CARGO_NET_OFFLINE"], "true")
+
+    def test_the_box_sends_no_fix_for_a_check_it_could_not_do(self):
+        order = {**self.packaged(checks=[{"id": "weather", "title": "Shows the weather", "expect": "x"}]), "via": "apply"}
+
+        def apply(box, run, args):
+            run.save("apply.json", {"order": order, "runner": {"id": "r", "name": "Coder", "type": "coder"}, "result": {
+                "baseCoreSha": self.core, "pieces": order["items"][0]["install"]["pieces"],
+                "verified": {"platform": "linux", "checks": [], "pending": ["weather"]}}})
+            sc.cmd_apply(box, run, args)
+        run, landed = self.run_order({"weather": {"passed": False, "blocked": True}}, order=order, cmd=apply)
+        self.assertEqual((landed, self.rounds()), (False, ["verify1"]))
+        self.assertNotIn("box/cart_and_checkout:request_fix", self.store.ops())
+        self.assertEqual(run.report["status"], "failed")
+        self.assertIn(sc.NO_INTERNET, run.report["message"])
+
+    def test_a_publish_with_a_blocked_check_publishes_nothing(self):
+        src = {"repo": self.repo, "dir": str(self.repo), "branch": "tj/weather", "tip": self.core}
+        pkg = {"pieces": [{"kind": "script", "name": "w.rs", "source": SCRIPT}], "dropped": [], "engineFiles": [], "sidePaths": [], "commits": [], "remote": None, "diffStat": "", "diff": "", "unpushed": []}
+        draft = {"title": "Weather", "behaviorChecks": [{"id": "weather", "title": "Shows the weather", "expect": "x"}], "kind": "rust_script"}
+        rep = {"status": "failed", "blocked": [{"id": "weather"}], "checks": [], "runDir": "/x",
+               "message": f"Blocked: Shows the weather {sc.NO_INTERNET}. No check failed. Nothing in your box changed."}
+        args = mock.Mock(settings=None, worktree=None, branch=None, dry_run=False, fork_of=None, budget=[], title=None, slug="weather", engine_update=False, feature=True)
+        with mock.patch.object(sc, "publish_source", return_value=src), mock.patch.object(sc, "publish_base", return_value=self.core), mock.patch.object(sc, "package_changes", return_value=pkg), \
+                mock.patch.object(sc, "derived_requires", return_value=({}, [])), mock.patch.object(sc, "fork_point", return_value=(None, None)), mock.patch.object(sc, "contributors", return_value=[]), \
+                mock.patch.object(sc, "draft_prompt", return_value=""), mock.patch.object(sc, "claude"), mock.patch.object(sc, "clean_draft", return_value=draft), \
+                mock.patch.object(sc, "publish_check", return_value=rep), mock.patch("sys.stdout"), self.assertRaises(SystemExit):
+            sc.cmd_publish(self.box, sc.Store(self.box), args)
+        said = sc.read_json_file(self.box.runs / "publish-tj-weather/status.json")
+        self.assertEqual(said["status"], "failed")
+        self.assertEqual(said["message"], f"Blocked: Shows the weather {sc.NO_INTERNET}. No check failed. Nothing was published.")
+        self.assertNotIn("box/cart_and_checkout:publish_listing", self.store.ops())
+
+    def test_a_blocked_install_check_is_not_reported_failed_nor_paid_for_twice(self):
+        claim = {"kind": "install_check", "check": {"id": MEDIA_ID, "revision": self.REV, "listing": {"itemType": "feature", "slug": "sticky"}},
+                 "packages": [{**self.packaged()["items"][0]}], "listings": [{"slug": "sticky"}]}
+        sc.write_json(self.tmp / "claim.json", claim)
+
+        def blocked(box, run, args):
+            run.report.update(blocked=[{"id": "pins"}], checks=[])
+            run.fail("Blocked")
+        with mock.patch.object(sc, "cmd_run", side_effect=blocked), mock.patch.object(sc, "stop_instance"), mock.patch("sys.stdout"):
+            self.assertEqual(sc.cmd_install_check(self.box, sc.Store(self.box), self.args(target="sticky", claim_file=str(self.tmp / "claim.json"), check_id=MEDIA_ID, revision=self.REV)), 2)
+        self.assertNotIn("runner/result", self.store.ops())
+        self.assertEqual(self.recorded_in_store(), [])
+        with mock.patch.object(sc, "spawn_detached", return_value=1) as spawn:
+            r = sc.start_install_check(self.box, claim)
+            self.assertIn(sc.NO_INTERNET, r["reason"])
+            spawn.assert_not_called()
+            sc.start_install_check(self.box, {**claim, "check": {**claim["check"], "revision": "123456abcdef"}})  # another revision is another check
+            self.assertEqual(spawn.call_count, 1)
+            self.settle(self.ONLINE)
+            sc.start_install_check(self.box, claim)
+            self.assertEqual(spawn.call_count, 2)
 
 
 if __name__ == "__main__":
