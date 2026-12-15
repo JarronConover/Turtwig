@@ -105,6 +105,13 @@ pub fn run(cmd: &str, args: &[&str], envs: &[(&str, &str)], cwd: Option<&str>, t
 /** `run`, also dropping env vars that start with any of `unset`, and feeding `input` on stdin. */
 pub fn run_with(cmd: &str, args: &[&str], envs: &[(&str, &str)], unset: &[&str], cwd: Option<&str>,
                 input: Option<&str>, timeout: Duration) -> Output {
+    // Without its TMUX_TMPDIR folder tmux falls back to the person's own server: a test daemon that outlived its folder
+    // would list, type into and end their real sessions.
+    if cmd == "tmux" {
+        if let Some(dir) = std::env::var_os("TMUX_TMPDIR").filter(|d| !d.is_empty() && !std::path::Path::new(d).is_dir()) {
+            return Output { ok: false, code: -1, stdout: String::new(), stderr: format!("no tmux folder {}", dir.to_string_lossy()) };
+        }
+    }
     let mut c = Command::new(cmd);
     let stdin = if input.is_some() { Stdio::piped() } else { Stdio::null() };
     c.args(args).stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped());

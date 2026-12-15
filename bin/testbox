@@ -71,7 +71,7 @@ class Box:
         keep.update({k: os.environ.get(k, v) for k, v in cargo.items()})
         keep.update(
             HOME=str(self.home),
-            PATH=":".join([str(self.home / ".local/bin"), f"{keep['CARGO_HOME']}/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]),
+            PATH=":".join([str(root() / ".bin"), str(self.home / ".local/bin"), f"{keep['CARGO_HOME']}/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]),
             AGENT_BOX_HOME=str(self.box),
             AGENT_BOX_HOST="box",
             AGENT_BOX_SETTINGS_DIR=str(self.settings),
@@ -85,6 +85,38 @@ class Box:
         if icd.exists():
             keep["VK_ICD_FILENAMES"] = str(icd)
         return keep
+
+    def processes(self):
+        """Everything that runs with this box's home, however it was started: the daemon its app starts again, its tmux
+        server, the shells in there. Not this command, nor what it was started from."""
+        mark, skip, pid = f"AGENT_BOX_HOME={self.box}".encode(), set(), os.getpid()
+        while pid > 1:
+            skip.add(pid)
+            pid = parent(pid)
+        found = []
+        for p in Path("/proc").glob("[0-9]*"):
+            try:
+                if int(p.name) not in skip and mark in (p / "environ").read_bytes().split(b"\0") and born(int(p.name)):
+                    found.append(int(p.name))
+            except OSError:
+                pass
+        return found
+
+    def end(self):
+        """Stops all of those. False when one is left."""
+        for sig, seconds in ((signal.SIGTERM, 5), (signal.SIGKILL, 5)):
+            until = time.time() + seconds
+            while time.time() < until:
+                left = self.processes()
+                if not left:
+                    return True
+                for pid in left:
+                    try:
+                        os.kill(pid, sig)
+                    except ProcessLookupError:
+                        pass
+                time.sleep(0.2)
+        return not self.processes()
 
     def pid(self, what):
         """The process this box started as `what`, if it still runs: a reused pid isn't it."""
@@ -116,6 +148,31 @@ def born(pid):
         return "" if f[0] == "Z" else f[19]
     except OSError:
         return ""
+
+
+def parent(pid):
+    try:
+        return int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
+    except (OSError, ValueError):
+        return 0
+
+
+def private_tmux():
+    """tmux without its TMUX_TMPDIR folder falls back to the person's own server, with all their chats in it. In a test
+    box it doesn't start then."""
+    real = shutil.which("tmux", path="/usr/local/bin:/usr/bin:/bin")
+    f = root() / ".bin/tmux"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    tmp = f.with_name(f"tmux.{os.getpid()}")
+    tmp.write_text(f"""#!/bin/sh
+if [ -z "$TMUX_TMPDIR" ] || [ ! -d "$TMUX_TMPDIR" ]; then
+  echo "testbox: this box's tmux folder is gone, so tmux won't run" >&2
+  exit 1
+fi
+exec '{real or '/usr/bin/tmux'}' "$@"
+""")
+    tmp.chmod(0o755)
+    tmp.replace(f)
 
 
 def wait(done, seconds):
@@ -170,6 +227,9 @@ def start(a):
         sys.exit(f"testbox: install {' '.join(missing)}")
     if b.pid("app"):
         sys.exit(f"testbox: {name} already runs")
+    if b.dir.exists() and not b.end():  # left from an app that died
+        sys.exit(f"testbox: {name} still runs {b.processes()}")
+    b.kill("xvfb")
     app = program(opts["--bin"], "AGENT_BOX_TEST_BIN", "agent-box")
     boxd = program(opts["--daemon"], "AGENT_BOX_TEST_DAEMON", "agent-boxd") if daemon else None
     b.dir.mkdir(parents=True, exist_ok=True)
@@ -185,6 +245,7 @@ def start(a):
     for d in (b.settings / "run.d", b.settings / "results", b.box / "state", b.dir / "tmux", b.home / ".local/bin"):
         d.mkdir(parents=True, exist_ok=True)
     (b.dir / "tmux").chmod(0o700)
+    private_tmux()
     width, height = map(int, opts["--size"].split("x"))
     values = json.loads(json.dumps(BASE))
     values["window"].update(width=width, height=height)
@@ -241,10 +302,15 @@ def stop(a):
     if not a or set(a[1:]) - {"--delete"}:
         sys.exit(__doc__)
     b = Box(a[0])
-    for what in ("app", "daemon"):
-        b.kill(what)
-    subprocess.run(["tmux", "kill-server"], env=b.env(), capture_output=True)
+    if not b.dir.exists():
+        print(f"testbox: there is no {a[0]}")
+        return
+    # Its tmux server is one of its processes. Never `tmux kill-server` here: see private_tmux.
+    b.kill("app")
+    ended = b.end()
     b.kill("xvfb")
+    if not ended:
+        sys.exit(f"testbox: {a[0]} still runs {b.processes()}, so its folder stays")
     for f in (b.dir / "display", b.box / "boxd.sock"):
         f.unlink(missing_ok=True)
     if "--delete" in a:
