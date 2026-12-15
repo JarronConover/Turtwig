@@ -715,6 +715,16 @@ fn init() {
         (s, dir)
     }
 
+    /** Compiles the built-in `scripts/store_orders.rs` to Wasm. */
+    #[test]
+    #[ignore]
+    fn store_orders_script_builds() {
+        let (s, dir) = load_bundled("store_orders.rs", include_str!("../../../scripts/store_orders.rs"), &Rc::from("{}"));
+        assert!(s.has_action("store.poll"));
+        assert!(s.has_action("store.undo"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /** Compiles `scripts/quest_rail.rs` to Wasm and verifies live start/select/resolve/refresh delivery. */
     #[test]
     #[ignore]

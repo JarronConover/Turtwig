@@ -285,6 +285,7 @@ Examples:
 | `type_to_focus` | typing with nothing focused | `.text` |
 | `usage.level` | the usage gauge's level changed (ok, warning, danger) | `.level`, `.from` |
 | `designer.finished` | the designer replied | |
+| `url` | the system opened an `abox://` link in a.box (or `app.open_url` ran); `abox://store/connect?...` is the store's (built-in `store_orders.rs` connects) | `.url {url, host, path, query}` |
 | any `emit` / `ab.emit` name | raised by settings or a script | `.payload` |
 "##;
 

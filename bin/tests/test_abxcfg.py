@@ -1,6 +1,7 @@
 """bin/abxcfg.py: host identity, hosts and repos resolution, path aliases, the agent environment.
 Run: python3 -m unittest discover -s bin/tests"""
 
+import io
 import json
 import os
 import shutil
@@ -9,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 BIN = Path(__file__).resolve().parents[1]
 if "abxcfg" not in sys.modules:
@@ -214,6 +216,108 @@ class Environment(Config):
             out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=dict(os.environ))
             self.assertEqual(out.stdout.strip(), "")
             self.assertTrue((Path(d) / "state" / ".git").is_dir())
+
+    def test_the_box_services_that_must_come_back_do_and_the_store_runner_may_end(self):
+        """The factory sync and the Mac watch run under keepalive. The store runner must not: with none installed it ends at
+        once, and keepalive would start it again forever."""
+        names = [s["name"] for s in abxcfg.BOX_BOOT["services"]]
+        self.assertEqual(len(names), len(set(names)))
+        services = {s["name"]: s for s in abxcfg.BOX_BOOT["services"]}
+        for name, script in (("agent-box-factory", "factory-ingest"), ("agent-box-mac-watch", "mac-watch")):
+            self.assertTrue(services[name].get("restart"), name)
+            self.assertIn(f"/bin/{script} --loop", services[name]["cmd"])
+        self.assertNotIn("restart", services["abox-runner"])
+        cmd = services["abox-runner"]["cmd"].replace("{agent_box_dir}", str(Path(abxcfg.__file__).resolve().parents[1]))
+        with tempfile.TemporaryDirectory() as d:
+            r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=60, env=dict(os.environ, HOME=d))
+            self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+            self.assertEqual(list(Path(d).iterdir()), [])
+
+    def test_boot_keeps_the_stores_files_out_of_the_state_repo(self):
+        """On a fresh box and on one whose state repo is already there, before store.json is ever written."""
+        bin_dir = Path(abxcfg.__file__).parent
+        step = [l for l in (bin_dir / "boot").read_text().splitlines() if "AGENT_STATE_DIR" in l and l.startswith(("ensure_branch_clone", "python3"))]
+        for there in (False, True):
+            with self.subTest(there=there), tempfile.TemporaryDirectory() as d:
+                state = Path(d) / "state"
+                if there:
+                    subprocess.run(["git", "init", "-q", str(state)], check=True)
+                    (state / ".gitignore").write_text("target/")  # no newline at the end
+                script = "\n".join([f". {bin_dir / 'env.sh'}", "AGENT_BOX_REPO_URL=", f"AGENT_STATE_DIR={state}", "log test", *step, *step])
+                subprocess.run(["bash", "-c", script], check=True, capture_output=True, env=dict(os.environ))
+                for f in ("settings/store.json", "settings/.store.json.12", "store-cache/m.git/HEAD", "store-checkouts/a/b", "store-backups/x"):
+                    (state / f).parent.mkdir(parents=True, exist_ok=True)
+                    (state / f).write_text("x")
+                (state / "settings/settings.jsonc").write_text("{}")
+                git = lambda *a: subprocess.run(["git", "-C", str(state), *a], capture_output=True, text=True).stdout  # noqa: E731
+                git("add", "-A")
+                self.assertEqual(git("ls-files").split(), [*([".gitignore"] if there else []), "settings/settings.jsonc"])
+                self.assertEqual((state / ".git/info/exclude").read_text().count("store-cache/"), 1)
+
+    def test_a_store_json_the_state_repo_already_tracks_comes_out_of_it(self):
+        """review 4 R8: ignore rules do nothing for a tracked file. Two machines share the repo; neither loses its own."""
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull), mock.patch.object(sys, "stderr", io.StringIO()) as err:
+            def git(at, *a):
+                r = subprocess.run(["git", "-C", str(Path(d) / at), "-c", "user.name=T", "-c", "user.email=t@example.invalid", *a], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                return r.stdout
+            git(".", "init", "-q", "--bare", "up")
+            git(".", "init", "-q", "a")
+            (Path(d) / "a/settings").mkdir()
+            for f in ("store.json", "settings.jsonc"):
+                (Path(d) / "a/settings" / f).write_text("old")
+            git("a", "add", "-A")
+            git("a", "commit", "-q", "-m", "an older branch connected the box")
+            git("a", "push", "-q", "../up", "HEAD:state")
+            git("up", "symbolic-ref", "HEAD", "refs/heads/state")
+            git(".", "clone", "-q", "up", "b")
+            for at in "ab":
+                state = Path(d) / at
+                (state / "settings/store.json").write_text(f"token of {at}")
+                (state / "note").write_text(at)
+                git(at, "add", "note")
+                abxcfg.ignore_store_files(state)
+                self.assertEqual(git(at, "ls-tree", "-r", "--name-only", "HEAD").split(), ["settings/settings.jsonc"])
+                self.assertEqual(git(at, "status", "--porcelain").split(), ["A", "note"])  # what was staged still is, uncommitted
+                n = git(at, "rev-list", "--count", "HEAD")
+                abxcfg.ignore_store_files(state)
+                self.assertEqual(git(at, "rev-list", "--count", "HEAD"), n)
+                git(at, "rm", "-q", "--cached", "note")
+                git(at, "pull", "-q", "--rebase", "--autostash", "../up", "state")
+                git(at, "push", "-q", "../up", "HEAD:state")
+                self.assertEqual((state / "settings/store.json").read_text(), f"token of {at}")
+            self.assertIn("connect to the store again", err.getvalue())
+
+    def test_a_tracked_store_json_stays_while_a_merge_or_rebase_is_open(self):
+        """review 5 S6: the commit that takes it out would end the merge with only this machine's files."""
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull), mock.patch.object(sys, "stderr", io.StringIO()):
+            def git(*a, code=0):
+                r = subprocess.run(["git", "-C", d, "-c", "user.name=T", "-c", "user.email=t@example.invalid", *a], capture_output=True, text=True)
+                self.assertEqual(r.returncode, code, r.stderr)
+                return r.stdout.strip()
+
+            def commit(**files):
+                for name, text in files.items():
+                    (Path(d) / name).write_text(text)
+                git("add", "-A")
+                git("commit", "-q", "-m", "x")
+            git("init", "-q", "-b", "state")
+            (Path(d) / "settings").mkdir()
+            (Path(d) / "settings/store.json").write_text("tokens")
+            commit(note="base")
+            git("checkout", "-q", "-b", "theirs")
+            commit(note="theirs", other="from the other machine")
+            git("checkout", "-q", "state")
+            commit(note="mine")
+            for begin, end in ((("merge", "theirs"), ("merge", "--abort")), (("rebase", "theirs"), ("rebase", "--abort"))):
+                with self.subTest(begin[0]):
+                    git(*begin, code=1)
+                    before = git("rev-parse", "HEAD"), git("status", "--porcelain")
+                    abxcfg.ignore_store_files(d)
+                    self.assertEqual((git("rev-parse", "HEAD"), git("status", "--porcelain")), before)
+                    git(*end)
+            abxcfg.ignore_store_files(d)
+            self.assertNotIn("store.json", git("ls-tree", "-r", "--name-only", "HEAD"))
 
 
 if __name__ == "__main__":

@@ -1029,6 +1029,10 @@ impl Workspace {
                 Value::String(include_str!("../../../scripts/quest_rail.rs").into()),
             );
         }
+        let has_custom_store = scripts_map.contains_key("store_orders.rs") || crate::script::scripts_dir().join("store_orders.rs").exists();
+        if !has_custom_store && self.settings.get("store.orders").and_then(Value::as_bool) != Some(false) {
+            scripts_map.insert("store_orders.rs".into(), Value::String(include_str!("../../../scripts/store_orders.rs").into()));
+        }
         if self.settings.get("quest_journal.enabled").and_then(Value::as_bool) == Some(true) && !crate::script::scripts_dir().join("quest_log.rs").exists() {
             scripts_map.entry("quest_log.rs").or_insert_with(|| Value::String(include_str!("../../../scripts/quest_log.rs").into()));
         }
@@ -1879,6 +1883,18 @@ impl Workspace {
             crate::macos::set_badge(label.as_deref());
             self.badge = label;
         }
+    }
+
+    /** A URL the system opened in a.box: the `url` event (`.url {url, host, path, query}`) for scripts and settings handlers. */
+    pub(crate) fn open_system_url(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let payload = url_parts(url);
+        if payload["host"] == "store" && self.scripts.is_some() && self.settings.get("store.orders").and_then(Value::as_bool) == Some(false) {
+            let t = self.tr("store_off", "Store orders are off in settings (store.orders), so this box can't connect", &[]);
+            self.toast(t, window, cx);
+        }
+        self.fire_event_as("url", vec![("url".into(), crate::ui::expr::to_val(&payload))], Some(payload), window, cx);
+        self.flush(window, cx);
+        cx.notify();
     }
 
     pub(crate) fn fire_event(&mut self, event: &str, extra: Vec<(String, Val)>, window: &mut Window, cx: &mut Context<Self>) {
@@ -3112,7 +3128,7 @@ impl Workspace {
                     "text": std::fs::read_to_string(settings::path()).unwrap_or_default(),
                     "error": self.settings_error,
                 })),
-                "dialog": self.dialog.as_ref().map(|d| json!({"title": d.title, "fields": d.labels, "view": d.view,
+                "dialog": self.dialog.as_ref().map(|d| json!({"title": d.title, "fields": d.labels, "view": d.view, "button": d.button,
                     "values": d.view.then(|| (0..d.labels.len()).map(|i| self.state.get(&format!("dialog_field:{i}")).map(crate::ui::render::value_text).unwrap_or_default()).collect::<Vec<_>>())})),
                 "palette_open": self.palette_open,
                 "focus_area": self.focus_now,
@@ -5116,7 +5132,20 @@ impl Workspace {
         cx: &mut Context<Self>,
         done: impl Fn(&mut Workspace, Vec<String>, &mut Context<Workspace>) + 'static,
     ) {
-        self.open_fields(title, fields, false, window, cx, done);
+        self.open_fields(title, fields, false, None, window, cx, done);
+    }
+
+    /** `fields_dialog` whose submit button says `button` instead of "Save". */
+    pub(crate) fn fields_dialog_button(
+        &mut self,
+        title: &str,
+        fields: Vec<(String, String)>,
+        button: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        done: impl Fn(&mut Workspace, Vec<String>, &mut Context<Workspace>) + 'static,
+    ) {
+        self.open_fields(title, fields, false, button, window, cx, done);
     }
 
     fn open_fields(
@@ -5124,6 +5153,7 @@ impl Workspace {
         title: &str,
         fields: Vec<(String, String)>,
         need_first: bool,
+        button_label: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
         done: impl Fn(&mut Workspace, Vec<String>, &mut Context<Workspace>) + 'static,
@@ -5137,7 +5167,7 @@ impl Workspace {
                 self.state.insert(format!("dialog_field:{i}"), Value::String(v.clone()));
             }
             let done: std::rc::Rc<dyn Fn(&mut Workspace, Vec<String>, &mut Context<Workspace>)> = std::rc::Rc::new(done);
-            self.dialog = Some(OpenDialog { title: title.to_string(), labels, inputs: vec![], need_first, done, view: true });
+            self.dialog = Some(OpenDialog { title: title.to_string(), labels, inputs: vec![], need_first, done, view: true, button: button_label });
             self.ctx_rev += 1;
             return;
         }
@@ -5170,7 +5200,7 @@ impl Workspace {
             }));
         }
         let focus = inputs.first().map(|i| i.1.clone());
-        let save: SharedString = self.tr("dialog_save", "Save", &[]).into();
+        let save: SharedString = button_label.clone().unwrap_or_else(|| self.tr("dialog_save", "Save", &[])).into();
         let shown = inputs.clone();
         let button = submit.clone();
         let single = inputs.len() == 1;
@@ -5188,7 +5218,7 @@ impl Workspace {
             )
         });
         let done: std::rc::Rc<dyn Fn(&mut Workspace, Vec<String>, &mut Context<Workspace>)> = done;
-        self.dialog = Some(OpenDialog { title: title_text, labels, inputs, need_first, done, view: false });
+        self.dialog = Some(OpenDialog { title: title_text, labels, inputs, need_first, done, view: false, button: button_label });
         if let Some(f) = focus {
             use gpui_kit::component::input::RopeExt as _;
             f.update(cx, |s, cx| {
@@ -5208,7 +5238,7 @@ impl Workspace {
         done: impl Fn(&mut Workspace, String, &mut Context<Workspace>) + 'static,
     ) {
         let label = self.tr("dialog_name", "Name", &[]);
-        self.open_fields(title, vec![(label, value.to_string())], true, window, cx, move |ws, mut vals, cx| done(ws, vals.remove(0), cx));
+        self.open_fields(title, vec![(label, value.to_string())], true, None, window, cx, move |ws, mut vals, cx| done(ws, vals.remove(0), cx));
     }
 
     /** `dialog.submit {values?}`: fill the open dialog's fields (in order) and save it. */
@@ -5321,6 +5351,7 @@ impl Workspace {
             };
             json!({
                 "title": d.title,
+                "button": d.button,
                 "fields": d.labels.iter().enumerate().map(|(i, l)| json!({"label": l, "value": value(i)})).collect::<Vec<_>>(),
             })
         }).unwrap_or(Value::Null)
@@ -6644,6 +6675,8 @@ pub(crate) struct OpenDialog {
     done: std::rc::Rc<dyn Fn(&mut Workspace, Vec<String>, &mut Context<Workspace>)>,
     /** Drawn by `views.dialog` from settings (its fields are state `dialog_field:N`). */
     pub(crate) view: bool,
+    /** The submit button's label, when not "Save". */
+    pub(crate) button: Option<String>,
 }
 
 pub(crate) struct TranscriptList {
@@ -6956,9 +6989,16 @@ git fetch -q origin main 2>/dev/null || exit 0
 [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] && exit 0
 [ "$(git branch --show-current)" = main ] || exit 0
 [ -z "$(git status --porcelain --untracked-files=no)" ] || exit 0
-git merge-base --is-ancestor HEAD origin/main || exit 0
-changed=$(git diff --name-only HEAD origin/main)
-git merge -q --ff-only origin/main || exit 0
+old=$(git rev-parse HEAD)
+if git merge-base --is-ancestor HEAD origin/main; then
+  git merge -q --ff-only origin/main || exit 0
+else
+  # Store adoptions sit on top of origin/main as a patch stack: store-checkout replays them on the new origin/main
+  # (and checks the result) or leaves main alone; any other local commit keeps main yours to update.
+  git merge-base --is-ancestor origin/main HEAD && exit 0
+  [ -x bin/store-checkout ] && bin/store-checkout --repo "$PWD" restack >/dev/null 2>&1 || exit 0
+fi
+changed=$(git diff --name-only "$old" HEAD)
 what=""
 if printf '%s\n' "$changed" | grep -q '^rust/daemon/\|^rust/protocol/'; then
   (cd rust && cargo build --release -q -p agent-boxd) >/dev/null 2>&1 && pkill -f '[a]gent-boxd run' && what="$what daemon"
@@ -7133,5 +7173,51 @@ mod linearizability_tests {
         fresh.model_rev = 11;
         fresh.factory = Some(agent_box_protocol::FactorySnapshot { rev: 6, ..Default::default() });
         assert!(!is_stale_snapshot(&mrev, &frev, "box", &fresh));
+    }
+}
+
+/** `scheme://host/path?query` as `{url, scheme, host, path, query: {name: value}}` (values percent-decoded). */
+pub(crate) fn url_parts(url: &str) -> Value {
+    let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
+    let (before, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let before = before.split('#').next().unwrap_or("");
+    let (host, path) = before.find('/').map(|i| (&before[..i], &before[i..])).unwrap_or((before, ""));
+    let decode = |s: &str| {
+        let b = s.replace('+', " ").into_bytes();
+        let mut out = Vec::with_capacity(b.len());
+        let mut i = 0;
+        while i < b.len() {
+            let hex = |c: u8| (c as char).to_digit(16);
+            match (b[i], b.get(i + 1).copied().and_then(hex), b.get(i + 2).copied().and_then(hex)) {
+                (b'%', Some(h), Some(l)) => {
+                    out.push((h * 16 + l) as u8);
+                    i += 3;
+                }
+                (c, _, _) => {
+                    out.push(c);
+                    i += 1;
+                }
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    };
+    let query: serde_json::Map<String, Value> = query.split('#').next().unwrap_or("").split('&').filter(|kv| !kv.is_empty())
+        .map(|kv| kv.split_once('=').unwrap_or((kv, "")))
+        .map(|(k, v)| (decode(k), Value::String(decode(v))))
+        .collect();
+    json!({"url": url, "scheme": scheme.to_ascii_lowercase(), "host": host.to_ascii_lowercase(), "path": path, "query": query})
+}
+
+#[cfg(test)]
+mod url_tests {
+    #[test]
+    fn store_connect_link_parts() {
+        let v = super::url_parts("abox://Store/connect?v=1&store=https%3A%2F%2Fabox.redo.builders&code=abxc_a-b_c#x");
+        assert_eq!(v["scheme"], "abox");
+        assert_eq!(v["host"], "store");
+        assert_eq!(v["path"], "/connect");
+        assert_eq!(v["query"]["store"], "https://abox.redo.builders");
+        assert_eq!(v["query"]["code"], "abxc_a-b_c");
+        assert_eq!(super::url_parts("abox://store")["path"], "");
     }
 }

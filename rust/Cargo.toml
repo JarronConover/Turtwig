@@ -19,3 +19,4 @@ codegen-units = 4
 [patch.crates-io]
 gpui-base = { path = "vendor/gpui-base" }
 gpui-pre = { path = "vendor/gpui-pre" }
+gpui-pre-macos = { path = "vendor/gpui-pre-macos" }

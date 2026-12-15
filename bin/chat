@@ -266,6 +266,7 @@ def commit_state(message):
     """Commit and push the state branch (`state_push_tries` tries, `state_push_wait_secs` apart); a failed
     push retries next write."""
     unstick_state()
+    abxcfg.ignore_store_files(STATE_DIR, shared=True)
     git_state("add", "-A")
     if git_state("diff", "--cached", "--quiet", check=False).returncode != 0:
         git_state("commit", "-q", "-m", message)
