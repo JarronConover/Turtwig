@@ -3186,8 +3186,24 @@ class DisplayTests(CombinedCase):
             code = sc.cmd_install_check(self.box, sc.Store(self.box), self.args(target="sticky", claim_file=str(claim), check_id=self.CHECK))
         self.assertEqual((code, self.sent("/runner/result"), self.recorded_in_store()), (2, [], []))
         self.assertEqual([b["checkId"] for b in self.sent("/cart_and_checkout") if b["action"] == "release_install_check"], [self.CHECK])
-        self.assertEqual(len(self.naps), 2)  # given back within the two hours the store keeps the claim
+        self.assertEqual(len(self.naps), 1)
         self.assertEqual(sc.read_json_file(self.box.runs / sc.short_id("install-check-sticky") / "status.json")["status"], "yielded")
+
+    def test_an_install_check_waits_no_longer_than_it_can_spare(self):
+        """review 5 S6: the store keeps its claim for two hours, and the check needs most of that."""
+        run = self.ready()
+        self.stays_off()
+        start = clock = sc.time.time()
+
+        def nap():
+            nonlocal clock
+            clock += 300
+        self.on_nap = nap
+        with mock.patch.object(sc.time, "time", side_effect=lambda: clock):
+            run.display_by = start + sc.INSTALL_CHECK_WAIT
+            with self.assertRaises(SystemExit):
+                sc.wait_for_display(run, "verifying")
+        self.assertGreaterEqual(2 * 3600 - (clock - start), 80 * 60)
 
     def test_no_install_check_is_claimed_while_it_is_off(self):
         self.off = "locked"

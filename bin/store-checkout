@@ -2943,7 +2943,7 @@ def jailed(run, cmd, cwd="/", target=None):
 
 DISPLAY_PROBE = ("import ctypes; g = ctypes.CDLL('/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics'); "
                  "d = g.CGMainDisplayID(); print(g.CGDisplayIsAsleep(d) if d else '')")
-INSTALL_CHECK_WAIT = 90 * 60  # the store hands a claimed install check to another box after two hours
+INSTALL_CHECK_WAIT = 30 * 60  # the store hands a claimed install check out again after two hours: the rest is for the check itself
 
 
 def display_off():
