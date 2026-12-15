@@ -10,6 +10,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -903,6 +904,28 @@ class CheckTests(JobCase):
         got = self.check(job)["check"]
         self.assertEqual((got["status"], got["checks"]), ("failed", []))
         self.assertIn("doesn't go on the current a.box core", got["message"])
+
+    def test_a_slow_start_is_not_a_failed_one(self):
+        """A real a.box on a busy machine took 15 seconds to its first frame, and has its capabilities in inspect.json before that."""
+        side = core.check_side(self.box, self.repo, "head")
+        side.test_dir.mkdir(parents=True)
+        f, caps = side.test_dir / "inspect.json", ["theme:light"]
+        f.write_text(json.dumps({"capabilities": caps, "layout": []}))
+        naps = []
+
+        def nap(secs):
+            naps.append(secs)
+            if len(naps) == 20:
+                f.write_text(json.dumps({"capabilities": caps, "layout": [{"id": "brand"}]}))
+        for alive, opened in ((True, True), (False, False)):
+            naps.clear()
+            f.write_text(json.dumps({"capabilities": caps, "layout": []}))
+            with self.subTest(alive=alive), mock.patch.object(sc, "start_instance", return_value=(4242, "")), mock.patch.object(sc, "stop_instance") as stop, \
+                    mock.patch.object(sc, "prep_test_settings"), mock.patch.object(sc, "abx"), mock.patch.object(sc, "alive", return_value=alive), \
+                    mock.patch.object(core, "time", mock.Mock(time=time.time, sleep=nap)):
+                out = core.look_at(side)
+            self.assertEqual((out["opened"], out["capabilities"]), (opened, caps))
+            stop.assert_called_once()
 
     def test_a_capability_that_is_gone_is_for_the_store_to_judge(self):
         got = self.check(self.contribution(), head={"capabilities": ["diff:fast"]})["check"]

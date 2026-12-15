@@ -1102,6 +1102,25 @@ def check_side(box, wt, name):
     return side
 
 
+def inspected(side):
+    try:
+        got = json.loads(sc.own_text(side.dir, side.test_dir / "inspect.json") or "{}")
+    except ValueError:  # it is being written
+        return {}
+    return got if isinstance(got, dict) else {}
+
+
+def drawn(side, pid, limit=90):
+    """What a test instance says of itself once it has drawn something. A busy machine takes a while to: that is no failure, so
+    only one that ended, or drew nothing for `limit` seconds, is given up on."""
+    end = time.time() + float(os.environ.get("STORE_CHECKOUT_DRAW_SECONDS") or limit)
+    while True:
+        insp = inspected(side)
+        if insp.get("layout") or time.time() > end or not sc.alive(pid):
+            return insp
+        time.sleep(0.5)
+
+
 def look_at(side):
     """One start of a build in a test instance with a copy of this box's settings: {opened, capabilities, problems, shot, why}."""
     sc.prep_test_settings(side, side.test_dir, with_pieces=False)
@@ -1110,11 +1129,9 @@ def look_at(side):
     if not pid:
         return out
     try:
-        time.sleep(float(os.environ.get("STORE_CHECKOUT_SMOKE_SECONDS") or 5))
-        try:
-            insp = json.loads(sc.own_text(side.dir, side.test_dir / "inspect.json") or "{}")
-        except ValueError:
-            insp = {}
+        insp = drawn(side, pid)
+        time.sleep(float(os.environ.get("STORE_CHECKOUT_SMOKE_SECONDS") or 5))  # for what goes wrong after the first frame
+        insp = inspected(side) or insp
         layout = [str(n.get("id")) for n in insp.get("layout") or [] if isinstance(n, dict)]
         text = sc.one_line_panics(sc.own_text(side.dir, side.test_dir / "problems.txt"))
         out["problems"] = [l.strip() for l in text.splitlines() if l.strip() and l.strip() != "No problems."]
