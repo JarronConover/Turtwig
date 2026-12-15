@@ -366,7 +366,7 @@ fn publish(ctx: &Value) {
             .collect();
         let has_custom_order = !feature_order.is_empty();
 
-        // Sort raw features first so both Quest Rail `features` and Sidebar `main_chats` share TJ's priority order.
+        // Sort raw features first so both Quest Rail `features` and Sidebar `main_chats` share your priority order.
         let mut sorted_features: Vec<&Value> = raw_features.iter().collect();
         sorted_features.sort_by_key(|f| {
             let fid = f["id"].as_str().unwrap_or("");

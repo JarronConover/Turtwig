@@ -570,7 +570,7 @@ mod tests {
     something got lost: `cargo test -- --ignored classic_is_the_old_a_box` says what. */
     #[test]
     fn core_and_classic_are_together_what_they_were() {
-        const PINNED: u64 = 0xbbe1e2a1bf7c713f;
+        const PINNED: u64 = 0xcd02d8b19989df90;
         let now = canonical(&classic()).bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
         assert_eq!(now, PINNED, "core + abox-classic changed. Meant to change a default? Set PINNED to {now:#x}. Only moved one? Something was lost.");
     }
@@ -604,7 +604,9 @@ mod tests {
         differ(&old, &classic(), "", &mut changes);
         // The connected agent (bin/agent) in place of `designer.claude`: its picker, the header's button, palette entries.
         let meant = [".components.AgentPicker", ".components.DesignerPanel.children[0].children[0].children", ".components.DesignerPanel.children[0].children[1].children",
-            ".commands", ".designer.claude", ".designer.command", ".store.agent_command"];
+            ".commands", ".designer.claude", ".designer.command", ".store.agent_command",
+            // What was one person's: first_start.rs gives a box in use before the old values.
+            ".daemon.hosts.box.claude_settings", ".quest_journal.branch_prefix"];
         changes.retain(|c| !meant.contains(&c.split(": ").next().unwrap()));
         assert_eq!(changes, Vec::<String>::new());
     }

@@ -4174,6 +4174,8 @@
   // chat. Off: projects and worktrees, as usual. The command palette has both ("Sidebar: …").
   "quest_journal": {
     "enabled": false,
+    // What the branches of new quests start with, such as "me/".
+    "branch_prefix": "",
     "font": "Baskerville",
     "label_font": "Avenir Next Condensed",
     // The sidebar is at least this wide while the journal is on.

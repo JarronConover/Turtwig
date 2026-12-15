@@ -104,8 +104,6 @@ HOSTS = {
         "foreign_sessions": False, "build_unwatched": True, "env": {"REDO_GITLAB_USER_AUTH": "1"},
         "agent_env": {"path_prepend": ["{agent_box_dir}/shim", "~/redo-monorepo-worktrees/bin", "~/.local/bin"],
                       "set": {"WT_PRIMARY": "~/dev/redo", "WT_BASE": "~/dev/redo-worktrees"}},
-        "claude_settings": {"enableAllProjectMcpServers": True, "permissions": {"defaultMode": "bypassPermissions"},
-                            "skipDangerousModePermissionPrompt": True},
         "agent_bin_dirs": [], "boot": BOX_BOOT,
     },
     "mac": {
@@ -115,6 +113,12 @@ HOSTS = {
         "claude_settings": {}, "agent_bin_dirs": ["~/.local/bin"], "boot": {},
     },
 }
+
+# What the box laid over ~/.claude/settings.json until this became the person's to say (`hosts.box.claude_settings`).
+# rust/app/src/first_start.rs writes the same into the settings of a box in use before; until that app has sent them,
+# a machine its older version configured goes on with this.
+OLD_CLAUDE_SETTINGS = {"enableAllProjectMcpServers": True, "permissions": {"defaultMode": "bypassPermissions"},
+                       "skipDangerousModePermissionPrompt": True}
 
 # A host the defaults don't know.
 HOST_FALLBACK = {
@@ -272,6 +276,10 @@ def host(hid=None):
     h["ssh"] = ssh_of(hid, h)
     h["sessions_branch"] = h.get("sessions_branch") or subst(option("sessions_branch", "sessions/{host}"), {"host": hid})
     h["sc_store"] = h.get("sc_store") or f"sc-{hid}.json"
+    sent = (option("hosts", {}) or {}).get("box")
+    # An older app sent `hosts.box` without the key; this one's defaults have it, empty. A new machine has neither.
+    if hid == "box" and isinstance(sent, dict) and "detect" in sent and "claude_settings" not in sent:
+        h["claude_settings"] = OLD_CLAUDE_SETTINGS
     if "sync_transcripts" not in h:
         h["sync_transcripts"] = "registry"
     return h

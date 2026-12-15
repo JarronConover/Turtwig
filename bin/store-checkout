@@ -142,8 +142,8 @@ FACTS = """Facts about this a.box core that fork code often gets wrong:
   (for example `Event::ChatLive`). Detect such dependencies, then adapt them to what core has, or drop that
   part with a stated reason. Never leave code gated on state core never sets.
 - A covered window stops drawing (and so publishes no row bounds) unless the app runs with
-  `GPUI_DRAW_OCCLUDED=1` on an engine that has the draw-covered change (branch tj/draw-covered until it is
-  on main). The test instance is launched with it.
+  `GPUI_DRAW_OCCLUDED=1` on an engine that has the draw-covered change (an older one may not). The test
+  instance is launched with it.
 - User scripts are `scripts/<name>.rs` in the settings dir, each with `fn init()`, compiled to wasm a few
   seconds after a change; compile errors and panics go to `problems.txt` in that settings dir. SETTINGS.md
   in the settings dir is the reference for settings, patch ops, actions and the script API (`ab::`)."""
