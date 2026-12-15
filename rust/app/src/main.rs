@@ -6,6 +6,7 @@ mod completions;
 mod designer;
 mod diff;
 mod dictation;
+mod http_images;
 mod jsonc_edit;
 mod live_markdown;
 mod logo;
@@ -60,9 +61,20 @@ fn open_main(cx: &mut App) {
         cx.new(|_| Shell { ws, anim })
     })
     .expect("open the main window");
+    if background() {
+        #[cfg(target_os = "macos")]
+        macos::background_windows();
+        return;
+    }
     if window_setting("activate_on_start").and_then(|v| v.as_bool()) != Some(false) {
         cx.activate(true);
     }
+}
+
+/** A test instance that must stay out of the way: no Dock icon or menu bar, never activated, its window behind
+everything (`AGENT_BOX_BACKGROUND=1`, set only by test tooling). */
+fn background() -> bool {
+    std::env::var("AGENT_BOX_BACKGROUND").is_ok_and(|v| v == "1")
 }
 
 /** The window's content: the workspace, drawn again only when it (or something in it) changed, and the
@@ -143,7 +155,11 @@ fn main() {
         }
     });
     app.run(|cx: &mut App| {
+        if background() {
+            cx.set_activation_policy(ActivationPolicy::Accessory);
+        }
         gpui_kit::init(cx);
+        cx.set_http_client(std::sync::Arc::new(http_images::CurlClient));
         terminal::init(cx);
         // The component kit's light or dark look (the app's own colors are `theme`).
         let settings = settings::load().unwrap_or_default();

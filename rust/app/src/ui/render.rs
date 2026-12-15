@@ -59,14 +59,14 @@ pub const NODE_TYPES: &[(&str, &str)] = &[
     ("markdown", "Rendered Markdown. `props.text`, `props.id` for a stable identity, `props.selectable` (default `chat.selectable`). Looks like settings `markdown` (same keys as `chat.markdown`, which it defaults to), with `props.markdown` over it."),
     ("select", "A dropdown: a button showing the chosen option that opens a menu of `props.options` ([values] or [{value, label}]) bound to `props.state` (or `props.value`), `props.placeholder` when nothing is chosen, `props.icon` (chevron-down). `on.change` gets `.value`. Look: `theme.select` and `style`. Agents: `ui.menu {id, item}` or `ui.click {id: \"ID:VALUE\"}`."),
     ("transcript", "The built-in chat transcript. `props.chat` (chat id; default the selected chat). Look: settings `chat`."),
-    ("composer", "The built-in message box for a chat. `props.chat`, `props.placeholder`."),
+    ("composer", "The built-in message box for a chat. `props.chat`, `props.placeholder` (a template, re-read whenever the context changes, so it can follow the chat's state; else `chat.placeholder`; Claude's suggested next prompt still shows over it while the chat is idle)."),
     ("screen", "A chat's live terminal while its agent shows a screen of its own (`.chat.screen`, a menu like Claude Code's /artifacts): typing goes to the agent. `props.chat`."),
     ("waiting", "The built-in card for a chat waiting on a permission or question, with its answer buttons. `props.chat`."),
     ("terminal", "The built-in terminal for a worktree. `props.path` (default the selected worktree). Look: settings `terminal`."),
     ("attachments", "Preview chips for files attached to a chat but not sent yet (spinner while uploading, × to remove). `props.chat` (default the selected chat), `props.size`. Look: settings `chat.attachments`, `chat.attachment`."),
     ("diff", "The built-in diff of a worktree: a file list beside the changes. `props.path` (default the selected worktree), `props.base` (default `state.diff_base`: uncommitted | branch). Click a file to jump, a file header to collapse, a line number to open it in the editor. Look: settings `diff`."),
-    ("resize_handle", "A drag handle that sets a numeric state value. `props.state` (key), `props.axis` x|y, `props.min` (80), `props.max` (2000), `props.default` (300, the size while the state is unset), `props.invert` (bool, for handles on the far edge). `on.double_click` works on it (e.g. a state.set back to a size)."),
-    ("(every node)", "Besides `type`, `props`, `style`, `children`: `id` (stable identity; listed in inspect.json `layout`), `for`/`as`/`key`, `if`, `on` (events: click, double_click, mouse_down, mouse_up, right_click, hover_start, hover_end, scroll (`.dx`/`.dy` added to the action), key ({KEY: action} or [{key, do}], while focused), focus, blur, click_outside, drop, drop_item, change, submit), `focusable` (true: takes keyboard focus; Enter/Space click it, Tab moves on; `.focused_node` is the focused node's id), `menu` (entries) with `menu_on` (right_click (default) | click), `tooltip`, `drag`, `drop_key`, `drop_zones`, `layer` (top | above | a number: paint above lower layers), `occlude`, `animate`, `motion`, `transition`, `region` (true: drawn as its own cached view, again only when what its expressions read changes or an animation inside it asks; a big area that changes on its own (a list, the transcript, a panel) as a region keeps the rest of the window still. Its size comes from its style, or its content's along its parent's direction; regions inside a region that redraws redraw with it)."),
+    ("resize_handle", "A drag handle that sets a numeric state value. `props.state` (key), `props.axis` x|y, `props.min` (80), `props.max` (2000), `props.default` (300, the size while the state is unset), `props.invert` (bool, for handles on the far edge), `props.collapse` (a state key set to false when a drag ends below a quarter of min: a sidebar dragged shut). `on.double_click` works on it (e.g. a state.set back to a size)."),
+    ("(every node)", "Besides `type`, `props`, `style`, `children`: `id` (stable identity; listed in inspect.json `layout`), `for`/`as`/`key`, `if`, `on` (events: click, double_click, mouse_down, mouse_up, right_click (these five read `.event.mods` {cmd, shift, alt, ctrl}, the modifiers held, when they happen), hover_start, hover_end, scroll (`.dx`/`.dy` added to the action), key ({KEY: action} or [{key, do}], while focused), focus, blur, click_outside, drop, drop_item, change, submit), `focusable` (true: takes keyboard focus; Enter/Space click it, Tab moves on; `.focused_node` is the focused node's id), `menu` (entries) with `menu_on` (right_click (default) | click), `tooltip`, `drag`, `drop_key`, `drop_zones`, `layer` (top | above | a number: paint above lower layers), `occlude`, `animate`, `motion`, `transition`, `region` (true: drawn as its own cached view, again only when what its expressions read changes or an animation inside it asks; a big area that changes on its own (a list, the transcript, a panel) as a region keeps the rest of the window still. Its size comes from its style, or its content's along its parent's direction; regions inside a region that redraws redraw with it)."),
     ("<Component>", "Any name under `components`; its `props` are available inside as `.props`. `style` merges into its root's, and `id`, `on`, `menu`, `tooltip`, `drag`, `drop_key`, `drop_zones`, `layer`, `animate`, `motion` and `transition` set on the use replace its root's."),
 ];
 
@@ -270,10 +270,7 @@ impl Workspace {
             return vec![];
         }
         let theme = self.settings.theme.clone();
-        let id = match obj.get("id").and_then(Value::as_str) {
-            Some(own) => format!("{own}{}", loop_keys(path)),
-            None => path.to_string(),
-        };
+        let id = self.node_id(obj, ctx, path);
         if obj.get("region").and_then(Value::as_bool) == Some(true) {
             return vec![self.place_region(obj, ctx, path, &id, &st, cx)];
         }
@@ -386,7 +383,26 @@ impl Workspace {
                     md.get_or_insert_with(Map::new).extend(over.clone());
                 }
                 let selectable = props.get("selectable").and_then(Value::as_bool).unwrap_or(self.settings.chat.get("selectable").and_then(Value::as_bool) != Some(false));
-                vec![self.markdown_with(&mid, &text, md.as_ref(), selectable, &theme).into_any_element()]
+                let view = self.markdown_with(&mid, &text, md.as_ref(), selectable, &theme);
+                // on.link: a link runs the action with `.url` instead of opening in the browser.
+                let view = match obj.get("on").and_then(|o| o.get("link")) {
+                    Some(action) => {
+                        self.link_actions.insert(mid.clone(), (action.clone(), ctx.clone()));
+                        let (ws, key) = (self.view_handle.clone(), mid.clone());
+                        view.on_link_click(move |url, _, window, cx| {
+                            let Some(ws) = ws.as_ref().and_then(|w| w.upgrade()) else { return };
+                            let url = url.to_string();
+                            ws.update(cx, |ws, cx| {
+                                let Some((action, c)) = ws.link_actions.get(&key).cloned() else { return };
+                                let c = super::expr::with(&c, vec![("url".into(), super::expr::to_val(&Value::String(url)))]);
+                                let a = ws.exprs.resolve_action(&action, &c);
+                                ws.run_action(&a, window, cx);
+                            });
+                        })
+                    }
+                    None => view,
+                };
+                vec![view.into_any_element()]
             }
             "transcript" => {
                 let chat = props.get("chat").and_then(Value::as_str).map(str::to_string).or_else(|| self.current_chat().map(|c| c.id.clone()));
@@ -506,6 +522,7 @@ impl Workspace {
             let vertical = props.get("axis").and_then(Value::as_str) == Some("y");
             let invert = props.get("invert").and_then(Value::as_bool) == Some(true);
             let start_default = props.get("default").and_then(Value::as_f64).unwrap_or(300.);
+            let collapse = props.get("collapse").and_then(Value::as_str).filter(|k| !k.is_empty()).map(str::to_string);
             let (min, max) = (
                 props.get("min").and_then(Value::as_f64).unwrap_or(80.) as f32,
                 props.get("max").and_then(Value::as_f64).unwrap_or(2000.) as f32,
@@ -515,7 +532,7 @@ impl Workspace {
                 .on_mouse_down(MouseButton::Left, cx.listener(move |ws, e: &MouseDownEvent, _, cx| {
                     let start_size = ws.state.get(&key).and_then(Value::as_f64).unwrap_or(start_default) as f32;
                     let start = if vertical { f32::from(e.position.y) } else { f32::from(e.position.x) };
-                    ws.drag = Some(crate::workspace::Drag { key: key.clone(), vertical, invert, start, start_size, min, max });
+                    ws.drag = Some(crate::workspace::Drag { key: key.clone(), vertical, invert, start, start_size, min, max, collapse: collapse.clone(), raw: start_size });
                     cx.notify();
                     cx.stop_propagation();
                 }));
@@ -625,29 +642,39 @@ impl Workspace {
         let menu_on_click = obj.get("menu_on").and_then(Value::as_str) == Some("click") && obj.get("menu").is_some_and(Value::is_array);
         if let Some(Value::Object(on)) = obj.get("on") {
             let get = |k: &str| on.get(k).map(|a| self.exprs.resolve_action(a, ctx));
+            // One that reads `.event` (`.event.mods`, the modifiers it came with) is worked out again when
+            // the event happens; drawn, `.event` is null (no modifiers: keys, agents' plain `ui.click`).
+            let late = |k: &str| on.get(k).filter(|a| super::mods::mentions_event(a)).map(|a| std::rc::Rc::new((a.clone(), ctx.clone())));
             let (click, double, down, drop) = (get("click"), get("double_click"), get("mouse_down"), get("drop"));
+            let (late_click, late_double, late_down) = (late("click"), late("double_click"), late("mouse_down"));
             let label = obj
                 .get("tooltip")
                 .map(|t| value_text(&self.exprs.resolve(t, ctx)))
                 .filter(|t| !t.is_empty())
                 .or_else(|| first_text(obj).map(|t| value_text(&self.exprs.resolve(&t, ctx))).filter(|t| !t.is_empty()))
                 .unwrap_or_default();
-            if let Some(c) = click.clone() {
-                self.clickables.push((id.clone(), label.clone(), c));
-            }
             // Double-clicks and presses are clickable by agents too: `ui.click {id, double: true}` / `{id, press: true}`.
-            if let Some(d) = double.clone() {
-                self.clickables.push((format!("{id}:double"), label.clone(), d));
-            }
-            if let Some(d) = down.clone() {
-                self.clickables.push((format!("{id}:press"), label.clone(), d));
+            for (cid, action, late) in [(id.clone(), &click, &late_click), (format!("{id}:double"), &double, &late_double), (format!("{id}:press"), &down, &late_down)] {
+                let Some(a) = action.clone() else { continue };
+                if let Some(l) = late.clone() {
+                    self.late_clicks.insert(cid.clone(), (a.clone(), l));
+                }
+                self.clickables.push((cid, label.clone(), a));
             }
             if let Some(r) = get("right_click") {
                 self.clickables.push((format!("{id}:right_click"), label.clone(), r.clone()));
-                el = el.on_mouse_down(MouseButton::Right, cx.listener(move |ws, _: &MouseDownEvent, window, cx| ws.run_action(&r, window, cx)));
+                let lr = late("right_click");
+                el = el.on_mouse_down(MouseButton::Right, cx.listener(move |ws, e: &MouseDownEvent, window, cx| {
+                    let a = at_event(ws, &r, &lr, e.modifiers);
+                    ws.run_action(&a, window, cx)
+                }));
             }
             if let Some(u) = get("mouse_up") {
-                el = el.on_mouse_up(MouseButton::Left, cx.listener(move |ws, _: &MouseUpEvent, window, cx| ws.run_action(&u, window, cx)));
+                let lu = late("mouse_up");
+                el = el.on_mouse_up(MouseButton::Left, cx.listener(move |ws, e: &MouseUpEvent, window, cx| {
+                    let a = at_event(ws, &u, &lu, e.modifiers);
+                    ws.run_action(&a, window, cx)
+                }));
             }
             if let Some(o) = get("click_outside") {
                 el = el.on_mouse_down_out(cx.listener(move |ws, _: &MouseDownEvent, window, cx| ws.run_action(&o, window, cx)));
@@ -754,7 +781,8 @@ impl Workspace {
                     event.as_str(),
                     "click" | "double_click" | "mouse_down" | "mouse_up" | "right_click" | "hover_start" | "hover_end" | "scroll" | "key" | "focus" | "blur" | "click_outside" | "drop" | "drop_item"
                 );
-                if !known && !(event == "submit" && kind == "input") && !super::widgets::EVENTS.contains(&event.as_str()) {
+                let own = (event == "submit" && kind == "input") || (event == "link" && kind == "markdown") || (event == "reach_start" && kind == "scroll");
+                if !known && !own && !super::widgets::EVENTS.contains(&event.as_str()) {
                     self.exprs.note(format!("unknown event `{event}` at {path}"));
                 }
             }
@@ -769,9 +797,15 @@ impl Workspace {
                         return;
                     }
                     match (e.click_count, &double) {
-                        (2, Some(d)) if ws.first_press_is(&me) => ws.run_action(d, window, cx),
+                        (2, Some(d)) if ws.first_press_is(&me) => {
+                            let a = at_event(ws, d, &late_double, e.modifiers);
+                            ws.run_action(&a, window, cx)
+                        }
                         (2, Some(_)) => ws.log_input(&me, 2, "first press elsewhere"),
-                        (1, _) => ws.run_action(&down, window, cx),
+                        (1, _) => {
+                            let a = at_event(ws, &down, &late_down, e.modifiers);
+                            ws.run_action(&a, window, cx)
+                        }
                         _ => {}
                     }
                 }));
@@ -779,7 +813,8 @@ impl Workspace {
                 let me = id.clone();
                 el = el.on_click(cx.listener(move |ws, e: &ClickEvent, window, cx| {
                     if e.click_count() == 2 && ws.first_press_is(&me) {
-                        ws.run_action(&d, window, cx);
+                        let a = at_event(ws, &d, &late_double, e.modifiers());
+                        ws.run_action(&a, window, cx);
                     }
                 }));
             }
@@ -792,7 +827,8 @@ impl Workspace {
                 // buttons (leg nodes, collapse chevrons, link pills) don't also trigger their parent card.
                 el = el.on_click(cx.listener(move |ws, e: &ClickEvent, window, cx| {
                     if !has_double || e.click_count() < 2 {
-                        ws.run_action(&c, window, cx);
+                        let a = at_event(ws, &c, &late_click, e.modifiers());
+                        ws.run_action(&a, window, cx);
                         cx.stop_propagation();
                     }
                 }));
@@ -877,7 +913,11 @@ impl Workspace {
         } else {
             if let (true, Some(Value::Array(menu))) = (menu_on_click, obj.get("menu")) {
                 let tip = obj.get("tooltip").map(|t| value_text(&self.exprs.resolve(t, ctx))).unwrap_or_default();
-                self.menus.push((id.clone(), tip, std::rc::Rc::new(menu.clone()), ctx.clone()));
+                self.menus.push((id.clone(), tip.clone(), std::rc::Rc::new(menu.clone()), ctx.clone()));
+                // Agents open it with `ui.click` too: the node's id, or `{id}:menu` when it also has `on.click`.
+                let has_click = obj.get("on").and_then(|o| o.get("click")).is_some();
+                let cid = if has_click { format!("{id}:menu") } else { id.clone() };
+                self.clickables.push((cid, tip, serde_json::json!({"do": "ui.open_menu", "id": id})));
             }
             el.into_any_element()
         };
@@ -948,11 +988,33 @@ impl Workspace {
         if super::drive::ui(|u| u.lists.insert(id.to_string(), spec)).is_some_and(|old| old != spec) {
             self.virtual_lists.remove(id);
         }
+        match obj.get("on").and_then(|o| o.get("reach_start")) {
+            Some(a) => self.reach_actions.insert(id.to_string(), (a.clone(), ctx.clone())),
+            None => self.reach_actions.remove(id),
+        };
+        let reach_rows = props.get("reach_rows").and_then(Value::as_u64).unwrap_or(3) as usize;
+        let ws_weak = cx.entity().downgrade();
         let entry = self.virtual_lists.entry(id.to_string()).or_insert_with(|| {
             let state = ListState::new(0, if spec.0 { ListAlignment::Bottom } else { ListAlignment::Top }, px(spec.1 as f32));
             if spec.2 {
                 state.set_follow_mode(FollowMode::Tail);
             }
+            // on.reach_start: once each time a scroll brings the first `reach_rows` rows into view (load earlier).
+            let (list_id, armed) = (id.to_string(), std::cell::Cell::new(true));
+            state.set_scroll_handler(move |e, window, cx| {
+                if e.visible_range.start > reach_rows {
+                    armed.set(true);
+                } else if e.is_scrolled && armed.replace(false) {
+                    if let Some(ws) = ws_weak.upgrade() {
+                        ws.update(cx, |ws, cx| {
+                            if let Some((a, c)) = ws.reach_actions.get(&list_id).cloned() {
+                                let a = ws.exprs.resolve_action(&a, &c);
+                                ws.run_action(&a, window, cx);
+                            }
+                        });
+                    }
+                }
+            });
             (state, vec![], Default::default())
         });
         let state = entry.0.clone();
@@ -1013,10 +1075,7 @@ impl Workspace {
         let current = key.as_ref().and_then(|k| self.state.get(k).cloned()).or_else(|| props.get("value").cloned()).unwrap_or(Value::Null);
         let on_change = obj.get("on").and_then(|o| o.get("change"));
         let options = select_options(props.get("options"));
-        let id = match obj.get("id").and_then(Value::as_str) {
-            Some(own) => format!("{own}{}", loop_keys(path)),
-            None => path.to_string(),
-        };
+        let id = self.node_id(obj, ctx, path);
         let mut items = vec![];
         for (value, label) in &options {
             let action = self.change_action(key.as_deref(), value.clone(), on_change, ctx);
@@ -1293,6 +1352,18 @@ fn accepted(spec: Option<&Value>) -> Vec<String> {
 }
 
 /** The `[key]` segments of a path, so an `id` inside a `for` stays unique per item. */
+impl Workspace {
+    /** A node's id: its own `id` (a template resolves per instance, so a component's `{{ .props.id }}` gives
+    each use its own) plus the loop keys around it, else its path. */
+    pub(crate) fn node_id(&self, obj: &Map<String, Value>, ctx: &Val, path: &str) -> String {
+        match obj.get("id").and_then(Value::as_str) {
+            Some(own) if own.contains("{{") => format!("{}{}", value_text(&self.exprs.resolve(&Value::String(own.to_string()), ctx)), loop_keys(path)),
+            Some(own) => format!("{own}{}", loop_keys(path)),
+            None => path.to_string(),
+        }
+    }
+}
+
 pub(crate) fn loop_keys(path: &str) -> String {
     let mut out = String::new();
     let mut depth = 0;
@@ -1308,6 +1379,25 @@ pub(crate) fn loop_keys(path: &str) -> String {
         }
     }
     out
+}
+
+/** What a node's event runs: its drawn action, or, for one that reads `.event`, the action worked out now
+with `.event.mods` set to the modifiers the event came with. */
+fn at_event(ws: &Workspace, drawn: &Value, late: &Option<std::rc::Rc<(Value, Val)>>, m: Modifiers) -> Value {
+    match late {
+        Some(l) => late_action(ws, &l.0, &l.1, mods_of(m)),
+        None => drawn.clone(),
+    }
+}
+
+/** An action spec worked out with `.event.mods` in its context (clicks, and agents' `ui.click {mods}`). */
+pub(crate) fn late_action(ws: &Workspace, spec: &Value, ctx: &Val, m: super::mods::Mods) -> Value {
+    let event = to_val(&serde_json::json!({"mods": m.to_json()}));
+    ws.exprs.resolve_action(spec, &with(ctx, vec![("event".into(), event)]))
+}
+
+pub(crate) fn mods_of(m: Modifiers) -> super::mods::Mods {
+    super::mods::Mods { cmd: m.platform, shift: m.shift, alt: m.alt, ctrl: m.control }
 }
 
 pub fn value_text(v: &Value) -> String {

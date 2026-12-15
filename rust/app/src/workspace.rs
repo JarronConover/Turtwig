@@ -180,18 +180,23 @@ pub fn set_menu_bar(settings: &Settings, cx: &mut App) {
     build_menu_bar(settings, &spec, cx);
 }
 
-/** The component kit's light or dark look from settings `window.appearance` ("dark" | "light" | "system",
-which follows the OS). */
-pub fn apply_appearance(settings: &Settings, os: WindowAppearance, cx: &mut App) {
-    let mode = match settings.get("window.appearance").and_then(Value::as_str) {
-        Some("light") => gpui_kit::component::ThemeMode::Light,
-        Some("system") => match os {
-            WindowAppearance::Light | WindowAppearance::VibrantLight => gpui_kit::component::ThemeMode::Light,
-            _ => gpui_kit::component::ThemeMode::Dark,
-        },
-        _ => gpui_kit::component::ThemeMode::Dark,
-    };
+/** Whether settings `window.appearance` ("dark" | "light" | "system", which follows the OS) comes out light. */
+pub fn effective_light(settings: &Settings, os: WindowAppearance) -> bool {
+    match settings.get("window.appearance").and_then(Value::as_str) {
+        Some("light") => true,
+        Some("system") => matches!(os, WindowAppearance::Light | WindowAppearance::VibrantLight),
+        _ => false,
+    }
+}
+
+/** Sets the component kit's light or dark look from settings `window.appearance` and records it
+(`settings::set_light`), so settings built from now on resolve `theme.light` for it. Returns whether it is light. */
+pub fn apply_appearance(settings: &Settings, os: WindowAppearance, cx: &mut App) -> bool {
+    let light = effective_light(settings, os);
+    settings::set_light(light);
+    let mode = if light { gpui_kit::component::ThemeMode::Light } else { gpui_kit::component::ThemeMode::Dark };
     gpui_kit::component::Theme::change(mode, None, cx);
+    light
 }
 
 pub struct Drag {
@@ -202,6 +207,10 @@ pub struct Drag {
     pub start_size: f32,
     pub min: f32,
     pub max: f32,
+    /** `props.collapse`: the state key set to false when the drag ends below a quarter of `min`. */
+    pub collapse: Option<String>,
+    /** The size the pointer asks for, before min/max clamp it. */
+    pub raw: f32,
 }
 
 /** A connection the app keeps: what it was started with, and what closes it. */
@@ -225,6 +234,8 @@ struct ScriptOverlay {
     patches: Vec<Value>,
     keys: Vec<Value>,
     commands: Vec<Value>,
+    /** State key prefixes scripts declared their own (`ab::light_state`): see `light_key`. */
+    light_state: Vec<String>,
 }
 
 /** First-class 2-stage impact frame state (`stage == 1`: hitstop-hold + crisp flash; `stage == 2`: tinted settle). */
@@ -270,8 +281,20 @@ pub struct Workspace {
     pub(crate) history: Vec<Value>,
     pub(crate) history_loading: bool,
     pub(crate) inputs: HashMap<String, Entity<gpui_kit::component::input::InputState>>,
+    /** Each field's region and when that region was last placed: a field whose region is gone (a hidden
+    app) is let go after a while, with its text layout. */
+    pub(crate) field_owners: HashMap<String, (String, std::time::Instant)>,
     /** Each `input` node's `on.submit` action and the context it was drawn in. */
     pub(crate) input_submits: HashMap<String, (Value, jaq_json::Val)>,
+    /** A markdown node's `on.link` and the context it was drawn in, by node id (resolved with `.url`). */
+    pub(crate) link_actions: HashMap<String, (Value, jaq_json::Val)>,
+    /** An input's on.change waiting out its `change_ms`, by node id. */
+    /** A field's pending `change_ms` on.change and the text it carries. */
+    pub(crate) change_timers: HashMap<String, (Task<()>, String)>,
+    /** An input's `on` (focus, blur) and its context, by node id. */
+    pub(crate) input_on: HashMap<String, (Value, jaq_json::Val)>,
+    /** A virtual list's on.reach_start and its context, by node id. */
+    pub(crate) reach_actions: HashMap<String, (Value, jaq_json::Val)>,
     /** Chats whose older lines are being fetched. */
     /** Chats loading older lines; true: filling in after a quick first page, with no chip. */
     loading_earlier: HashMap<String, bool>,
@@ -306,6 +329,8 @@ pub struct Workspace {
     nav: Vec<(String, Option<String>)>,
     /** Recent notices of every kind (in-window, banners, sounds): {at, kind, text, title?}. */
     pub(crate) notices: Vec<Value>,
+    /** The last notice's `id`. */
+    notice_seq: u64,
     /** Recent hook events from every daemon (for inspect.json). */
     pub(crate) hooks: Vec<Value>,
     /** The open text dialog (rename, new worktree, project settings, prompt), for agents. */
@@ -423,6 +448,8 @@ pub struct Workspace {
     pub(crate) live_regions: HashSet<String>,
     /** Draw every region this frame: an input event's handlers may have changed what no fingerprint covers. */
     pub(crate) refresh_regions: bool,
+    /** The regions each region placed when it last drew: a reused region places none, and they stay. */
+    pub(crate) region_children: HashMap<String, Vec<String>>,
     pub(crate) refresh_now: bool,
     pub(crate) settings_rev: u64,
     /** Components with what their uses set on top (style, id, on, ...), by component and use, as of
@@ -451,15 +478,32 @@ pub struct Workspace {
     pub(crate) menus: Vec<(String, String, std::rc::Rc<Vec<Value>>, jaq_json::Val)>,
     /** Last frame's, complete (virtual-list rows included), for inspect.json and agent clicks. */
     pub(crate) clickables_last: Vec<(String, String, Value)>,
+    /** Clickables whose action reads `.event` (`.event.mods`): by id, the drawn action and the spec with
+    the context it was drawn in, so agents' `ui.click {id, mods}` can click with modifiers. */
+    pub(crate) late_clicks: HashMap<String, (Value, std::rc::Rc<(Value, Val)>)>,
+    /** The modifier keys down now (`.app.mods`), and the timer that marks them held. */
+    pub(crate) mods: crate::ui::mods::ModsState,
+    mods_timer: Option<Task<()>>,
     pub(crate) menus_last: Vec<(String, String, std::rc::Rc<Vec<Value>>, jaq_json::Val)>,
     pub(crate) scripts: Option<crate::script::Scripts>,
     pub(crate) script_data: Map<String, Value>,
     script_timers: HashMap<u64, Task<()>>,
     pub(crate) ctx_rev: u64,
-    ctx_cache: Option<(u64, std::time::Instant, std::rc::Rc<str>)>,
+    /** Like ctx_rev, for what the daemons push: a context rebuild for it may wait out input in progress. */
+    push_rev: u64,
+    /** Bumped by script data and light state keys (`perf.light_state_prefixes`), which `context()` lays over
+    the context instead of rebuilding all of it. */
+    pub(crate) light_rev: u64,
+    light_vals: std::cell::RefCell<Option<((u64, u64), Val, Val)>>,
+    /** A context rebuild was put off for input in progress (`perf.defer_context_ms`); a wake is due. */
+    pub(crate) ctx_deferred: std::cell::Cell<bool>,
+    ctx_wake_pending: bool,
+    ctx_cache: Option<(u64, u64, std::time::Instant, crate::script::Ctx)>,
     /** context_data, and what it was built for: (ctx_rev, model seq, transcript revisions, frame). */
     ctx_data: std::cell::RefCell<Option<((u64, u64, u64, u64), std::time::Instant, Val)>>,
     chat_json_memo: std::cell::RefCell<Option<HashMap<String, Value>>>,
+    /** Each chat's context value with what it was built from: a rebuild redoes only the chats that changed. */
+    chat_val_cache: std::cell::RefCell<HashMap<String, (Chat, Value, jaq_json::Val)>>,
     /** The sidebar's order as last written to ~/.agent-box/sidebar-order.json, for the phone app. */
     sidebar_order_written: std::cell::RefCell<String>,
     /** While the context is built: the selected chat, found once for every chat it shows. */
@@ -680,7 +724,12 @@ impl Workspace {
             history: crate::persist::load_history(),
             history_loading: false,
             inputs: HashMap::new(),
+            field_owners: HashMap::new(),
             input_submits: HashMap::new(),
+            link_actions: HashMap::new(),
+            change_timers: HashMap::new(),
+            input_on: HashMap::new(),
+            reach_actions: HashMap::new(),
             loading_earlier: Default::default(),
             chat_seen: HashMap::new(),
             worktree_seen: HashMap::new(),
@@ -695,6 +744,7 @@ impl Workspace {
             just_sent: HashMap::new(),
             nav: vec![],
             notices: vec![],
+            notice_seq: 0,
             hooks: vec![],
             dialog: None,
             palette_open: false,
@@ -780,6 +830,7 @@ impl Workspace {
             regions_placed: HashSet::new(),
             live_regions: HashSet::new(),
             refresh_regions: true,
+            region_children: HashMap::new(),
             refresh_now: true,
             settings_rev: 0,
             component_uses: HashMap::new(),
@@ -797,14 +848,23 @@ impl Workspace {
             clickables: vec![],
             menus: vec![],
             clickables_last: vec![],
+            late_clicks: HashMap::new(),
+            mods: Default::default(),
+            mods_timer: None,
             menus_last: vec![],
             scripts: None,
             script_data: Map::new(),
             script_timers: HashMap::new(),
             ctx_rev: 0,
+            push_rev: 0,
+            light_rev: 0,
+            light_vals: Default::default(),
+            ctx_deferred: Default::default(),
+            ctx_wake_pending: false,
             ctx_cache: None,
             ctx_data: Default::default(),
             chat_json_memo: Default::default(),
+            chat_val_cache: Default::default(),
             sidebar_order_written: Default::default(),
             building_current: Default::default(),
             chat_index: Default::default(),
@@ -950,6 +1010,10 @@ impl Workspace {
                 ws.focused = now;
                 ws.ctx_rev += 1;
                 ws.pending_events.push((if now { "app.focus" } else { "app.blur" }.into(), Map::new()));
+                if !now {
+                    // Keys let go of in another app never reach this window: ⌘-Tab away mustn't leave ⌘ down.
+                    ws.set_mods(Default::default(), window, cx);
+                }
                 cx.notify();
             }
         });
@@ -963,7 +1027,7 @@ impl Workspace {
         });
         let appearance = cx.observe_window_appearance(window, |ws, window, cx| {
             if ws.settings.get("window.appearance").and_then(Value::as_str) == Some("system") {
-                apply_appearance(&ws.settings, window.appearance(), cx);
+                ws.sync_appearance(window.appearance(), cx);
                 ws.ctx_rev += 1;
                 cx.notify();
             }
@@ -987,11 +1051,34 @@ impl Workspace {
         });
     }
 
-    /** Settings `window` again after a reload: the title and the component kit's appearance. */
+    /** Settings `window` again after a reload: the title and the appearance. */
     fn apply_window_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let title = self.settings.text_at("window.title", "a.box");
         window.set_window_title(&title);
-        apply_appearance(&self.settings, window.appearance(), cx);
+        self.sync_appearance(window.appearance(), cx);
+    }
+
+    /** Applies the effective appearance and, when it differs from the one `settings.theme` was resolved for,
+    resolves the theme again (`theme.light` over the rest in light) so every `@token` follows it. */
+    fn sync_appearance(&mut self, os: WindowAppearance, cx: &mut Context<Self>) {
+        let light = apply_appearance(&self.settings, os, cx);
+        if light == self.settings.light {
+            return;
+        }
+        match settings::from_raw(self.settings.raw.clone()) {
+            Ok(mut s) => {
+                s.warnings = self.settings.warnings.clone();
+                self.settings = std::rc::Rc::new(s);
+                self.settings_rev += 1;
+                self.settings_val = self.settings_context();
+                self.ctx_rev += 1;
+                self.shown_rev = u64::MAX;
+                crate::logo::clear_cache();
+                self.update_dock_icon();
+                cx.notify();
+            }
+            Err(e) => self.exprs.note(format!("theme.light: {e:#}")),
+        }
     }
 
     /** (Re)starts the scripts: fresh instances, so edits take effect at once and old timers stop; scripts that
@@ -1094,20 +1181,37 @@ impl Workspace {
     }
 
     /** The context as JSON for scripts, reused until something changes it (`ctx_rev`) or 250ms pass. */
-    fn script_context(&mut self) -> std::rc::Rc<str> {
-        if let Some((rev, at, text)) = &self.ctx_cache {
-            if *rev == self.ctx_rev && (at.elapsed().as_millis() as f64) < self.settings.num("scripts_options.context_cache_ms", 250.) {
-                return text.clone();
+    fn script_context(&mut self) -> crate::script::Ctx {
+        if let Some((rev, light, at, c)) = &self.ctx_cache {
+            if *rev == self.any_rev() && *light == self.light_rev && (at.elapsed().as_millis() as f64) < self.settings.num("scripts_options.context_cache_ms", 250.) {
+                return c.clone();
             }
         }
-        let mut ctx = crate::ui::expr::to_json(&self.context());
-        // Where every node is drawn is big and changes every frame; scripts get it from ab.inspect.
-        if let Some(Value::Object(app)) = ctx.get_mut("app") {
-            app.remove("layout");
+        let c = crate::script::Ctx::new(self.context());
+        self.ctx_cache = Some((self.any_rev(), self.light_rev, std::time::Instant::now(), c.clone()));
+        c
+    }
+
+    /** `script.suspend`: drops the script's instance and ends what it had running in the app. */
+    pub(crate) fn suspend_script(&mut self, name: &str) {
+        let Some(owned) = self.scripts.as_mut().and_then(|s| s.suspend(name)) else { return };
+        for id in owned {
+            self.script_timers.remove(&id);
+            self.fs_watchers.remove(&id);
+            if let Some(p) = self.procs.remove(&id) {
+                kill_pid(p.pid);
+            }
         }
-        let text: std::rc::Rc<str> = std::rc::Rc::from(ctx.to_string());
-        self.ctx_cache = Some((self.ctx_rev, std::time::Instant::now(), text.clone()));
-        text
+        self.light_rev += 1;
+    }
+
+    pub(crate) fn resume_script(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let ctx = self.script_context();
+        let outs = self.scripts.as_mut().and_then(|s| s.resume(name, ctx)).unwrap_or_default();
+        for m in outs {
+            self.script_out(m, window, cx);
+        }
+        cx.notify();
     }
 
     pub(crate) fn script_deliver(&mut self, message: Value, window: &mut Window, cx: &mut Context<Self>) {
@@ -1128,7 +1232,7 @@ impl Workspace {
         match m["type"].as_str().unwrap_or("") {
             "do" => self.run_action(&m["action"], window, cx),
             "data" => {
-                self.ctx_rev += 1;
+                self.light_rev += 1;
                 if let Some(n) = m["name"].as_str() {
                     self.script_data.insert(n.to_string(), m["value"].clone());
                 }
@@ -1202,6 +1306,13 @@ impl Workspace {
                 self.overlay.patches.extend(m["ops"].as_array().cloned().unwrap_or_default());
                 self.apply_overlay();
             }
+            "light_state" => {
+                if let Some(p) = m["prefix"].as_str().filter(|p| !p.is_empty()) {
+                    if !self.overlay.light_state.iter().any(|x| x == p) {
+                        self.overlay.light_state.push(p.to_string());
+                    }
+                }
+            }
             "key" | "command" => {
                 let item = m[m["type"].as_str().unwrap_or("")].clone();
                 if m["type"] == "key" { self.overlay.keys.push(item) } else { self.overlay.commands.push(item) }
@@ -1220,6 +1331,38 @@ impl Workspace {
                 }
             }
             other => self.exprs.note(format!("script: unknown message type `{other}`")),
+        }
+    }
+
+    /** Puts typing in the `input` (or textarea) node `id`; false when none is drawn. */
+    /** Puts typing in the `input` (or textarea) or `focusable` node `id` (`start*end`: the one whose id starts
+    and ends so, for a repeated node, whose id has its item keys added); false when none is drawn. */
+    pub(crate) fn focus_field(&mut self, id: &str, select: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let mut id = id.to_string();
+        if let Some((start, end)) = id.split_once('*').map(|(a, b)| (a.to_string(), b.to_string())) {
+            let hit = |k: &&String| k.starts_with(&start) && k.ends_with(&end);
+            let found = self.inputs.keys().find(hit).cloned().or_else(|| crate::ui::drive::ui(|u| u.focus.keys().find(hit).cloned()));
+            match found {
+                Some(k) => id = k,
+                None => return false,
+            }
+        }
+        if let Some(e) = self.inputs.get(&id).cloned() {
+            e.update(cx, |st, cx| {
+                st.focus(window, cx);
+                if select {
+                    st.select_all(window, cx);
+                }
+            });
+            true
+        } else if let Some(t) = crate::ui::widgets::textarea(&id) {
+            t.update(cx, |st, cx| st.focus(window, cx));
+            true
+        } else if let Some(h) = crate::ui::drive::ui(|u| u.focus.get(&id).cloned()) {
+            h.focus(window, cx);
+            true
+        } else {
+            false
         }
     }
 
@@ -1935,7 +2078,11 @@ impl Workspace {
     }
 
     pub(crate) fn set_state(&mut self, key: String, value: Value) {
-        self.ctx_rev += 1;
+        if self.light_key(&key) {
+            self.light_rev += 1;
+        } else {
+            self.ctx_rev += 1;
+        }
         let regroup = key == "sidebar_projects" || key == "moving";
         // null forgets the key: back to the settings' starting value, if any.
         if value.is_null() {
@@ -1954,6 +2101,31 @@ impl Workspace {
         }
     }
 
+    /** State keys the app's own code never reads: prefixes scripts declare with `ab::light_state` plus settings
+    `perf.light_state_prefixes`. Setting one lays the new state over the context rather than rebuilding it, so
+    typing into a bound field stays cheap. Core names no prefix of its own. */
+    fn light_key(&self, key: &str) -> bool {
+        let declared = self.overlay.light_state.iter().any(|p| key.starts_with(p.as_str()));
+        declared
+            || matches!(self.settings.get("perf.light_state_prefixes"), Some(Value::Array(p))
+                if p.iter().filter_map(Value::as_str).any(|p| !p.is_empty() && key.starts_with(p)))
+    }
+
+    /** `.state` and `.data` as they are now, rebuilt only when they changed (`light_rev`, `ctx_rev`). */
+    fn light_context(&self) -> (Val, Val) {
+        let rev = (self.light_rev, self.any_rev());
+        if let Some((r, st, data)) = self.light_vals.borrow().as_ref() {
+            if *r == rev {
+                return (st.clone(), data.clone());
+            }
+        }
+        let st = to_val(&Value::Object(self.state.clone()));
+        let data = to_val(&Value::Object(self.script_data.clone()));
+        self.ctx_generation.set(self.ctx_generation.get() + 1);
+        *self.light_vals.borrow_mut() = Some((rev, st.clone(), data.clone()));
+        (st, data)
+    }
+
     fn save_state(&self) {
         if let Ok(text) = serde_json::to_string_pretty(&self.user_state) {
             crate::persist::write_async(settings::dir().join("ui-state.json"), text);
@@ -1964,7 +2136,7 @@ impl Workspace {
         // Terminal output isn't in the context, transcripts count by their own revision, and hook events
         // (many a second while agents work) show in it only for inspecting: none rebuild it.
         if !matches!(msg, Incoming::Event(Event::TermOutput { .. } | Event::Transcript { .. } | Event::Hook(_))) {
-            self.ctx_rev += 1;
+            self.push_rev += 1;
         }
         match msg {
             Incoming::Connected => {
@@ -2498,6 +2670,16 @@ impl Workspace {
 
     /** Compiles waiting scripts off the UI thread; each starts (and gets `start`) when its build lands. */
     fn spawn_script_builds(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Scripts that started from the build cache: their `init` ran inside `load`, so carry out what it sent
+        // (ab::key, ab::command, ab::patch, ab::run) here, as a fresh build's is below.
+        let started = self.scripts.as_mut().map(|s| s.take_started()).unwrap_or_default();
+        if !started.is_empty() {
+            for m in started {
+                self.script_out(m, window, cx);
+            }
+            self.ctx_rev += 1;
+            cx.notify();
+        }
         let Some(scripts) = self.scripts.as_mut() else { return };
         let generation = scripts.generation;
         for (build, options) in scripts.take_builds() {
@@ -2897,16 +3079,31 @@ impl Workspace {
     /** Everything expressions can read: model, state, theme, selection, app. The bulk is rebuilt only when
     something it shows changed (`ctx_rev`, a model push, a transcript) or `perf.context_max_age_ms` passed,
     so frames that only animate (spinners, motion) reuse it; layout is fresh every frame. */
+    /** Changes with ctx_rev or push_rev. */
+    pub(crate) fn any_rev(&self) -> u64 {
+        self.ctx_rev.wrapping_add(self.push_rev)
+    }
+
     pub(crate) fn context(&self) -> Val {
         let transcripts: u64 = self.transcripts.values().map(|t| t.revision).fold(0, u64::wrapping_add);
-        let key = (self.ctx_rev, self.model.last_seq as u64, transcripts, self.render_generation);
+        let key = (self.ctx_rev, (self.model.last_seq as u64).wrapping_add(self.push_rev), transcripts, self.render_generation);
         let max_age = self.settings.num("perf.context_max_age_ms", 500.);
         let fresh = |k: &(u64, u64, u64, u64), at: &std::time::Instant| {
             (k.0, k.1, k.2) == (key.0, key.1, key.2) && (self.drag.is_some() || (at.elapsed().as_secs_f64() * 1000.) < max_age)
         };
+        // While you scroll or type, a rebuild for a daemon push, a transcript or the clock waits for the pause
+        // (at most perf.defer_context_max_ms), so it never lands on a frame mid-gesture. Your own actions don't wait.
+        let defer_ms = self.settings.num("perf.defer_context_ms", 250.);
+        let deferred = |k: &(u64, u64, u64, u64), at: &std::time::Instant| {
+            k.0 == key.0 && defer_ms > 0. && since_input_ms() < defer_ms && (at.elapsed().as_secs_f64() * 1000.) < self.settings.num("perf.defer_context_max_ms", 2000.)
+        };
         let data = match self.ctx_data.borrow().as_ref() {
             // The same frame asks more than once (render, flush): reuse it then too.
             Some((k, at, v)) if fresh(k, at) || *k == key => Some(v.clone()),
+            Some((k, at, v)) if deferred(k, at) => {
+                self.ctx_deferred.set(true);
+                Some(v.clone())
+            }
             _ => None,
         };
         let data = data.unwrap_or_else(|| {
@@ -2927,13 +3124,12 @@ impl Workspace {
                         .map(|(k, v)| (Val::from(k.clone()), Val::from(v.clone())))
                         .collect(),
                 );
-                let mut fields = vec![("app".into(), app), ("composers".into(), composers)];
+                let (state, script_data) = self.light_context();
+                let mut fields = vec![("app".into(), app), ("composers".into(), composers), ("data".into(), script_data)];
                 // Overlay the live resize_handle value without rebuilding all of context_data() every drag pixel.
-                if let Some(d) = &self.drag {
-                    if let Some(v) = self.state.get(&d.key) {
-                        let st = crate::ui::expr::with(&crate::ui::expr::first_field(&data, "state"), vec![(d.key.clone(), to_val(v))]);
-                        fields.push(("state".into(), st));
-                    }
+                match self.drag.as_ref().and_then(|d| self.state.get(&d.key).map(|v| (d, v))) {
+                    Some((d, v)) => fields.push(("state".into(), crate::ui::expr::with(&state, vec![(d.key.clone(), to_val(v))]))),
+                    None => fields.push(("state".into(), state)),
                 }
                 crate::ui::expr::with(&data, fields)
             }
@@ -2945,7 +3141,9 @@ impl Workspace {
         *self.chat_json_memo.borrow_mut() = Some(HashMap::new());
         *self.building_current.borrow_mut() = Some(self.current_chat().map(|c| c.id.clone()));
         // Each chat and worktree is built once and shared (by reference) by every list that shows it.
-        let chat_vals: HashMap<&str, Val> = self.model.chats.iter().chain(self.sub_chats.iter().map(|(_, c)| c)).map(|c| (c.id.as_str(), to_val(&self.chat_json(c)))).collect();
+        let chat_vals: HashMap<&str, Val> = self.model.chats.iter().chain(self.sub_chats.iter().map(|(_, c)| c)).map(|c| (c.id.as_str(), self.chat_val(c))).collect();
+        let live: HashSet<&str> = chat_vals.keys().copied().collect();
+        self.chat_val_cache.borrow_mut().retain(|id, _| live.contains(id.as_str()));
         let worktrees: Vec<(*const Worktree, Val)> = self
             .model
             .projects
@@ -3068,7 +3266,6 @@ impl Workspace {
             "inbox": self.inbox_json(),
             "factory": serde_json::to_value(self.model.factory.as_ref().cloned().unwrap_or_default()).unwrap_or(Value::Null),
             "composers": self.composer_texts,
-            "state": self.state,
             "theme": self.settings.theme,
             "hosts": self.settings.hosts,
             "agents": self.settings.get("daemon.agents").cloned().unwrap_or(Value::Null),
@@ -3086,6 +3283,7 @@ impl Workspace {
                 "connected": self.connected,
                 "removed_projects": removed,
                 "notifications": self.notices,
+                "mods": self.mods.to_json(),
                 "window": {"width": self.window_size.0, "height": self.window_size.1},
                 "hooks": self.hooks,
                 "host_errors": host_errors,
@@ -3109,6 +3307,7 @@ impl Workspace {
                 "drop": self.drop_hint.as_ref().map(|h| json!({"key": h.key, "zone": h.zone, "kind": h.kind})),
                 "drag": self.drag_item.borrow().as_ref().map(|(k, v)| json!({"kind": k, "value": v, "into": into.as_ref().map(|x| &x.1), "into_key": into.as_ref().map(|x| &x.0)})),
                 "focused": self.focused,
+                "appearance": if self.settings.light { "light" } else { "dark" },
                 "status": self.status,
                 "ssh_host": self.model.ssh_host,
                 "settings_error": self.settings_error,
@@ -3133,7 +3332,6 @@ impl Workspace {
             "now": now,
             "usage": usage,
             "system": self.system_json(now),
-            "data": self.script_data,
             "designer": {
                 "working": self.designer.working,
                 "attachments": self.attachments_json(crate::designer::CHAT_ID),
@@ -3355,6 +3553,26 @@ impl Workspace {
         if let Some(m) = self.chat_json_memo.borrow_mut().as_mut() {
             m.insert(c.id.clone(), v.clone());
         }
+        v
+    }
+
+    /** A chat's context value, reused while the chat and everything chat_json_fresh reads about it are the
+    same (serializing ~600 chats was half of every context build). */
+    fn chat_val(&self, c: &Chat) -> Val {
+        let active = match self.building_current.borrow().as_ref() {
+            Some(cur) => cur.as_deref() == Some(c.id.as_str()),
+            None => self.current_chat().is_some_and(|x| x.id == c.id),
+        };
+        let t = self.transcripts.get(&c.id);
+        let extras = json!([active, self.chat_open(c), self.chat_moving_to(c), self.queued.get(&c.id), age_text(c.last_activity, &self.age_format()),
+            self.attachments_json(&c.id), t.map(|t| t.revision), self.dropped.get(&c.id), self.host_offline(&c.host), self.settings_rev]);
+        if let Some((chat, ex, v)) = self.chat_val_cache.borrow().get(&c.id) {
+            if *ex == extras && chat == c {
+                return v.clone();
+            }
+        }
+        let v = to_val(&self.chat_json(c));
+        self.chat_val_cache.borrow_mut().insert(c.id.clone(), (c.clone(), extras, v.clone()));
         v
     }
 
@@ -4279,27 +4497,64 @@ impl Workspace {
     }
 
     /** Keeps a notice in `.app.notifications` (the newest `notifications.keep`) for agents: `kind` is
-    "toast", "system" (a banner) or "sound". */
-    pub(crate) fn record_notice(&mut self, kind: &str, text: &str, title: Option<&str>) {
+    "toast", "system" (a banner) or "sound". Returns its `id`. */
+    pub(crate) fn record_notice(&mut self, kind: &str, text: &str, title: Option<&str>) -> u64 {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.);
-        self.notices.push(json!({"at": now, "kind": kind, "text": text, "title": title}));
+        self.notice_seq += 1;
+        self.notices.push(json!({"id": self.notice_seq, "at": now, "kind": kind, "text": text, "title": title}));
         let keep = self.settings.num("notifications.keep", 20.) as usize;
         if self.notices.len() > keep {
             let extra = self.notices.len() - keep;
             self.notices.drain(..extra);
         }
         self.ctx_rev += 1;
+        self.notice_seq
     }
 
     /** An in-window notification, kept in `.app.notifications` too. */
     pub(crate) fn toast(&mut self, text: impl Into<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.toast_with(text.into(), None, None, vec![], window, cx);
+    }
+
+    /** `notify`: an in-window notification with an optional `title`, `variant` (info, success, warning,
+    error: its icon) and `actions` [{label, do}]. The built-in toast shows the first action as a button
+    and then stays until closed; all of them are in `.app.notifications` for a template's own toasts. */
+    pub(crate) fn toast_with(&mut self, text: String, title: Option<String>, variant: Option<String>, actions: Vec<Value>, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui_kit::component::notification::{Notification, NotificationType};
         use gpui_kit::component::WindowExt as _;
-        let text: String = text.into();
-        self.record_notice("toast", &text, None);
-        if self.settings.get("notifications.show").and_then(Value::as_bool) != Some(false) {
-            let autohide = self.settings.get("notifications.autohide").and_then(Value::as_bool) != Some(false);
-            window.push_notification(gpui_kit::component::notification::Notification::new().message(text).autohide(autohide), cx);
+        self.record_notice("toast", &text, title.as_deref());
+        if let Some(n) = self.notices.last_mut() {
+            n["variant"] = json!(variant);
+            n["actions"] = json!(actions);
         }
+        if self.settings.get("notifications.show").and_then(Value::as_bool) == Some(false) {
+            return;
+        }
+        let autohide = self.settings.get("notifications.autohide").and_then(Value::as_bool) != Some(false);
+        let mut n = Notification::new().message(text).autohide(autohide);
+        if let Some(t) = title.filter(|t| !t.is_empty()) {
+            n = n.title(t);
+        }
+        match variant.as_deref() {
+            Some("info") => n = n.with_type(NotificationType::Info),
+            Some("success") => n = n.with_type(NotificationType::Success),
+            Some("warning") => n = n.with_type(NotificationType::Warning),
+            Some("error") => n = n.with_type(NotificationType::Error),
+            _ => {}
+        }
+        if let Some(first) = actions.first() {
+            let label: SharedString = first.get("label").map(value_text).unwrap_or_default().into();
+            let action = first.get("do").cloned().unwrap_or(Value::Null);
+            let view = cx.entity().downgrade();
+            n = n.action(move |_, _, cx| {
+                let (view, action, me) = (view.clone(), action.clone(), cx.entity().downgrade());
+                gpui_kit::component::button::Button::new("notify-action").label(label.clone()).on_click(move |_, window, cx| {
+                    let _ = view.update(cx, |ws, cx| ws.run_action(&action, window, cx));
+                    let _ = me.update(cx, |n, cx| n.dismiss(window, cx));
+                })
+            });
+        }
+        window.push_notification(n, cx);
     }
 
     /** A chat shows as working from the moment you send, not from when its hook reports in a second later. */
@@ -5339,7 +5594,10 @@ impl Workspace {
     (`palette.worktrees`, labeled by `palette.worktree_label`: a template with the worktree as `.w`, or
     `{title}`, `{branch}`, `{project}` placeholders). */
     pub(crate) fn palette_entries(&self) -> Vec<(String, Value)> {
-        let ctx = self.context();
+        // Called while context_data builds `.app.palette`: use the last context built, since context()
+        // would start the same build again and recurse until the stack overflows.
+        let building = self.building_current.borrow().is_some();
+        let ctx = if building { self.ctx_data.borrow().as_ref().map(|(_, _, v)| v.clone()).unwrap_or(Val::Null) } else { self.context() };
         let mut entries: Vec<(String, Value)> = vec![];
         for c in self.settings.commands.clone() {
             if let Some(cond) = c.get("if").and_then(Value::as_str) {
@@ -5830,12 +6088,17 @@ impl Workspace {
         let suggestion = (self.settings.chat.get("suggestions").and_then(Value::as_bool) != Some(false))
             .then(|| self.chat(&chat).filter(|c| c.state == "idle").and_then(|c| c.suggestion.clone()))
             .flatten();
-        let fallback = self.settings.chat.get("placeholder").and_then(Value::as_str).unwrap_or("Message the agent…").to_string();
-        let hint = self.settings.get("chat.suggestion_hint").and_then(Value::as_str).unwrap_or("   ⇥ Tab").to_string();
-        let wanted = suggestion.as_ref().map(|s| format!("{s}{hint}")).unwrap_or(fallback);
-        if chat != crate::designer::CHAT_ID && self.placeholders.get(&chat) != Some(&wanted) {
-            self.placeholders.insert(chat.clone(), wanted.clone());
-            c.update(cx, |s, cx| s.set_placeholder(wanted, window, cx));
+        // The node's `props.placeholder` (a template, so it follows the chat: waiting on approval, a question,
+        // no project) comes before `chat.placeholder`; the designer keeps its own unless the node gives one.
+        let own = props.get("placeholder").map(value_text).filter(|p| !p.is_empty());
+        if chat != crate::designer::CHAT_ID || own.is_some() {
+            let fallback = own.unwrap_or_else(|| self.settings.chat.get("placeholder").and_then(Value::as_str).unwrap_or("Message the agent…").to_string());
+            let hint = self.settings.get("chat.suggestion_hint").and_then(Value::as_str).unwrap_or("   ⇥ Tab").to_string();
+            let wanted = suggestion.as_ref().map(|s| format!("{s}{hint}")).unwrap_or(fallback);
+            if self.placeholders.get(&chat) != Some(&wanted) {
+                self.placeholders.insert(chat.clone(), wanted.clone());
+                c.update(cx, |s, cx| s.set_placeholder(wanted, window, cx));
+            }
         }
         let view = cx.entity().downgrade();
         let (paste_view, paste_chat) = (view.clone(), chat.clone());
@@ -6044,6 +6307,33 @@ impl Workspace {
             .into_any_element()
     }
 
+    /** The modifier keys changed (`.app.mods`, the `mods` event). Once the same ones stay down for
+    `input.mods_hold_ms` with no other key, they count as held (⌘ held for jump hints, ⌃ for a switcher). */
+    pub(crate) fn set_mods(&mut self, m: crate::ui::mods::Mods, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.mods.change(m) {
+            return;
+        }
+        self.mods_changed(cx);
+        let ms = self.settings.num("input.mods_hold_ms", 200.);
+        self.mods_timer = (m.any() && ms >= 0.).then(|| {
+            let gen = self.mods.gen;
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(ms as u64)).await;
+                let _ = this.update(cx, |ws, cx| {
+                    if ws.mods.hold_elapsed(gen) {
+                        ws.mods_changed(cx);
+                    }
+                });
+            })
+        });
+    }
+
+    fn mods_changed(&mut self, cx: &mut Context<Self>) {
+        self.ctx_rev += 1;
+        self.pending_events.push(("mods".into(), [("mods".to_string(), self.mods.to_json())].into_iter().collect()));
+        cx.notify();
+    }
+
     fn handle_keys(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let pressed = e.keystroke.unparse();
         if self.image_view.is_some() && pressed == "escape" {
@@ -6121,6 +6411,11 @@ impl Render for Workspace {
         self.render_generation += 1;
         self.settle_regions();
         self.clickables_last = std::mem::take(&mut self.clickables);
+        if !self.late_clicks.is_empty() {
+            // Only nodes still drawn: each entry holds the context it was drawn with.
+            let live: HashSet<&str> = self.clickables_last.iter().map(|(id, _, _)| id.as_str()).collect();
+            self.late_clicks.retain(|id, _| live.contains(id.as_str()));
+        }
         self.menus_last = std::mem::take(&mut self.menus);
         let generation = self.render_generation;
         // A reused region didn't draw its animations again, but they're still on screen.
@@ -6232,6 +6527,19 @@ impl Render for Workspace {
         self.write_inspect(&ctx, window, cx);
         self.perf.borrow_mut().spans.insert("inspect", t.elapsed().as_secs_f32() * 1000.);
         crate::ui::region::frame_if_wanted("", window);
+        if self.ctx_deferred.take() && !self.ctx_wake_pending {
+            self.ctx_wake_pending = true;
+            let ms = self.settings.num("perf.defer_context_ms", 250.) as u64 + 10;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(ms)).await;
+                this.update(cx, |ws, cx| {
+                    ws.ctx_wake_pending = false;
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
         self.write_problems();
         self.trim_thumbs(window, cx);
         // The chat being opened counts as open on the first frame painted with its transcript loaded.
@@ -6249,16 +6557,17 @@ impl Render for Workspace {
             .bg(bg)
             .text_color(fg)
             .font_family(font)
+            .capture_key_down(|_, _, _| note_input())
             .capture_key_down(cx.listener(Self::handle_keys))
+            .child(input_watch())
+            .on_modifiers_changed(cx.listener(|ws, e: &ModifiersChangedEvent, window, cx| ws.set_mods(crate::ui::render::mods_of(e.modifiers), window, cx)))
             // A click's handlers can change what a built-in shows (a collapsed file, an expanded step)
             // without anything a region's fingerprint reads: the frame after one draws every region.
             .capture_any_mouse_down(cx.listener(|ws, _, _, _| ws.refresh_regions = true))
             .capture_any_mouse_up(cx.listener(|ws, e: &MouseUpEvent, _, cx| {
                 ws.refresh_regions = true;
-                if e.button == MouseButton::Left && ws.drag.take().is_some() {
-                    ws.ctx_rev += 1;
-                    ws.save_state();
-                    cx.notify();
+                if e.button == MouseButton::Left {
+                    ws.end_drag(cx);
                 }
             }))
             .on_key_down(cx.listener(Self::type_to_focus))
@@ -6287,11 +6596,7 @@ impl Render for Workspace {
             .on_mouse_down(MouseButton::Navigate(NavigationDirection::Forward), cx.listener(|ws, _, window, cx| ws.mouse_button("forward", window, cx)))
             .on_mouse_down(MouseButton::Middle, cx.listener(|ws, _, window, cx| ws.mouse_button("middle", window, cx)))
             .on_mouse_up(MouseButton::Left, cx.listener(|ws, _, _, cx| {
-                if ws.drag.take().is_some() {
-                    ws.ctx_rev += 1;
-                    ws.save_state();
-                    cx.notify();
-                }
+                ws.end_drag(cx);
             }))
             .relative()
             .children(self.background_layer())
@@ -6305,41 +6610,45 @@ impl Render for Workspace {
                     .cursor(if d.vertical { CursorStyle::ResizeUpDown } else { CursorStyle::ResizeLeftRight })
                     .on_mouse_move(cx.listener(|ws, e: &MouseMoveEvent, _, cx| {
                         if e.pressed_button != Some(MouseButton::Left) {
-                            if ws.drag.take().is_some() {
-                                ws.ctx_rev += 1;
-                                ws.save_state();
-                                cx.notify();
-                            }
+                            ws.end_drag(cx);
                             return;
                         }
-                        if let Some(d) = &ws.drag {
+                        if let Some(d) = &mut ws.drag {
                             let pos = if d.vertical { f32::from(e.position.y) } else { f32::from(e.position.x) };
                             let delta = if d.invert { d.start - pos } else { pos - d.start };
-                            let v = (d.start_size + delta).clamp(d.min, d.max);
-                            ws.state.insert(d.key.clone(), Value::from(v as f64));
-                            ws.user_state.insert(d.key.clone(), Value::from(v as f64));
+                            let raw = d.start_size + delta;
+                            let v = raw.clamp(d.min, d.max);
+                            d.raw = raw;
+                            let key = d.key.clone();
+                            ws.state.insert(key.clone(), Value::from(v as f64));
+                            ws.user_state.insert(key, Value::from(v as f64));
                             cx.notify();
                         }
                     }))
                     .on_mouse_up(MouseButton::Left, cx.listener(|ws, _, _, cx| {
-                        if ws.drag.take().is_some() {
-                            ws.ctx_rev += 1;
-                            ws.save_state();
-                            cx.notify();
-                        }
+                        ws.end_drag(cx);
                     }))
                     .on_mouse_up_out(MouseButton::Left, cx.listener(|ws, _, _, cx| {
-                        if ws.drag.take().is_some() {
-                            ws.ctx_rev += 1;
-                            ws.save_state();
-                            cx.notify();
-                        }
+                        ws.end_drag(cx);
                     }))
             }))
     }
 }
 
 impl Workspace {
+    /** A resize handle's drag ends: save the size, and close what it sizes when it was dragged below a quarter
+    of its min (`props.collapse`). */
+    fn end_drag(&mut self, cx: &mut Context<Self>) {
+        let Some(d) = self.drag.take() else { return };
+        if let Some(key) = d.collapse.filter(|_| d.raw < d.min * 0.25) {
+            self.state.insert(key.clone(), Value::Bool(false));
+            self.user_state.insert(key, Value::Bool(false));
+        }
+        self.ctx_rev += 1;
+        self.save_state();
+        cx.notify();
+    }
+
     /** Typing with nothing focused (not a shortcut) goes to the selected chat's message box
     (`chat.type_to_focus`). */
     fn type_to_focus(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -6447,10 +6756,10 @@ impl Workspace {
     /** What follows the context but lives outside the window: the Dock badge, the menu bar, and the usage
     gauge's level (`usage.level` fires when it changes). Rebuilt only when the context changed. */
     pub(crate) fn refresh_shown(&mut self, ctx: &Val, cx: &mut Context<Self>) {
-        if self.shown_rev == self.ctx_rev {
+        if self.shown_rev == self.any_rev() {
             return;
         }
-        self.shown_rev = self.ctx_rev;
+        self.shown_rev = self.any_rev();
         self.update_badge(ctx);
         self.refresh_menu_bar(ctx, cx);
         let level = crate::ui::expr::to_json(&self.exprs.first(".usage.plan.meter.level // null", ctx)).as_str().map(str::to_string);
@@ -6486,6 +6795,35 @@ pub(crate) struct ShellJob {
     pub(crate) host: Option<String>,
     pub(crate) timeout: Option<f64>,
     pub(crate) env: Vec<(String, String)>,
+}
+
+thread_local! {
+    static LAST_INPUT: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/** A key or wheel event just arrived (the context's deferred rebuilds wait for a pause). */
+pub(crate) fn note_input() {
+    LAST_INPUT.with(|l| l.set(Some(std::time::Instant::now())));
+}
+
+pub(crate) fn since_input_ms() -> f64 {
+    LAST_INPUT.with(|l| l.get().map(|t| t.elapsed().as_secs_f64() * 1000.).unwrap_or(f64::MAX))
+}
+
+/** Sees every wheel event before anything handles it, for `note_input`. */
+fn input_watch() -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        |_, _, window, _| {
+            window.on_mouse_event(|_: &ScrollWheelEvent, phase, _, _| {
+                if phase == DispatchPhase::Capture {
+                    note_input();
+                }
+            })
+        },
+    )
+    .absolute()
+    .size_0()
 }
 
 fn kill_pid(pid: u32) {

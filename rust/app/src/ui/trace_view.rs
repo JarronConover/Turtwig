@@ -487,8 +487,9 @@ impl Workspace {
     }
 
     /** settings `chat.markdown`: paragraph_gap (rem), heading_sizes (h1..h6 points), style objects for
-    code_block, table, table_head, table_cell, `theme` ("dark", "light", or "auto": `window.appearance`), and
-    `highlight` ("dark", "light", or a Zed-format theme JSON file) for code colors. Unset: the built-in look. */
+    code_block, table, table_head, table_cell, `theme` ("dark", "light", or "auto": the window's effective
+    appearance, so "system" follows macOS), and `highlight` ("dark", "light", "auto", or a Zed-format theme JSON
+    file) for code colors. Unset: the built-in look. */
     fn markdown_style_of(&self, md: &Map<String, Value>, theme: &Map<String, Value>) -> Option<gpui_kit::component::text::TextViewStyle> {
         let refine = |k: &str| {
             let mut r = StyleRefinement::default();
@@ -501,12 +502,14 @@ impl Workspace {
         let theme_name = md.get("theme").and_then(Value::as_str).unwrap_or("dark");
         let dark = match theme_name {
             "light" => false,
-            "auto" => self.settings.get("window.appearance").and_then(Value::as_str) != Some("light"),
+            "auto" => !self.settings.light,
             _ => true,
         };
         let highlight = match md.get("highlight").and_then(Value::as_str) {
             Some("light") => HighlightTheme::default_light(),
             Some("dark") => HighlightTheme::default_dark(),
+            Some("auto") if self.settings.light => HighlightTheme::default_light(),
+            Some("auto") => HighlightTheme::default_dark(),
             Some(path) => std::fs::read_to_string(crate::script::expand(path))
                 .ok()
                 .and_then(|t| serde_json::from_str::<HighlightTheme>(&t).ok())

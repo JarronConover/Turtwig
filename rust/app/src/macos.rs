@@ -209,6 +209,23 @@ pub fn window_number() -> Option<i64> {
     windows.iter().find(|w| w.isVisible()).map(|w| w.windowNumber() as i64)
 }
 
+/** For test instances (`AGENT_BOX_BACKGROUND=1`): the windows sit at desktop level under every other window,
+let clicks through, and stay out of Mission Control and window cycling. `screencapture -l` still captures them. */
+pub fn background_windows() {
+    use objc2::runtime::AnyObject;
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    // kCGDesktopWindowLevel; collection behavior Transient | IgnoresCycle.
+    let (level, behavior): (isize, usize) = (i32::MIN as isize + 20, 8 | 64);
+    for w in NSApplication::sharedApplication(mtm).windows().iter() {
+        let w: &AnyObject = &w;
+        unsafe {
+            let _: () = msg_send![w, setLevel: level];
+            let _: () = msg_send![w, setIgnoresMouseEvents: Bool::YES];
+            let _: () = msg_send![w, setCollectionBehavior: behavior];
+        }
+    }
+}
+
 /** Starts macOS dictation into the focused text field, as Edit > Start Dictation does. False when no
 responder took it. */
 pub fn start_dictation() -> bool {

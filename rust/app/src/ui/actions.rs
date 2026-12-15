@@ -75,7 +75,7 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("palette.open", "the command palette (drawn by `views.palette` when settings define one: `.app.palette`)"),
     ("palette.move / palette.confirm / palette.close", "{by?} / {index?}: for a palette drawn by `views.palette`: move the highlight, run an entry (default the highlighted one), close it. What's typed is state `palette_query`"),
     ("steps.expand_all / steps.collapse_all", "{chat?}: open or close every step line in a chat's transcript"),
-    ("ui.click", "{id?, label?, double?, press?}: click a clickable node as if by hand: exact node id, else the first whose id or tooltip contains `label` (inspect.json lists them); `double`/`press` use its double-click or mouse-down action"),
+    ("ui.click", "{id?, label?, double?, press?}: click a clickable node as if by hand: exact node id, else the first whose id or tooltip contains `label` (inspect.json lists them); `double`/`press` use its double-click or mouse-down action; `mods` {cmd, shift, alt, ctrl} clicks with those held (`.event.mods`); a `menu_on: click` node opens its menu (`{id}:menu` when it also has `on.click`)"),
     ("ui.menu", "{id? | node?, item}: run an item of a node's right-click menu (node by exact id, else id or tooltip containing `node`; item by label, exact or containing)"),
     ("dialog.submit", "{values?: [..]}: fill the open dialog's fields in order (`.app.dialog`, values in inspect.json) and save it. With `views.dialog` in settings, text dialogs are drawn by it and each field is state `dialog_field:N`"),
     ("dialog.cancel", "close the open dialog without saving"),
@@ -111,7 +111,8 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("settings.open / settings.reload / settings.docs", "edit, reload, or read the settings reference (`views.settings` in settings draws the panel instead: `.app.settings_sheet`)"),
     ("settings.set", "{key, value} or {values: {key: value, ..}}: write values into your settings file and reload; a key is a dotted path (`daemon.state_repo_url`) or a list of keys, and the rest of the file (comments included) is left as it is"),
     ("settings.save / settings.close", "{text} / -: for a settings panel drawn by `views.settings`: write the settings file (and reload), close it"),
-    ("notify", "{text}: a notification inside the window"),
+    ("notify", "{text, title?, kind?: info | success | warning | error (its icon), actions?: [{label, do}]}: a notification inside the window, also kept in `.app.notifications` (`{id, at, kind: toast, text, title, variant, actions}`); the built-in toast shows the first action as a button and stays until closed"),
+    ("notify.dismiss", "{id?}: marks that `.app.notifications` entry (else every one) `dismissed: true`, for a template's own toasts"),
     ("notify.system", "{title, text, subtitle?, group?, chat?, sound?: bool | name, on_click?}: a macOS notification banner (sound: false for none, or a sound's name); clicking it runs `on_click`, else the `notification.click` event (`.chat`, `.id`)"),
     ("dock.bounce", "{critical?}: bounce the Dock icon once (critical: until the app is in front)"),
     ("sound", "{name, volume?}: play a macOS sound by name (Glass, Ping, Funk, Hero, Submarine...) or an audio file path"),
@@ -120,6 +121,8 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("box", "{method, params?, host?, then?}: any daemon call (e.g. `exec` {cmd, cwd?, timeout_secs?}) on host (default: the machine the call belongs to); `then` runs with `.output` (its reply) and `.error`"),
     ("http", "{url, method?, headers?, body?, timeout_secs?, then?}: an HTTP request (no shell; a JSON body is sent as JSON); `then` runs with `.output` {status, ok, headers, body}"),
     ("after", "{ms, then}: run `then` after ms milliseconds (resolved then, against the context at that time)"),
+    ("script.suspend", "{name}: free a script's memory (its timers, watches and processes end); its actions wake it again, as does script.resume"),
+    ("script.resume", "{name}: start a suspended script again; its `start` handlers get `{resumed: true}`"),
     ("emit", "{event, payload?}: raise an event: settings `events.<event>` handlers run with `.payload`, scripts' `ab.on(event)` get the payload"),
     ("settings.agent", "{request}: a local Claude Code agent reads SETTINGS.md and edits your settings to do what request says; the app reloads when it saves (`settings_agent.command`)"),
     ("window.move / window.zoom / window.minimize / window.fullscreen / window.close", "drag, zoom, minimize, toggle full screen, or close the window"),
@@ -1711,9 +1714,20 @@ impl Workspace {
                         let l = label.as_deref()?;
                         all.iter().find(|(nid, tip, _)| (nid.to_lowercase().contains(l) || tip.to_lowercase().contains(l)) && nid.ends_with(suffix))
                     })
-                    .map(|(_, _, a)| a.clone());
+                    .map(|(nid, _, a)| (nid.clone(), a.clone()));
                 match hit {
-                    Some(action) => self.run_action(&action, window, cx),
+                    Some((nid, action)) => {
+                        // `mods` {cmd, shift, alt, ctrl}: clicked with those held (`.event.mods`).
+                        let action = match (a.get("mods"), self.late_clicks.get(&nid)) {
+                            (Some(m), Some((drawn, late))) if *drawn == action => {
+                                let on = |k: &str| m.get(k).and_then(Value::as_bool) == Some(true);
+                                let mods = crate::ui::mods::Mods { cmd: on("cmd"), shift: on("shift"), alt: on("alt"), ctrl: on("ctrl") };
+                                crate::ui::render::late_action(self, &late.0, &late.1, mods)
+                            }
+                            _ => action,
+                        };
+                        self.run_action(&action, window, cx)
+                    }
                     None if crate::ui::drive::reveal_and_click(self, id.as_deref(), a) => {}
                     None => self.exprs.note(format!("ui.click: nothing clickable matches {}", id.or(label).unwrap_or_default())),
                 }
@@ -1795,7 +1809,16 @@ impl Workspace {
                 let _ = std::process::Command::new("open").arg(crate::settings::dir().join("SETTINGS.md")).spawn();
             }
             "notify" => {
-                self.toast(s("text").unwrap_or_default(), window, cx);
+                let actions = a.get("actions").and_then(Value::as_array).cloned().unwrap_or_default();
+                self.toast_with(s("text").unwrap_or_default(), s("title"), s("kind"), actions, window, cx);
+            }
+            "notify.dismiss" => {
+                // No id: all of them. An id that isn't a number matches none.
+                let id = a.get("id").filter(|v| !v.is_null()).map(|v| v.as_u64().or_else(|| v.as_str().and_then(|t| t.trim().parse().ok())));
+                for n in self.notices.iter_mut().filter(|n| id.is_none_or(|want| want.is_some() && n.get("id").and_then(Value::as_u64) == want)) {
+                    n["dismissed"] = Value::Bool(true);
+                }
+                self.ctx_rev += 1;
             }
             "notify.system" => {
                 self.notify_count += 1;
@@ -1929,6 +1952,16 @@ impl Workspace {
                     .ok();
                 })
                 .detach();
+            }
+            "script.suspend" => {
+                if let Some(name) = s("name") {
+                    self.suspend_script(&name);
+                }
+            }
+            "script.resume" => {
+                if let Some(name) = s("name") {
+                    self.resume_script(&name, window, cx);
+                }
             }
             "emit" => {
                 if let Some(event) = s("event") {

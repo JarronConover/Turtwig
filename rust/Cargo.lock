@@ -164,6 +164,7 @@ dependencies = [
  "flate2",
  "flume 0.11.1",
  "gpui-kit",
+ "gpui-pre-http-client",
  "gpui-pre-platform",
  "image",
  "imagesize 0.13.0",

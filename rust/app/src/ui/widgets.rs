@@ -13,7 +13,7 @@ use jaq_json::Val;
 use resvg::{tiny_skia, usvg};
 use serde_json::{json, Map, Value};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -544,6 +544,10 @@ impl Workspace {
             Some(a) => self.input_submits.insert(id.to_string(), (a.clone(), ctx.clone())),
             None => self.input_submits.remove(id),
         };
+        match obj.get("on").filter(|o| o.get("focus").is_some() || o.get("blur").is_some()) {
+            Some(on) => self.input_on.insert(id.to_string(), (on.clone(), ctx.clone())),
+            None => self.input_on.remove(id),
+        };
         CHANGES.with(|c| match obj.get("on").and_then(|o| o.get("change")) {
             Some(a) => c.borrow_mut().insert(id.to_string(), (a.clone(), ctx.clone())),
             None => c.borrow_mut().remove(id),
@@ -556,6 +560,8 @@ impl Workspace {
         let submit_on_enter = flag(props, "submit_on_enter");
         let (k, input_id) = (key.clone(), id.to_string());
         let app_id = id.to_string();
+        // props.change_ms: on.change runs once typing pauses that long (bound state still follows every key).
+        let change_ms = num(props, "change_ms", 0.).max(0.) as u64;
         let on_edit = move |ws: &mut Workspace, text: String, cx: &mut Context<Workspace>| {
             if SET_BY_APP.with(|m| m.borrow_mut().remove(&app_id)).as_deref() == Some(text.as_str()) {
                 return;
@@ -563,7 +569,22 @@ impl Workspace {
             if !k.is_empty() {
                 ws.set_state(k.clone(), Value::String(text.clone()));
             }
-            if let Some((a, c)) = CHANGES.with(|m| m.borrow().get(&input_id).cloned()) {
+            if change_ms > 0 {
+                let (id, pending) = (input_id.clone(), text.clone());
+                let task = cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(std::time::Duration::from_millis(change_ms)).await;
+                    this.update(cx, |ws, cx| {
+                        ws.change_timers.remove(&id);
+                        if let Some((a, c)) = CHANGES.with(|m| m.borrow().get(&id).cloned()) {
+                            let resolved = ws.exprs.resolve_action(&a, &with(&c, vec![("input".into(), to_val(&Value::String(text)))]));
+                            ws.pending_actions.push(resolved);
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                });
+                ws.change_timers.insert(input_id.clone(), (task, pending));
+            } else if let Some((a, c)) = CHANGES.with(|m| m.borrow().get(&input_id).cloned()) {
                 let resolved = ws.exprs.resolve_action(&a, &with(&c, vec![("input".into(), to_val(&Value::String(text)))]));
                 ws.pending_actions.push(resolved);
             }
@@ -571,6 +592,8 @@ impl Workspace {
         };
         let submit_id = id.to_string();
         let on_submit = move |ws: &mut Workspace, text: String, window: &mut Window, cx: &mut Context<Workspace>| {
+            // The last debounced edit lands before the submit that follows it.
+            ws.flush_change(&submit_id, cx);
             if let Some((action, ctx)) = ws.input_submits.get(&submit_id).cloned() {
                 let c = with(&ctx, vec![("input".into(), to_val(&Value::String(text)))]);
                 let resolved = ws.exprs.resolve_action(&action, &c);
@@ -592,7 +615,13 @@ impl Workspace {
                             None => s.rows(rows),
                         }
                     });
+                    let ev_id = id.to_string();
                     self._subscriptions.push(cx.subscribe_in(&e, window, move |ws: &mut Workspace, e, ev: &InputEvent, window, cx| match ev {
+                        InputEvent::Focus => ws.input_event(&ev_id, "focus", cx),
+                        InputEvent::Blur => {
+                            ws.flush_change(&ev_id, cx);
+                            ws.input_event(&ev_id, "blur", cx);
+                        }
                         InputEvent::Change => {
                             let mut text = e.read(cx).value().to_string();
                             if let Some(n) = max_len.filter(|n| text.chars().count() > *n) {
@@ -612,6 +641,7 @@ impl Workspace {
                         e.update(cx, |s, cx| s.focus(window, cx));
                     }
                     TEXTAREAS.with(|t| t.borrow_mut().insert(id.to_string(), e.clone()));
+                    self.field_owners.insert(id.to_string(), (super::region::owner(), std::time::Instant::now()));
                     e
                 }
             };
@@ -620,6 +650,8 @@ impl Workspace {
             }
             if let Some(v) = want {
                 if !entity.read(cx).focus_handle(cx).is_focused(window) && entity.read(cx).value().as_ref() != v.as_str() {
+                    // A late debounced edit belongs to the value being replaced.
+                    self.flush_change(id, cx);
                     SET_BY_APP.with(|m| m.borrow_mut().insert(id.to_string(), v.clone()));
                     entity.update(cx, |s, cx| s.set_value(v, window, cx));
                 }
@@ -637,7 +669,13 @@ impl Workspace {
                         None => s,
                     }
                 });
+                let ev_id = id.to_string();
                 self._subscriptions.push(cx.subscribe_in(&e, window, move |ws: &mut Workspace, e, ev: &InputEvent, window, cx| match ev {
+                    InputEvent::Focus => ws.input_event(&ev_id, "focus", cx),
+                    InputEvent::Blur => {
+                        ws.flush_change(&ev_id, cx);
+                        ws.input_event(&ev_id, "blur", cx);
+                    }
                     InputEvent::Change => {
                         let text = e.read(cx).value().to_string();
                         on_edit(ws, text, cx);
@@ -646,12 +684,12 @@ impl Workspace {
                         let text = e.read(cx).value().to_string();
                         on_submit(ws, text, window, cx);
                     }
-                    _ => {}
                 }));
                 if flag(props, "autofocus") {
                     e.update(cx, |s, cx| s.focus(window, cx));
                 }
                 self.inputs.insert(id.to_string(), e.clone());
+                self.field_owners.insert(id.to_string(), (super::region::owner(), std::time::Instant::now()));
                 e
             }
         };
@@ -663,12 +701,50 @@ impl Workspace {
         }
         if let Some(v) = want {
             if !entity.read(cx).focus_handle(cx).is_focused(window) && entity.read(cx).value().as_ref() != v.as_str() {
+                self.flush_change(id, cx);
                 SET_BY_APP.with(|m| m.borrow_mut().insert(id.to_string(), v.clone()));
                 entity.update(cx, |s, cx| s.set_value(v, window, cx));
             }
         }
         let input = Input::new(&entity).appearance(appearance).disabled(disabled).when(password && flag(props, "mask_toggle"), |i| i.mask_toggle());
         vec![style::apply_plain(input, &field, &theme).into_any_element()]
+    }
+
+    /** Lets go of fields whose region hasn't been placed for 10 s. */
+    pub(crate) fn drop_unplaced_fields(&mut self, placed: &HashSet<String>) {
+        let now = std::time::Instant::now();
+        let mut gone = vec![];
+        for (id, (owner, seen)) in self.field_owners.iter_mut() {
+            if owner.is_empty() || placed.contains(owner) {
+                *seen = now;
+            } else if now.duration_since(*seen).as_secs() >= 10 {
+                gone.push(id.clone());
+            }
+        }
+        for id in gone {
+            self.field_owners.remove(&id);
+            self.inputs.remove(&id);
+            self.change_timers.remove(&id);
+            TEXTAREAS.with(|t| t.borrow_mut().remove(&id));
+        }
+    }
+
+    /** Runs a field's pending `change_ms` on.change now. */
+    pub(crate) fn flush_change(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some((_task, text)) = self.change_timers.remove(id) else { return };
+        if let Some((a, c)) = CHANGES.with(|m| m.borrow().get(id).cloned()) {
+            let resolved = self.exprs.resolve_action(&a, &with(&c, vec![("input".into(), to_val(&Value::String(text)))]));
+            self.pending_actions.push(resolved);
+            cx.notify();
+        }
+    }
+
+    fn input_event(&mut self, id: &str, name: &str, cx: &mut Context<Self>) {
+        if let Some(a) = self.input_on.get(id).and_then(|(on, c)| Some((on.get(name)?.clone(), c.clone()))) {
+            let resolved = self.exprs.resolve_action(&a.0, &a.1);
+            self.pending_actions.push(resolved);
+            cx.notify();
+        }
     }
 }
 

@@ -30,18 +30,86 @@ pub const CALLS: &[(&str, &str)] = &[
 app calls. */
 struct Instance {
     name: String,
+    module: wasmtime::Module,
+    /** None while suspended (`script.suspend`): its memory is freed, the compiled module kept. */
+    live: Option<Live>,
+    /** The script's own ids (timers, replies, processes) -> the ids the app sees. */
+    ids: HashMap<u64, u64>,
+    /** The events it listens to (`ab::on`); None for scripts built before scripts said, which hear every event. */
+    listens: Option<std::collections::HashSet<String>>,
+    /** Deliveries since start, and the time spent in them (inspect's scripts.instances, for the bench). */
+    delivered: u64,
+    busy: std::time::Duration,
+    /** What it was last delivered ("event start", "action my_app.open", "reply"). */
+    last: String,
+}
+
+struct Live {
     store: wasmtime::Store<Host>,
     alloc: wasmtime::TypedFunc<u32, u32>,
     deliver: wasmtime::TypedFunc<(u32, u32), ()>,
     memory: wasmtime::Memory,
-    /** The script's own ids (timers, replies, processes) -> the ids the app sees. */
-    ids: HashMap<u64, u64>,
+}
+
+/** The app's context as a script sees it: `ab::ctx(path)` reads one part of it without serializing the rest;
+the whole text (`ab::context()`) is built the first time a script asks for it. */
+#[derive(Clone)]
+pub struct Ctx {
+    val: jaq_json::Val,
+    text: Rc<std::cell::OnceCell<Rc<str>>>,
+}
+
+impl Default for Ctx {
+    fn default() -> Ctx {
+        Ctx::text("{}")
+    }
+}
+
+impl Ctx {
+    pub fn new(val: jaq_json::Val) -> Ctx {
+        Ctx { val, text: Rc::new(std::cell::OnceCell::new()) }
+    }
+
+    /** From JSON text (tests, and the empty context before the first build). */
+    pub fn text(text: &str) -> Ctx {
+        let v: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+        let c = Ctx::new(crate::ui::expr::to_val(&v));
+        let _ = c.text.set(Rc::from(text));
+        c
+    }
+
+    fn whole(&self) -> Rc<str> {
+        self.text
+            .get_or_init(|| {
+                let mut v = crate::ui::expr::to_json(&self.val);
+                // Where every node is drawn is big and changes every frame; scripts get it from ab.inspect.
+                if let Some(Value::Object(app)) = v.get_mut("app") {
+                    app.remove("layout");
+                }
+                Rc::from(v.to_string())
+            })
+            .clone()
+    }
+
+    /** The part at a dotted path (`state.my_app`, `settings.my_app.items`, `inbox.unread`). */
+    pub fn at(&self, path: &str) -> Value {
+        use jaq_json::Val;
+        let mut cur = self.val.clone();
+        for key in path.split('.').filter(|k| !k.is_empty()) {
+            cur = match &cur {
+                Val::Obj(m) => m.get(&Val::from(key.to_string())).cloned().unwrap_or(Val::Null),
+                Val::Arr(a) => key.parse::<usize>().ok().and_then(|i| a.get(i).cloned()).unwrap_or(Val::Null),
+                _ => Val::Null,
+            };
+        }
+        crate::ui::expr::to_json(&cur)
+    }
 }
 
 #[derive(Default)]
 struct Host {
     outbox: Vec<Value>,
-    context: Rc<str>,
+    context: Ctx,
     /** A sync call's answer, until the script `take`s it. */
     answer: Vec<u8>,
 }
@@ -77,6 +145,9 @@ pub struct Scripts {
     pub building: Vec<String>,
     /** Bumped on every (re)load, so a build that finishes for an older load is dropped. */
     pub generation: u64,
+    /** What scripts started from the build cache sent from `init` (keys, commands, patches, actions), for the
+    app to carry out (`take_started`): `load` has no window to run them in. */
+    started: Vec<Value>,
 }
 
 pub fn scripts_dir() -> PathBuf {
@@ -142,12 +213,14 @@ impl Scripts {
             errors: vec![],
             building: vec![],
             generation,
+            started: vec![],
         };
         for (name, source) in sources {
             let hash = hash_of(&[&source, &sdk, &deps]);
             match std::fs::read(s.cached(&name, &hash)) {
                 Ok(wasm) => {
-                    s.start(&name, &wasm, Rc::from("{}"));
+                    let out = s.start(&name, &wasm, Ctx::text("{}"));
+                    s.started.extend(out);
                 }
                 Err(_) => {
                     s.building.push(name.clone());
@@ -156,6 +229,11 @@ impl Scripts {
             }
         }
         Some(s)
+    }
+
+    /** What cached scripts sent from `init` while `load` started them, once. */
+    pub fn take_started(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.started)
     }
 
     fn cached(&self, name: &str, hash: &str) -> PathBuf {
@@ -169,7 +247,7 @@ impl Scripts {
     }
 
     /** A build finished: start the script (its `init` runs; what it sends comes back), or note why not. */
-    pub fn built(&mut self, name: &str, result: Result<Vec<u8>, String>, context: Rc<str>) -> Vec<Value> {
+    pub fn built(&mut self, name: &str, result: Result<Vec<u8>, String>, context: Ctx) -> Vec<Value> {
         self.building.retain(|n| n != name);
         match result {
             Ok(wasm) => self.start(name, &wasm, context),
@@ -180,12 +258,13 @@ impl Scripts {
         }
     }
 
-    fn start(&mut self, name: &str, wasm: &[u8], context: Rc<str>) -> Vec<Value> {
-        match self.instantiate(name, wasm, context) {
-            Ok(mut inst) => {
+    fn start(&mut self, name: &str, wasm: &[u8], context: Ctx) -> Vec<Value> {
+        let made = wasmtime::Module::new(engine(), wasm).map_err(|e| e.to_string()).and_then(|module| self.instantiate(&module, context).map(|live| (module, live)));
+        match made {
+            Ok((module, mut live)) => {
                 let index = self.instances.len();
-                let out: Vec<Value> = std::mem::take(&mut inst.store.data_mut().outbox);
-                self.instances.push(inst);
+                let out: Vec<Value> = std::mem::take(&mut live.store.data_mut().outbox);
+                self.instances.push(Instance { name: name.to_string(), module, live: Some(live), ids: HashMap::new(), listens: None, delivered: 0, busy: Default::default(), last: String::new() });
                 self.route_out(index, out)
             }
             Err(e) => {
@@ -195,10 +274,47 @@ impl Scripts {
         }
     }
 
-    fn instantiate(&self, name: &str, wasm: &[u8], context: Rc<str>) -> Result<Instance, String> {
-        use wasmtime::{Caller, Extern, Linker, Module, Store};
+    /** Drops a script's instance (its memory goes back to the system) and returns the app-side ids it owned,
+    so the app ends its timers, watches and processes. Its actions stay listed; they wait for `resume`. */
+    pub fn suspend(&mut self, name: &str) -> Option<Vec<u64>> {
+        let index = self.instances.iter().position(|i| i.name == name && i.live.is_some())?;
+        let inst = &mut self.instances[index];
+        inst.live = None;
+        let owned: Vec<u64> = inst.ids.drain().map(|(_, g)| g).collect();
+        for g in &owned {
+            self.owners.remove(g);
+        }
+        Some(owned)
+    }
+
+    /** Starts a suspended script again from its compiled module: its `init` runs, then `start` with
+    `{"resumed": true}`. */
+    pub fn resume(&mut self, name: &str, context: Ctx) -> Option<Vec<Value>> {
+        let index = self.instances.iter().position(|i| i.name == name && i.live.is_none())?;
+        match self.instantiate(&self.instances[index].module, context.clone()) {
+            Ok(mut live) => {
+                let out: Vec<Value> = std::mem::take(&mut live.store.data_mut().outbox);
+                self.instances[index].live = Some(live);
+                self.instances[index].listens = None;
+                let mut back = self.route_out(index, out);
+                back.extend(self.deliver_to(index, &json!({"type": "event", "name": "start", "payload": {"resumed": true}}), context));
+                Some(back)
+            }
+            Err(e) => {
+                self.errors.push(format!("script {name}: {e}"));
+                None
+            }
+        }
+    }
+
+    /** Each script by name: whether it's running (not suspended) and its memory in bytes. */
+    pub fn status(&self) -> Vec<(String, bool, usize, u64, f64, String)> {
+        self.instances.iter().map(|i| (i.name.clone(), i.live.is_some(), i.live.as_ref().map(|l| l.memory.data_size(&l.store)).unwrap_or(0), i.delivered, i.busy.as_secs_f64() * 1000., i.last.clone())).collect()
+    }
+
+    fn instantiate(&self, module: &wasmtime::Module, context: Ctx) -> Result<Live, String> {
+        use wasmtime::{Caller, Extern, Linker, Store};
         let engine = engine();
-        let module = Module::new(engine, wasm).map_err(|e| e.to_string())?;
         let mut linker: Linker<Host> = Linker::new(engine);
         fn memory(caller: &mut Caller<'_, Host>) -> Option<wasmtime::Memory> {
             match caller.get_export("memory") {
@@ -225,7 +341,8 @@ impl Scripts {
                 let name = text(&mut caller, np, nl);
                 let args: Value = serde_json::from_str(&text(&mut caller, ap, al)).unwrap_or(Value::Null);
                 let answer = match name.as_str() {
-                    "context" => caller.data().context.to_string(),
+                    "context" => caller.data().context.whole().to_string(),
+                    "ctx" => caller.data().context.at(args["path"].as_str().unwrap_or("")).to_string(),
                     "read" => std::fs::read_to_string(expand(args["path"].as_str().unwrap_or(""))).map(|t| Value::String(t).to_string()).unwrap_or_else(|_| "null".into()),
                     other => match pure_call(other, &args) {
                         Some(Ok(v)) => json!({"value": v}).to_string(),
@@ -247,14 +364,14 @@ impl Scripts {
             .map_err(|e| e.to_string())?;
         let mut store = Store::new(engine, Host { context, ..Default::default() });
         store.set_epoch_deadline(self.ticks());
-        let instance = linker.instantiate(&mut store, &module).map_err(|e| e.to_string())?;
+        let instance = linker.instantiate(&mut store, module).map_err(|e| e.to_string())?;
         let memory = instance.get_memory(&mut store, "memory").ok_or("the script exports no memory")?;
         let alloc = instance.get_typed_func::<u32, u32>(&mut store, "ab_alloc").map_err(|e| format!("{e} (is `fn init()` defined?)"))?;
         let deliver = instance.get_typed_func::<(u32, u32), ()>(&mut store, "ab_deliver").map_err(|e| e.to_string())?;
         let init = instance.get_typed_func::<(), ()>(&mut store, "ab_init").map_err(|e| e.to_string())?;
         store.set_epoch_deadline(self.ticks());
         init.call(&mut store, ()).map_err(|e| self.trap_text(&e))?;
-        Ok(Instance { name: name.to_string(), store, alloc, deliver, memory, ids: HashMap::new() })
+        Ok(Live { store, alloc, deliver, memory })
     }
 
     fn ticks(&self) -> u64 {
@@ -273,6 +390,13 @@ impl Scripts {
     fn route_out(&mut self, index: usize, out: Vec<Value>) -> Vec<Value> {
         let mut back = vec![];
         for mut m in out {
+            if m["type"] == "listen" {
+                if let Some(inst) = self.instances.get_mut(index) {
+                    let l = inst.listens.get_or_insert_with(Default::default);
+                    l.extend(m["events"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string));
+                }
+                continue;
+            }
             if m["type"] == "register" {
                 if let Some(n) = m["name"].as_str() {
                     if !self.actions.iter().any(|a| a == n) {
@@ -323,10 +447,16 @@ impl Scripts {
         !self.instances.is_empty()
     }
 
-    pub fn deliver(&mut self, message: Value, context: Rc<str>) -> Vec<Value> {
+    pub fn deliver(&mut self, message: Value, context: Ctx) -> Vec<Value> {
         let targets: Vec<(usize, Value)> = match message["type"].as_str().unwrap_or("") {
             "action" => message["name"].as_str().and_then(|n| self.action_owner.get(n)).map(|i| vec![(*i, message.clone())]).unwrap_or_default(),
-            "event" => (0..self.instances.len()).map(|i| (i, message.clone())).collect(),
+            "event" => {
+                let name = message["name"].as_str().unwrap_or("");
+                (0..self.instances.len())
+                    .filter(|i| self.instances[*i].listens.as_ref().is_none_or(|l| l.contains(name)))
+                    .map(|i| (i, message.clone()))
+                    .collect()
+            }
             kind => {
                 let field = if kind == "proc" { "proc" } else { "id" };
                 let Some((i, local)) = message[field].as_u64().and_then(|g| self.owners.get(&g).copied()) else { return vec![] };
@@ -337,32 +467,42 @@ impl Scripts {
         };
         let mut out = vec![];
         for (i, m) in targets {
+            // An action wakes a suspended script; events, timers and replies don't.
+            if m["type"] == "action" && self.instances.get(i).is_some_and(|inst| inst.live.is_none()) {
+                let name = self.instances[i].name.clone();
+                out.extend(self.resume(&name, context.clone()).unwrap_or_default());
+            }
             out.extend(self.deliver_to(i, &m, context.clone()));
         }
         out
     }
 
     /** Delivers to the script named `name` only (its `start` after a late build). */
-    pub fn deliver_named(&mut self, name: &str, message: Value, context: Rc<str>) -> Vec<Value> {
+    pub fn deliver_named(&mut self, name: &str, message: Value, context: Ctx) -> Vec<Value> {
         match self.instances.iter().position(|i| i.name == name) {
             Some(i) => self.deliver_to(i, &message, context),
             None => vec![],
         }
     }
 
-    fn deliver_to(&mut self, index: usize, message: &Value, context: Rc<str>) -> Vec<Value> {
+    fn deliver_to(&mut self, index: usize, message: &Value, context: Ctx) -> Vec<Value> {
         let ticks = self.ticks();
         let Some(inst) = self.instances.get_mut(index) else { return vec![] };
-        let bytes = message.to_string().into_bytes();
-        inst.store.data_mut().context = context;
-        inst.store.set_epoch_deadline(ticks);
-        let result = (|| -> Result<(), wasmtime::Error> {
-            let ptr = inst.alloc.call(&mut inst.store, bytes.len() as u32)?;
-            inst.memory.write(&mut inst.store, ptr as usize, &bytes)?;
-            inst.deliver.call(&mut inst.store, (ptr, bytes.len() as u32))
-        })();
-        let out = std::mem::take(&mut inst.store.data_mut().outbox);
         let name = inst.name.clone();
+        let Some(live) = inst.live.as_mut() else { return vec![] };
+        let bytes = message.to_string().into_bytes();
+        let started = std::time::Instant::now();
+        live.store.data_mut().context = context;
+        live.store.set_epoch_deadline(ticks);
+        let result = (|| -> Result<(), wasmtime::Error> {
+            let ptr = live.alloc.call(&mut live.store, bytes.len() as u32)?;
+            live.memory.write(&mut live.store, ptr as usize, &bytes)?;
+            live.deliver.call(&mut live.store, (ptr, bytes.len() as u32))
+        })();
+        let out = std::mem::take(&mut live.store.data_mut().outbox);
+        inst.delivered += 1;
+        inst.busy += started.elapsed();
+        inst.last = format!("{} {}", message["type"].as_str().unwrap_or(""), message["name"].as_str().unwrap_or("")).trim().to_string();
         if let Err(e) = result {
             let text = self.trap_text(&e);
             self.errors.push(format!("script {name}: {text}"));
@@ -650,6 +790,118 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /** A hand-assembled script module whose `ab_init` sends each of `messages` through `ab.send`, so a test can
+    start a script without cargo or the wasm32 target. */
+    fn init_sender_wasm(messages: &[Value]) -> Vec<u8> {
+        fn leb(mut n: usize, out: &mut Vec<u8>) {
+            loop {
+                let byte = (n & 0x7f) as u8;
+                n >>= 7;
+                out.push(if n == 0 { byte } else { byte | 0x80 });
+                if n == 0 { break }
+            }
+        }
+        /** `i32.const` takes a signed LEB128. */
+        fn i32_const(n: usize, out: &mut Vec<u8>) {
+            out.push(0x41);
+            let mut n = n as i64;
+            loop {
+                let byte = (n & 0x7f) as u8;
+                n >>= 7;
+                let done = (n == 0 && byte & 0x40 == 0) || (n == -1 && byte & 0x40 != 0);
+                out.push(if done { byte } else { byte | 0x80 });
+                if done { break }
+            }
+        }
+        fn name(s: &str, out: &mut Vec<u8>) {
+            leb(s.len(), out);
+            out.extend(s.as_bytes());
+        }
+        fn section(id: u8, content: Vec<u8>, out: &mut Vec<u8>) {
+            out.push(id);
+            leb(content.len(), out);
+            out.extend(content);
+        }
+        let mut data: Vec<u8> = vec![];
+        let mut init = vec![0x00]; // no locals
+        for m in messages {
+            let text = m.to_string();
+            i32_const(data.len(), &mut init);
+            i32_const(text.len(), &mut init);
+            init.extend([0x10, 0x00]); // call ab.send
+            data.extend(text.as_bytes());
+        }
+        init.push(0x0b);
+        let mut m = b"\0asm\x01\0\0\0".to_vec();
+        // Types: 0 (i32, i32) -> (), 1 (i32) -> i32, 2 () -> ().
+        section(1, vec![3, 0x60, 2, 0x7f, 0x7f, 0, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 0, 0], &mut m);
+        let mut imports = vec![1];
+        name("ab", &mut imports);
+        name("send", &mut imports);
+        imports.extend([0x00, 0]);
+        section(2, imports, &mut m);
+        section(3, vec![3, 1, 0, 2], &mut m); // ab_alloc, ab_deliver, ab_init
+        section(5, vec![1, 0x00, 1], &mut m); // one page of memory
+        let mut exports = vec![4];
+        for (n, kind, index) in [("memory", 0x02, 0), ("ab_alloc", 0x00, 1), ("ab_deliver", 0x00, 2), ("ab_init", 0x00, 3)] {
+            name(n, &mut exports);
+            exports.extend([kind, index]);
+        }
+        section(7, exports, &mut m);
+        let mut code = vec![3];
+        let mut alloc = vec![0x00];
+        i32_const(16384, &mut alloc); // past the data
+        alloc.push(0x0b);
+        for body in [alloc, vec![0x00, 0x0b], init] {
+            leb(body.len(), &mut code);
+            code.extend(body);
+        }
+        section(10, code, &mut m);
+        let mut segment = vec![1, 0x00, 0x41, 0x00, 0x0b];
+        leb(data.len(), &mut segment);
+        segment.extend(data);
+        section(11, segment, &mut m);
+        m
+    }
+
+    /** A script already in the build cache starts inside `load`; what its `init` sent besides actions (keys,
+    palette commands, patches) must reach the app through `take_started`, as a fresh build's does through `built`. */
+    #[test]
+    fn a_cached_script_keeps_what_init_sent() {
+        let dir = std::env::temp_dir().join(format!("abx-cached-init-{}", std::process::id()));
+        let options = Options {
+            build_dir: dir.clone(),
+            sdk_dir: dir.join("no-sdk"),
+            dependencies: Map::new(),
+            time_limit_ms: 200,
+            path: String::new(),
+        };
+        let source = "fn init() { /* stands in for the hand-assembled module */ }";
+        let mut inline = Map::new();
+        inline.insert("cached_init.rs".into(), json!(source));
+
+        let cold = Scripts::load(&inline, options.clone(), 1).unwrap();
+        assert!(cold.building.iter().any(|n| n == "cached_init.rs"), "nothing cached yet: it waits for a build");
+
+        let key = json!({"type": "key", "key": {"key": "cmd-shift-o", "do": {"do": "chat.new"}}});
+        let command = json!({"type": "command", "command": {"label": "T3: New thread", "do": {"do": "chat.new"}}});
+        let patch = json!({"type": "patch", "ops": [{"id": "t3-sidebar", "set": {"w": 260}}]});
+        let register = json!({"type": "register", "name": "t3.toggle_sidebar"});
+        let wasm = init_sender_wasm(&[register, key.clone(), command.clone(), patch.clone()]);
+        let hash = hash_of(&[source, "", &Value::Object(Map::new()).to_string()]);
+        let path = cold.cached("cached_init.rs", &hash);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, wasm).unwrap();
+
+        let mut warm = Scripts::load(&inline, options, 2).unwrap();
+        assert!(!warm.building.iter().any(|n| n == "cached_init.rs"), "the cached build starts at once");
+        assert!(warm.errors.is_empty(), "{:?}", warm.errors);
+        assert!(warm.has_action("t3.toggle_sidebar"), "actions register as before");
+        assert_eq!(warm.take_started(), vec![key, command, patch], "init's keys, commands and patches survive the load");
+        assert!(warm.take_started().is_empty(), "handed over once");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /** Compiles and runs a real script (needs cargo and the wasm32 target): `cargo test -- --ignored`. */
     #[test]
     #[ignore]
@@ -671,6 +923,7 @@ fn init() {
     });
     ab::action("spin", |_, _| loop {});
     ab::on("start", |_, _| ab::log("started"));
+    ab::key("cmd-shift-g", json!({"do": "greet"}), json!({}));
 }
 "#;
         let mut inline = Map::new();
@@ -678,21 +931,23 @@ fn init() {
         let mut s = Scripts::load(&inline, options.clone(), 1).unwrap();
         let (b, o) = s.take_builds().pop().expect("a build");
         let wasm = build(&b, &o).expect("it compiles");
-        let out = s.built("hello.rs", Ok(wasm), Rc::from("{}"));
-        assert!(out.is_empty(), "{out:?}");
+        let out = s.built("hello.rs", Ok(wasm), Ctx::text("{}"));
+        let key = json!({"type": "key", "key": {"key": "cmd-shift-g", "do": {"do": "greet"}}});
+        assert_eq!(out, vec![key.clone()], "{:?}", s.errors);
         assert!(s.has_action("greet"));
-        let out = s.deliver(json!({"type": "action", "name": "greet", "args": {"who": "tj"}}), Rc::from(r#"{"host":"mac"}"#));
+        let out = s.deliver(json!({"type": "action", "name": "greet", "args": {"who": "tj"}}), Ctx::text(r#"{"host":"mac"}"#));
         assert_eq!(out[0]["action"], json!({"do": "state.set", "key": "greeting", "value": "hi tj from mac"}));
         let id = out[1]["id"].as_u64().unwrap();
-        let out = s.deliver(json!({"type": "reply", "id": id, "result": {"stdout": "hi\n"}}), Rc::from("{}"));
+        let out = s.deliver(json!({"type": "reply", "id": id, "result": {"stdout": "hi\n"}}), Ctx::text("{}"));
         assert_eq!(out[0], json!({"type": "data", "name": "echo", "value": "hi\n"}));
-        let out = s.deliver(json!({"type": "event", "name": "start"}), Rc::from("{}"));
+        let out = s.deliver(json!({"type": "event", "name": "start"}), Ctx::text("{}"));
         assert_eq!(out[0]["text"], "started");
-        s.deliver(json!({"type": "action", "name": "spin"}), Rc::from("{}"));
+        s.deliver(json!({"type": "action", "name": "spin"}), Ctx::text("{}"));
         assert!(s.errors.last().is_some_and(|e| e.contains("ran longer than 200 ms")), "{:?}", s.errors);
-        let again = Scripts::load(&inline, options, 2).unwrap();
+        let mut again = Scripts::load(&inline, options, 2).unwrap();
         assert!(again.building.is_empty(), "the second load uses the cached build");
         assert!(again.has_action("greet"));
+        assert_eq!(again.take_started(), vec![key], "the cached start keeps init's key");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -718,7 +973,7 @@ fn init() {
             .find(|(b, _)| b.name == "quest_rail.rs")
             .expect("quest_rail build");
         let wasm = build(&b, &o).expect("quest_rail.rs compiles to wasm");
-        let _ = s.built("quest_rail.rs", Ok(wasm), Rc::from("{}"));
+        let _ = s.built("quest_rail.rs", Ok(wasm), Ctx::text("{}"));
         assert!(s.errors.is_empty(), "{:?}", s.errors);
         assert!(s.has_action("quest.resolve_need"));
         assert!(s.has_action("quest.refresh"));
@@ -747,7 +1002,7 @@ fn init() {
                 }]
             }
         });
-        let ctx_str: Rc<str> = Rc::from(sample_ctx.to_string());
+        let ctx_str = Ctx::text(&sample_ctx.to_string());
         let out = s.deliver(json!({"type": "event", "name": "start"}), ctx_str.clone());
         let data_msg = out.iter().find(|m| m["type"] == "data" && m["name"] == "quest").expect("publishes quest data");
         assert_eq!(data_msg["value"]["has_data"], json!(true));

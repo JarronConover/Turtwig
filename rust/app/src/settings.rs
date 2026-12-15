@@ -13,7 +13,8 @@ pub struct Settings {
     /** The default host's connection; `local` (this Mac's daemon) and `hosts.<name>.connection` are read
     from `raw` (see `behavior::host_specs`). */
     pub connection: Connection,
-    /** Named colors, fonts, and sizes; nodes refer to them as `@name`. */
+    /** Named colors, fonts, and sizes; nodes refer to them as `@name`. Already resolved for the window's
+    appearance: in light, `theme.light` is merged over the rest (see `resolve_theme`). */
     pub theme: std::rc::Rc<Map<String, Value>>,
     /** UI state and its starting values; actions change it, expressions read it as `.state`. */
     pub state: Map<String, Value>,
@@ -63,6 +64,9 @@ pub struct Settings {
     /** The merged settings as JSON (after `patch`), for `.settings` and runtime patches from scripts. */
     #[serde(skip)]
     pub raw: Value,
+    /** Whether `theme` was resolved for a light appearance (`set_light` at the time it was built). */
+    #[serde(skip)]
+    pub light: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -194,11 +198,43 @@ pub fn set_value(key: &[String], value: &Value) -> Result<()> {
     std::fs::write(&p, out).with_context(|| format!("writing {}", p.display()))
 }
 
-/** Settings from already-merged JSON (`Settings::raw` with runtime changes on top). */
+/** Settings from already-merged JSON (`Settings::raw` with runtime changes on top), with `theme` resolved
+for the current appearance (`is_light`). */
 pub fn from_raw(raw: Value) -> Result<Settings> {
     let mut s: Settings = serde_json::from_value(raw.clone()).context("settings")?;
     s.raw = raw;
+    s.light = is_light();
+    s.theme = std::rc::Rc::new(resolve_theme(&s.theme, s.light));
     Ok(s)
+}
+
+/** The window's effective appearance (`window.appearance`, with "system" following macOS), set by
+`workspace::apply_appearance`; settings built afterwards resolve `theme` for it. */
+static LIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_light(light: bool) {
+    LIGHT.store(light, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn is_light() -> bool {
+    LIGHT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/** The theme as nodes see it: without its `light` section, which in a light appearance is merged over the
+other tokens (objects key by key, like settings files; `null` removes a token). */
+pub fn resolve_theme(theme: &Map<String, Value>, light: bool) -> Map<String, Value> {
+    let mut out = theme.clone();
+    let overrides = out.remove("light");
+    if !light {
+        return out;
+    }
+    let Some(Value::Object(o)) = overrides else { return out };
+    let mut merged = Value::Object(out);
+    merge(&mut merged, Value::Object(o), "theme");
+    match merged {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    }
 }
 
 fn same_entry(list: &str, a: &Value, b: &Value) -> bool {
@@ -326,6 +362,45 @@ mod tests {
         assert_eq!(base["commands"][0]["do"], "c2");
         assert_eq!(base["events"]["chat.finished"], json!([{"if": ".app.focused | not", "do": "n"}, {"id": "mine", "do": "m"}]));
         assert_eq!(base["events"]["chat.waiting"], json!({"do": "w2"}));
+    }
+
+    #[test]
+    fn theme_light_overrides_apply_only_in_light() {
+        let theme = json!({
+            "window": "#000000", "text": "#f5f5f5", "accent": "@primary", "primary": "#3f6cf0",
+            "select": {"background": "@pill", "radius": 6}, "glow": "#ffffff",
+            "light": {"window": "#fcfcfc", "text": "#18181b", "primary": "#2b50d8", "select": {"background": "#ffffff"}, "glow": null},
+        });
+        let theme = theme.as_object().unwrap();
+        let dark = super::resolve_theme(theme, false);
+        assert_eq!(dark["window"], "#000000");
+        assert_eq!(dark["glow"], "#ffffff");
+        assert!(dark.get("light").is_none(), "the light section is not a token");
+        let light = super::resolve_theme(theme, true);
+        assert_eq!(light["window"], "#fcfcfc");
+        assert_eq!(light["text"], "#18181b");
+        assert_eq!(light["accent"], "@primary", "tokens without an override stay");
+        assert_eq!(light["select"], json!({"background": "#ffffff", "radius": 6}), "objects merge key by key");
+        assert!(light.get("glow").is_none(), "null removes a token");
+        assert!(light.get("light").is_none());
+        // `@accent` resolves through the light `primary`.
+        let c = crate::ui::style::color(&json!("@accent"), &light).unwrap();
+        assert_eq!(c, super::parse_color("#2b50d8"));
+    }
+
+    #[test]
+    fn from_raw_resolves_the_theme_for_the_current_appearance() {
+        let mut raw = super::defaults_value();
+        raw["theme"]["light"] = json!({"window": "#fcfcfc"});
+        super::set_light(true);
+        let light = super::from_raw(raw.clone()).unwrap();
+        super::set_light(false);
+        let dark = super::from_raw(raw).unwrap();
+        assert!(light.light && !dark.light);
+        assert_eq!(light.theme["window"], "#fcfcfc");
+        assert_ne!(dark.theme["window"], "#fcfcfc");
+        assert!(light.theme.get("light").is_none() && dark.theme.get("light").is_none());
+        assert_eq!(light.raw["theme"]["light"]["window"], "#fcfcfc", "raw keeps the section for rebuilding");
     }
 
     #[test]

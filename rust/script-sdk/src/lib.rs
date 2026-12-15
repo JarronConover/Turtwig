@@ -12,8 +12,9 @@ type Reply = Box<dyn FnOnce(Value, Option<String>)>;
 #[derive(Default)]
 struct Registry {
     next: u64,
-    actions: HashMap<String, Handler>,
-    events: HashMap<String, Vec<Handler>>,
+    /** Each handler with whether it's lite (gets null for ctx without parsing the context). */
+    actions: HashMap<String, (Handler, bool)>,
+    events: HashMap<String, Vec<(Handler, bool)>>,
     timers: HashMap<u64, (Box<dyn FnMut()>, bool)>,
     replies: HashMap<u64, Reply>,
     procs: HashMap<u64, Box<dyn FnMut(Proc, Value)>>,
@@ -21,6 +22,8 @@ struct Registry {
     overlay_state: serde_json::Map<String, Value>,
     overlay_data: serde_json::Map<String, Value>,
     context: Option<Value>,
+    /** Set by `lean()`: handlers get null for ctx and read what they need with `ctx(path)`. */
+    lean: bool,
 }
 
 thread_local! {
@@ -95,13 +98,33 @@ fn val(v: impl serde::Serialize) -> Value {
 
 /** A new action, usable anywhere one is (buttons, keys, the palette, run.json, other scripts): `f(args, ctx)`. */
 pub fn action(name: &str, f: impl FnMut(Value, Value) + 'static) {
-    REG.with(|r| r.borrow_mut().actions.insert(name.to_string(), Box::new(f)));
+    register(name, Box::new(f), false);
+}
+
+/** An action whose delivery never builds or parses the app context: `f(args)`. For per-keystroke actions
+(an editor's `on.change`); a handler that does need the context calls `ab::context()` or `ab::ctx(path)`. */
+pub fn action_lite(name: &str, mut f: impl FnMut(Value) + 'static) {
+    register(name, Box::new(move |args, _| f(args)), true);
+}
+
+fn register(name: &str, f: Handler, lite: bool) {
+    REG.with(|r| r.borrow_mut().actions.insert(name.to_string(), (f, lite)));
     send(json!({"type": "register", "name": name}));
 }
 
 /** Handles an event (`start` on each load, `model`, the settings events, your own `emit`s): `f(payload, ctx)`. */
 pub fn on(event: &str, f: impl FnMut(Value, Value) + 'static) {
-    REG.with(|r| r.borrow_mut().events.entry(event.to_string()).or_default().push(Box::new(f)));
+    listen(event, Box::new(f), false);
+}
+
+/** `on` without the context: `f(payload)`, and the delivery never parses the app context for it. */
+pub fn on_lite(event: &str, mut f: impl FnMut(Value) + 'static) {
+    listen(event, Box::new(move |payload, _| f(payload)), true);
+}
+
+fn listen(event: &str, f: Handler, lite: bool) {
+    REG.with(|r| r.borrow_mut().events.entry(event.to_string()).or_default().push((f, lite)));
+    send(json!({"type": "listen", "events": [event]}));
 }
 
 /** Runs any action: `json!({"do": "select", ...})`, or a name like `json!("nav.back")`. */
@@ -134,6 +157,65 @@ pub fn context() -> Value {
         }
     });
     c
+}
+
+/** Handlers get `Value::Null` for their ctx argument from now on, so a delivery never parses the whole app
+context (it's megabytes in a busy box, and wasm memory never shrinks back). Read parts with `ctx(path)`. */
+pub fn lean() {
+    REG.with(|r| r.borrow_mut().lean = true);
+}
+
+/** Declares state keys starting with `prefix` this script's own: the app's code never reads them, so setting one
+(typing into a field bound to it) lays the value over the context instead of rebuilding it. Call it from `init`. */
+pub fn light_state(prefix: &str) {
+    send(json!({"type": "light_state", "prefix": prefix}));
+}
+
+/** One part of the app's context by dotted path (`state.my_app`, `settings.my_app`, `inbox.unread`), with
+this delivery's own `set`s and `data`s laid over it. Cheap: only that part crosses into the script. */
+pub fn ctx(path: &str) -> Value {
+    let mut parts = path.splitn(2, '.');
+    let head = parts.next().unwrap_or("");
+    let rest = parts.next();
+    if head == "state" || head == "data" {
+        let over = REG.with(|r| {
+            let r = r.borrow();
+            let m = if head == "state" { &r.overlay_state } else { &r.overlay_data };
+            match rest {
+                Some(rest) => {
+                    let mut it = rest.splitn(2, '.');
+                    let k = it.next().unwrap_or("");
+                    m.get(k).map(|v| it.next().map(|tail| tail.split('.').fold(v.clone(), |acc, k| acc[k].clone())).unwrap_or_else(|| v.clone()))
+                }
+                None => None,
+            }
+        });
+        if let Some(v) = over {
+            return v;
+        }
+    }
+    let mut v: Value = serde_json::from_str(&host::sync_text("ctx", &json!({"path": path}).to_string())).unwrap_or(Value::Null);
+    if rest.is_none() && (head == "state" || head == "data") {
+        REG.with(|r| {
+            let r = r.borrow();
+            let m = if head == "state" { &r.overlay_state } else { &r.overlay_data };
+            if !v.is_object() {
+                v = json!({});
+            }
+            if let Some(o) = v.as_object_mut() {
+                o.extend(m.iter().map(|(k, x)| (k.clone(), x.clone())));
+            }
+        });
+    }
+    v
+}
+
+fn handler_ctx(lite: bool) -> Value {
+    if lite || REG.with(|r| r.borrow().lean) {
+        Value::Null
+    } else {
+        context()
+    }
 }
 
 pub fn state() -> Value {
@@ -349,17 +431,17 @@ pub fn deliver(raw: &str) {
         "action" => {
             let name = m["name"].as_str().unwrap_or("").to_string();
             let f = REG.with(|r| r.borrow_mut().actions.remove(&name));
-            if let Some(mut f) = f {
-                f(m["args"].clone(), context());
-                REG.with(|r| { r.borrow_mut().actions.entry(name).or_insert(f); });
+            if let Some((mut f, lite)) = f {
+                f(m["args"].clone(), handler_ctx(lite));
+                REG.with(|r| { r.borrow_mut().actions.entry(name).or_insert((f, lite)); });
             }
         }
         "event" => {
             let name = m["name"].as_str().unwrap_or("").to_string();
             let hs = REG.with(|r| r.borrow_mut().events.remove(&name));
             if let Some(mut hs) = hs {
-                for h in hs.iter_mut() {
-                    h(m["payload"].clone(), context());
+                for (h, lite) in hs.iter_mut() {
+                    h(m["payload"].clone(), handler_ctx(*lite));
                 }
                 REG.with(|r| {
                     let mut r = r.borrow_mut();
@@ -411,6 +493,8 @@ pub fn deliver(raw: &str) {
 #[doc(hidden)]
 pub fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| send(json!({"type": "error", "text": info.to_string()}))));
+    // Events reach this script only once it listens for them (`on`).
+    send(json!({"type": "listen", "events": []}));
 }
 
 /** The exports the app calls (`ab_alloc`, `ab_deliver`, `ab_init` running the script's `init`); the app's build adds it. */
@@ -454,6 +538,24 @@ mod tests {
         deliver(&json!({"type": "action", "name": "hi", "args": {"n": 3}}).to_string());
         deliver(&json!({"type": "action", "name": "hi", "args": {"n": 4}}).to_string());
         assert_eq!(*hits.borrow(), vec![json!(3), json!(4)]);
+    }
+
+    #[test]
+    fn lite_handlers_never_fetch_the_context() {
+        let hits = std::rc::Rc::new(RefCell::new(vec![]));
+        let (h1, h2, h3) = (hits.clone(), hits.clone(), hits.clone());
+        action_lite("type", move |args| h1.borrow_mut().push(args["input"].clone()));
+        on_lite("tick", move |p| h2.borrow_mut().push(p));
+        action("full", move |_, ctx| h3.borrow_mut().push(ctx));
+        sent();
+        deliver(&json!({"type": "action", "name": "type", "args": {"input": "abc"}}).to_string());
+        deliver(&json!({"type": "event", "name": "tick", "payload": 7}).to_string());
+        assert!(REG.with(|r| r.borrow().context.is_none()));
+        assert_eq!(*hits.borrow(), vec![json!("abc"), json!(7)]);
+        deliver(&json!({"type": "action", "name": "full", "args": {}}).to_string());
+        assert!(REG.with(|r| r.borrow().context.is_some()));
+        deliver(&json!({"type": "action", "name": "type", "args": {"input": "d"}}).to_string());
+        assert_eq!(hits.borrow().last(), Some(&json!("d")));
     }
 
     #[test]

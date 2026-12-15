@@ -54,14 +54,14 @@ full at the end of this file. Change anything by overriding it in your settings 
 | `patch` | Edits to default nodes by `id` (move, set, insert, replace, remove). **Prefer this to copying a component**: a copy freezes it, so later improvements to the defaults stop reaching you. See Patch. |
 | `views` | Root nodes by name. `views.main` is the window. |
 | `components` | Reusable nodes; use one as `{"type": "Name", "props": {...}}` and read props inside as `.props.x`. |
-| `theme` | Named values referenced as `@name` in styles (colors, fonts) and readable as `.theme.name`. `animations: false` turns animation off. |
+| `theme` | Named values referenced as `@name` in styles (colors, fonts) and readable as `.theme.name`. `animations: false` turns animation off. `light`: token overrides used while the window's appearance is light (`window.appearance` light, or system with macOS light), merged over the rest key by key (`null` removes a token); `.theme` and every `@name` then read the light values, and they switch back live. |
 | `state` | UI state and starting values. Read as `.state.key`; change with `state.set` / `state.toggle` / `state.cycle`. |
 | `events` | Actions to run when things happen. Each is `{"if": jq, "do": action}` or a list of them (a list in your file adds to the default's handlers; give one an `id` to replace the handler with that id). See Events. |
 | `events_options` | `transitions`: which chat state changes are which events, `[{from: state \| [states] \| "*", to, event}]` (default: anything to waiting is `chat.waiting`, working to idle `chat.finished`, working/waiting/idle to stopped `chat.stopped`). |
 | `dock` | `badge`: a template for the Dock icon's badge (empty or 0 hides it; re-evaluated whenever the context changes); `menu`: items for the Dock icon's right-click menu, like `menu_bar` items. |
 | `hosts` | Where things run, by host (`box`, `mac`, or any name): `label`, `icon`, `color`, and `connection` `{ssh_host, daemon, ssh_options?, retry_seconds?, watch_ms?, enabled?}` (no ssh_host: run the daemon here). Without its own `connection`, `app.default_host` uses `connection` and `app.local_host` uses `local`. Read as `.hosts`; every chat has `.host` and every worktree `.host`. |
 | `app` | `local_host` ("mac": the machine the app runs on), `default_host` ("box": where things go when nothing says), `source_dir` (a.box's checkout, ~/dev/agent-box), `bin_dir` (its scripts; default `bin` there), `path` (PATH for everything the app runs), `auto_update`, `update_check_secs`, `update_off_check_secs`, `min_update_check_secs`, `update_command` / `restart_command` (null: the built-in ones). |
-| `window` | `title`, `width`, `height`, `traffic_lights`, `appearance` (dark, light, system: follows macOS live), `native_titlebar`, `remember_frame` (reopen where it was), `activate_on_start`, `on_close` (close: the window closes and the app keeps running; hide; quit; keep: the window stays). Title and appearance re-apply on save. |
+| `window` | `title`, `width`, `height`, `traffic_lights`, `appearance` (dark, light, system: follows macOS live; light uses `theme.light`), `native_titlebar`, `remember_frame` (reopen where it was), `activate_on_start`, `on_close` (close: the window closes and the app keeps running; hide; quit; keep: the window stays). Title and appearance re-apply on save. |
 | `menu_bar` | `app_menu`: the a.box menu's items (default Settings, Command Palette, `{"splice": "app"}` for `app`'s items, Quit); `app`: items added to it; `menus`: menus of their own `{name, items}`. Items: `{label, do, if, checked, disabled, shortcut, items (a submenu), id}` or `{separator: true}`; label/if/checked are jq against the context and the menus rebuild when they change. |
 | `uploads` | `dir` (where pasted and dropped files are copied, ~/.agent-box/uploads) and `remote_dir` (the same on the other machine). |
 | `sounds` | A sound per event: `chat.finished`, `chat.question` (a finished turn ending in a question), `chat.waiting`, `chat.stopped`, `designer.finished`. Values are macOS sound names or audio file paths; null silences one. Also `volume` (0-1), `when` (`always` or `unfocused`), `enabled`. The `sound` action plays one anywhere. |
@@ -72,7 +72,7 @@ full at the end of this file. Change anything by overriding it in your settings 
 | `chat` | Look of the built-in transcript, composer, and waiting card: style objects per part. |
 | `terminal` | Terminal font, size, padding, colors. |
 | `connection` | The default host's connection: `ssh_host`, `daemon` path, `retry_seconds`, `ssh_options`, `watch_ms`, `env_push_seconds`, `env_push_command` (null: `bin_dir`'s env-push). `local` is this Mac's daemon (`enabled`, `daemon`). |
-| `input` | `press_dedupe_ms` (50): how long one press counts as the same press for every node under it. |
+| `input` | `press_dedupe_ms` (50): how long one press counts as the same press for every node under it. `mods_hold_ms` (200): how long the same modifier keys stay down, with no other key pressed, before `.app.mods.held` turns on (⌘ held for jump hints, ⌃ held for a switcher). |
 | `scripts_options` | `context_cache_ms`, `min_timer_ms`, `keep_data` (true: `.data` survives a script reload). |
 | `setup` | The setup guide a fresh install opens with (components `Setup`, state `setup_step`): `command` (null: `bin/setup` in `app.source_dir`), `welcome`, `tools` (the CLIs it checks for), `tour` (its stops: `{id, title, text}`). "Set up a.box…" in the palette reopens it. |
 | `settings_agent` | `command`: the `settings.agent` run (`{dir}`, `{claude}`, `$REQUEST`; null: the built-in one). |
@@ -196,6 +196,11 @@ A node is an object (or a string, shorthand for a text node, or an array of node
 ```
 
 Any string anywhere in `props`, `style`, `on`, `menu`, or `tooltip` may contain `{{ jq }}` templates.
+In an `on` action (click, double_click, mouse_down, mouse_up, right_click), `.event.mods` is
+`{cmd, shift, alt, ctrl}`: the modifiers the press came with, read when it happens, e.g.
+`{"do": "if", "cond": "{{ .event.mods.cmd }}", "then": "composer.send", "else": "composer.queue"}` or
+`{"do": "my.select", "id": "{{ .t.id }}", "mods": "{{ .event.mods }}"}` (null without a press: keys,
+agents' `ui.click` unless it passes `mods`).
 A string that is exactly one template yields the raw value (a number, bool, object), so
 `"width": "{{ .state.sidebar_width }}"` is a number.
 
@@ -248,8 +253,8 @@ Examples:
 | `.selected.chats` | all chats in the selected worktree |
 | `.selected.diff` | the selected worktree's changes for `state.diff_base`: `{loaded, loading, error, base, base_label, files, added, removed, truncated}` |
 | `.state` | UI state (see `state` in the defaults) |
-| `.theme` | theme values |
-| `.app` | `{connected, status, ssh_host, settings_error, errors, dragging (files over the window), focused (the window is in front), window {width, height}, layout {id: {x, y, w, h}}, hooks (recent hook events), host_errors {host: [the connection's last stderr lines]}, hosts_up, local_host, default_host, notifications [{at, kind: toast \| system \| sound, text, title}], nav {back, forward, at, visits}, script_actions, palette (while views.palette draws it), settings_sheet (while views.settings does), dialog {title, fields, values}}` |
+| `.theme` | theme values, resolved for the appearance (`theme.light` merged in while it is light) |
+| `.app` | `{connected, status, ssh_host, settings_error, errors, dragging (files over the window), focused (the window is in front), appearance ("light" or "dark": the effective `window.appearance`, so system follows macOS), window {width, height}, layout {id: {x, y, w, h}}, hooks (recent hook events), host_errors {host: [the connection's last stderr lines]}, hosts_up, local_host, default_host, notifications [{id, at, kind: toast \| system \| sound, text, title, variant, actions, dismissed}], mods {cmd, shift, alt, ctrl, held} (the modifier keys down now; held: the same ones for `input.mods_hold_ms` with no other key), nav {back, forward, at, visits}, script_actions, palette (while views.palette draws it), settings_sheet (while views.settings does), dialog {title, fields, values}}` |
 | `.selected.transcript` | the active chat's newest items (`inspect.transcript_items`): `{kind: user \| assistant \| thinking \| notice \| image \| tool, text, tool, summary, is_error, done}` |
 | `.composers` | what's typed in each chat's message box, by chat id |
 | `.settings` | the merged settings, without views, components, theme, and patch |
@@ -282,6 +287,7 @@ Examples:
 | `select` | the selected worktree or chat changed | `.worktree` (path), `.chat` (id) |
 | `notification.click` | a banner without its own `do` was clicked | `.chat`, `.id` |
 | `type_to_focus` | typing with nothing focused | `.text` |
+| `mods` | the modifier keys changed, or turned held (`input.mods_hold_ms`), or a key ended a hold | `.mods {cmd, shift, alt, ctrl, held}` (as `.app.mods`) |
 | `usage.level` | the usage gauge's level changed (ok, warning, danger) | `.level`, `.from` |
 | `designer.finished` | the designer replied | |
 | any `emit` / `ab.emit` name | raised by settings or a script | `.payload` |
@@ -332,6 +338,8 @@ main column in the row's `children`.
 **Ask for text, then use it:** `{"do": "prompt", "title": "Branch name", "then": {"do": "chat.new", "kind": "feature", "branch": "{{ .input }}", "repo": "redo"}}`
 
 **Change colors:** override `theme` keys (`{"theme": {"accent": "#ff7a59"}}`); every default node uses `@` tokens.
+
+**A light look:** put the light values under `theme.light` and set `window.appearance` to `light` or `system`: `{"window": {"appearance": "system"}, "theme": {"window": "#000000", "text": "#f5f5f5", "light": {"window": "#fcfcfc", "text": "#18181b"}}}`.
 "##;
 
 pub fn write_reference() {

@@ -89,7 +89,7 @@ pub(crate) struct Deps {
 const OUTER: &[&str] = &["width", "height", "min_width", "min_height", "max_width", "max_height", "grow", "shrink", "basis", "margin", "position", "top", "left", "right", "bottom", "self", "aspect_ratio", "row_span"];
 
 /** Roots read two levels deep: they hold many unrelated things (the transcript sits in `selected`). */
-const DEEP: &[&str] = &["selected", "app", "state", "designer"];
+const DEEP: &[&str] = &["selected", "app", "state", "designer", "inbox", "settings", "data"];
 
 pub(crate) fn deps_of(node: &Value, components: &Map<String, Value>) -> Deps {
     let mut paths = BTreeSet::new();
@@ -113,20 +113,150 @@ fn walk(v: &Value, comps: &Map<String, Value>, paths: &mut BTreeSet<Vec<String>>
                     walk(c, comps, paths, builtins, all, seen);
                 }
             }
-            o.values().for_each(|x| walk(x, comps, paths, builtins, all, seen));
+            // `about` is prose: its full stops aren't the whole input.
+            o.iter().filter(|(k, _)| k.as_str() != "about").for_each(|(_, x)| walk(x, comps, paths, builtins, all, seen));
         }
         _ => {}
     }
 }
 
-/** The paths an expression (or a template) reads: `.a.b` where a path starts. A bare `.`, `..` or `.[`
-reads the whole input, so then everything counts. */
+/** The paths an expression (or a template) reads: `.a.b` where a path starts. A bare `.`, `..` or `.[` reads
+the whole input, so then everything counts, unless it sits after a `|` (or in an argument of a call after
+one), where its input is what the left side already read. */
 fn scan(s: &str, paths: &mut BTreeSet<Vec<String>>, all: &mut bool) {
+    if !s.contains("{{") {
+        return scan_expr(s, paths, all);
+    }
+    // Split the way ExprEngine::template does.
+    let mut rest = s;
+    while let Some(a) = rest.find("{{") {
+        let after = &rest[a + 2..];
+        let Some(e) = after.find("}}") else { return scan_expr(after, paths, all) };
+        scan_expr(&after[..e], paths, all);
+        rest = &after[e + 2..];
+    }
+}
+
+struct Frame {
+    close: u8,
+    /** A `|` (not one after `as $x` or `label $x`) came earlier in this frame. */
+    piped: bool,
+    /** The frame's input is already relative (opened after a `|` in an outer frame). */
+    inherited: bool,
+    binding: bool,
+    /** A string's `\( )`: closing it goes back into the string. */
+    interp: bool,
+    /** `any(gen; cond)`, `all(gen; cond)`: after the `;`, `.` is each of gen's outputs. */
+    each_after_semi: bool,
+}
+
+fn scan_expr(s: &str, paths: &mut BTreeSet<Vec<String>>, all: &mut bool) {
     let b = s.as_bytes();
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut frames = vec![Frame { close: 0, piped: false, inherited: false, binding: false, interp: false, each_after_semi: false }];
+    // Functions defined here: a body's `.` is its caller's input, so a call where `.` is the context reads it.
+    let mut defs: Vec<&str> = vec![];
+    let mut last_word = "";
+    let mut in_string = false;
     let mut i = 0;
     while i < b.len() {
-        if b[i] != b'.' {
+        let c = b[i];
+        if in_string {
+            match c {
+                b'\\' if b.get(i + 1) == Some(&b'(') => {
+                    let inherited = frames.last().is_some_and(|f| f.piped || f.inherited);
+                    frames.push(Frame { close: b')', piped: false, inherited, binding: false, interp: true, each_after_semi: false });
+                    in_string = false;
+                    i += 2;
+                }
+                b'\\' => i += 2,
+                b'"' => {
+                    in_string = false;
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+            continue;
+        }
+        if !c.is_ascii_whitespace() && c != b'(' && !word(c) {
+            last_word = "";
+        }
+        let nested = frames.len() > 1;
+        let top = frames.last_mut().expect("the outer frame stays");
+        match c {
+            b'"' => {
+                in_string = true;
+                i += 1;
+                continue;
+            }
+            b'(' | b'[' | b'{' => {
+                let inherited = top.piped || top.inherited;
+                let each_after_semi = c == b'(' && matches!(last_word, "any" | "all");
+                frames.push(Frame { close: match c { b'(' => b')', b'[' => b']', _ => b'}' }, piped: false, inherited, binding: false, interp: false, each_after_semi });
+                last_word = "";
+                i += 1;
+                continue;
+            }
+            b')' | b']' | b'}' if nested && top.close == c => {
+                in_string = frames.pop().is_some_and(|f| f.interp);
+                i += 1;
+                continue;
+            }
+            b'|' if b.get(i + 1) != Some(&b'|') => {
+                if top.binding {
+                    top.binding = false;
+                } else {
+                    top.piped = true;
+                }
+                i += 1;
+                continue;
+            }
+            b';' if nested && top.close == b';' => {
+                frames.pop();
+                i += 1;
+                continue;
+            }
+            b';' => {
+                top.piped = top.each_after_semi;
+                top.binding = false;
+                i += 1;
+                continue;
+            }
+            b',' if top.close == b'}' => {
+                top.piped = false;
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if word(c) && (i == 0 || !word(b[i - 1]) && b[i - 1] != b'.' && b[i - 1] != b'$') {
+            let mut k = i;
+            while k < b.len() && word(b[k]) {
+                k += 1;
+            }
+            let w = &s[i..k];
+            match w {
+                "as" | "label" => top.binding = true,
+                // An if's branches each get the if's input.
+                "then" | "elif" | "else" | "end" => top.piped = false,
+                "def" => {
+                    let name_at = k + b[k..].iter().take_while(|c| c.is_ascii_whitespace()).count();
+                    let name_end = name_at + b[name_at..].iter().take_while(|c| word(**c)).count();
+                    defs.push(&s[name_at..name_end]);
+                    let Some(colon) = b[name_end..].iter().position(|c| *c == b':') else { return };
+                    frames.push(Frame { close: b';', piped: false, inherited: true, binding: false, interp: false, each_after_semi: false });
+                    last_word = "";
+                    i = name_end + colon + 1;
+                    continue;
+                }
+                _ if !(top.piped || top.inherited) && defs.contains(&w) => *all = true,
+                _ => {}
+            }
+            last_word = w;
+            i = k;
+            continue;
+        }
+        if c != b'.' {
             i += 1;
             continue;
         }
@@ -151,7 +281,7 @@ fn scan(s: &str, paths: &mut BTreeSet<Vec<String>>, all: &mut bool) {
         }
         if parts.is_empty() {
             // A dot before a digit is a number; any other lone one is the whole input.
-            if !b.get(i + 1).is_some_and(u8::is_ascii_digit) {
+            if !b.get(i + 1).is_some_and(u8::is_ascii_digit) && !(top.piped || top.inherited) {
                 *all = true;
             }
             i += 1;
@@ -358,7 +488,13 @@ impl Workspace {
         crate::ui::anim::clear(id);
         self.thumbs.clear(id);
         self.region_views.insert(id.to_string(), me);
-        self.perf.borrow_mut().regions_drawn.push(id.to_string());
+        self.region_children.remove(id);
+        {
+            let mut p = self.perf.borrow_mut();
+            p.regions_drawn.push(id.to_string());
+            p.frame_regions.push(id.to_string());
+            *p.regions_total.entry(id.to_string()).or_default() += 1;
+        }
         self.motion.borrow_mut().drew(id);
         let m = self.begin_kept();
         push_owner(id);
@@ -398,6 +534,9 @@ impl Workspace {
                 d
             }
         };
+        if deps.everything {
+            self.perf.borrow_mut().reads_everything.insert(id.to_string());
+        }
         let fp = self.region_fingerprint(&deps, ctx, cx);
         if std::env::var("ABX_REGION_DEBUG").is_ok() {
             let mut memo = self.hash_memo.borrow_mut();
@@ -425,6 +564,10 @@ impl Workspace {
         };
         self.regions.insert(id.to_string(), (entity.clone(), fp));
         self.regions_placed.insert(id.to_string());
+        let parent = owner();
+        if !parent.is_empty() {
+            self.region_children.entry(parent).or_default().push(id.to_string());
+        }
         let measured = entity.read(cx).size.get();
         if self.motion.borrow().log_moves.iter().any(|p| id.starts_with(p.as_str())) {
             super::motion::log_line(&format!("region {id} fresh={fresh} measured={measured:?} frame={}", self.motion.borrow().frame));
@@ -434,7 +577,10 @@ impl Workspace {
         let (axis, along) = if self.in_row { ("width", 2) } else { ("height", 3) };
         let sized_by_content = !outer.contains_key(axis) && !outer.contains_key("grow") && !outer.contains_key("basis");
         let inside = if fresh {
-            self.perf.borrow_mut().regions_fresh.push(id.to_string());
+            let mut p = self.perf.borrow_mut();
+            p.regions_fresh.push(id.to_string());
+            *p.fresh_total.entry(id.to_string()).or_default() += 1;
+            drop(p);
             view.into_any_element()
         } else {
             // Reused, it's laid out from the box alone: one sized by its content keeps the height it had.
@@ -456,7 +602,17 @@ impl Workspace {
     /** Before a frame: what last frame's regions registered joins the window's own, and regions no longer
     placed are let go. */
     pub(crate) fn settle_regions(&mut self) {
-        let placed = std::mem::take(&mut self.regions_placed);
+        let mut placed = std::mem::take(&mut self.regions_placed);
+        // A region reused from its cache didn't place the regions inside it; they're still on screen.
+        let mut todo: Vec<String> = placed.iter().cloned().collect();
+        while let Some(id) = todo.pop() {
+            for kid in self.region_children.get(&id).into_iter().flatten() {
+                if placed.insert(kid.clone()) {
+                    todo.push(kid.clone());
+                }
+            }
+        }
+        self.region_children.retain(|id, _| placed.contains(id));
         self.regions.retain(|id, _| placed.contains(id));
         self.kept.retain(|id, _| placed.contains(id));
         self.region_views.retain(|id, _| placed.contains(id));
@@ -479,6 +635,7 @@ impl Workspace {
         crate::ui::anim::keep(&placed);
         self.thumbs.keep(&placed);
         self.motion.borrow_mut().live_owners = placed.clone();
+        self.drop_unplaced_fields(&placed);
         self.live_regions = placed;
         self.refresh_now = std::mem::take(&mut self.refresh_regions);
     }
@@ -508,5 +665,16 @@ mod tests {
         assert!(deps_of(&json!({"props": {"text": "{{ . | length }}"}}), &Map::new()).everything);
         assert!(deps_of(&json!({"for": ".items[] | select(.ok)"}), &Map::new()).paths.iter().any(|p| p == &["ok"]));
         assert_eq!(deps_of(&json!({"type": "transcript"}), &Map::new()).builtins.len(), 1);
+        assert!(!deps_of(&json!({"about": "One icon. Click opens it.", "props": {"text": "{{ .x }}"}}), &Map::new()).everything);
+        let all = |t: &str| deps_of(&json!({"props": {"text": t}}), &Map::new()).everything;
+        // After a pipe, `.` is what the left side read.
+        for relative in ["{{ .n | if . < 10 then 1 else 2 end }}", "{{ .items | map(select(. != null)) }}", "{{ .n | \"\\(.)\" }}", "{{ .x | .[0] }}", "{{ .a | ., .b }}"] {
+            assert!(!all(relative), "{relative}");
+        }
+        assert!(!all("{{ def mmss: (if . < 0 then 0 else . end | floor) as $s | \"\\($s / 60 | floor)\"; .p | mmss }}"));
+        assert!(!all("{{ .props.r.id as $id | if any((.s // [])[]; . == $id) then 1 else 2 end }}"));
+        for whole in ["{{ def f: .; f }}", "{{ def f(g): g; f(.) }}", "{{ \"\\(.)\" }}", "{{ . as $c | . }}", "{{ {a: (.x | .), b: .} }}", "{{ if .a then .b | f else . end }}", "{{ f(.a | .; .) }}", "{{ .x }} and {{ . }}", "{{ (.a | .) , . }}", "{{ .a | \"x\" }} {{ . }}"] {
+            assert!(all(whole), "{whole}");
+        }
     }
 }

@@ -33,6 +33,9 @@
   },
 
   "theme": {
+    // Token overrides while the window's appearance is light (`window.appearance` light, or system with macOS
+    // light), merged over the tokens here key by key; null removes one. Empty: light keeps these colors.
+    "light": {},
     // Named shadows for `shadow` styles, beside the built-in sm/md/lg/xl: {color, x, y, blur, spread, inset} or a list.
     "shadows": {},
     // Right-click menu checkbox icons.
@@ -4462,8 +4465,9 @@
   // project.open_remote's page for a remote: {host} and {path} (group/repo).
   "project": { "remote_url_template": "https://{host}/{path}" },
 
-  // input: how long one press counts as the same press for every node under it.
-  "input": { "press_dedupe_ms": 50 },
+  // input: how long one press counts as the same press for every node under it; how long the same
+  // modifier keys stay down, with no other key, before `.app.mods.held` turns on (jump hints, hold switchers).
+  "input": { "press_dedupe_ms": 50, "mods_hold_ms": 200 },
 
   "settings_editor": { "width": 760 },
 

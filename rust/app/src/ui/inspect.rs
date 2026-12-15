@@ -18,11 +18,32 @@ pub struct Perf {
     /** Regions placed fresh (their fingerprint moved) and drawn, since the last summary. */
     pub regions_fresh: Vec<String>,
     pub regions_drawn: Vec<String>,
+    /** Draws per region since launch (the bench counts an app's idle redraws). */
+    pub regions_total: std::collections::BTreeMap<String, u64>,
+    /** Times each region's fingerprint moved (or a refresh asked), since launch: what its own deps caused,
+    unlike draws, which GPUI also repeats after any frame that skipped the region. */
+    pub fresh_total: std::collections::BTreeMap<String, u64>,
+    /** Regions placed since the last summary whose expressions read the whole context (a bare `.`), so
+    they redraw on every context build. */
+    pub reads_everything: std::collections::BTreeSet<String>,
     /** A chat being opened (selected, its transcript not drawn yet), and when that began. */
     pub opening: Option<(String, std::time::Instant, bool)>,
     /** Frames drawn since launch. */
     pub frames_total: u64,
+    /** Workspace renders since launch: inside its cached view they don't always reach `record`. */
+    pub renders_total: u64,
     drawn: Option<(std::time::Duration, Option<String>)>,
+    /** Regions drawn since the last painted frame. */
+    pub frame_regions: Vec<String>,
+    last_spans: Value,
+    /** Recent frames over 8.3 ms: when, the frame ms, the workspace's spans and the regions drawn in it. */
+    slow: std::collections::VecDeque<(std::time::Instant, f32, Value, Vec<String>)>,
+    /** Every frame since launch in 0.25 ms bins (the last bin is 50 ms and over), and their summed ms: the
+    bench diffs two reads for an exact distribution over any stretch. */
+    frame_hist: Vec<u64>,
+    frame_ms_sum: f64,
+    /** The last 200 frames over 8.3 ms, each with its `frames_total` number, never trimmed by the window. */
+    slow_log: std::collections::VecDeque<(u64, f32, Value, Vec<String>)>,
     /** Recent first loads of a transcript: chat, ms waiting on its machine, ms taking it in, entries. */
     fetches: std::collections::VecDeque<(String, f32, f32, usize)>,
     /** Recent opens: chat, ms from selecting it to the first frame painted with its transcript, and
@@ -43,6 +64,7 @@ impl Perf {
     pub fn reset_regions(&mut self) {
         self.regions_fresh.clear();
         self.regions_drawn.clear();
+        self.reads_everything.clear();
     }
 
     pub fn fetched(&mut self, chat: &str, wait: std::time::Duration, apply: std::time::Duration, entries: usize) {
@@ -55,6 +77,7 @@ impl Perf {
     /** The workspace drew this frame: how long that took, and the chat it showed open. */
     pub fn drew(&mut self, render: std::time::Duration, opened: Option<String>) {
         self.drawn = Some((render, opened));
+        self.renders_total += 1;
     }
 
     /** A frame was painted, `started` when the window's content began drawing. */
@@ -68,7 +91,29 @@ impl Perf {
             }
         }
         self.frames_total += 1;
-        self.frames.push_back((started, render.as_secs_f32() * 1000., started.elapsed().as_secs_f32() * 1000.));
+        let frame_ms = started.elapsed().as_secs_f32() * 1000.;
+        self.frames.push_back((started, render.as_secs_f32() * 1000., frame_ms));
+        let regions = std::mem::take(&mut self.frame_regions);
+        // Spans belong to the frame whose workspace render set them.
+        let spans = if render.is_zero() { json!({}) } else { json!(std::mem::take(&mut self.spans)) };
+        if !render.is_zero() {
+            self.last_spans = spans.clone();
+        }
+        if self.frame_hist.is_empty() {
+            self.frame_hist = vec![0; 201];
+        }
+        self.frame_hist[((frame_ms * 4.) as usize).min(200)] += 1;
+        self.frame_ms_sum += frame_ms as f64;
+        if frame_ms > 8.3 {
+            self.slow_log.push_back((self.frames_total, frame_ms, spans.clone(), regions.clone()));
+            while self.slow_log.len() > 200 {
+                self.slow_log.pop_front();
+            }
+            self.slow.push_back((started, frame_ms, spans, regions));
+            while self.slow.len() > 20 {
+                self.slow.pop_front();
+            }
+        }
         while self.frames.len() > 240 {
             self.frames.pop_front();
         }
@@ -82,14 +127,22 @@ impl Perf {
         json!({
             "frames_per_sec": recent.len() as f32 / window_secs,
             "frames_total": self.frames_total,
+            "renders_total": self.renders_total,
             "avg_render_ms": avg(|f| f.1),
             "avg_frame_ms": avg(|f| f.2),
             "max_frame_ms": recent.iter().map(|f| f.2).fold(0., f32::max),
             "last_render_ms": last.map(|f| f.1),
             "last_frame_ms": last.map(|f| f.2),
-            "spans_ms": self.spans,
+            "spans_ms": self.last_spans,
             "regions_fresh": counts(&self.regions_fresh),
             "regions_drawn": counts(&self.regions_drawn),
+            "regions_total": self.regions_total,
+            "fresh_total": self.fresh_total,
+            "regions_reading_everything": self.reads_everything,
+            "frame_hist": self.frame_hist,
+            "frame_ms_sum": self.frame_ms_sum,
+            "slow_log": self.slow_log.iter().map(|(n, ms, spans, regions)| json!({"n": n, "ms": ms, "spans": spans, "regions": regions})).collect::<Vec<_>>(),
+            "slow_frames": self.slow.iter().filter(|f| f.0.elapsed().as_secs_f32() < window_secs).map(|(_, ms, spans, regions)| json!({"ms": ms, "spans": spans, "regions": regions})).collect::<Vec<_>>(),
             "opens": self.opens.iter().map(|(c, ms, cached, frame, render, spans)| json!({"chat": c, "ms": ms, "cached": cached, "frame_ms": frame, "render_ms": render, "spans": spans})).collect::<Vec<_>>(),
             "fetches": self.fetches.iter().map(|(c, wait, apply, n)| json!({"chat": c, "wait_ms": wait, "apply_ms": apply, "entries": n})).collect::<Vec<_>>(),
             "animation_frames": crate::ui::region::ASKED.with(|a| json!(std::mem::take(&mut *a.borrow_mut()))),
@@ -170,6 +223,12 @@ impl Workspace {
     pub(crate) fn write_inspect(&mut self, ctx: &jaq_json::Val, window: &Window, cx: &App) {
         let now = self.inspect_at.is_none();
         if self.inspect_at.is_some_and(|t| (t.elapsed().as_millis() as f64) < self.settings.num("inspect.interval_ms", 2000.)) {
+            return;
+        }
+        // Turning the context into JSON takes a frame's time (~14 ms with TJ's chats): not mid-gesture.
+        let defer_ms = self.settings.num("perf.defer_context_ms", 250.);
+        if !now && crate::workspace::since_input_ms() < defer_ms && self.inspect_at.is_some_and(|t| t.elapsed().as_secs() < 10) {
+            self.ctx_deferred.set(true);
             return;
         }
         self.inspect_at = Some(std::time::Instant::now());
@@ -326,6 +385,7 @@ impl Workspace {
             "timers": self.script_timer_ids(),
             "errors": self.scripts.as_ref().map(|s| s.errors.clone()).unwrap_or_default(),
             "processes": self.script_proc_ids(),
+            "instances": self.scripts.as_ref().map(|s| s.status().into_iter().map(|(name, live, bytes, n, ms, last)| json!({"name": name, "live": live, "memory_bytes": bytes, "delivered": n, "busy_ms": ms, "last": last})).collect::<Vec<_>>()).unwrap_or_default(),
         })
     }
 }

@@ -15,7 +15,7 @@ use std::rc::Rc;
 pub(crate) const ACTIONS: &[(&str, &str)] = &[
     ("ui.type", "{id, text, replace?}: type into an `input` node's field (inspect.json `ui.inputs` lists them) as if by hand: its state and `on.change` follow; `replace` swaps the whole text"),
     ("ui.submit", "{id}: press Enter in an `input` node (runs its `on.submit` with the text as `.input`)"),
-    ("ui.focus / ui.blur", "{id}: give keyboard focus to a `focusable` node or an `input` (its `focus` style and `on.focus` apply); ui.blur takes it away"),
+    ("ui.focus / ui.blur", "{id, select?}: give keyboard focus to a `focusable` node or an `input` (its `focus` style and `on.focus` apply), by id, or `start*end` for a repeated node (its id plus item keys); `select` selects an input's text, as an address bar does; a field the same action is drawing gets up to 500 ms to appear. ui.blur takes focus away"),
     ("ui.hover", "{id, off?}: show a node as hovered (its `hover` style, `on.hover_start`) until another ui.hover or `off: true` (`on.hover_end`)"),
     ("ui.keystroke", "{key}: press a key (\"tab\", \"cmd-k\") through the app's own key handling, as if typed into whatever has focus (not a real key press: macOS never sees it)"),
     ("ui.key", "{key, id?}: press a key on a node (default: the focused one): its `on.key` entry, else Enter / Space click it"),
@@ -23,6 +23,7 @@ pub(crate) const ACTIONS: &[(&str, &str)] = &[
     ("ui.text_drag", "{x, y, to_x, to_y, ms?, then_x?, then_y?}: press, drag and let go of the mouse's left button from x,y to to_x,to_y through the app's own mouse handling (not a real drag: macOS never sees it), selecting the text it crosses; then_x/then_y move the pointer on with the button up"),
     ("ui.pointer", "{x, y, to_x, to_y, ms?, wheel?}: move the pointer (no button) from x,y to to_x,to_y over ms at 120 moves a second through the app's own mouse handling (not a real move: macOS never sees it), hovering what it crosses; with `wheel` (points a move, positive: down) it scrolls whatever is under it instead"),
     ("ui.scroll", "{id | handle, to?: top | bottom | <y> , row?, by?, x?}: scroll a `scroll` node (its `props.handle`, or its id) or a virtual list; `row` brings that row into view, `by` scrolls that many points (positive: down)"),
+    ("ui.open_menu", "{id}: open (or close) a `menu_on: click` node's menu under it, as a click would; `ui.click` on that node (or `{id}:menu` when it also has `on.click`) does this"),
     ("ui.drop", "{key, value, kind?, zone?}: drop `value` on the target with that `drop_key` (inspect.json `ui.drops`) as a drag would: its matching `on.drop_item` runs if its `valid` check passes"),
 ];
 
@@ -184,6 +185,7 @@ pub(crate) fn dispatch(ws: &mut Workspace, name: &str, a: &Map<String, Value>, w
     let s = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_string).filter(|x| !x.is_empty());
     match name {
         "ui.type" => {
+            crate::workspace::note_input();
             let (Some(id), text) = (s("id"), s("text").unwrap_or_default()) else {
                 ws.exprs.note("ui.type: needs an id".into());
                 return true;
@@ -194,11 +196,15 @@ pub(crate) fn dispatch(ws: &mut Workspace, name: &str, a: &Map<String, Value>, w
                 e.update(cx, |st, cx| {
                     let v = next(&st.value());
                     st.set_value(v, window, cx);
+                    // set_value is quiet: send the change typing would, for on.change and bound state.
+                    cx.emit(gpui_kit::component::input::InputEvent::Change);
                 });
             } else if let Some(e) = super::widgets::textarea(&id) {
                 e.update(cx, |st, cx| {
                     let v = next(&st.value());
                     st.set_value(v, window, cx);
+                    // set_value is quiet: send the change typing would, for on.change and bound state.
+                    cx.emit(gpui_kit::component::input::InputEvent::Change);
                 });
             } else {
                 ws.exprs.note(format!("ui.type: no input {id}"));
@@ -218,17 +224,34 @@ pub(crate) fn dispatch(ws: &mut Workspace, name: &str, a: &Map<String, Value>, w
         }
         "ui.focus" => {
             let Some(id) = s("id") else { return true };
-            if let Some(e) = ws.inputs.get(&id).cloned() {
-                e.update(cx, |st, cx| st.focus(window, cx));
-            } else if let Some(e) = super::widgets::textarea(&id) {
-                e.update(cx, |st, cx| st.focus(window, cx));
-            } else if let Some(h) = ui(|u| u.focus.get(&id).cloned()) {
-                h.focus(window, cx);
-            } else {
-                ws.exprs.note(format!("ui.focus: {id} isn't focusable (give it \"focusable\": true)"));
+            let select = a.get("select").and_then(Value::as_bool) == Some(true);
+            if !ws.focus_field(&id, select, window, cx) {
+                // A field the same action just asked for (a find bar opening) is drawn in a frame or two.
+                cx.spawn_in(window, async move |this, cx| {
+                    for _ in 0..20 {
+                        cx.background_executor().timer(std::time::Duration::from_millis(25)).await;
+                        match this.update_in(cx, |ws, window, cx| ws.focus_field(&id, select, window, cx)) {
+                            Ok(false) => {}
+                            _ => return,
+                        }
+                    }
+                    let _ = this.update(cx, |ws, _| ws.exprs.note(format!("ui.focus: nothing focusable is {id} (an input, or a node with \"focusable\": true)")));
+                })
+                .detach();
             }
+            cx.notify();
         }
         "ui.blur" => window.blur(cx),
+        "ui.open_menu" => {
+            let Some(id) = s("id") else { return true };
+            let hit = ws.menus.iter().chain(ws.menus_last.iter()).find(|m| m.0 == id).map(|m| (m.2.clone(), m.3.clone()));
+            let Some((spec, ctx)) = hit else {
+                ws.exprs.note(format!("ui.open_menu: no menu on {id}"));
+                return true;
+            };
+            let at = ws.motion.borrow().bounds.get(&id).map(|b| point(px(b[0]), px(b[1] + b[3]))).unwrap_or_default();
+            toggle_menu(ws, &id, &spec, &ctx, at, window, cx);
+        }
         "ui.hover" => {
             let off = a.get("off").and_then(Value::as_bool) == Some(true);
             let next = if off { None } else { s("id") };
