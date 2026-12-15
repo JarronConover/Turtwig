@@ -95,23 +95,21 @@ def save_json(path, data):
 
 
 def pid_alive(pid):
+    """Whether that worker still runs. After a restart its number may belong to some other process."""
     try:
         os.kill(int(pid), 0)
-        return True
     except (OSError, ValueError, TypeError):
         return False
-
-
-def local_host_tag():
-    """Match factory-worker's host_tag() so remote host claims aren't probed locally."""
-    return os.environ.get("AGENT_HOST") or socket.gethostname().split(".")[0]
+    try:
+        return b"factory-worker" in Path(f"/proc/{int(pid)}/cmdline").read_bytes()
+    except OSError:
+        return not Path("/proc").exists()  # a Mac has no /proc: the number is all there is
 
 
 def owner_is_local(owner):
-    rest = owner.split(":", 1)[1] if ":" in owner else owner
-    if "@" not in rest:
-        return True
-    return rest.split("@", 1)[1].split(".")[0] == local_host_tag()
+    """A claim carries AGENT_HOST or the hostname, depending on the shell that launched the worker. With only one
+    recognized, quests stayed down after a restart until the claim ran out (2 hours)."""
+    return not macstate.claim_is_remote(owner)
 
 
 def leg_claim_alive(leg_rec):
