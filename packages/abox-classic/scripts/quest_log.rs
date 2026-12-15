@@ -69,32 +69,24 @@ fn civil(days: i64) -> (i64, i64, i64) {
     (yoe + era * 400 + (m <= 2) as i64, m, doy - (153 * mp + 2) / 5 + 1)
 }
 
-fn days_of(y: i64, m: i64, d: i64) -> i64 {
-    let y = y - (m <= 2) as i64;
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+thread_local! {
+    static OFFSETS: std::cell::RefCell<std::collections::HashMap<i64, f64>> = Default::default();
 }
 
-/** Seconds since 1970 on a Mountain time clock: daylight time from March's second Sunday to November's first. */
-fn mountain(ts: f64) -> f64 {
-    let (y, _, _) = civil(((ts - 7.0 * 3600.0) / 86400.0).floor() as i64);
-    let sunday = |m: i64, nth: i64| {
-        let first = days_of(y, m, 1);
-        first + (7 - (first + 4).rem_euclid(7)) % 7 + 7 * (nth - 1)
-    };
-    let start = (sunday(3, 2) * 86400 + 9 * 3600) as f64;
-    let end = (sunday(11, 1) * 86400 + 8 * 3600) as f64;
-    ts - if ts >= start && ts < end { 6.0 } else { 7.0 } * 3600.0
+/** Seconds since 1970 on this computer's clock. Its distance from UTC is asked for once an hour of history. */
+fn local(ts: f64) -> f64 {
+    let hour = (ts / 3600.0).floor() as i64;
+    ts + OFFSETS.with(|o| {
+        *o.borrow_mut().entry(hour).or_insert_with(|| ab::call_sync("utc_offset", json!({ "at": ts })).ok().and_then(|v| v.as_f64()).unwrap_or(0.0))
+    })
 }
 
-/** "Dec 14" in Mountain time, from epoch seconds. */
+/** "Dec 14" by this computer's clock, from epoch seconds. */
 fn short_date(ts: f64) -> String {
     if ts <= 0.0 {
         return String::new();
     }
-    let (_, m, d) = civil((mountain(ts) / 86400.0).floor() as i64);
+    let (_, m, d) = civil((local(ts) / 86400.0).floor() as i64);
     let names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     format!("{} {d}", names[(m - 1) as usize])
 }
@@ -131,9 +123,9 @@ fn humanize(t: &str) -> String {
     cap(words.join(" ").trim())
 }
 
-/** Mountain time pieces for epoch seconds: (day number, "4:49 PM"). */
+/** This computer's time for epoch seconds: (day number, "4:49 PM"). */
 fn local_time(ts: f64) -> (i64, String) {
-    let local = mountain(ts);
+    let local = local(ts);
     let day = (local / 86400.0).floor() as i64;
     let secs = (local - day as f64 * 86400.0) as i64;
     let (h, m) = (secs / 3600, (secs % 3600) / 60);
@@ -1081,7 +1073,7 @@ fn on_screen(chat: &str, ctx: &Value) -> bool {
     ctx["state"]["tiles"].as_array().is_some_and(|a| a.iter().any(|t| s(t, "chat") == chat && s(t, "tab") == tab))
 }
 
-/** The chat TJ is looking at: the open tab's selected tile, or the one chat showing. */
+/** The chat on screen: the open tab's selected tile, or the one chat showing. */
 fn shown_chat(ctx: &Value) -> &str {
     if !tiles_on(ctx) {
         return s(&ctx["selected"]["chat"], "id");

@@ -49,6 +49,7 @@ pub struct GitInfo {
     pub behind_count: u32,
     pub upstream: Option<String>,
     pub last_commit: Option<f64>,
+    pub root: Option<String>,
 }
 
 /** Git and GitLab facts refreshed in background threads, so building the model never waits. */
@@ -124,9 +125,31 @@ fn git_info(path: &str) -> GitInfo {
         info.uncommitted = lines.count() as u32;
         parse_head(head, &mut info);
     }
-    let log = util::run("git", &["-C", path, "log", "-1", "--format=%ct"], &[], None, git_wait() / 3);
-    info.last_commit = log.stdout.trim().parse().ok();
+    let log = util::run("git", &["-C", path, "log", "-1", "--format=%ct %H"], &[], None, git_wait() / 3);
+    let mut said = log.stdout.split_whitespace();
+    info.last_commit = said.next().and_then(|t| t.parse().ok());
+    info.root = said.next().map(|head| branch_root(path, head));
     info
+}
+
+/** `Worktree::root`. Read once per commit: in a large repo it takes about half a second. */
+fn branch_root(path: &str, head: &str) -> String {
+    static ROOTS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    let roots = ROOTS.get_or_init(Default::default);
+    if let Some(r) = roots.lock().unwrap().get(head) {
+        return r.clone();
+    }
+    // A repo with no remote compares with its own base branch.
+    let base = config::text("default_base", "main");
+    for base in [format!("^origin/{base}"), format!("^{base}")] {
+        let out = util::run("git", &["-C", path, "rev-list", "--no-merges", head, &base], &[], None, git_wait());
+        if out.ok {
+            let root = out.stdout.lines().last().unwrap_or("").to_string();
+            roots.lock().unwrap().insert(head.to_string(), root.clone());
+            return root;
+        }
+    }
+    String::new()
 }
 
 fn forge_wait() -> Duration {
@@ -778,6 +801,7 @@ fn worktree(caches: &Arc<Caches>, d: &Value, chats: &[Chat]) -> Option<Worktree>
         target_branch: s("target_branch"),
         behind_count: git.behind_count,
         upstream: git.upstream,
+        root: git.root,
     })
 }
 

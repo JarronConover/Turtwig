@@ -22,7 +22,7 @@ pub struct Start<'a> {
 
 type Step = fn(&Start) -> Result<()>;
 
-const STEPS: &[(&str, Step)] = &[("layers", keep_classic), ("agent", keep_agent), ("claude_settings", keep_claude_settings), ("branch_prefix", keep_branch_prefix)];
+const STEPS: &[(&str, Step)] = &[("layers", keep_classic), ("agent", keep_agent), ("claude_settings", keep_claude_settings), ("branch_prefix", keep_branch_prefix), ("old_defaults", keep_old_defaults)];
 
 /** Runs what hasn't run yet; returns what went wrong (it is tried again at the next start or settings change). */
 pub fn run() -> Vec<String> {
@@ -176,6 +176,25 @@ fn keep_branch_prefix(s: &Start) -> Result<()> {
     put(s.dir, &["quest_journal", "branch_prefix"], &json!("tj/"))
 }
 
+/** abox-classic came with these in a box in use before: its repos, and the folders and links that went with them. They
+are now the person's own settings, so each one they say nothing of is written there. */
+fn keep_old_defaults(s: &Start) -> Result<()> {
+    let p = person(s.dir)?.unwrap_or_default();
+    if !s.existing || !p["layers"].as_array().is_some_and(|l| l.iter().any(|l| l == layers::CLASSIC)) {
+        return Ok(());
+    }
+    let old: Map<String, Value> = serde_json::from_str(include_str!("../old-defaults.json"))?;
+    for (key, value) in &old {
+        let path: Vec<&str> = key.split('.').collect();
+        // A null on the way there is the person's choice too.
+        let said = (1..=path.len()).any(|n| p.pointer(&format!("/{}", path[..n].join("/"))).is_some_and(|v| n == path.len() || v.is_null()));
+        if !said {
+            put(s.dir, &path, value)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,6 +236,34 @@ mod tests {
     }
 
     #[test]
+    fn a_box_in_use_gets_the_old_repos_where_it_says_nothing_of_them() {
+        let start = |name: &str, settings: &str, existing: bool| {
+            let d = folder(name);
+            std::fs::write(d.join("settings.jsonc"), settings).unwrap();
+            assert_eq!(run_in(&d, &[("old_defaults", keep_old_defaults)]), Vec::<String>::new());
+            if !existing {
+                std::fs::write(d.join("settings.jsonc"), settings).unwrap();
+                std::fs::write(d.join("box.json"), r#"{"version": 1, "existing": false}"#).unwrap();
+                run_in(&d, &[("old_defaults", keep_old_defaults)]);
+            }
+            let p = person(&d).unwrap().unwrap();
+            std::fs::remove_dir_all(d).unwrap();
+            p
+        };
+        let old: Map<String, Value> = serde_json::from_str(include_str!("../old-defaults.json")).unwrap();
+        let p = start("repos-used", r#"{ "layers": ["abox-classic"], "connection": {} }"#, true);
+        for (key, value) in &old {
+            assert_eq!(p.pointer(&format!("/{}", key.replace('.', "/"))), Some(value), "{key}");
+        }
+        let mine = r#"{ "layers": ["abox-classic"], "connection": {}, "worktree": { "default_repo": "app" }, "daemon": { "default_repo": "app", "repos": { "app": { "primary": "~/app" } }, "factory": null } }"#;
+        let p = start("repos-mine", mine, true);
+        assert_eq!((&p["daemon"]["default_repo"], &p["daemon"]["factory"], &p["daemon"]["repos"]["app"]["primary"]), (&json!("app"), &Value::Null, &json!("~/app")));
+        for (name, settings, existing) in [("repos-new", mine, false), ("repos-bare", r#"{ "layers": [] }"#, true)] {
+            assert_eq!(start(name, settings, existing), serde_json::from_str::<Value>(settings).unwrap(), "{name}");
+        }
+    }
+
+    #[test]
     fn settings_put_back_from_before_get_what_the_first_start_gave_them() {
         let d = folder("undo");
         let old = r#"{ "connection": { "ssh_host": "dev.example" } } // mine"#;
@@ -226,7 +273,7 @@ mod tests {
         let after = std::fs::read_to_string(d.join("settings.jsonc")).unwrap();
         std::fs::write(d.join("settings.jsonc"), old).unwrap();
         assert!(put_back(&d));
-        run_in(&d, &[STEPS[0], STEPS[2], STEPS[3]]);
+        run_in(&d, &[STEPS[0], STEPS[2], STEPS[3], STEPS[4]]);
         assert_eq!(std::fs::read_to_string(d.join("settings.jsonc")).unwrap(), after);
         assert!(!put_back(&d));
         std::fs::remove_dir_all(d).unwrap();

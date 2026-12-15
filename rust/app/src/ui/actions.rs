@@ -61,6 +61,7 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("transcript.load_earlier", "{chat?}: load `chat.transcript_page` more of a long chat's older messages (scrolling to the top does this too)"),
     ("worktree.rename_branch", "{path, branch?}: rename the worktree's git branch (asks when branch is missing)"),
     ("worktree.new", "{repo?, host?, branch?, base?, name?, select?, then?}: a worktree on that branch, checked out if it exists, else new from origin/<base> (default the repo's default branch) in a folder named name (asks when branch is missing); repo / host default to `worktree.default_repo` / `worktree.default_host` (else `app.default_host`); select (default `worktree.select`) shows it; `then` runs with its `.path`"),
+    ("project.add", "{path?, host?, then?}: make a git folder one of your projects (saved in your settings' `daemon.repos`, and as the default repo when there is none); without path it asks, with the Mac's folder picker for a folder here. `then` runs with `.path`, the project's main folder"),
     ("project.settings", "{repo}: edit the project's name, badge letter and color (saved in state as project_name:REPO, project_letter:REPO, project_hue:REPO)"),
     ("project.open_remote", "{path}: open the repo's origin (GitLab, GitHub) in the browser, at `project.remote_url_template` ({host}, {path})"),
     ("project.unhide", "{repo}: show the project's hidden worktrees again (hidden ones have state hidden:PATH)"),
@@ -140,6 +141,28 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("factory.move_feature / factory.reset_order", "{id?, target?, zone?: before|after, index?, delta?}: reorder feature cards in the Quest Rail (drag-and-drop or menu), or reset to urgency order"),
     ("factory.resolve_need / factory.refresh / factory.open_orch / factory.sleep_orch", "optimistic factory status mutations with hitstop and impact frames"),
 ];
+
+/** The main folder of the git repository {path} is in, then the home folder. Exit 3: no such folder; 4: not in one. */
+const PROJECT_FOLDER: &str = r#"P={path}; case "$P" in "~") P=$HOME ;; "~/"*) P="$HOME/${P#??}" ;; esac
+cd -- "$P" 2>/dev/null || exit 3
+T=$(git worktree list --porcelain 2>/dev/null | sed -n '1s/^worktree //p'); [ -n "$T" ] || exit 4
+printf '%s\n%s\n' "$T" "$HOME""#;
+
+/** A project's key and main folder in `daemon.repos`: the listed one when the folder is there already, else its name
+(with a number when another project has it) and its path, with `~` for the home folder. */
+fn project_entry(repos: &serde_json::Map<String, Value>, folder: &str, home: &str) -> (String, String) {
+    let primary = match folder.strip_prefix(home).filter(|_| !home.is_empty()) {
+        Some(rest) if rest.starts_with('/') => format!("~{rest}"),
+        _ => folder.to_string(),
+    };
+    let is = |r: &Value| r["primary"].as_str().is_some_and(|p| p.trim_end_matches('/') == primary || p.trim_end_matches('/') == folder);
+    if let Some((key, _)) = repos.iter().find(|(_, r)| is(r)) {
+        return (key.clone(), primary);
+    }
+    let name = folder.rsplit('/').find(|p| !p.is_empty()).unwrap_or("project").to_string();
+    let key = std::iter::once(name.clone()).chain((2..).map(|n| format!("{name}-{n}"))).find(|k| !repos.contains_key(k)).unwrap_or(name);
+    (key, primary)
+}
 
 impl Workspace {
     /** `settings.agent`: the connected agent does it in one run, or `settings_agent.command` does: a shell command where
@@ -283,6 +306,83 @@ impl Workspace {
         .detach();
     }
 
+    /** `project.add`: `path` on `host` as a project, asked for when None; then `then` runs with `.path`. */
+    fn add_project(&mut self, path: Option<String>, host: String, then: Option<Value>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = path else {
+            if !self.is_local_host(&host) {
+                let title = self.tr("add_project_title", "Add a project: its folder on {host}", &[("host", &self.host_label(&host))]);
+                self.name_dialog(&title, "~/", window, cx, move |ws, path, cx| {
+                    ws.pending_actions.push(json!({"do": "project.add", "path": path, "host": host, "then": then}));
+                    cx.notify();
+                });
+                return;
+            }
+            let prompt = Some(self.tr("add_project_button", "Add project", &[]).into());
+            let picked = cx.prompt_for_paths(gpui_kit::PathPromptOptions { files: false, directories: true, multiple: false, prompt });
+            cx.spawn_in(window, async move |this, cx| {
+                let Ok(Ok(Some(paths))) = picked.await else { return };
+                let Some(path) = paths.first().map(|p| p.to_string_lossy().into_owned()) else { return };
+                let _ = this.update_in(cx, |ws, window, cx| ws.add_project(Some(path), host, then, window, cx));
+            })
+            .detach();
+            return;
+        };
+        let remote = self.remote_for_host(&host);
+        let call = Call::Exec { cmd: PROJECT_FOLDER.replace("{path}", &crate::behavior::sh_quote(path.trim())), cwd: None, timeout_secs: Some(15) };
+        cx.spawn(async move |this, cx| {
+            let res = remote.call(call).await;
+            let _ = this.update(cx, |ws, cx| {
+                let out = res.map(|v| (v["code"].as_i64().unwrap_or(-1), v["stdout"].as_str().unwrap_or("").to_string()));
+                let say = match &out {
+                    Ok((0, text)) => match text.split_once('\n') {
+                        Some((folder, home)) => ws.save_project(folder, home.trim(), then, cx),
+                        None => ws.tr("add_project_failed", "Couldn't add the project", &[]),
+                    },
+                    Ok((3, _)) => ws.tr("add_project_missing", "There's no folder {path} on {host}", &[("path", &path), ("host", &ws.host_label(&host))]),
+                    Ok((4, _)) => ws.tr("add_project_not_git", "{path} isn't a git repository, which a project needs", &[("path", &path)]),
+                    Ok(_) => ws.tr("add_project_failed", "Couldn't add the project", &[]),
+                    Err(e) => format!("{}: {e}", ws.tr("add_project_failed", "Couldn't add the project", &[])),
+                };
+                ws.pending_actions.push(json!({"do": "notify", "text": say}));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /** Writes the project into the person's settings; returns what to tell them. */
+    fn save_project(&mut self, folder: &str, home: &str, then: Option<Value>, cx: &mut Context<Self>) -> String {
+        let repos = self.settings.get("daemon.repos").and_then(Value::as_object).cloned().unwrap_or_default();
+        let (key, primary) = project_entry(&repos, folder, home);
+        let listed = repos.contains_key(&key);
+        let set = |k: &[&str], v: &str| crate::settings::set_value(&k.iter().map(|x| x.to_string()).collect::<Vec<_>>(), &json!(v));
+        let first = self.default_repo().is_none();
+        let saved = if listed { Ok(()) } else { set(&["daemon", "repos", &key, "primary"], &primary) }
+            .and_then(|_| if first { set(&["worktree", "default_repo"], &key).and_then(|_| set(&["daemon", "default_repo"], &key)) } else { Ok(()) });
+        if let Err(e) = saved {
+            return format!("{}: {e:#}", self.tr("add_project_failed", "Couldn't add the project", &[]));
+        }
+        self.set_state(format!("removed_project:{key}"), Value::Null);
+        self.reload_settings(cx);
+        if let Some(then) = &then {
+            let c = with(&self.context(), vec![("path".into(), to_val(&json!(folder)))]);
+            let a = self.exprs.resolve_action(then, &c);
+            self.pending_actions.push(a);
+        }
+        if listed {
+            self.tr("add_project_listed", "{name} is already a project", &[("name", &key)])
+        } else {
+            self.tr("add_project_done", "Added {name}", &[("name", &key)])
+        }
+    }
+
+    /** Something needs a project and there is none: says so and asks for one, then runs `then`. */
+    fn need_project(&mut self, then: Option<Value>, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.tr("need_project", "Add a project first: pick the folder of a git repository to work in", &[]);
+        self.toast(text, window, cx);
+        self.add_project(None, self.default_host(), then, window, cx);
+    }
+
     fn project_settings(&mut self, repo: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = self.model.projects.iter().find(|p| p.repo == repo) else { return };
         let (name, letter, hue) = self.project_look(&repo, &p.name, p.hue);
@@ -387,6 +487,13 @@ impl Workspace {
                 }
             }
             "chat.new" => {
+                if s("dir").is_none() && s("repo").is_none() && self.default_repo().is_none() {
+                    let mut then = a.clone();
+                    then.insert("do".into(), json!("chat.new"));
+                    then.insert("dir".into(), json!("{{ .path }}"));
+                    self.need_project(Some(Value::Object(then)), window, cx);
+                    return;
+                }
                 // `select` (default `chat.select_new`): show the new chat once it starts.
                 let select = a.get("select").and_then(Value::as_bool).or_else(|| self.settings.get("chat.select_new").and_then(Value::as_bool)).unwrap_or(true);
                 self.starting = s("dir").filter(|_| s("branch").is_none() && select);
@@ -724,6 +831,10 @@ impl Workspace {
                         self.sync_selection(window, cx);
                     }
                 } else {
+                    let Some(repo) = self.default_repo() else {
+                        self.need_project(None, window, cx);
+                        return;
+                    };
                     // Idempotency guard: if a Main Session for this scope is already launching in-flight, do not spawn a second one.
                     self.starting_main_scopes.retain(|_, at| at.elapsed().as_secs() < 30);
                     if self.starting_main_scopes.contains_key(&want_scope) {
@@ -733,7 +844,7 @@ impl Workspace {
                     }
                     self.starting_main_scopes.insert(want_scope.clone(), std::time::Instant::now());
 
-                    // 2. Always place Main Session chats in the main checkout (`redo` primary) so full
+                    // 2. Always place Main Session chats in the default repo's main checkout so full
                     // history is preserved and every feature/orchestrator/leg worktree can be deleted cleanly.
                     let chat_name = if is_meta { "Meta Main".into() } else { format!("Main · {feat_name}") };
                     let prompt = if is_meta { "/main-session *".into() } else { format!("/main-session {target}") };
@@ -752,7 +863,7 @@ impl Workspace {
                         branch: None,
                         base: None,
                         dir: None,
-                        repo: Some("redo".into()),
+                        repo: Some(repo),
                         prompt: Some(prompt),
                         model: saved_model,
                         agent: saved_agent,
@@ -1306,7 +1417,10 @@ impl Workspace {
                 }
             }
             "worktree.new" => {
-                let repo = s("repo").unwrap_or_else(|| self.settings.text_at("worktree.default_repo", "redo"));
+                let Some(repo) = s("repo").or_else(|| self.default_repo()) else {
+                    self.need_project(None, window, cx);
+                    return;
+                };
                 let host = s("host").or_else(|| self.settings.get("worktree.default_host").and_then(Value::as_str).map(str::to_string)).unwrap_or_else(|| self.default_host());
                 let select = a.get("select").and_then(Value::as_bool).or_else(|| self.settings.get("worktree.select").and_then(Value::as_bool)).unwrap_or(true);
                 let then = a.get("then").cloned();
@@ -1318,6 +1432,10 @@ impl Workspace {
                         self.name_dialog(&title, "", window, cx, move |ws, b, cx| ws.new_worktree(repo.clone(), host.clone(), b, base.clone(), folder.clone(), select, then.clone(), cx));
                     }
                 }
+            }
+            "project.add" => {
+                let host = s("host").unwrap_or_else(|| self.default_host());
+                self.add_project(s("path"), host, a.get("then").filter(|t| !t.is_null()).cloned(), window, cx);
             }
             "project.settings" => {
                 if let Some(repo) = s("repo") {
@@ -2158,6 +2276,17 @@ mod tests {
         assert_eq!(super::web_url("https://gitlab.com/tj15/a.box.git", t).as_deref(), Some("https://gitlab.com/tj15/a.box"));
         assert_eq!(super::web_url("git@git.corp:team/app.git", "https://code.corp/{path}/-/tree/main").as_deref(), Some("https://code.corp/team/app/-/tree/main"));
         assert_eq!(super::web_url("", t), None);
+    }
+
+    /** A folder that is listed keeps its project; another of the same name gets a number, not the first one's place. */
+    #[test]
+    fn a_picked_folder_becomes_a_project_once() {
+        let repos = serde_json::json!({ "app": { "primary": "~/dev/app" }, "site": { "primary": "/srv/www/" } });
+        let entry = |folder: &str| super::project_entry(repos.as_object().unwrap(), folder, "/home/me");
+        assert_eq!(entry("/home/me/dev/app"), ("app".into(), "~/dev/app".into()));
+        assert_eq!(entry("/srv/www"), ("site".into(), "/srv/www".into()));
+        assert_eq!(entry("/home/me/old/app"), ("app-2".into(), "~/old/app".into()));
+        assert_eq!(entry("/home/meg/tool"), ("tool".into(), "/home/meg/tool".into()));
     }
 }
 

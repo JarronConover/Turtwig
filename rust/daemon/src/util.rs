@@ -76,7 +76,7 @@ pub fn slug(path: &str) -> String {
     path.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
 }
 
-/** A chat's session file. Claude Code keys it by the resolved folder (~/dev/redo links to ~/project). */
+/** A chat's session file. Claude Code keys it by the resolved folder (the checkout may be a link). */
 pub fn transcript_path(dir: &str, chat_id: &str) -> PathBuf {
     let at = |d: &str| home().join(".claude").join("projects").join(slug(d)).join(format!("{chat_id}.jsonl"));
     let resolved = at(&realpath(dir));
