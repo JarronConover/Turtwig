@@ -4310,6 +4310,15 @@ def cmd_next(box, store, args):
     return 1 if r.get("error") else 0
 
 
+def publish_waiting(box):
+    """Whether a publish started on this box is queued for its turn: background install checks never jump it."""
+    for f in box.runs.glob("publish-*/status.json"):
+        s = read_json_file(f) or {}
+        if s.get("status") == "queued" and alive(s.get("pid")):
+            return True
+    return False
+
+
 def next_work(box, store, facts=True):
     """One claim-and-start: an undo the store asked for, else the next order. `facts` sends report_box first (the
     live link sends it on connect instead, so a nudge claims at once)."""
@@ -4343,6 +4352,8 @@ def next_work(box, store, facts=True):
             order = (store.action("next_order") or {}).get("order")
         except Exception as e:  # noqa: BLE001
             return {"started": None, "reason": str(e)[:300], "error": True}
+        if not order and publish_waiting(box):
+            return {"started": None, "reason": "a publish on this box is waiting for its turn"}
         if not order:
             try:  # idle: run an install check the store queued for one of my listings
                 check = (store.action("next_install_check") or {}).get("check")
