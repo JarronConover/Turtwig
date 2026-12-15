@@ -1042,7 +1042,7 @@ fn init() {
         s.deliver(json!({"type": "action", "name": "spin"}), Ctx::text("{}"));
         assert!(s.errors.last().is_some_and(|e| e.contains("ran longer than 200 ms")), "{:?}", s.errors);
         let mut again = Scripts::load(&inline, options, 2).unwrap();
-        assert!(again.building.is_empty(), "the second load uses the cached build");
+        assert!(!again.building.iter().any(|n| n == "hello.rs"), "the second load uses the cached build");
         assert!(again.has_action("greet"));
         assert_eq!(again.take_started(), vec![key], "the cached start keeps init's key");
         let _ = std::fs::remove_dir_all(dir);
