@@ -3731,6 +3731,7 @@ def cmd_run(box, run, args):
     has_scripts = any(p.get("kind") == "script" for it in plan_["items"] for p in it.get("pieces") or [])
     core, applied_at = run.report["baseCommitSha"], git(run.worktree, "rev-parse", "HEAD")[1].strip()
     applied_pieces, unapplied = pieces_digest(run), bool(failed or args.with_branch)
+    as_applied = load_pieces(run)
     passed_before = prior_pass(run, plan_) if plan_.get("direct") and not args.with_branch else None
     ok, err = build(run) if not failed else (False, "")
     adaptations, adapted = [], False
@@ -3778,9 +3779,14 @@ def cmd_run(box, run, args):
     code_moved = code != 0 or head.strip() != applied_at
     if not run.order.get("fix") and not (unapplied or code_moved or pieces_digest(run) != applied_pieces):
         adaptations, fixes = [], []  # the agent looked and left everything as published
+    changed = unapplied or code_moved or bool(adaptations or fixes)
+    if not run.order.get("fix") and not (unapplied or code_moved):  # nor is a listing left as published beside a changed one
+        final = load_pieces(run)
+        left = {it["slug"] for it in plan_["items"] if [p for p in as_applied if p["item"] == it["slug"]] == [p for p in final if p["item"] == it["slug"]]}
+        adaptations, fixes = ([a for a in x if a.get("item") not in left] for x in (adaptations, fixes))
     finish_verified(run, plan_, results, adaptations + fixes, before)
     if reused is None:
-        record_pass(run, plan_, changed=unapplied or code_moved or bool(adaptations or fixes))
+        record_pass(run, plan_, changed=changed)
     hand_off(box, run, args)
 
 

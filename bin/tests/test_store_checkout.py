@@ -2352,6 +2352,25 @@ class FullPassTests(CombinedCase):
         self.assertTrue(run.report["asPublished"])
 
 
+    def test_a_listing_left_alone_beside_an_adapted_one_offers_nothing_back(self):
+        order = self.packaged()
+        clock = copy.deepcopy(order["items"][0])
+        clock.update(slug="clock", title="Clock")
+        clock["install"]["pieces"] = [{"kind": "script", "name": "clock.rs", "source": SCRIPT}]
+        clock["install"]["behaviorChecks"] = [{"id": "ticks", "title": "Ticks", "expect": "It ticks", "screenshot": False}]
+        order["items"].append(clock)
+
+        def adapt(run, *a, **k):
+            (sc.pieces_dir(run) / "scripts/sticky.rs").write_text("fn init() { /* adapted */ }\n")
+            sc.write_json(run.agent_dir / "adapt-1.json", {"adaptations": [{"item": "sticky", "note": "fixed the offset"}, {"item": "clock", "note": "No change"}]})
+            return 0, ""
+        passed = [{"item": i, "id": c, "passed": True, "note": "seen"} for i, c in (("sticky", "pins"), ("sticky", "jumps"), ("clock", "ticks"))]
+        run, _ = self.checkout(order, smoke=["it panics"], agent=adapt, verify=lambda *a: (passed, [], []))
+        self.assertEqual([a["item"] for a in run.report["adaptations"]], ["sticky"])
+        self.assertEqual([t["area"] for t in run.report["teamChanges"]], ["sticky"])
+        self.assert_not_recorded()
+
+
 class InstallCheckReportTests(CombinedCase):
     CHECK = "33333333-4444-4555-8666-777777777777"
 
