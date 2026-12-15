@@ -5868,9 +5868,8 @@ impl Workspace {
 
     pub(crate) fn composer_view(&mut self, chat: Option<String>, props: &Map<String, Value>, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let chat = chat?;
-        if chat == crate::designer::CHAT_ID {
-            self.ensure_composer(&chat, window, cx);
-        }
+        // Also for a chat not opened since the app started: its tile shows the box, with any draft in it.
+        self.ensure_composer(&chat, window, cx);
         let c = self.composers.get(&chat)?.clone();
         // The list closes once the trigger word is gone or the message box loses focus (a click elsewhere).
         if self.completion.as_ref().is_some_and(|x| x.0 == chat) {
