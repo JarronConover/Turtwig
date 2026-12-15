@@ -5038,6 +5038,8 @@ class CrateFetchTests(BoxCase):
         self.run_ = sc.Run(self.box, self.order(), report=False)
         sc.make_worktree(self.run_, [])
         self.addCleanup(shutil.rmtree, self.run_.worktree.parent, True)
+        downloads = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo") / "git/db"  # on a Mac the fetch writes in cargo's own
+        self.addCleanup(lambda: [shutil.rmtree(d, True) for d in downloads.glob("SECRET-*")])
         sdk = self.run_.worktree / "rust/script-sdk"
         (sdk / "src").mkdir(parents=True)
         (sdk / "src/lib.rs").write_text("")

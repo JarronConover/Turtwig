@@ -1929,7 +1929,9 @@ def fetch_crates(run, manifest, top, anywhere=False):
         if SANDBOX_EXEC.exists():
             cmd = cargo(*fetch, *(a for t in (toolchain() or ("", ""))[1:] + ("wasm32-unknown-unknown",) if t for a in ("--target", t)))
             cmd = sandboxed(cmd, fetch_profile(run, manifest.parent, port))
-            env = child_env(TMPDIR=build_tmp(run), CARGO_NET_OFFLINE="false", GIT_CONFIG_GLOBAL="/dev/null", **fence)
+            # A $HOME with nothing in it: cargo gives up on any git address when it may not look at ~/.gitconfig.
+            env = child_env(TMPDIR=build_tmp(run), HOME=build_tmp(run), CARGO_HOME=os.environ.get("CARGO_HOME") or HOME / ".cargo",
+                            RUSTUP_HOME=os.environ.get("RUSTUP_HOME") or HOME / ".rustup", CARGO_NET_OFFLINE="false", GIT_CONFIG_GLOBAL="/dev/null", **fence)
         else:
             cmd = [*linux_jail(run, "/", writes=[RUNNER_HOME / "cache/cargo", top], net=True, env={"CARGO_NET_OFFLINE": "false", **fence}), "cargo", *fetch]
             env = None
