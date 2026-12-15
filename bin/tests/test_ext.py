@@ -111,14 +111,13 @@ class Ext(unittest.TestCase):
         self.write(self.settings / "settings.jsonc", "{}")
         self.write(self.settings / "box.json", {"version": 1, "existing": False, "steps": ["layers"]})
         self.assertEqual(self.names(), [])
-        self.write(self.settings / "box.json", {"version": 1, "existing": True, "steps": []})
-        self.assertEqual(self.names(), ["terminal"])
-        # Once the step ran, a box without `layers` is one whose person took them out.
+        # A box in use before layers has the classic one until its `layers` says otherwise.
         self.write(self.settings / "box.json", {"version": 1, "existing": True, "steps": ["layers"]})
-        self.assertEqual(self.names(), [])
-        # Unless the file can't be read: then nothing says so.
-        self.write(self.settings / "settings.jsonc", '{ "layers": [')
         self.assertEqual(self.names(), ["terminal"])
+        self.write(self.settings / "settings.jsonc", '{ "layers": [')
+        self.assertEqual(self.names(), ["terminal"], "a file that can't be read says nothing")
+        self.write(self.settings / "settings.jsonc", {"layers": []})
+        self.assertEqual(self.names(), [])
 
     def test_layers_bring_what_their_packages_list(self):
         self.write(self.root / "packages/pages/package.json", {"extensions": ["page-view"]})
@@ -127,6 +126,8 @@ class Ext(unittest.TestCase):
         r = self.run_ext("list", "--layers")
         self.assertEqual(r.stdout.split()[::2], ["terminal", "plain", "page-view"])
         self.assertIn("no package gone", r.stderr)
+        self.write(self.settings / "settings.jsonc", '{\n  // "layers": ["abox-classic"],\n  "layers": ["pages"],\n  "theme": { "accent": \n}')
+        self.assertEqual(self.names(), ["page-view"], "a typo elsewhere doesn't hide them")
         self.write(self.settings / "settings.jsonc", {"layers": []})
         self.assertEqual(self.names(), [])
         self.assertEqual(self.ok("list"), "")

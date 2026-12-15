@@ -1010,12 +1010,13 @@ mod tests {
         s.built("todo.rs", Ok(wasm), Ctx::text("{}"));
         // Scripts in the settings folder's scripts/ load too: let their builds land (as failures) first.
         let others: Vec<String> = s.building.clone();
-        let mut ready = s.release_held().0;
+        let (mut ready, mut unowned) = s.release_held();
         for n in others {
             s.built(&n, Err("skipped".into()), Ctx::text("{}"));
         }
-        let (more, unowned) = s.release_held();
+        let (more, none_has) = s.release_held();
         ready.extend(more);
+        unowned.extend(none_has);
         assert_eq!((ready, unowned), (vec![add], vec!["nobody.x".to_string()]));
         assert_eq!(s.release_held(), (vec![], vec![]), "handed over once");
         let _ = std::fs::remove_dir_all(dir);

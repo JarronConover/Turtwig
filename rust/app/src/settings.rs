@@ -92,10 +92,6 @@ fn default_ssh_options() -> Vec<String> {
     ["-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"].map(String::from).to_vec()
 }
 
-fn default_env_push() -> u64 {
-    60
-}
-
 impl Default for Settings {
     fn default() -> Self {
         from_raw(defaults_value()).expect("built-in settings are complete")

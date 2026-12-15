@@ -119,9 +119,13 @@ def sync(exts):
 
 # ---------------------------------------------------------------- this box's layers
 
+def uncommented(text):
+    return re.sub(r'("(?:[^"\\]|\\.)*")|//[^\n]*|/\*.*?\*/', lambda m: m[1] or " ", text, flags=re.S)
+
+
 def jsonc(text):
     """JSON with comments and trailing commas."""
-    plain = re.sub(r'("(?:[^"\\]|\\.)*")|//[^\n]*|/\*.*?\*/', lambda m: m[1] or " ", text, flags=re.S)
+    plain = uncommented(text)
     return json.loads(re.sub(r'("(?:[^"\\]|\\.)*")|,(?=\s*[}\]])', lambda m: m[1] or "", plain) or "{}")
 
 
@@ -133,6 +137,21 @@ def object_in(f):
     return v if isinstance(v, dict) else {}
 
 
+def named_in(f):
+    """The `layers` a settings file names, also when a typo elsewhere keeps it from parsing (like layers.rs `named_in`)."""
+    try:
+        text = f.read_text()
+    except OSError:
+        return None
+    try:
+        v = jsonc(text)
+        found = v.get("layers") if isinstance(v, dict) else None
+    except ValueError:
+        m = re.search(r'"layers"\s*:\s*\[([^\]]*)\]', uncommented(text))
+        found = re.findall(r'"([^"\\]*)"', m[1]) if m else None
+    return [n for n in found if isinstance(n, str)] if isinstance(found, list) else None
+
+
 def folders():
     home = Path(os.environ.get("AGENT_BOX_HOME") or Path.home() / ".agent-box")
     return home, Path(os.environ.get("AGENT_BOX_SETTINGS_DIR") or Path.home() / ".agent-box/state/settings")
@@ -140,22 +159,14 @@ def folders():
 
 def layers():
     """This box's layers; None when nothing here says. In order: the person's settings, what their app last told the
-    daemon here, and whether the settings folder was in use before there were layers (it had what is now the classic
-    one, and the app writes that down at its first start: rust/app/src/first_start.rs)."""
+    daemon here, and whether the settings folder was in use before there were layers: such a box has what is now the
+    classic one until `layers` says otherwise (rust/app/src/first_start.rs)."""
     home, settings = folders()
-    mine = settings / "settings.jsonc"
-    for found in (object_in(mine).get("layers"), object_in(home / "config.json").get("layers")):
-        if isinstance(found, list):
-            return [n for n in found if isinstance(n, str)]
+    for f in (settings / "settings.jsonc", home / "config.json"):
+        found = named_in(f)
+        if found is not None:
+            return found
     box = object_in(settings / "box.json")
-    if "layers" in (box.get("steps") or []):
-        try:
-            jsonc(mine.read_text())
-            return []
-        except FileNotFoundError:
-            return []
-        except (OSError, ValueError):
-            return [CLASSIC]  # settings that don't parse say nothing; building too much costs nothing
     used = box.get("existing", any((settings / f).exists() for f in ("settings.jsonc", "ui-state.json", "designer-session")))
     return [CLASSIC] if used else [] if box else None
 
