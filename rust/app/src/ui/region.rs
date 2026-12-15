@@ -61,6 +61,11 @@ pub(crate) fn owner() -> String {
     OWNERS.with(|o| o.borrow().last().cloned().unwrap_or_default())
 }
 
+/** Every region whose drawing is under way, outermost first. */
+pub(crate) fn owners() -> Vec<String> {
+    OWNERS.with(|o| o.borrow().clone())
+}
+
 pub(crate) fn push_owner(id: &str) {
     OWNERS.with(|o| o.borrow_mut().push(id.to_string()));
 }
@@ -573,6 +578,7 @@ impl Workspace {
         self.regions.insert(id.to_string(), (entity.clone(), fp));
         self.regions_placed.insert(id.to_string());
         let parent = owner();
+        crate::ext::region_placed(id, &parent, fresh);
         if !parent.is_empty() {
             self.region_children.entry(parent).or_default().push(id.to_string());
         }

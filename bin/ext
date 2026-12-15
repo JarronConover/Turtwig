@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""ext: the native extensions compiled into a.box (rust/extensions.toml).
+
+  ext list                the extensions compiled in
+  ext add NAME [PATH]     compile in rust/ext/NAME (or PATH, relative to rust/), then sync
+  ext remove NAME         leave it out, then sync (its folder stays)
+  ext sync                write rust/exts and the SDK's ext.rs from rust/extensions.toml
+  ext check               exit 1 when they don't match it
+
+An extension's folder holds a crate named abox-ext-NAME whose lib.rs has `pub static EXT` (an `abox_ext::AppExt`).
+An `sdk.rs` in it joins the script SDK: its public functions are reachable as `ab::FUNCTION`.
+"""
+import re, sys
+from pathlib import Path
+
+RUST = Path(__file__).resolve().parent.parent / "rust"
+LIST = RUST / "extensions.toml"
+NAME = re.compile(r"[a-z][a-z0-9_-]*")
+
+
+def read():
+    """The `[extensions]` table: only `name = "path"` lines (no TOML library: the Mac's python3 is 3.9)."""
+    exts, inside = {}, False
+    for n, line in enumerate(LIST.read_text().splitlines(), 1):
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("["):
+            inside = line == "[extensions]"
+            continue
+        m = re.fullmatch(r'([A-Za-z0-9_-]+)\s*=\s*"([^"\\]+)"', line) if inside else None
+        if not m or not NAME.fullmatch(m[1]):
+            sys.exit(f"{LIST}:{n}: expected name = \"path\" under [extensions]")
+        if m[1] in exts:
+            sys.exit(f"{LIST}:{n}: {m[1]} is listed twice")
+        exts[m[1]] = m[2]
+    return exts
+
+
+def wanted(exts):
+    """Every file sync writes, with its text."""
+    for name, path in exts.items():
+        manifest = RUST / path / "Cargo.toml"
+        if not manifest.is_file():
+            sys.exit(f"{name}: no crate at {manifest}")
+        if not re.search(rf'^name\s*=\s*"abox-ext-{re.escape(name)}"', manifest.read_text(), re.M):
+            sys.exit(f"{name}: {manifest} must be named abox-ext-{name}")
+    made = "Written by `bin/ext sync` from rust/extensions.toml."
+    deps = "".join(f'abox-ext-{n} = {{ path = "../{p}" }}\n' for n, p in exts.items())
+    crate = {n: f"abox_ext_{n.replace('-', '_')}" for n in exts}
+    entries = "".join(f"    &{c}::EXT,\n" for c in crate.values())
+    body = f"&[\n{entries}]" if entries else "&[]"
+    sdks = [(n, p) for n, p in exts.items() if (RUST / p / "sdk.rs").is_file()]
+    mods = "".join(f'\n#[path = "../../{p}/sdk.rs"]\nmod {n.replace("-", "_")};\npub use {n.replace("-", "_")}::*;\n' for n, p in sdks)
+    return {
+        RUST / "exts/Cargo.toml": f'# {made}\n[package]\nname = "abox-exts"\nedition.workspace = true\nversion.workspace = true\n\n[dependencies]\nabox-ext = {{ path = "../ext-api" }}\n{deps}',
+        RUST / "exts/src/lib.rs": f"/*! The native extensions compiled into this a.box. {made} */\n\npub static EXTS: &[&dyn abox_ext::AppExt] = {body};\n",
+        RUST / "script-sdk/src/ext.rs": f"/*! What native extensions add to `ab`. {made} */\n{mods}",
+    }
+
+
+def sync(exts):
+    for f, text in wanted(exts).items():
+        f.parent.mkdir(parents=True, exist_ok=True)
+        if not f.is_file() or f.read_text() != text:
+            f.write_text(text)
+            print(f"wrote {f.relative_to(RUST.parent)}")
+
+
+def main(args):
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__)
+        return
+    cmd, exts = args[0], read()
+    if cmd == "list":
+        for n, p in exts.items():
+            print(n, p)
+    elif cmd == "check":
+        stale = [str(f.relative_to(RUST.parent)) for f, t in wanted(exts).items() if not f.is_file() or f.read_text() != t]
+        if stale:
+            sys.exit(f"out of date with rust/extensions.toml: {', '.join(stale)} (run bin/ext sync)")
+        print(f"ok: {', '.join(exts) or 'no extensions'}")
+    elif cmd == "sync":
+        sync(exts)
+    elif cmd == "add" and len(args) in (2, 3):
+        name, path = args[1], args[2] if len(args) == 3 else f"ext/{args[1]}"
+        if not NAME.fullmatch(name) or not re.fullmatch(r"[A-Za-z0-9_./-]+", path):
+            sys.exit("a name is lowercase letters, digits, - and _; a path is relative to rust/")
+        new = {**exts, name: path}
+        wanted(new)  # refuse before the list changes
+        text = LIST.read_text()
+        line = f'{name} = "{path}"'
+        LIST.write_text(re.sub(rf"(?m)^{re.escape(name)}\s*=.*$", line, text) if name in exts else text.rstrip("\n") + f"\n{line}\n")
+        sync(new)
+    elif cmd == "remove" and len(args) == 2:
+        if args[1] not in exts:
+            sys.exit(f"{args[1]} isn't compiled in")
+        LIST.write_text(re.sub(rf"(?m)^{re.escape(args[1])}\s*=.*\n?", "", LIST.read_text()))
+        exts.pop(args[1])
+        sync(exts)
+    else:
+        sys.exit(__doc__)
+
+
+main(sys.argv[1:])

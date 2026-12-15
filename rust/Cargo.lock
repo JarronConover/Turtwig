@@ -11,6 +11,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "abox-ext"
+version = "0.1.0"
+dependencies = [
+ "flume 0.11.1",
+ "gpui-kit",
+ "serde_json",
+]
+
+[[package]]
+name = "abox-exts"
+version = "0.1.0"
+dependencies = [
+ "abox-ext",
+]
+
+[[package]]
 name = "accesskit"
 version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -154,6 +170,8 @@ dependencies = [
 name = "agent-box-app"
 version = "0.1.0"
 dependencies = [
+ "abox-ext",
+ "abox-exts",
  "agent-box-protocol",
  "alacritty_terminal",
  "anyhow",

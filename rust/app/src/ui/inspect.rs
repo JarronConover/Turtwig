@@ -285,7 +285,8 @@ impl Workspace {
             "ui": crate::ui::drive::inspect(self, window, cx),
             "layout": layout.into_iter().map(|(k, b)| json!({"id": k, "x": b[0], "y": b[1], "w": b[2], "h": b[3]})).collect::<Vec<_>>(),
             "scripts": self.scripts_json(),
-            "capabilities": capabilities(),
+            "extensions": crate::ext::inspect(),
+            "capabilities": capabilities().map(|(n, _)| n).collect::<Vec<_>>(),
         })
     }
 
@@ -420,9 +421,10 @@ pub const CAPABILITIES: &[(&str, &str)] = &[
     ("theme:light", "`theme.light` token overrides while the appearance is light; `.app.appearance`"),
     ("notify:actions", "`notify {text, title?, kind?, actions?}` and `notify.dismiss`"),
     ("perf:frame_hist", "inspect `perf.frame_hist`, `frame_ms_sum`, `slow_log`"),
+    ("ext:app", "native extensions in the app (`rust/extensions.toml`, `bin/ext`)"),
 ];
 
-/** The names in `CAPABILITIES`. */
-pub(crate) fn capabilities() -> Vec<&'static str> {
-    CAPABILITIES.iter().map(|(n, _)| *n).collect()
+/** This box's capabilities: core's, then its extensions'. */
+pub(crate) fn capabilities() -> impl Iterator<Item = (&'static str, &'static str)> {
+    CAPABILITIES.iter().copied().chain(crate::ext::exts().iter().flat_map(|e| e.capabilities()))
 }

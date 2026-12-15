@@ -360,12 +360,12 @@ pub fn write_reference() {
         md.push_str(&format!("| `{a}` | {d} |\n"));
     }
     md.push_str("\n## Script calls\n\n`ab.call(name, args, cb)` from a script.\n\n| call | does |\n| --- | --- |\n");
-    for (c, d) in crate::script::CALLS {
+    for (c, d) in crate::script::CALLS.iter().chain(crate::ext::exts().iter().flat_map(|e| e.calls())) {
         md.push_str(&format!("| `{c}` | {d} |\n"));
     }
     md.push_str("\n## Script performance\n\nA script that calls `ab::lean()` in `init` gets `Value::Null` for every handler's ctx and reads parts with `ab::ctx(\"state.x\")`; `ab::action_lite` / `ab::on_lite` do the same per handler. Deliveries then never copy the whole context (megabytes in a busy box) into wasm. `ab::on` events reach only scripts that listen. `ab::light_state(\"myapp_\")` declares state keys only templates read, so writing one (typing into a field bound to it) lays it over the context instead of rebuilding it. `script.suspend` frees a hidden app's memory; its next action, or `script.resume`, starts it again.\n");
-    md.push_str("\n## Capabilities\n\nWhat this core can do, in the store's `requires.coreCapabilities` vocabulary (inspect.json `capabilities`). A listing requires these names, never another listing.\n\n| capability | means |\n| --- | --- |\n");
-    for (c, d) in crate::ui::inspect::CAPABILITIES {
+    md.push_str("\n## Capabilities\n\nWhat this core and the extensions compiled into it can do, in the store's `requires.coreCapabilities` vocabulary (inspect.json `capabilities`). A listing requires these names, never another listing.\n\n| capability | means |\n| --- | --- |\n");
+    for (c, d) in crate::ui::inspect::capabilities() {
         md.push_str(&format!("| `{c}` | {d} |\n"));
     }
     md.push_str("\n## Theme tokens in the defaults\n\n");
@@ -397,10 +397,20 @@ pub fn write_reference() {
 }
 
 fn all_node_types() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
-    NODE_TYPES.iter().chain(crate::ui::widgets::NODE_TYPES)
+    NODE_TYPES.iter().chain(crate::ui::widgets::NODE_TYPES).chain(crate::ext::exts().iter().flat_map(|e| e.nodes()))
 }
 
 fn all_actions() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
+    core_actions().chain(crate::ext::exts().iter().flat_map(|e| e.actions()))
+}
+
+/** Every node type, action and script call core itself has. */
+#[cfg(test)]
+pub(crate) fn core_names() -> Vec<&'static str> {
+    NODE_TYPES.iter().chain(crate::ui::widgets::NODE_TYPES).chain(core_actions()).chain(crate::script::CALLS).flat_map(|(n, _)| n.split(" / ")).collect()
+}
+
+fn core_actions() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
     ACTIONS.iter().chain(crate::ui::trace_view::ACTIONS).chain(crate::ui::quote_view::ACTIONS).chain(crate::ui::diff_view::ACTIONS).chain(crate::terminal::ACTIONS).chain(crate::ui::drive::ACTIONS)
 }
 

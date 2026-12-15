@@ -108,6 +108,8 @@ impl Ctx {
 
 #[derive(Default)]
 struct Host {
+    /** The script's name, for calls answered per script. */
+    script: String,
     outbox: Vec<Value>,
     context: Ctx,
     /** A sync call's answer, until the script `take`s it. */
@@ -184,6 +186,16 @@ fn sanitize(name: &str) -> String {
     if s.is_empty() { "script".into() } else { s }
 }
 
+/** The SDK's text, with what extensions add to it (src/ext.rs names their `sdk.rs` files): when any of it
+changes, scripts build again. */
+fn sdk_source(dir: &std::path::Path) -> String {
+    let src = dir.join("src");
+    let ext = std::fs::read_to_string(src.join("ext.rs")).unwrap_or_default();
+    let parts = ext.lines().filter_map(|l| l.strip_prefix("#[path = \"")?.strip_suffix("\"]")).map(|p| std::fs::read_to_string(src.join(p)).unwrap_or_default());
+    let lib = std::fs::read_to_string(src.join("lib.rs")).unwrap_or_default();
+    parts.fold(lib, |all, p| all + &p)
+}
+
 fn hash_of(parts: &[&str]) -> String {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -203,7 +215,7 @@ impl Scripts {
                 sources.push((f.file_name().unwrap_or_default().to_string_lossy().into_owned(), src));
             }
         }
-        let sdk = std::fs::read_to_string(options.sdk_dir.join("src/lib.rs")).unwrap_or_default();
+        let sdk = sdk_source(&options.sdk_dir);
         let deps = Value::Object(options.dependencies.clone()).to_string();
         let mut s = Scripts {
             instances: vec![],
@@ -263,7 +275,7 @@ impl Scripts {
     }
 
     fn start(&mut self, name: &str, wasm: &[u8], context: Ctx) -> Vec<Value> {
-        let made = wasmtime::Module::new(engine(), wasm).map_err(|e| e.to_string()).and_then(|module| self.instantiate(&module, context).map(|live| (module, live)));
+        let made = wasmtime::Module::new(engine(), wasm).map_err(|e| e.to_string()).and_then(|module| self.instantiate(name, &module, context).map(|live| (module, live)));
         match made {
             Ok((module, mut live)) => {
                 let index = self.instances.len();
@@ -295,7 +307,7 @@ impl Scripts {
     `{"resumed": true}`. */
     pub fn resume(&mut self, name: &str, context: Ctx) -> Option<Vec<Value>> {
         let index = self.instances.iter().position(|i| i.name == name && i.live.is_none())?;
-        match self.instantiate(&self.instances[index].module, context.clone()) {
+        match self.instantiate(name, &self.instances[index].module, context.clone()) {
             Ok(mut live) => {
                 let out: Vec<Value> = std::mem::take(&mut live.store.data_mut().outbox);
                 self.instances[index].live = Some(live);
@@ -316,7 +328,7 @@ impl Scripts {
         self.instances.iter().map(|i| (i.name.clone(), i.live.is_some(), i.live.as_ref().map(|l| l.memory.data_size(&l.store)).unwrap_or(0), i.delivered, i.busy.as_secs_f64() * 1000., i.last.clone())).collect()
     }
 
-    fn instantiate(&self, module: &wasmtime::Module, context: Ctx) -> Result<Live, String> {
+    fn instantiate(&self, name: &str, module: &wasmtime::Module, context: Ctx) -> Result<Live, String> {
         use wasmtime::{Caller, Extern, Linker, Store};
         let engine = engine();
         let mut linker: Linker<Host> = Linker::new(engine);
@@ -351,7 +363,11 @@ impl Scripts {
                     other => match pure_call(other, &args) {
                         Some(Ok(v)) => json!({"value": v}).to_string(),
                         Some(Err(e)) => json!({"error": e}).to_string(),
-                        None => json!({"error": format!("{other} can't answer at once; use ab::call")}).to_string(),
+                        None => match crate::ext::sync_call(&caller.data().script, other, &args) {
+                            Some(Ok(v)) => json!({"value": v}).to_string(),
+                            Some(Err(e)) => json!({"error": e}).to_string(),
+                            None => json!({"error": format!("{other} can't answer at once; use ab::call")}).to_string(),
+                        },
                     },
                 };
                 caller.data_mut().answer = answer.into_bytes();
@@ -366,7 +382,7 @@ impl Scripts {
                 }
             })
             .map_err(|e| e.to_string())?;
-        let mut store = Store::new(engine, Host { context, ..Default::default() });
+        let mut store = Store::new(engine, Host { script: name.to_string(), context, ..Default::default() });
         store.set_epoch_deadline(self.ticks());
         let instance = linker.instantiate(&mut store, module).map_err(|e| e.to_string())?;
         let memory = instance.get_memory(&mut store, "memory").ok_or("the script exports no memory")?;
@@ -409,6 +425,10 @@ impl Scripts {
                     self.action_owner.insert(n.to_string(), index);
                 }
                 continue;
+            }
+            // Which script ran an action is the app's to say, whatever the script wrote there.
+            if m["type"] == "do" && !crate::ext::exts().is_empty() {
+                m["script"] = json!(self.instances.get(index).map(|i| i.name.clone()).unwrap_or_default());
             }
             if m["type"] == "error" {
                 let name = self.instances.get(index).map(|i| i.name.clone()).unwrap_or_default();

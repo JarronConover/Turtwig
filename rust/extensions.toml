@@ -1,0 +1,5 @@
+# The native extensions compiled into this a.box: NAME = the crate's folder, relative to rust/.
+# `bin/ext add NAME [PATH]`, `bin/ext remove NAME`, or edit this and run `bin/ext sync`. The app reads none of this:
+# sync writes rust/exts (what links them in) and rust/script-sdk/src/ext.rs (what they add to `ab`).
+
+[extensions]

@@ -1,0 +1,10 @@
+[package]
+name = "abox-ext"
+edition.workspace = true
+version.workspace = true
+description = "What a native a.box extension (rust/ext/NAME) implements, and what it may ask of the app"
+
+[dependencies]
+flume = "0.11"
+gpui-kit = "0.7.3"
+serde_json.workspace = true

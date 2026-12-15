@@ -9,6 +9,8 @@ path = "src/main.rs"
 
 [dependencies]
 agent-box-protocol = { path = "../protocol" }
+abox-ext = { path = "../ext-api" }
+abox-exts = { path = "../exts" }
 gpui-kit = "0.7.3"
 # The client gpui's image loader uses for http(s) `src`s (http_images.rs).
 http_client = { package = "gpui-pre-http-client", version = "=0.3.9" }

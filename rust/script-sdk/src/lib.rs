@@ -3,6 +3,10 @@ app: every call becomes a JSON message to the app, or a reply coming back. See S
 
 pub use serde_json::{self, json, Value};
 
+mod ext;
+#[allow(unused_imports)]
+pub use ext::*;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 

@@ -535,6 +535,8 @@ pub struct Workspace {
     pub(crate) impact: ImpactState,
     impact_serial: u64,
     pub(crate) pending_script: Vec<Value>,
+    /** Carries native extensions' wakes into the app. */
+    pub(crate) ext_pump: Option<Task<()>>,
     /** Which load of the scripts is current (a build for an older one is dropped). */
     pub(crate) script_generation: u64,
     /** Banners' own click actions (`notify.system {do}`), by notification id. */
@@ -884,6 +886,7 @@ impl Workspace {
             impact: ImpactState::default(),
             impact_serial: 0,
             pending_script: vec![],
+            ext_pump: None,
             script_generation: 0,
             notify_actions: HashMap::new(),
             overlay: Default::default(),
@@ -1234,7 +1237,17 @@ impl Workspace {
     fn script_out(&mut self, m: Value, window: &mut Window, cx: &mut Context<Self>) {
         let id = m["id"].as_u64().unwrap_or(0);
         match m["type"].as_str().unwrap_or("") {
-            "do" => self.run_action(&m["action"], window, cx),
+            "do" => {
+                // An extension's action hears which script ran it, when a script ran it itself.
+                let (action, script) = (&m["action"], m["script"].as_str().unwrap_or(""));
+                let own = match (action["do"].as_str(), action.as_object()) {
+                    (Some(name), Some(args)) if !script.is_empty() => self.ext_action(name, args, abox_ext::Caller::Script(script), window, cx),
+                    _ => false,
+                };
+                if !own {
+                    self.run_action(action, window, cx);
+                }
+            }
             "data" => {
                 self.light_rev += 1;
                 if let Some(n) = m["name"].as_str() {
@@ -1342,6 +1355,7 @@ impl Workspace {
     /** Puts typing in the `input` (or textarea) or `focusable` node `id` (`start*end`: the one whose id starts
     and ends so, for a repeated node, whose id has its item keys added); false when none is drawn. */
     pub(crate) fn focus_field(&mut self, id: &str, select: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        crate::ext::keyboard_taken(window);
         let mut id = id.to_string();
         if let Some((start, end)) = id.split_once('*').map(|(a, b)| (a.to_string(), b.to_string())) {
             let hit = |k: &&String| k.starts_with(&start) && k.ends_with(&end);
@@ -1457,6 +1471,7 @@ impl Workspace {
             other => match crate::script::pure_call(other, &args) {
                 Some(Ok(v)) => reply(self, v, None),
                 Some(Err(e)) => reply(self, Value::Null, Some(e)),
+                None if self.ext_call(other, &args, id, window, cx) => {}
                 None => {
                     self.exprs.note(format!("ab.call: unknown call `{other}`"));
                     reply(self, Value::Null, Some(format!("unknown call `{other}`")));
@@ -6560,6 +6575,8 @@ impl Render for Workspace {
         // The chat being opened counts as open on the first frame painted with its transcript loaded.
         let opened = self.perf.borrow().opening.as_ref().map(|o| o.0.clone()).filter(|c| self.transcripts.contains_key(c));
         self.perf.borrow_mut().drew(started.elapsed(), opened);
+        self.ensure_ext_pump(window, cx);
+        let (ext_layers, ext_last) = self.ext_layers(window, cx);
         let theme = self.settings.theme.clone();
         let bg = style::color(&Value::from("@window"), &theme).unwrap_or(parse_color("#212122"));
         let fg = style::color(&Value::from("@text"), &theme).unwrap_or(parse_color("#f5f5f7"));
@@ -6578,7 +6595,10 @@ impl Render for Workspace {
             .on_modifiers_changed(cx.listener(|ws, e: &ModifiersChangedEvent, window, cx| ws.set_mods(crate::ui::render::mods_of(e.modifiers), window, cx)))
             // A click's handlers can change what a built-in shows (a collapsed file, an expanded step)
             // without anything a region's fingerprint reads: the frame after one draws every region.
-            .capture_any_mouse_down(cx.listener(|ws, _, _, _| ws.refresh_regions = true))
+            .capture_any_mouse_down(cx.listener(|ws, _, window, _| {
+                ws.refresh_regions = true;
+                crate::ext::keyboard_taken(window);
+            }))
             .capture_any_mouse_up(cx.listener(|ws, e: &MouseUpEvent, _, cx| {
                 ws.refresh_regions = true;
                 if e.button == MouseButton::Left {
@@ -6616,7 +6636,9 @@ impl Render for Workspace {
             .relative()
             .children(self.background_layer())
             .child(body)
+            .children(ext_layers)
             .children(overlays)
+            .children(ext_last)
             .children(self.drag.as_ref().map(|d| {
                 div()
                     .absolute()

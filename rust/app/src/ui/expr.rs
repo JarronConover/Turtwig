@@ -12,11 +12,11 @@ use std::rc::Rc;
 type Filter = jaq_core::Filter<data::JustLut<Val>>;
 
 /** Actions whose `then` runs later with what they produced (`.input`, `.inputs`, `.output`, `.path`),
-so its templates wait until then; every other action resolves at once. */
+so its templates wait until then, as a native extension's always do; every other action resolves at once. */
 pub const LAZY_THEN: &[&str] = &["prompt", "form", "shell", "box", "http", "after", "clipboard.read", "worktree.new", "app.snapshot"];
 
 fn lazy_then(o: &serde_json::Map<String, Value>) -> bool {
-    o.get("do").and_then(Value::as_str).is_some_and(|d| LAZY_THEN.contains(&d))
+    o.get("do").and_then(Value::as_str).is_some_and(|d| LAZY_THEN.contains(&d) || crate::ext::has_action(d))
 }
 
 #[derive(Default)]

@@ -455,7 +455,7 @@ impl Workspace {
             k if super::widgets::NODE_TYPES.iter().any(|(n, _)| *n == k) => self.render_widget(k, &id, &props, obj, ctx, &st, window, cx),
             "resize_handle" => vec![],
             "scroll" => vec![],
-            _ => vec![],
+            other => self.ext_node(other, &id, &props, window, cx).unwrap_or_default(),
         };
         let virtual_list = kind == "scroll" && props.get("virtual").and_then(Value::as_bool) == Some(true);
         // "motion": false holds still the whole subtree, so a node that appears (a popover button's copy) doesn't
@@ -1425,6 +1425,7 @@ pub(crate) fn build_menu(
     window: &mut Window,
     cx: &mut Context<gpui_kit::component::menu::PopupMenu>,
 ) -> gpui_kit::component::menu::PopupMenu {
+    crate::ext::watch_menu(cx);
     let danger_color = style::color(&Value::String("@danger".into()), theme);
     let faint = style::color(&Value::String("@text_faint".into()), theme);
     // `theme.menu`: min_width, max_height (it scrolls past that), scrollable.

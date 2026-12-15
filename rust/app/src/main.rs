@@ -6,6 +6,7 @@ mod completions;
 mod designer;
 mod diff;
 mod dictation;
+mod ext;
 mod http_images;
 mod jsonc_edit;
 mod live_markdown;
@@ -161,6 +162,9 @@ impl gpui_kit::AssetSource for Assets {
 }
 
 fn main() {
+    for e in ext::exts() {
+        e.process_started();
+    }
     // `--iconset DIR` writes the bundle icon's PNGs from the settings' logo (bundle.sh turns them into AppIcon.icns).
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--iconset") {
