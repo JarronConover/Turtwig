@@ -25,6 +25,9 @@ import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import abxcfg  # noqa: E402
+
 REPO = Path(__file__).resolve().parent.parent
 REAL_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
 # The real one whatever $HOME says: a test box started from inside another one must still refuse it.
@@ -38,7 +41,6 @@ BASE = {
     "window": {"activate_on_start": False, "remember_frame": False},
     "store": {"orders": False},
     "theme": {"font_mono": "DejaVu Sans Mono", "font_ui": "Inter"},
-    "terminal": {"font_family": "DejaVu Sans Mono"},
 }
 
 
@@ -138,9 +140,6 @@ def program(given, env, name):
 
 def put(settings, values):
     """Sets `values` in the copied settings file, leaving the rest of it as it is."""
-    sys.path.insert(0, str(REPO / "bin"))
-    import abxcfg
-
     f = settings / "settings.jsonc"
     raw = abxcfg.jsonc(f.read_text()) if f.exists() else {}
 
@@ -197,6 +196,8 @@ def start(a):
         # Settings with no record of a first start look like a box from before layers (rust/app/src/first_start.rs).
         (b.settings / "box.json").write_text(json.dumps({"version": 1, "existing": False}))
     put(b.settings, values)
+    if abxcfg.box_layers(b.settings):
+        put(b.settings, {"terminal": {"font_family": values["theme"]["font_mono"]}})
     if boxd:
         if not (b.box / "config.json").exists():
             (b.box / "config.json").write_text(json.dumps({"state_repo_url": "", "hosts": {"box": {"supervise": False}}, "repos": {}}))
