@@ -5289,7 +5289,7 @@ class OutsideTheSandboxTests(BoxCase):
             (run.dir / "branch.diff").symlink_to(self.tmp / "zshrc")
             (run.worktree / "x/.git").write_text("gitdir: ../evil\n")
             return 0, "{}"
-        with mock.patch.object(sc, "linux", return_value=False), mock.patch.object(sc, "claude_bin", return_value="claude"), mock.patch.object(sc, "agent_settings", return_value="{}"), \
+        with mock.patch.object(sc, "linux", return_value=False), mock.patch.object(sc, "require_sandbox"), mock.patch.object(sc, "claude_bin", return_value="claude"), mock.patch.object(sc, "agent_settings", return_value="{}"), \
                 mock.patch.object(sc, "git_common_dir", return_value=self.repo / ".git"), mock.patch.object(sc, "fetch_crates"), mock.patch.object(sc, "sh", side_effect=agent):
             sc.claude(run, "verify1", "check it", cwd=run.worktree)
         self.assertFalse((run.dir / "branch.diff").is_symlink())
