@@ -5809,8 +5809,11 @@ def updated_by(box, run):
 
 
 def remove_is_final(box, run, undo):
-    """Why a remove can't be undone any more, or None: the order it took a listing from was undone since, or another
-    remove took the rest of that order out, this one's commit with it."""
+    """Why a remove can't be undone any more, or None: its listing is in the box again, the order it took it from was
+    undone since, or another remove took the rest of that order out, this one's commit with it."""
+    for it in run.order.get("items") or []:
+        if listing_runs(box, it, exclude=run.dir):  # twice in the box, neither could be taken out again
+            return f"{clean_text(it.get('title') or it.get('slug'), 160)} is in your box again, from a later order."
     for n in undo.get("owners") or []:
         s = read_json_file(box.runs / n / "status.json") or {}
         if s.get("status") == "undone":

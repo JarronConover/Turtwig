@@ -1562,6 +1562,19 @@ class ListingRecordTests(ListingRecordCase):
                 shutil.rmtree(self.box.runs)
                 shutil.rmtree(self.settings / "scripts")
 
+    def test_a_remove_is_not_undone_once_its_listing_is_in_again(self):
+        """review 5 S6: it put One in twice, and then neither Remove nor Undo could take it out."""
+        self.install()
+        gone = self.remove("one")
+        again = self.ready_to_go_in("one", "aaaaaaaa")
+        sc.cmd_adopt(self.box, again, self.args())
+        self.undo(gone, fails="One is in your box again, from a later order.")
+        self.has("one", "two")
+        self.remove("one")
+        self.has("two")
+        self.undo(gone)  # nothing stands in its way now
+        self.has("one", "two")
+
     def test_undoing_removes_in_turn(self):
         order = self.install()
         before = self.state()
