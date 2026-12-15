@@ -1276,8 +1276,8 @@ class ListingItemsTests(BoxCase):
             run.report["commitItems"] = {"b" * 40: "one"}
             r = sc.result_payload(run, BUNDLE_ID)
         self.assertEqual(r["items"], [{"slug": "one", "itemType": "feature", "pieces": ["script:one.rs", "commit:" + "b" * 40, "commit:" + "c" * 40]},
-                                      {"slug": "two", "itemType": "feature", "pieces": ["script:two.rs"]}])
-        self.assertEqual({d["id"]: d.get("covers") for d in r["verified"]["checkDefs"]}, {"one-shows": None, "two-shows": ["script:two.rs"]})
+                                      {"slug": "two", "itemType": "feature", "pieces": ["script:two.rs", "commit:" + "c" * 40]}])  # c adapted nobody knows which
+        self.assertEqual({d["id"]: d.get("covers") for d in r["verified"]["checkDefs"]}, {"one-shows": None, "two-shows": ["script:two.rs", "commit:" + "c" * 40]})
         self.assertNotIn("item", r["pieces"][0])
 
     def test_what_the_runner_sends_the_box_takes(self):
@@ -1327,6 +1327,428 @@ class ListingItemsTests(BoxCase):
                 units = later.load("units.json")
                 self.assertEqual(units["base"]["script:one.rs"], adapted["source"])
                 self.assertEqual(units["owners"], [run.dir.name])
+
+
+class ListingRecordCase(BoxCase):
+    """Orders of several listings that really go into a box, come out and get updated: only the builds, the checks and the
+    app's rebuild are made up."""
+
+    apply_run, args, last_report, bundled = ApplyTests.apply_run, RemoteCheckTests.args, ApplyTests.last_report, ApplyTests.bundled
+    ONE = {"kind": "script", "name": "one.rs", "source": "fn init() { /* one */ }\n"}
+    TWO = {"kind": "script", "name": "two.rs", "source": "fn init() { /* two */ }\n"}
+    ADAPTED = {**TWO, "source": "fn init() { /* two, adapted */ }\n"}
+
+    def setUp(self):
+        super().setUp()
+        self.store.answers.update({"report_checkout": {"order": {}}, "request_fix": {"status": "queued", "fixRound": 1}})
+        self.oid, self.notes, self.checked = 0x10, {}, []
+        self.listings = self.tmp / "listings"  # where the listings' own commits live
+        git(self.tmp, "clone", "-q", str(self.repo), str(self.listings))
+        git(self.listings, "config", "user.email", "l@example.invalid")
+        git(self.listings, "config", "user.name", "L")
+        git(self.listings, "checkout", "-q", "-b", "work", self.base)
+        self.c1, self.c2 = self.listing_commit("one", "// engine one\n"), self.listing_commit("two", "// engine two\n")
+
+        def verify(box, run, plan_, args):
+            self.checked.append([c["id"] for c in sc.checks_of(plan_)])
+            return [{"item": c["item"], "id": c["id"], "passed": True, "note": "ok"} for c in sc.checks_of(plan_)], [], []
+        for name, kw in {"build": {"return_value": (True, "")}, "smoke": {"return_value": []}, "verify_loop": {"side_effect": verify}, "stop_instance": {},
+                         "prep_test_settings": {}, "rebuild": {"return_value": (True, "", [])}, "require_sandbox": {},
+                         "now": {"side_effect": (f"2026-12-15T{n // 3600:02d}:{n // 60 % 60:02d}:{n % 60:02d}+00:00" for n in range(86400)).__next__}}.items():
+            p = mock.patch.object(sc, name, **kw)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def args(self, **kw):
+        return mock.Mock(**{**dict(replan=False, budget=[], rounds=1, agent_timeout=10, with_branch=[], force=False, no_adopt=False, no_relaunch=True), **kw})
+
+    def listing_commit(self, name, text, message=None):
+        (self.listings / f"rust/app/{name}.rs").write_text(text)
+        git(self.listings, "add", "-A")
+        git(self.listings, "commit", "-q", "-m", message or f"{name}: {text.strip()}")
+        return git(self.listings, "rev-parse", "HEAD")
+
+    def code(self, *shas):
+        return {"kind": "commits", "repoUrl": str(self.listings), "commitShas": list(shas)}
+
+    def item(self, slug, pieces=None, checks=True, **kw):
+        pieces = pieces or {"one": [self.ONE, self.code(self.c1)], "two": [self.TWO, self.code(self.c2)]}[slug]
+        return {"itemType": "feature", "slug": slug, "title": slug.capitalize(), **({"note": self.notes[slug]} if slug in self.notes else {}), **kw,
+                "install": {"pieces": pieces, "behaviorChecks": [{"id": f"{slug}-shows", "title": slug, "expect": f"{slug} shows"}] if checks else []}}
+
+    def order(self, **kw):
+        return {"id": ORDER_ID, "kind": "install", "items": self.items, **kw}
+
+    def install(self, one=None, two=None, pieces=None, shared=None, both=False):
+        """A remote result of One and Two goes in: their script and engine code, Two's script adapted. `shared` is one more
+        commit that adapts engine code for `both` or, by the runner's word, for One."""
+        self.items = [one or self.item("one"), two or self.item("two")]
+        self.result = lambda bundle=None: {"baseCoreSha": self.base, "bundleId": bundle, "pieces": pieces or [self.ONE, self.ADAPTED]}
+
+        def commits(src):
+            for n in ("one", "two"):
+                (src / f"rust/app/{n}.rs").write_text(f"// engine {n}\n")
+                git(src, "add", "-A")
+                git(src, "commit", "-q", "-m", f"{n}: its engine code")
+            (src / "docs.md").write_text("x\n")
+            if shared:
+                shared(src)
+        r = self.bundled(commits)
+        c1, c2, more = git(self.tmp / "hostile", "rev-list", "--reverse", f"{self.base}..HEAD").split()
+        refs = {"one": ["script:one.rs", f"commit:{c1}", f"commit:{more}"], "two": ["script:two.rs", f"commit:{c2}"] + ([f"commit:{more}"] if both else [])}
+        if "two" in self.notes:
+            refs = {"one": [*refs["one"], f"commit:{c2}"], "two": []}
+            r["pieces"] = [self.ONE]
+        r["items"] = [{"slug": s, "itemType": "feature", "pieces": refs[s]} for s in ("one", "two")]
+        left = [{"id": "two-shows", "reason": "left out"}] if "two" in self.notes else []
+        r["verified"] = {"platform": "linux", "checks": [], "pending": ["one-shows"] + ([] if left else ["two-shows"]), "skipped": left}
+        run = self.apply_run(r)
+        sc.cmd_apply(self.box, run, self.args())
+        self.assertEqual(self.status(run), "adopted")
+        return run
+
+    def change(self, kind, *items, automatic=False, fails=None, **kw):
+        self.oid += 1
+        order = {"id": f"{self.oid:08x}-1111-2222-3333-444444444444", "kind": kind, "items": list(items), **kw,
+                 **({"deterministicReport": {"automatic": True}} if automatic else {})}
+        run = sc.Run(self.box, order, None)
+        self.addCleanup(shutil.rmtree, run.worktree, True)
+        before = self.state()
+        if fails is None:
+            sc.run_change(self.box, run, self.args())
+            self.assertEqual(self.status(run), "adopted")
+            return run
+        with self.assertRaises(SystemExit):
+            sc.run_change(self.box, run, self.args())
+        for words in [fails] if isinstance(fails, str) else fails:
+            self.assertIn(words, run.report["message"])
+        self.assertEqual(self.state(), before)
+        return run
+
+    def remove(self, *slugs, **kw):
+        return self.change("remove", *(next(i for i in self.items if i["slug"] == s) for s in slugs), **kw)
+
+    def undo(self, run, fails=None):
+        run = sc.Run(self.box, json.loads((run.dir / "order.json").read_text()), None)
+        before = self.state()
+        if fails is None:
+            sc.cmd_undo(self.box, run, self.args())
+            self.assertEqual(self.status(run), "undone")
+            return
+        with self.assertRaises(SystemExit):
+            sc.cmd_undo(self.box, run, self.args())
+        self.assertIn(fails, run.report["message"])
+        self.assertEqual(self.state(), before)
+
+    def status(self, run):
+        return json.loads((run.dir / "status.json").read_text())["status"]
+
+    def mine(self):
+        """A commit of the buyer's own on top: the box must not rewrite it."""
+        (self.repo / "mine").write_text("mine\n")
+        git(self.repo, "add", "mine")
+        git(self.repo, "commit", "-q", "-m", "my own")
+
+    def state(self):
+        """What is in the box: engine files, scripts with their text, settings."""
+        here = self.settings / "scripts"
+        return ({f.stem: f.read_text() for f in (self.repo / "rust/app").glob("*.rs") if f.stem != "lib"},
+                {f.name: f.read_text() for f in here.glob("*.rs")} if here.is_dir() else {}, sc.jsonc_load((self.settings / "settings.jsonc").read_text()))
+
+    def has(self, *engine, scripts=None):
+        eng, scr, _ = self.state()
+        self.assertEqual((sorted(eng), sorted(s[:-3] for s in scr)), (sorted(engine), sorted(engine if scripts is None else scripts)))
+
+
+class ListingRecordTests(ListingRecordCase):
+    """review 4 R3: removing one listing of an order takes out that listing's part, and the rest stays recorded."""
+
+    def test_removing_one_then_the_other(self):
+        start = git(self.repo, "rev-parse", "HEAD")
+        for first, then in (("one", "two"), ("two", "one")):
+            for mine in (False, True):
+                with self.subTest(first=first, commits_of_yours=mine):
+                    order = self.install()
+                    self.has("one", "two")
+                    if mine:
+                        self.mine()
+                    self.remove(first)
+                    self.has(then)
+                    self.assertEqual(self.status(order), "adopted")
+                    last = self.remove(then)
+                    self.has()
+                    self.assertEqual(self.status(order), "removed")
+                    self.assertIn("Removed " + then.capitalize(), last.report["verdict"])
+                    self.assertNotIn("kept", last.report["verdict"])
+                    if not mine:  # nothing of the order is left to trip over when a.box's main moves
+                        self.assertNotIn(sc.STACK_TRAILER, git(self.repo, "log", "--format=%B"))
+                        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), start)
+                    git(self.repo, "reset", "-q", "--hard", start)
+                    shutil.rmtree(self.box.runs)
+
+    def test_both_at_once(self):
+        order = self.install()
+        self.remove("one", "two")
+        self.has()
+        self.assertEqual(self.status(order), "removed")
+
+    def test_removing_a_listing_the_note_left_out_changes_nothing(self):
+        self.notes = {"two": "Not this one"}
+        order = self.install()
+        self.has("one", "two", scripts=["one"])  # the runner says both commits are One's
+        before = self.state()
+        self.remove("two")
+        self.assertEqual((self.state(), self.status(order)), (before, "adopted"))
+        self.remove("one")
+        self.has()
+        self.assertEqual(self.status(order), "removed")
+
+    def test_undoing_a_remove_puts_that_listing_back(self):
+        for mine in (False, True):
+            with self.subTest(commits_of_yours_since=mine):
+                order = self.install()
+                before = self.state()
+                gone = self.remove("one")
+                if mine:
+                    self.mine()
+                self.undo(gone)
+                self.assertEqual((self.state(), self.status(order)), (before, "adopted"))
+                self.assertEqual(sc.listing_runs(self.box, self.items[0]), [order.dir])
+                self.remove("two")
+                self.has("one")
+                git(self.repo, "reset", "-q", "--hard", self.base)
+                shutil.rmtree(self.box.runs)
+                shutil.rmtree(self.settings / "scripts")
+
+    def test_undoing_removes_in_turn(self):
+        order = self.install()
+        before = self.state()
+        first, last = self.remove("one"), self.remove("two")
+        self.undo(first, fails="Two, from the same order, was removed after it. Undo that first")
+        self.undo(last)
+        self.has("two")
+        self.undo(first)
+        self.assertEqual((self.state(), self.status(order)), (before, "adopted"))
+
+    def test_undoing_the_order_after_a_partial_remove(self):
+        for mine in (False, True):
+            with self.subTest(commits_of_yours=mine):
+                order = self.install()
+                if mine:
+                    self.mine()
+                gone = self.remove("one")
+                self.undo(order)
+                self.has()
+                self.assertNotIn("Left as they are", json.loads((order.dir / "report.json").read_text())["message"])
+                self.undo(gone, fails="was undone since")
+                self.assertEqual(git(self.repo, "for-each-ref", "refs/store-code/"), "")
+                git(self.repo, "reset", "-q", "--hard", self.base)
+                shutil.rmtree(self.box.runs)
+
+    def test_shared_engine_code_refuses_the_remove_and_points_to_undo(self):
+        def both_lines(src):
+            (src / "rust/app/one.rs").write_text("// engine one, adapted with two\n")
+            (src / "rust/app/two.rs").write_text("// engine two, adapted with one\n")
+
+        def top(src):
+            (src / "rust/app/lib.rs").write_text("// one, adapted\n")
+        for why, kw in {"the runner says so": {"shared": top, "both": True}, "an adaptation nobody can place": {"shared": both_lines}}.items():
+            with self.subTest(why):
+                real = git
+                with mock.patch.dict(globals(), {"git": lambda repo, *a: real(repo, *(["commit", "-q", "-m", "Adapt store order 0f6c1d2e to this box"]
+                                                                                     if a[:4] == ("commit", "-q", "-m", "result") else a))}):
+                    order = self.install(**kw)
+                for slug, other in (("one", "Two"), ("two", "One")):
+                    self.remove(slug, fails=(f"{other}, from the same order, shares it", "Undo that order"))
+                self.assertEqual(self.status(order), "adopted")
+                self.undo(order)
+                self.has()
+                git(self.repo, "reset", "-q", "--hard", self.base)
+                shutil.rmtree(self.box.runs)
+
+    def test_one_listings_lines_under_the_others_refuse_the_remove(self):
+        """Each commit has one owner, but Two's builds on One's: git can't take One's out alone."""
+        order = self.install()
+        rec = json.loads((order.dir / "listings.json").read_text())
+        wt = self.tmp / "later"
+        git(self.repo, "worktree", "add", "-q", "--detach", str(wt), rec["commits"][-1]["sha"])
+        (wt / "rust/app/one.rs").write_text("// engine one, as two needs it\n")
+        git(wt, "commit", "-q", "-am", "two: more")
+        rec["commits"].append({"sha": git(wt, "rev-parse", "HEAD"), "items": ["two"]})
+        (order.dir / "listings.json").write_text(json.dumps(rec))
+        git(self.repo, "checkout", "-q", git(wt, "rev-parse", "HEAD"), "--", "rust/app/one.rs")
+        git(self.repo, "commit", "-q", "--amend", "--no-edit")
+        self.remove("one", fails=("conflicts in rust/app/one.rs", "Two, from the same order", "Undo that order"))
+
+    def test_updating_one_listing_leaves_the_others_code(self):
+        order = self.install()
+        new = self.listing_commit("one", "// engine one, v2\n")
+        self.listing_commit("one", "// engine one\n")
+        one = self.item("one", [{**self.ONE, "source": "fn init() { /* one v2 */ }\n"}, self.code(new)], basePieces=self.items[0]["install"]["pieces"])
+        before = self.state()
+        update = self.change("update", one)
+        self.has("one", "two")
+        self.assertEqual(self.state()[0]["one"], "// engine one, v2\n")
+        self.undo(order, fails="it was updated since")
+        self.undo(update)
+        self.assertEqual(self.state(), before)
+        update = self.change("update", {**one, "revision": None})
+        self.remove("two")
+        self.has("one")
+        self.assertEqual(self.state()[0]["one"], "// engine one, v2\n")
+        self.remove("one")  # its install's part, and the update's
+        self.has()
+        self.assertEqual({self.status(order), self.status(update)}, {"removed"})
+
+    def test_an_update_after_a_partial_remove(self):
+        order = self.install()
+        self.remove("one")
+        v2 = self.listing_commit("two", "// engine two, v2\n")
+        two = self.item("two", [{**self.TWO}, self.code(v2)], basePieces=[self.TWO, self.code(self.c2)])
+        for fix in ({}, {"fix": {"round": 1, "maxRounds": 2, "message": "", "failures": [{"id": "two-shows", "passed": False}]}}):
+            with self.subTest(fix=bool(fix)):
+                update = self.change("update", two, automatic=not fix, **fix)
+                self.has("two")
+                self.assertEqual((self.state()[0]["two"], self.state()[1]["two.rs"]), ("// engine two, v2\n", self.ADAPTED["source"]))
+                self.assertEqual(json.loads((update.dir / "units.json").read_text())["owners"], [order.dir.name])
+                self.undo(update)
+                self.assertEqual(self.state()[0], {"two": "// engine two\n"})
+        self.change("update", self.item("one", basePieces=self.items[0]["install"]["pieces"]), fails="One is not in your box (it was taken out)")
+        self.change("update", two)
+        self.remove("two")
+        self.has()
+
+    def test_a_setting_or_script_another_listing_has_too_stays(self):
+        both = {"kind": "settings_merge", "value": {"theme": {"card": "#000"}}}
+        mine = {"kind": "settings_merge", "value": {"theme": {"line": "#111"}}}
+        self.items = [self.item("one", [self.ONE, both, mine]), self.item("two", [self.TWO, both])]
+        run = sc.Run(self.box, self.order(), None)
+        self.addCleanup(shutil.rmtree, run.worktree, True)
+        plan_ = {"summary": "s", "items": [{"slug": i["slug"], "pieces": i["install"]["pieces"], "checks": i["install"]["behaviorChecks"]} for i in self.items]}
+        run.save("plan.json", plan_)
+        sc.cmd_run(self.box, run, self.args())
+        self.assertEqual(self.state()[2]["theme"], {"card": "#000", "line": "#111"})
+        self.remove("one")
+        self.assertEqual((sorted(self.state()[1]), self.state()[2]["theme"]), (["two.rs"], {"card": "#000"}))
+        self.remove("two")
+        self.assertEqual((self.state()[1], self.state()[2].get("theme")), ({}, None))
+
+    def test_a_local_order_knows_whose_commits_are_whose(self):
+        """Through cmd_run: its own cherry-picks, main moving on before it goes in, and a commit both listings bring."""
+        for both in (False, True):
+            with self.subTest(a_commit_of_both=both):
+                self.items = [self.item("one"), self.item("two", [self.TWO, self.code(*([self.c1] if both else []), self.c2)])]
+                run = sc.Run(self.box, self.order(), None)
+                self.addCleanup(shutil.rmtree, run.worktree, True)
+                run.save("plan.json", {"summary": "s", "items": [{"slug": i["slug"], "pieces": i["install"]["pieces"], "checks": i["install"]["behaviorChecks"]}
+                                                                  for i in self.items]})
+                sc.cmd_run(self.box, run, self.args(no_adopt=True))
+                self.mine()
+                sc.cmd_adopt(self.box, run, self.args())
+                self.assertEqual([c["items"] for c in json.loads((run.dir / "listings.json").read_text())["commits"]], [["one", "two"] if both else ["one"], ["two"]])
+                if both:
+                    self.remove("one", fails="Two, from the same order, shares it")
+                else:
+                    self.remove("one")
+                    self.has("two")
+                git(self.repo, "reset", "-q", "--hard", self.base)
+                shutil.rmtree(self.box.runs)
+                shutil.rmtree(self.settings / "scripts")
+
+    def test_the_runner_names_an_adaptation_for_every_listing_it_may_serve(self):
+        self.install()
+        commits = git(self.repo, "rev-list", "--reverse", f"{self.base}..store/checkout-{ORDER_ID[:8]}").split()[1:]
+        said = {commits[0]: "one", commits[1]: ["two"]}  # a plain slug is how earlier runs wrote it
+        self.assertEqual(list(sc.commit_owners(self.repo, commits, said, ["one", "two"]).values()), [["one"], ["two"], ["one", "two"]])
+        wt = self.tmp / "more"
+        git(self.repo, "worktree", "add", "-q", "--detach", str(wt), commits[-1])
+        (wt / "rust/app/one.rs").write_text("// engine one, adapted\n")
+        git(wt, "commit", "-q", "-am", "Adapt store order 0f6c1d2e to this box")
+        c = git(wt, "rev-parse", "HEAD")
+        self.assertEqual(sc.commit_owners(self.repo, [*commits, c], {**said, c: "two"}, ["one", "two"])[c], ["one"])  # by its files
+
+
+class EarlierRecordTests(ListingRecordCase):
+    """Orders that went in before the record was kept per listing: Update, Remove and Undo still work on them."""
+
+    def earlier(self, order, branch=True):
+        """The run as it was recorded before: no listings.json, no ref, no `commitItems` for a remote order."""
+        (order.dir / "listings.json").unlink()
+        git(self.repo, "update-ref", "-d", f"refs/store-code/{ORDER_ID}")
+        rep = json.loads((order.dir / "report.json").read_text())
+        rep.pop("commitItems", None)
+        (order.dir / "report.json").write_text(json.dumps(rep))
+        if not branch:
+            git(self.repo, "worktree", "remove", "--force", str(order.worktree))
+            git(self.repo, "branch", "-D", order.branch)
+
+    def test_its_branch_says_whose_code_is_whose(self):
+        self.base = git(self.repo, "rev-parse", "HEAD")  # no rebase: the result's `items` name the commits that went in
+        order = self.install()
+        self.earlier(order)
+        gone = self.remove("one")
+        self.has("two")
+        self.undo(gone)
+        self.has("one", "two")
+        self.remove("two")
+        self.undo(order)
+        self.has()
+
+    def test_without_its_branch_code_of_both_listings_is_refused_and_undo_works(self):
+        order = self.install()
+        self.earlier(order, branch=False)
+        self.remove("one", fails=("Two, from the same order, shares it", "Undo that order"))
+        self.remove("one", "two")
+        self.has()
+        self.assertEqual(self.status(order), "removed")
+
+    def test_without_its_branch_the_listing_with_no_code_comes_out_alone(self):
+        for first, then, left in (("one", "two", ["two"]), ("two", "one", [])):
+            with self.subTest(first):
+                order = self.install(one=self.item("one", [self.ONE]))
+                plan_ = json.loads((order.dir / "plan.json").read_text())
+                plan_["items"][0]["pieces"] = [self.ONE]
+                (order.dir / "plan.json").write_text(json.dumps(plan_))
+                self.earlier(order, branch=False)
+                self.remove(first)
+                self.has(*(["one", "two"] if first == "one" else []), scripts=[then])
+                self.remove(then)
+                self.has()
+                git(self.repo, "reset", "-q", "--hard", self.base)
+                shutil.rmtree(self.box.runs)
+
+    def removed_whole(self):
+        """What the earlier Remove One did: the order's commit gone, the whole order marked, Two's script still running."""
+        order = self.install()
+        self.earlier(order)
+        gone = self.remove("one", "two")
+        (self.settings / "scripts/two.rs").write_text(self.ADAPTED["source"])
+        for f, change in ((order.dir / "status.json", {"removed": None}), (gone.dir / "status.json", {"items": [{"slug": "one", "itemType": "feature"}]}),
+                          (gone.dir / "order.json", {"items": self.items[:1]})):
+            f.write_text(json.dumps({**json.loads(f.read_text()), **change}))
+        undo = json.loads((gone.dir / "undo.json").read_text())
+        undo["scripts"] = [s for s in undo["scripts"] if s["name"] == "one.rs"]
+        (gone.dir / "undo.json").write_text(json.dumps(undo))
+        return order, gone
+
+    def test_the_listing_an_earlier_remove_left_without_a_record(self):
+        order, gone = self.removed_whole()
+        last = self.remove("two")
+        self.has()
+        self.assertNotIn("kept", last.report["verdict"])
+        self.undo(last)
+        self.undo(gone)
+        self.has("one", "two")
+        self.assertEqual(self.status(order), "adopted")
+
+    def test_updating_the_listing_an_earlier_remove_left(self):
+        self.removed_whole()
+        v2 = self.listing_commit("two", "// engine two, v2\n")
+        git(self.listings, "checkout", "-q", "-b", "alone", self.base)
+        v2 = self.listing_commit("two", "// engine two, v2\n")
+        self.change("update", self.item("two", [self.TWO, self.code(v2)], basePieces=[self.TWO, self.code(self.c2)]), automatic=True)
+        self.has("two")
+        self.assertEqual(self.state()[1]["two.rs"], self.ADAPTED["source"])
 
 
 class CacheTests(BoxCase):

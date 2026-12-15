@@ -1101,7 +1101,8 @@ class Run:
         self.report.update({"status": status, "message": message})
         self.save("report.json", self.report)
         self.save("status.json", {"order": self.id, "short": self.short, "status": status, "message": message,
-                                  "kind": order_kind(self.order), "supersededBy": self.report.get("supersededBy"), "at": now(), "pid": os.getpid(), "branch": self.report.get("branch"),
+                                  "kind": order_kind(self.order), "supersededBy": self.report.get("supersededBy"),
+                                  "removed": self.report.get("removed"), "at": now(), "pid": os.getpid(), "branch": self.report.get("branch"),
                                   "worktree": str(self.worktree), "title": order_title(self.order),
                                   "items": [{"itemType": i.get("itemType"), "slug": i.get("slug"), "title": i.get("title"),
                                              "revision": item_revision(i)} for i in self.order.get("items") or []],
@@ -2463,12 +2464,19 @@ def apply_commits(run, plan_):
             if code:
                 git(wt, "fetch", "-q", "--no-tags", remote)
             for sha in [*(p.get("dependsOn") or []), *(p.get("commitShas") or [])]:
-                if sha not in [t[0] for t in todo]:
-                    todo.append((sha, item["slug"], p))
-    for n, (sha, slug, p) in enumerate(todo):
-        rec = {"item": slug, "sha": sha}
+                same = next((t for t in todo if t[0] == sha), None)
+                if same:
+                    same[1].append(item["slug"])  # two listings bring it: it is both's
+                else:
+                    todo.append((sha, [item["slug"]], p))
+    for n, (sha, slugs, p) in enumerate(todo):
+        rec = {"item": slugs[0], "items": list(dict.fromkeys(slugs)), "sha": sha}
         if already_in(wt, sha):
             rec["skipped"] = "already in this box"
+            mine = commit_paths(wt, sha) or set()
+            for a in applied:  # maybe in by way of another listing's commit, which this listing then needs too
+                if a.get("as") and mine & (commit_paths(wt, a["as"]) or set()):
+                    a["items"] = list(dict.fromkeys([*a["items"], *slugs]))
             applied.append(rec)
             run.log(f"commit {sha[:10]} is already in this box; skipped")
             continue
@@ -3171,28 +3179,247 @@ def same_listing(a, b):
     return a.get("slug") == b.get("slug") and (a.get("itemType") or "feature") == (b.get("itemType") or "feature")
 
 
-def listing_runs(box, item, exclude=None):
-    """Local runs whose orders put this listing in the box and are still in it (its install, then updates), oldest first."""
+def listing_key(item):
+    return f"{item.get('itemType') or 'feature'}:{item.get('slug')}"
+
+
+def unit_keys(pieces):
+    """The names of what pieces put in a box: settings-side units as piece_units names them, and `commits` for code."""
+    pieces = [p for p in pieces or [] if isinstance(p, dict)]
+    return (set(piece_units([{**p, "source": p.get("source") or ""} if p.get("kind") == "script" else p for p in pieces])[0])
+            | ({"commits"} if commit_shas(pieces) else set()))
+
+
+def box_runs(box, exclude=None):
+    """(run folder, status, undo record) of every order that went into this box and was not undone, oldest first."""
     out = []
     for f in box.runs.glob("*/status.json"):
-        if exclude is not None and f.parent == exclude:
-            continue
-        s = read_json_file(f) or {}
-        u = read_json_file(f.parent / "undo.json") or {}
-        if s.get("status") == "adopted" and u.get("mode") != "remove" and any(same_listing(i, item) for i in s.get("items") or []):
-            out.append((u.get("adoptedAt") or "", f.parent))
-    return [d for _, d in sorted(out)]
+        s, u = read_json_file(f) or {}, read_json_file(f.parent / "undo.json") or {}
+        if f.parent != exclude and u and s.get("status") in ("adopted", "removed"):
+            out.append((u.get("adoptedAt") or "", str(f.parent), f.parent, s, u))
+    return [(d, s, u) for _, _, d, s, u in sorted(out, key=lambda x: x[:2])]
+
+
+def taken_out(box, d, s=None):
+    """{listing key: the remove order that took it out} of one order in the box. Removes from before records were kept per
+    listing marked the whole order: which listings those took out is in the remove's own record."""
+    s = s or read_json_file(d / "status.json") or {}
+    if isinstance(s.get("removed"), dict):
+        return s["removed"]
+    if s.get("status") != "removed":
+        return {}
+    out = {}
+    for f in box.runs.glob("*/undo.json"):
+        u, r = read_json_file(f) or {}, read_json_file(f.parent / "status.json") or {}
+        if u.get("mode") == "remove" and r.get("status") in ("adopted", "adopting", "undoing") and d.name in (u.get("owners") or []):
+            out.update({listing_key(i): f.parent.name for i in r.get("items") or []})
+    return out or {listing_key(i): "" for i in s.get("items") or []}
+
+
+def planned_code(d, slug):
+    """The commit pieces of one listing that an order's plan has in the box, or None when the plan doesn't say."""
+    mine = planned_item(read_json_file(d / "plan.json") or {}, {"slug": slug})
+    if isinstance(mine.get("code"), list):
+        return mine["code"]
+    return [p for p in mine.get("pieces") or [] if p.get("kind") == "commits"] if mine else None
+
+
+def final_pieces(d):
+    """The settings-side pieces an order put in the box, each with its listing's slug, or None without a record. An order
+    of one listing from before the record was kept still has the files it went in from (`pieces/`)."""
+    final = read_json_file(d / "pieces.final.json")
+    if isinstance(final, list):
+        return final
+    slugs, rows = [i.get("slug") for i in (read_json_file(d / "status.json") or {}).get("items") or []], read_json_file(d / "pieces/settings.json")
+    if len(slugs) != 1 or not isinstance(rows, list):
+        return None
+    out = []
+    for p in (p for p in rows if isinstance(p, dict)):
+        f = d / "pieces/scripts" / str(p.get("name"))
+        if p.get("kind") == "script" and not (SCRIPT_RE.match(str(p.get("name"))) and f.is_file()):
+            return None
+        out.append({**p, "item": slugs[0], **({"source": f.read_text()} if p.get("kind") == "script" else {})})
+    return out
+
+
+def brought_nothing(d, s, slug):
+    """Whether an install left this listing out whole, by its record (False when there is none to go by)."""
+    final = final_pieces(d)
+    return (s.get("kind") in (None, "install") and isinstance(final, list) and not any(p.get("item") == slug for p in final)
+            and not planned_code(d, slug))
+
+
+def listing_runs(box, item, exclude=None):
+    """Local runs whose orders put this listing in the box and are still in it (its install, then updates), oldest first."""
+    key = listing_key(item)
+    return [d for d, s, u in box_runs(box, exclude) if u.get("mode") != "remove" and key in map(listing_key, s.get("items") or [])
+            and key not in taken_out(box, d, s) and not brought_nothing(d, s, item.get("slug"))]
+
+
+def not_in_box(box, item, exclude=None):
+    """Why this listing isn't in the box although an order for it went in, or None (then nothing here knows of it)."""
+    why = None
+    for d, s, u in box_runs(box, exclude):
+        if u.get("mode") != "remove" and listing_key(item) in map(listing_key, s.get("items") or []):
+            why = "it was taken out" if listing_key(item) in taken_out(box, d, s) else "your note left it out when it was checked out"
+    return why
+
+
+def installed_code(item, owners):
+    """The listing's own commits that are in the box: its latest order that brought or changed code says which."""
+    for d in reversed(owners):
+        code = planned_code(d, item.get("slug"))
+        if code or (code is not None and ((read_json_file(d / "units.json") or {}).get("codeChange") or "code" in planned_item(
+                read_json_file(d / "plan.json") or {}, item))):
+            return code
+    return []
 
 
 def installed_pieces(item, owners):
     """The pieces this box really installed for a listing (its latest run's final pieces), or None without a record."""
-    final = read_json_file(owners[-1] / "pieces.final.json") if owners else None
+    final = final_pieces(owners[-1]) if owners else None
     if final is None:
         return None
-    pieces = [{k: v for k, v in p.items() if k != "item"} for p in final if p.get("item") == item.get("slug")]
-    plan_ = read_json_file(owners[-1] / "plan.json") or {}
-    return pieces + [p for it in plan_.get("items") or [] if it.get("slug") == item.get("slug")
-                     for p in it.get("pieces") or [] if p.get("kind") == "commits"]
+    return [{k: v for k, v in p.items() if k != "item"} for p in final if p.get("item") == item.get("slug")] + installed_code(item, owners)
+
+
+def held_units(box, going, exclude=None):
+    """Units that listings outside `going` (keys) have in the box too: taking one listing out leaves those."""
+    others = {listing_key(i): i for _, s, u in box_runs(box, exclude) if u.get("mode") != "remove" for i in s.get("items") or []}
+    return {k for key, i in others.items() if key not in going for k in unit_keys(installed_pieces(i, listing_runs(box, i, exclude)) or [])}
+
+
+def owners_of(v):
+    return [v] if isinstance(v, str) else [x for x in v or [] if isinstance(x, str)]
+
+
+def commit_paths(repo, sha):
+    code, out = git(repo, "diff", "--name-only", "-z", "--end-of-options", f"{sha}^", sha)
+    return None if code else {x for x in out.split("\0") if x}
+
+
+RUNNER_COMMIT_RE = re.compile(r"(Adapt|Fixes from verifying) store order |Take out .+ as it was$")  # made by a checkout, not by a listing
+
+
+def commit_owners(repo, commits, said, slugs):
+    """{sha: the listings it belongs to} for an order's commits. `said` has those a listing's own list made. An adaptation
+    is one listing's when it only touches files that listing's commits alone touch, else everybody's: nobody can tell."""
+    if len(slugs) < 2:
+        return {c: list(slugs) for c in commits}
+    paths = {c: commit_paths(repo, c) for c in commits}
+    sure = {c: [s for s in owners_of(said.get(c)) if s in slugs] for c in commits}
+    sure = {c: who for c, who in sure.items() if who and not RUNNER_COMMIT_RE.match(git(repo, "log", "-1", "--format=%s", "--end-of-options", c)[1])}
+    out = {}
+    for c in commits:
+        touch = {s for o, who in sure.items() if (paths[o] or set()) & (paths[c] or set()) for s in who}
+        alone = len(touch) == 1 and paths[c] and paths[c] <= {x for o, who in sure.items() if set(who) == touch for x in paths[o] or ()}
+        out[c] = sure.get(c) or (list(touch) if alone else list(slugs))
+    return out
+
+
+def commit_id(repo, sha):
+    return git(repo, "log", "-1", "--format=%an%x00%ae%x00%at%x00%B", "--end-of-options", sha)[1]
+
+
+def follow_rebase(run, before, after):
+    """`commitItems` under the shas a rebase gave the branch's commits."""
+    old, said = [(commit_id(run.worktree, c), c) for c in before], run.report.get("commitItems") or {}
+    for c in after:
+        hit = next((o for o in old if o[0] == commit_id(run.worktree, c)), None)
+        if hit:
+            old.remove(hit)
+            if hit[1] in said:
+                said = {**said, c: said[hit[1]]}
+    run.report["commitItems"] = said
+
+
+def record_listings(run, base):
+    """What went into the box, per listing (listings.json): what each published, and whose each commit of the branch is.
+    The commits stay reachable, so that one listing's code can come out later."""
+    plan_, out = run.load("plan.json") or {}, {}
+    for it in run.order.get("items") or []:
+        pkg = item_package(it, str(run.report.get("baseCommitSha") or ""))
+        out[listing_key(it)] = {"slug": it.get("slug"), "noted": noted(run.order, it),
+                                "published": sorted(unit_keys((pkg["variant"] or {}).get("pieces") or pkg["pieces"]))}
+    final = load_pieces(run)
+    slugs = [it.get("slug") for it in run.order.get("items") or []
+             if any(p.get("item") == it.get("slug") for p in final) or planned_code(run.dir, it.get("slug"))]
+    commits = branch_commits(run.box.repo, base, run.branch)
+    whose = commit_owners(run.box.repo, commits, run.report.get("commitItems") or {}, slugs or [i["slug"] for i in plan_.get("items") or []][:1])
+    if commits:
+        git(run.box.repo, "update-ref", f"refs/store-code/{order_key(run)}", commits[-1])
+    run.save("listings.json", {**out, "commits": [{"sha": c, "items": whose[c]} for c in commits]})
+
+
+def order_commits(box, d, sha):
+    """Whose each commit of an adopted order is, oldest first: [{sha, items}]. From its record; for an order from before
+    there was one, from its branch; with neither, its one commit on main (`sha`) counts as its listings' with code."""
+    def there(commits):
+        return all(git(box.repo, "cat-file", "-e", f"{safe_sha(c['sha'])}^{{commit}}")[0] == 0 for c in commits)
+    kept = (read_json_file(d / "listings.json") or {}).get("commits")
+    if isinstance(kept, list) and there(kept):
+        return kept
+    order, rep = read_json_file(d / "order.json") or {}, read_json_file(d / "report.json") or {}
+    s = read_json_file(d / "status.json") or {}
+    slugs = [i.get("slug") for i in s.get("items") or [] if not brought_nothing(d, s, i.get("slug"))]
+    with_code = [x for x in slugs if planned_code(d, x)]
+    base, branch = rep.get("rebasedOntoEngineSha") or rep.get("baseCommitSha"), f"store/checkout-{d.name}"
+    if kept is None and base and SHA_RE.match(str(base)) and git(box.repo, "rev-parse", "-q", "--verify", f"refs/heads/{branch}^{{tree}}")[0] == 0:
+        commits = branch_commits(box.repo, base, branch)
+        said = {c: owners_of(v) for c, v in (rep.get("commitItems") or {}).items()}
+        for i in ((read_json_file(d / "apply.json") or {}).get("result") or {}).get("items") or []:
+            for c in commits:
+                if isinstance(i, dict) and any(isinstance(r, str) and ref_names(r, f"commit:{c}") for r in i.get("pieces") or []):
+                    said.setdefault(c, []).append(i.get("slug"))
+        if commits:
+            whose = commit_owners(box.repo, commits, said, with_code or slugs)
+            return [{"sha": c, "items": whose[c]} for c in commits]
+    return [{"sha": sha, "items": with_code or slugs}]
+
+
+def code_is_out(box, key):
+    """Whether a remove order that is still in effect took out all of this order's code (or all that was left of it)."""
+    return any(u.get("mode") == "remove" and any(x.get("key") == key and ("take" not in x or x.get("whole")) for x in u.get("dropped") or [])
+               for _, _, u in box_runs(box))
+
+
+def code_part(box, d, sha, key, going):
+    """What of an order's commit (`sha` on main) goes when the listings in `going` (keys) do: None when none of it is
+    theirs; {sha, key} for all of it; else with `take`, the commits to revert, oldest first. With `whole` nothing of the
+    order is left after it, and `also` names the commits of earlier removes that can go off main with it. `shared`
+    names the listings that stay and share a commit with one that goes."""
+    s = read_json_file(d / "status.json") or {}
+    slug_of = {listing_key(i): i.get("slug") for i in s.get("items") or []}
+    gone = {slug_of[k] for k in taken_out(box, d, s) if k in slug_of}
+    going = {slug_of[k] for k in going if k in slug_of}
+    stay = [x for x in slug_of.values() if x not in gone | going and not brought_nothing(d, s, x)]
+    if not stay and not gone:
+        return {"sha": sha, "key": key}
+    if git(box.repo, "diff", "--quiet", "--end-of-options", f"{sha}^", sha)[0] == 0:
+        return None if stay else {"sha": sha, "key": key}
+    commits = order_commits(box, d, sha)
+    still = [c for c in commits if not set(c["items"]) <= gone]
+    take = [c for c in still if not stay or set(c["items"]) <= gone | going]
+    shared = sorted({x for c in still if c not in take and set(c["items"]) & going for x in c["items"] if x in stay})
+    if shared:
+        return {"sha": sha, "key": key, "shared": shared}
+    if stay:
+        return {"sha": sha, "key": key, "take": [c["sha"] for c in take]} if take else None
+    if len(still) == len(commits):
+        return {"sha": sha, "key": key}
+    also = {}
+    for _, _, u in box_runs(box):
+        if u.get("mode") == "remove" and u.get("how") == "reverted" and any(x.get("key") == key for x in u.get("dropped") or []):
+            for k in (u.get("orderId"), *(x.get("key") for x in u.get("dropped") or [] if "take" not in x)):
+                c = find_stack_commit(box, k or "") if k != key else None
+                if c:
+                    also[k] = {"sha": c, "key": k}
+    return {"sha": sha, "key": key, "take": [c["sha"] for c in take], "whole": True, "also": list(also.values())}
+
+
+def slug_titles(box, d, slugs):
+    s = read_json_file(d / "status.json") or {}
+    return ", ".join(clean_text(i.get("title") or i.get("slug"), 80) for i in s.get("items") or [] if i.get("slug") in slugs)
 
 
 def with_sources(pieces):
@@ -3245,6 +3472,14 @@ def carry_adaptations(installed, old, new):
     return out, hard
 
 
+def without_empty(value):
+    """A settings value without the objects that hold nothing (an empty one would count as a setting), or None."""
+    if not isinstance(value, dict):
+        return value
+    kept = {k: x for k, x in ((k, without_empty(v)) for k, v in value.items()) if x is not None}
+    return kept or None
+
+
 def pieces_from_units(pieces, units):
     """The listing's pieces rewritten to hold these unit values (dropped where a unit is gone, added where new)."""
     out = []
@@ -3270,7 +3505,9 @@ def pieces_from_units(pieces, units):
                     parent.pop(path[-1], None)
                 else:
                     parent[path[-1]] = v
-            out.append({**p, "value": root.get("state") or {} if k == "state_defaults" else root})
+            root = without_empty(root) or {}
+            if root:
+                out.append({**p, "value": root.get("state") or {} if k == "state_defaults" else root})
         else:
             out.append(p)
     have = piece_units(out)[0]
@@ -3290,6 +3527,13 @@ def pieces_from_units(pieces, units):
     return out
 
 
+def shared_code(box, d, shared, title, why=""):
+    """Why one listing's code can't come out of an order on its own."""
+    others, order = slug_titles(box, d, shared), clean_text((read_json_file(d / "status.json") or {}).get("title") or "its order", 160)
+    return (f"{title}'s engine code can't be taken out on its own: {others or 'another listing'}, from the same order, shares it"
+            f"{f' ({why})' if why else ''}. Undo that order ({order}) to take out all of it. Nothing in your box changed.")
+
+
 def plan_change(run):
     """The plan for an update or remove order, made without an agent: per listing, the merge base (what this box
     installed, else the store's basePieces), the new pieces, and the earlier commits to take out."""
@@ -3298,10 +3542,16 @@ def plan_change(run):
     core = box.core_sha()
     base_all, theirs_all, listed_all, kinds, unit_items, restore, owners_all, items, refused = {}, {}, {}, {}, {}, {}, [], [], []
     code_change, own_hard, prune, carried = False, [], [], []
+    asked = {listing_key(i) for i in order.get("items") or []}
+    held, going, missing = held_units(box, asked, run.dir), {}, []
     for it in order.get("items") or []:
         title = clean_text(it.get("title") or it.get("slug"), 120)
         owners = listing_runs(box, it, exclude=run.dir)
-        installed = installed_pieces(it, owners)
+        absent = not owners and not_in_box(box, it, exclude=run.dir)
+        if absent and kind == "update":
+            missing.append(f"{title} is not in your box ({absent})")
+            continue
+        installed = [] if absent else installed_pieces(it, owners)
         source = it.get("basePieces") if kind == "update" else (it.get("install") or {}).get("pieces")
         try:
             listed = with_sources(checked_pieces(source or [], refused, f"{title}: ")) if source and (kind == "update" or installed is None) else None
@@ -3323,10 +3573,13 @@ def plan_change(run):
             listed_all.update(piece_units(listed)[0] if listed is not None else bu)
             theirs = pieces_from_units(theirs, target)
             tu, tk = piece_units(theirs)
-            code = commit_shas(theirs) != commit_shas(base)
+            code = commit_shas(theirs) not in (commit_shas(base), *([commit_shas(listed)] if listed else []))
+            now_code = [p for p in (theirs if code else base) if p.get("kind") == "commits"]
             pieces, checks = [p for p in theirs if p.get("kind") != "commits" or code], pkg["behaviorChecks"]
+            bu = {k: v for k, v in bu.items() if k in tu or k not in held}
         else:
-            tu, tk, code, pieces, checks = {}, {}, bool(commit_shas(base)), [], []
+            bu = {k: v for k, v in bu.items() if k not in held}  # another listing has it in the box too
+            tu, tk, code, pieces, checks, now_code = {}, {}, bool(commit_shas(base)), [], [], []
             recorded = [c for d in owners for c in (read_json_file(d / "undo.json") or {}).get("changes") or []
                         if c.get("kind") in ("leaf", "leaf_remove") and isinstance(c.get("path"), list)]
             for key in (k for k in bu if k.startswith("leaf:")):
@@ -3347,23 +3600,33 @@ def plan_change(run):
         kinds.update({**bk, **tk})
         unit_items.update({k: title for k in [*bu, *tu]})
         owners_all += [d for d in owners if d not in owners_all]
-        code_change = code_change or code
-        items.append({"slug": it.get("slug"), "title": title, "pieces": pieces, "checks": checks})
+        code_change = code_change or (code and kind == "update")
+        if code or kind == "remove":
+            for d in owners:
+                going.setdefault(d, set()).add(listing_key(it))
+        items.append({"slug": it.get("slug"), "title": title, "pieces": pieces, "checks": checks, "code": now_code})
+    if missing and not items:
+        run.fail(f"{'; '.join(missing)}, so there is nothing to update. Check it out in the store to get it. Nothing in your box changed.")
     for r in refused:
         if r not in run.refused:
             run.refused.append(r)
     drops = []
-    for d in owners_all:  # a remove drops every commit the listing's orders made (adaptations too); an update only on new code
+    for d in sorted(going, key=owners_all.index):  # its earlier code: its part of each order that brought some
         u = read_json_file(d / "undo.json") or {}
-        sha = find_stack_commit(box, u.get("orderId") or "") if u.get("mode") == "stack" else None
+        key = u.get("orderId") or ""
+        if code_is_out(box, key):
+            continue
+        sha = find_stack_commit(box, key) if u.get("mode") == "stack" else None
         merge = u.get("mergeCommitSha") or u.get("mergeCommit")
-        legacy_code = not sha and merge and git(box.repo, "diff", "--quiet", f"{merge}^1", merge)[0] != 0
-        if (code_change or kind == "remove") and legacy_code:
+        if not sha and merge and git(box.repo, "diff", "--quiet", f"{merge}^1", merge)[0] != 0:
             run.fail(f"{order_title(order)} went into your box before store orders were kept as a patch stack, so its code "
                      "can't be taken out on its own. Undo it by hand, then try again. Nothing in your box changed.")
-        if sha and (code_change or kind == "remove"):
-            drops.append({"sha": sha, "key": u["orderId"]})
-            code_change = code_change or git(box.repo, "diff", "--quiet", f"{sha}^", sha)[0] != 0
+        part = code_part(box, d, sha, key, going[d]) if sha else None
+        if part and "shared" in part:
+            run.fail(shared_code(box, d, part["shared"], order_title(order)))
+        if part:
+            drops.append(part)
+            code_change = code_change or bool(part.get("take")) or ("take" not in part and git(box.repo, "diff", "--quiet", f"{sha}^", sha)[0] != 0)
     keys = set(base_all) | set(theirs_all if kind == "update" else restore)
     ours = ours_units(box.settings, keys)
     conflicts = []
@@ -3381,58 +3644,82 @@ def plan_change(run):
     titles = ", ".join(i["title"] for i in items)
     plan_ = {"summary": (f"Update {titles}" if kind == "update" else f"Remove {titles}"), "kind": kind, "items": items,
              "steps": [{"action": unit_words(k), "why": "you changed it in your box; merged by an agent"} for k in conflicts]}
+    if missing:
+        plan_["summary"] += f" ({'; '.join(missing)})"
     run.save("plan.json", plan_)
     run.set("plan_ready", plan_["summary"], plan={"summary": plan_["summary"], "steps": plan_["steps"]})
     return plan_
 
 
-def revert_in_worktree(run, shas, what):
-    """The checkout worktree without these earlier commits (reverted on top of main, so it still descends from it)."""
-    wt = run.worktree
-    for sha in reversed(shas):
-        code, out = git(wt, "revert", "--no-commit", "--end-of-options", sha)
-        if code:
-            conflicts = unmerged(wt)
-            git(wt, "revert", "--abort")
-            git(wt, "reset", "-q", "--hard")
-            return f"conflicts in {', '.join(conflicts[:4])}" if conflicts else (out.strip().splitlines() or ["revert failed"])[-1][:200]
-    git(wt, "commit", "-q", "--allow-empty", "-m", f"Take out {what} as it was")
+def revert_parts(wt, box, parts, tip):
+    """Reverts orders' commits (or the parts `take` names) in a worktree, newest first, without committing. Returns why not."""
+    depth = {d["sha"]: int(git(box.repo, "rev-list", "--count", "--end-of-options", f"{d['sha']}..{tip}")[1].strip() or 0) for d in parts}
+    for d in sorted(parts, key=lambda d: depth[d["sha"]]):
+        for sha in reversed(d.get("take", [d["sha"]])):
+            code, out = git(wt, "revert", "--no-commit", "--end-of-options", sha)
+            if code:
+                conflicts = unmerged(wt)
+                git(wt, "revert", "--abort")
+                git(wt, "reset", "-q", "--hard")
+                return f"conflicts in {', '.join(conflicts[:4])}" if conflicts else (out.strip().splitlines() or ["revert failed"])[-1][:200]
     return None
 
 
-def plan_drop(box, shas, run):
-    """Your main without these stack commits, made in the stack worktree (main does not move): what sits above them is
-    replayed, as undo does; under commits of yours one commit reverts them instead. Returns (sha, how, why)."""
+def revert_in_worktree(run, parts, what):
+    """The checkout worktree without this earlier code (reverted on top of main, so it still descends from it)."""
+    why = revert_parts(run.worktree, run.box, parts, run.box.core_sha())
+    if not why:
+        git(run.worktree, "commit", "-q", "--allow-empty", "-m", f"Take out {what} as it was")
+    return why
+
+
+def plan_drop(box, parts, message):
+    """Your main without these orders' commits, made in the stack worktree (main does not move). Whole orders are dropped
+    and what sits above them replayed, as undo does. Under commits of yours, or when only a listing's part of an order
+    goes, one commit reverts them instead. Returns (sha, how, why, the commits dropped or the parts reverted)."""
     tip = git(box.repo, "rev-parse", "HEAD")[1].strip()
-    depth = {s_: int(git(box.repo, "rev-list", "--count", f"{s_}..{tip}")[1].strip() or 0) for s_ in shas}
-    lowest = max(shas, key=depth.get)
-    above = git(box.repo, "rev-list", "--reverse", "--end-of-options", f"{lowest}..{tip}")[1].split()
     ours, wt = adopted_orders(box), stack_worktree(box)
     for op in ("cherry-pick", "revert"):
         git(wt, op, "--abort")
     git(wt, "reset", "-q", "--hard")
-    if all(c in shas or commit_order(box, c) in ours for c in above):
-        git(wt, "checkout", "-q", "--detach", "--end-of-options", f"{lowest}^")
-        for c in above:
-            if c in shas:
-                continue
-            code, out = git(wt, "cherry-pick", "--allow-empty", "--keep-redundant-commits", "--end-of-options", c)
-            if code:
-                conflicts = unmerged(wt)
-                git(wt, "cherry-pick", "--abort")
-                title = order_title_of(box, commit_order(box, c))
-                return None, None, f"{title or 'an order put in after it'} changed the same lines ({', '.join(conflicts[:4]) or 'cherry-pick failed'}); undo that one first"
-        return git(wt, "rev-parse", "HEAD")[1].strip(), "dropped", None
-    git(wt, "checkout", "-q", "--detach", tip)
-    for s_ in sorted(shas, key=depth.get):
-        code, out = git(wt, "revert", "--no-commit", "--end-of-options", s_)
-        if code:
-            conflicts = unmerged(wt)
-            git(wt, "revert", "--abort")
-            return None, None, f"your main changed the same lines since ({', '.join(conflicts[:4]) or 'revert failed'})"
-    git(wt, "commit", "-q", "--allow-empty", "-m",
-        f"Remove {order_title(run.order)} (store order {run.short})\n\n{STACK_TRAILER}: {order_key(run)}\n")
-    return git(wt, "rev-parse", "HEAD")[1].strip(), "reverted", None
+    piecewise = any("take" in d for d in parts)
+
+    def reverted():
+        git(wt, "checkout", "-q", "--detach", tip)
+        if not any(d.get("take", [d["sha"]]) for d in parts):
+            return tip, None
+        why = revert_parts(wt, box, parts, tip)
+        if not why:
+            git(wt, "commit", "-q", "--allow-empty", "-m", message)
+        return (None, why) if why else (git(wt, "rev-parse", "HEAD")[1].strip(), None)
+    by_parts = reverted() if piecewise else None
+    if by_parts and by_parts[1]:
+        return None, None, f"your main changed the same lines since ({by_parts[1]})", []
+    if all("take" not in d or d.get("whole") for d in parts):
+        drop = {x["sha"]: x["key"] for d in parts for x in [d, *(d.get("also") or [])]}
+        depth = {c: int(git(box.repo, "rev-list", "--count", f"{c}..{tip}")[1].strip() or 0) for c in drop}
+        lowest = max(drop, key=depth.get)
+        above = git(box.repo, "rev-list", "--reverse", "--end-of-options", f"{lowest}..{tip}")[1].split()
+        if all(c in drop or commit_order(box, c) in ours for c in above):
+            git(wt, "checkout", "-q", "--detach", "--end-of-options", f"{lowest}^")
+            why = None
+            for c in (c for c in above if c not in drop):
+                if git(wt, "cherry-pick", "--allow-empty", "--keep-redundant-commits", "--end-of-options", c)[0]:
+                    conflicts = unmerged(wt)
+                    git(wt, "cherry-pick", "--abort")
+                    title = order_title_of(box, commit_order(box, c))
+                    why = f"{title or 'an order put in after it'} changed the same lines ({', '.join(conflicts[:4]) or 'cherry-pick failed'}); undo that one first"
+                    break
+            new = git(wt, "rev-parse", "HEAD")[1].strip()
+            # Once a part was reverted, dropping every commit has to come to the same thing as reverting the rest.
+            if not why and (not by_parts or git(box.repo, "diff", "--quiet", by_parts[0], new)[0] == 0):
+                return new, "dropped", None, [{"sha": c, "key": drop[c]} for c in sorted(drop, key=depth.get, reverse=True)]
+            if not by_parts:
+                return None, None, why, []
+    new, why = by_parts or reverted()
+    if why:
+        return None, None, f"your main changed the same lines since ({why})", []
+    return new, "reverted" if new != tip else None, None, parts
 
 
 def put_back_code(box, run, undo):
@@ -3471,6 +3758,25 @@ def mark_runs(box, names, **fields):
             if d is not None:
                 d.update(fields)
                 write_json(f, d)
+
+
+def mark_removed(box, run, owners):
+    """Marks this remove's listings as out in the orders that brought them; an order with nothing left in is `removed`."""
+    for n in owners:
+        s = read_json_file(box.runs / n / "status.json") or {}
+        gone = {**taken_out(box, box.runs / n, s), **{listing_key(i): run.short for i in run.order.get("items") or []}}
+        gone = {k: v for k, v in gone.items() if k in map(listing_key, s.get("items") or [])}
+        left = [i for i in s.get("items") or [] if listing_key(i) not in gone and not brought_nothing(box.runs / n, s, i.get("slug"))]
+        mark_runs(box, [n], removed=gone, **({} if left else {"status": "removed", "message": f"Taken out of your box by store order {run.short}."}))
+
+
+def mark_back(box, run, owners):
+    """The undo of a remove: its listings are in again, whatever other removes took out stays out."""
+    for n in owners:
+        s = read_json_file(box.runs / n / "status.json") or {}
+        gone = {k: v for k, v in taken_out(box, box.runs / n, s).items() if v not in (run.short, "")}
+        mark_runs(box, [n], removed=gone or None, **({"status": "adopted", "message": "Back in your box: the store order that took it out was undone."}
+                                                     if s.get("status") == "removed" else {}))
 
 
 def change_report(run, adaptations=()):
@@ -3578,9 +3884,9 @@ def run_change(box, run, args):
     run.report["budget"] = run.budget.report()
     clean_build_folders(run)
     shutil.rmtree(run.shots, ignore_errors=True)
-    for f in [*run.agent_dir.glob("adapt-*.json"), *run.dir.glob("verify-*.json"), run.dir / "undo.json", run.dir / "box-build"]:
+    for f in [*run.agent_dir.glob("adapt-*.json"), *run.dir.glob("verify-*.json"), run.dir / "undo.json", run.dir / "listings.json", run.dir / "box-build"]:
         f.unlink(missing_ok=True)
-    for k in ("verified", "checks", "before", "after", "adaptations", "undo", "forcedUnits", "unitOutcomes", "verdict", "pendingChecks"):
+    for k in ("verified", "checks", "before", "after", "adaptations", "undo", "forcedUnits", "unitOutcomes", "verdict", "pendingChecks", "skipped"):
         run.report.pop(k, None)
     run.report["baseCommitSha"] = git(box.repo, "rev-parse", run_base(run))[1].strip()
     plan_ = plan_change(run)
@@ -3593,9 +3899,15 @@ def run_change(box, run, args):
         write_pieces(run, plan_)
     except RuntimeError as e:
         run.fail(str(e))
-    drops = [d["sha"] for d in saved.get("drops") or []]
+    drops = saved.get("drops") or []
     if drops:
         why = revert_in_worktree(run, drops, title)
+        part = next((d for d in drops if "take" in d and not d.get("whole")), None)
+        if why and part:
+            d = adopted_orders(box)[part["key"]]
+            going = {i.get("slug") for i in run.order.get("items") or []}
+            run.fail(shared_code(box, d, [i.get("slug") for i in (read_json_file(d / "status.json") or {}).get("items") or []
+                                          if i.get("slug") not in going and planned_code(d, i.get("slug"))], title, why))
         if why:
             run.fail(f"Could not take out the code {title} put in your box ({why}). Nothing in your box changed.")
     applied, failed = apply_commits(run, plan_) if kind == "update" else ([], [])
@@ -3658,14 +3970,15 @@ def adopt_remove(box, run, args):
         sha = find_stack_commit(box, d["key"])
         if not sha:
             run.fail(f"{order_title(run.order)}'s code is no longer in your agent-box main, so it was not taken out. Nothing in your box changed.")
-        dropped.append({"sha": sha, "key": d["key"]})
+        dropped.append({**d, "sha": sha, **({"also": [{**a, "sha": c} for a in d["also"] for c in [find_stack_commit(box, a["key"])] if c]} if "also" in d else {})})
     shas = [d["sha"] for d in dropped]
     paths = sorted({x for sha in shas for x in git(box.repo, "diff", "--name-only", "--end-of-options", f"{sha}^", sha)[1].splitlines() if x})
     lock = wait_for_box(run, paths, "adopting")
     rechecked = reverify(run) if shas else None
     run.set("adopting", "Taking it out of your box")
     pre = git(box.repo, "rev-parse", "HEAD")[1].strip()
-    new, how, why = plan_drop(box, shas, run) if shas else (pre, None, None)
+    new, how, why, dropped = plan_drop(box, dropped, f"Remove {order_title(run.order)} (store order {run.short})\n\n{STACK_TRAILER}: {order_key(run)}\n") \
+        if shas else (pre, None, None, [])
     if why:
         lock.close()
         run.fail(f"Could not take {order_title(run.order)}'s code out of your main: {why}. Nothing in your box changed.")
@@ -3677,7 +3990,7 @@ def adopt_remove(box, run, args):
     for sc in staged["scripts"]:
         if sc["existed"]:
             shutil.copy2(box.settings / "scripts" / sc["name"], backup / "scripts" / sc["name"])
-    for i, d in enumerate(dropped):  # dropped commits stay reachable (git gc) until the remove can no longer be undone
+    for i, d in enumerate(dropped if how == "dropped" else []):  # dropped commits stay reachable (git gc) until the remove can no longer be undone
         git(box.repo, "update-ref", f"refs/store-removed/{order_key(run)}/{i}", d["sha"])
     undo = {"mode": "remove", "phase": "prepared", "orderId": order_key(run), "mergeCommitSha": new, "previousMainSha": pre,
             "how": how, "dropped": dropped, "owners": saved.get("owners") or [], "settingsBackupPath": str(backup),
@@ -3720,7 +4033,7 @@ def cmd_run(box, run, args):
     run.set("applying", "Making your branch and applying the pieces", branch=run.branch)
     clean_build_folders(run)
     shutil.rmtree(run.shots, ignore_errors=True)
-    for f in [*run.agent_dir.glob("adapt-*.json"), *run.dir.glob("verify-*.json"), run.dir / "undo.json", run.dir / "box-build"]:
+    for f in [*run.agent_dir.glob("adapt-*.json"), *run.dir.glob("verify-*.json"), run.dir / "undo.json", run.dir / "listings.json", run.dir / "box-build"]:
         f.unlink(missing_ok=True)
     for k in ("verified", "checks", "before", "after", "adaptations", "undo", "pendingChecks", "skipped", "asPublished"):
         run.report.pop(k, None)
@@ -3745,7 +4058,7 @@ def cmd_run(box, run, args):
         applied, failed = [], []  # the branch has them, and commitItems from that round says whose they are
     else:
         applied, failed = apply_commits(run, plan_)
-        run.report["commitItems"] = {a["as"]: a["item"] for a in applied if a.get("as")}
+        run.report["commitItems"] = {a["as"]: a["items"] for a in applied if a.get("as")}
     has_scripts = any(p.get("kind") == "script" for it in plan_["items"] for p in it.get("pieces") or [])
     core, applied_at = run.report["baseCommitSha"], git(run.worktree, "rev-parse", "HEAD")[1].strip()
     applied_pieces, unapplied = pieces_digest(run), bool(failed or args.with_branch)
@@ -4179,16 +4492,14 @@ def branch_commits(repo, base, head="HEAD"):
 
 def result_items(run, plan_, pieces, bundle_id):
     """`result.items` (runner-contract.md, Review 3): the order's listings, each with the references of its pieces and of
-    its commits in the bundle. A commit no listing's own list made (an adaptation) goes to the listings with code that
-    have none yet, else to the first with code."""
+    its commits in the bundle. An adaptation that nobody can tie to one listing is in the entry of each that is in."""
     slugs = [it.get("slug") for it in run.order.get("items") or []]
     refs = {slug: list(dict.fromkeys(piece_refs([p for p in pieces if p.get("item") == slug]))) for slug in slugs}
     made = branch_commits(run.worktree, run.report.get("baseCommitSha")) if bundle_id and slugs else []
-    whose = run.report.get("commitItems") or {}
     code = [it["slug"] for it in plan_.get("items") or [] if it.get("slug") in refs and any(p.get("kind") == "commits" for p in it.get("pieces") or [])]
-    rest = [s for s in code if s not in {whose.get(c) for c in made}] or code[:1] or [s for s in slugs if refs[s]][:1] or slugs[:1]
+    whose = commit_owners(run.worktree, made, run.report.get("commitItems") or {}, [s for s in slugs if refs[s] or s in code] or slugs[:1])
     for sha in made:
-        for slug in [whose[sha]] if whose.get(sha) in refs else rest:
+        for slug in whose[sha]:
             refs[slug].append(f"commit:{sha}")
     return [{"slug": it["slug"], "itemType": it.get("itemType") or "feature",
              "pieces": short_refs(refs[it["slug"]], [r for s, rs in refs.items() if s != it["slug"] for r in rs], 500)}
@@ -4497,22 +4808,31 @@ def skip_refusal(order, result, cid, slug=None):
             continue
         if not noted(order, it):
             return "the buyer left no note that takes anything out"
-        inside, left = [u for u in named if u in have], [u for u in named if u not in have]
-        if not left:
-            return "every piece of its listing is in the result"
-        hit, known_all = covered(c, have, named)
-        if hit:
-            return f"it covers `{hit[:80]}`, which is in the result"
+        why = still_about(c, named, have)
+        if why:
+            return why
         if renamed:
             return f"the result has a piece the order does not ({renamed[0][:80]}), which could be the part it is about"
-        if known_all:
-            continue
-        text = plain_words(cid, c.get("title"), c.get("setup"), c.get("expect"))
-        hits = [u for u in inside if named[u] and plain_words(named[u]) in text]
-        if hits:
-            return f"it is about `{named[hits[0]][:80]}`, which is in the result"
-        if inside and not any(named[u] and plain_words(named[u]) in text for u in left):
-            return "it names no piece that was left out"
+    return None
+
+
+def still_about(check, named, have):
+    """Why a listing's check is about something that is in (`have`, named units), or None when it is only about pieces of
+    the listing (`named`) that are not."""
+    inside, left = [u for u in named if u in have], [u for u in named if u not in have]
+    if not left:
+        return "every piece of its listing is in the result"
+    hit, known_all = covered(check, have, named)
+    if hit:
+        return f"it covers `{hit[:80]}`, which is in the result"
+    if known_all:
+        return None
+    text = plain_words(check.get("id"), check.get("title"), check.get("setup"), check.get("expect"))
+    hits = [u for u in inside if named[u] and plain_words(named[u]) in text]
+    if hits:
+        return f"it is about `{named[hits[0]][:80]}`, which is in the result"
+    if inside and not any(named[u] and plain_words(named[u]) in text for u in left):
+        return "it names no piece that was left out"
     return None
 
 
@@ -4730,6 +5050,8 @@ def cmd_apply(box, run, args):
         send_fix(run, [{"item": slug, "id": "proof", "passed": False, "note": "No behavior check proves this listing: send one in checkDefs whose "
                         "covers name its pieces, or run one of the listing's own"} for slug in unproven],
                  f"The result from {runner_name} has no behavior check that proves {', '.join(map(str, unproven))}, so nothing proves it works")
+    run.report["commitItems"] = {c: [s for s, refs in brought.items() if any(ref_names(r, f"commit:{c}") for r in refs)]
+                                 for c in branch_commits(box.repo, base, head)}
     pending = [c["id"] for c in todo]
     plan_ = apply_plan(run, got, pieces, todo, brought)
     run.save("plan.json", plan_)
@@ -4971,6 +5293,7 @@ def reverify(run):
     if main_moved:
         n = git(box.repo, "rev-list", "--count", f"{rep.get('rebasedOntoEngineSha') or base}..{head}")[1].strip()
         run.set("adopting", f"Checks passed, but your agent-box main moved {n} commit(s) since; checking again on today's main")
+        before = branch_commits(wt, rep.get("rebasedOntoEngineSha") or base)
         code, out = git(wt, "rebase", head)
         if code:
             conflicts = unmerged(wt)
@@ -4979,6 +5302,7 @@ def reverify(run):
             run.fail(f"Checks passed, but your main moved since and the checkout no longer applies on top of it ({where}). "
                      "Nothing was adopted; Try again in the store runs it fresh on today's main.")
         rep["rebasedOntoEngineSha"] = head
+        follow_rebase(run, before, branch_commits(wt, head))
         ok, err = build(run)
         if not ok:
             last = err.strip().splitlines()[-1][:300] if err.strip() else "see build.log"
@@ -5159,6 +5483,7 @@ def cmd_adopt(box, run, args):
     for sc in staged["scripts"]:
         if sc["existed"]:
             shutil.copy2(box.settings / "scripts" / sc["name"], backup / "scripts" / sc["name"])
+    record_listings(run, pre)
     # Written before main moves: a run that dies from here on is finished or rolled back by the next poll (reap).
     undo = {"mode": "stack", "phase": "prepared", "orderId": order_key(run), "mergeCommitSha": commit, "previousMainSha": pre,
             "settingsBackupPath": str(backup), "repoPath": str(box.repo), "settingsDir": str(box.settings), **staged,
@@ -5204,7 +5529,7 @@ def finish_adopt(box, run, args, undo, lock, rechecked=None):
         mark_runs(box, [o for o in owners if not (read_json_file(box.runs / o / "status.json") or {}).get("supersededBy")],
                   supersededBy=run.short)
     elif kind == "remove":
-        mark_runs(box, owners, status="removed", message=f"Taken out of your box by store order {run.short}.")
+        mark_removed(box, run, owners)
         run.set("adopted", f"Out of your box: {order_title(run.order)}." + (f" ({rechecked})" if rechecked else "") + later + spent,
                 undo=undo, adoptedSha=undo["mergeCommitSha"])
         return
@@ -5225,8 +5550,55 @@ def later_adoption(box, run):
     return None
 
 
+def updated_by(box, run):
+    """The update order that replaced part of this one and is still in the box. One taken out since no longer counts."""
+    said = run.report.get("supersededBy")
+    if said and (read_json_file(box.runs / said / "status.json") or {}).get("status") not in ("removed", "undone"):
+        return said
+    return next((d.name for d, s, _ in box_runs(box, run.dir) if s.get("kind") == "update" and s.get("status") == "adopted"
+                 and run.dir.name in ((read_json_file(d / "units.json") or {}).get("owners") or [])), None)
+
+
+def remove_is_final(box, run, undo):
+    """Why a remove can't be undone any more, or None: the order it took a listing from was undone since, or another
+    remove took the rest of that order out, this one's commit with it."""
+    for n in undo.get("owners") or []:
+        s = read_json_file(box.runs / n / "status.json") or {}
+        if s.get("status") == "undone":
+            return f"the order it came from ({clean_text(s.get('title') or n, 160)}) was undone since. Check it out in the store to get it back."
+    if undo.get("how") == "reverted" and not find_stack_commit(box, undo["orderId"]):
+        later = next((s for _, s, u in box_runs(box, run.dir) if u.get("mode") == "remove" and u.get("how") == "dropped"
+                      and any(x.get("key") == undo["orderId"] for x in u.get("dropped") or [])), None)
+        return (f"{clean_text(later.get('title') or 'another listing', 160)}, from the same order, was removed after it. Undo that first."
+                if later else "its commit is not in your agent-box main any more.")
+    return None
+
+
+def without_removed(box, run, undo):
+    """An order's undo record without what its listings that were removed since had put in: that is out already."""
+    s = read_json_file(run.dir / "status.json") or {}
+    gone = taken_out(box, run.dir, s)
+    if not gone or undo.get("changes") is None:
+        return undo
+    final = final_pieces(run.dir) or []
+    slugs = {i.get("slug") for i in s.get("items") or [] if listing_key(i) in gone}
+    units = unit_keys([p for p in final if p.get("item") in slugs]) - unit_keys([p for p in final if p.get("item") not in slugs])
+
+    def out(c):
+        if c.get("kind", "").startswith("patch"):
+            return any(f"patch:{entry_id(e) or json.dumps(e, sort_keys=True)}" in units for e in (c.get("entry"), c.get("after"), c.get("before")) if e)
+        if c.get("kind") != "leaf":
+            return False
+        leaves = ["leaf:" + json.dumps([*c["path"], *p]) for p, _ in flatten_leaves(c["after"])] if isinstance(c["after"], dict) and c["after"] else []
+        return all(k in units for k in leaves or ["leaf:" + json.dumps(c["path"])])
+    here = box.settings / "scripts"
+    return {**undo, "changes": [c for c in undo["changes"] if not out(c)], "scripts": [
+        x for x in undo.get("scripts") or [] if f"script:{x['name']}" not in units or (x["existed"] and not (here / x["name"]).exists())]}
+
+
 def undo_settings_part(box, run, undo):
     """Takes back this order's settings edits and scripts, leaving anything changed since. Returns (undone, kept)."""
+    undo = without_removed(box, run, undo)
     backup, kept, undone = Path(undo.get("settingsBackupPath") or undo.get("settingsBackup")), [], []
     f = box.settings / "settings.jsonc"
     if undo.get("changes") is not None:
@@ -5264,8 +5636,21 @@ def take_out_code(box, run, undo):
             git(box.repo, "revert", "--abort")
             return None, (f"main changed the same lines since: {', '.join(conflicts[:4])}" if conflicts else (out.strip().splitlines() or [str(code)])[-1][:300])
         return "the code is reverted", None
+    if order_kind(run.order) != "remove" and code_is_out(box, undo["orderId"]):
+        return "its code was out already", None
     sha = find_stack_commit(box, undo["orderId"])
     tip = git(box.repo, "rev-parse", "HEAD")[1].strip()
+    s = read_json_file(run.dir / "status.json") or {}
+    part = code_part(box, run.dir, sha, undo["orderId"], set(map(listing_key, s.get("items") or []))) if order_kind(run.order) != "remove" else {}
+    if "take" in part:  # a listing of it was removed since: what is left of it goes
+        new, how, why, _ = plan_drop(box, [part], f"Undo {order_title(run.order)} (store order {run.short})")
+        if why:
+            return None, why
+        code, out = git(box.repo, "reset", "-q", "--keep", new)
+        if code:
+            return None, f"your uncommitted changes touch the same files ({(out.strip().splitlines() or [''])[-1][:200]})"
+        refresh_stack_shas(box)
+        return "its commit is gone from your main" if how == "dropped" else "the rest of its code is reverted", None
     above = git(box.repo, "rev-list", "--reverse", "--end-of-options", f"{sha}..{tip}")[1].split()
     ours = adopted_orders(box)
     if all(commit_order(box, c) in ours for c in above):
@@ -5293,8 +5678,13 @@ def cmd_undo(box, run, args):
         if run.store:  # tell the store, so its Undo is not left waiting on this box
             run.set(run.order.get("status") or "adopted", "Undo did not run: this box has no record of adopting this order")
         die(f"order {run.short} is {status or 'not run'}, not adopted here")
-    if run.report.get("supersededBy") and not resuming:
-        run.set("adopted", f"Undo is no longer offered: it was updated since (store order {run.report['supersededBy']}). Undo the update first.")
+    later = updated_by(box, run)
+    if later and not resuming:
+        run.set("adopted", f"Undo is no longer offered: it was updated since (store order {later}). Undo the update first.")
+        sys.exit(2)
+    why = None if resuming or undo.get("mode") != "remove" else remove_is_final(box, run, undo)
+    if why:
+        run.set("adopted", f"Undo is no longer offered: {why}")
         sys.exit(2)
     if resuming:
         lock, before, how = hold_lock(box), undo["undo"].get("before"), undo["undo"].get("how") or "the code is out"
@@ -5305,10 +5695,10 @@ def cmd_undo(box, run, args):
             paths = sorted({x for sha in shas for x in git(box.repo, "diff", "--name-only", "--end-of-options", f"{sha}^", sha)[1].splitlines() if x})
         elif undo.get("mode") == "stack":
             sha = find_stack_commit(box, undo["orderId"])
-            if not sha:
+            if not sha and not code_is_out(box, undo["orderId"]):
                 run.set("adopted", "Undo is no longer offered: this order's commit is not in your agent-box main any more.")
                 sys.exit(2)
-            paths = [x for x in git(box.repo, "diff", "--name-only", "--end-of-options", f"{sha}^", sha)[1].splitlines() if x]
+            paths = [x for x in git(box.repo, "diff", "--name-only", "--end-of-options", f"{sha}^", sha)[1].splitlines() if x] if sha else []
         else:  # merge records from before the patch stack: only the latest can go, by revert
             merge = undo.get("mergeCommitSha") or undo.get("mergeCommit")
             later = later_adoption(box, run)
@@ -5337,11 +5727,13 @@ def cmd_undo(box, run, args):
     undo["undo"]["phase"] = "done"
     run.save("undo.json", undo)
     owners = (run.load("units.json") or {}).get("owners") or []
+    if order_kind(run.order) != "remove":
+        git(box.repo, "update-ref", "-d", f"refs/store-code/{undo.get('orderId')}")
     if order_kind(run.order) == "update":
         mark_runs(box, [o for o in owners if (read_json_file(box.runs / o / "status.json") or {}).get("supersededBy") == run.short],
                   supersededBy=None)
     elif order_kind(run.order) == "remove":
-        mark_runs(box, owners, status="adopted", message="Back in your box: the store order that took it out was undone.")
+        mark_back(box, run, owners)
     after = git(box.repo, "rev-parse", "HEAD")[1].strip()
     ok, err, _ = rebuild(run, before or after, after, relaunch=not args.no_relaunch)
     lock.close()
