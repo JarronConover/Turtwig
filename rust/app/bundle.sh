@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Build the native app and this Mac's daemon in release mode and install the app as ~/Applications/a.box.app.
+# ABOX_TRIAL=1 (an install tried in a throwaway HOME): the app gets an id of its own and no abox:// links, so macOS never
+# takes it for the a.box in use.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -40,12 +42,16 @@ cat > "$app/Contents/Info.plist" << 'PLIST'
 </dict>
 </plist>
 PLIST
+if [ -n "${ABOX_TRIAL:-}" ]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.tj.agent-box.trial" -c "Delete :CFBundleURLTypes" "$app/Contents/Info.plist"
+fi
 # A real (even self-signed) signature lets macOS show its notifications and Dock badge; ad-hoc can't.
 identity=$(security find-identity -p codesigning 2> /dev/null | awk -F'"' '/Agent Box Local Signing/ {print $2; exit}')
 # allow-jit lets wasmtime compile scripts to machine code.
 codesign --force --sign "${identity:--}" --entitlements app/entitlements.plist "$app" > /dev/null 2>&1
 # Registers the abox:// scheme now, so the store's "Connect your box" link opens this app on first click.
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app" > /dev/null 2>&1 || true
+[ -n "${ABOX_TRIAL:-}" ] ||
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app" > /dev/null 2>&1 || true
 # A daemon an older updater built first, without the extensions the app now expects of it.
 ../bin/ext renew-daemon || true
 echo "installed $app"
