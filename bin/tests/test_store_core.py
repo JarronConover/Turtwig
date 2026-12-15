@@ -135,7 +135,7 @@ class CoreCase(base.BoxCase):
     def setUp(self):
         super().setUp()
         self.bin = self.tmp / "fake-bin"
-        (self.repo / "rust/app/default-settings.jsonc").write_text('{ "state": { "sidebar_open": true } }\n')
+        (self.repo / "rust/app/core-settings.jsonc").write_text('{ "state": { "sidebar_open": true } }\n')
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "a.box as it was before core")
         self.old = git(self.repo, "rev-parse", "HEAD")
@@ -1323,7 +1323,7 @@ class TestCopyTests(base.BoxCase):
     def setUp(self):
         super().setUp()
         root = base.BIN_DIR.parent
-        shutil.copy(root / "rust/app/default-settings.jsonc", self.repo / "rust/app/default-settings.jsonc")
+        shutil.copy(root / "rust/app/core-settings.jsonc", self.repo / "rust/app/core-settings.jsonc")
         shutil.copytree(root / "packages", self.repo / "packages", dirs_exist_ok=True)
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "core and its layers")

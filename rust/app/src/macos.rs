@@ -22,6 +22,10 @@ static MODERN: AtomicBool = AtomicBool::new(false);
 
 /** Notification Center throws for a bare binary; only an app bundle may use it. */
 fn bundled() -> bool {
+    // A test instance never asks for permission or posts a banner (main.rs, `background`).
+    if std::env::var("AGENT_BOX_BACKGROUND").is_ok_and(|v| v == "1") {
+        return false;
+    }
     std::env::current_exe().map(|p| p.to_string_lossy().contains(".app/Contents/MacOS/")).unwrap_or(false)
 }
 

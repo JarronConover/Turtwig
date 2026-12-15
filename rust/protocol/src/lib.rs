@@ -312,7 +312,7 @@ pub enum Call {
         #[serde(default)]
         meta: Option<Value>,
     },
-    /** Persist TJ's custom feature card order in the Quest Rail (empty vec resets to urgency order). */
+    /** Persist the person's own feature card order in the Quest Rail (empty vec resets to urgency order). */
     FactoryReorderFeatures {
         #[serde(default)]
         order: Vec<String>,
@@ -359,7 +359,7 @@ pub enum Call {
         #[serde(default)]
         owner: Option<String>,
     },
-    /** Flag (or clear) pending self-healed/rebuilt changes awaiting TJ's manual Load changes click. */
+    /** Flag (or clear) pending self-healed/rebuilt changes awaiting the person's click on Load changes. */
     FactorySetReload {
         pending: bool,
         #[serde(default)]

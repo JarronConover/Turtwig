@@ -106,7 +106,7 @@ pub fn label(id: &str) -> String {
 /** How other machines reach this one over ssh ("" when they can't). */
 pub fn ssh() -> String {
     if RESOLVED.read().unwrap().as_ref().is_some_and(|(_, v)| v.is_null()) {
-        return if here() == "box" { config::text("ssh_host", "coder.tj-agents") } else { String::new() };
+        return if here() == "box" { config::text("ssh_host", "") } else { String::new() };
     }
     get("ssh").and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
 }

@@ -61,7 +61,7 @@ def launch_block(feature):
     """Why this quest can't start a worker now, or None. Two workers on one leg are stopped by the claim in `_run`."""
     try:
         if feature in PAUSE_FILE.read_text().split():
-            return "TJ paused this quest. Don't launch or retry; end your pass."
+            return "The person paused this quest. Don't launch or retry; end your pass."
     except OSError:
         pass
     return None

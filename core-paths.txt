@@ -23,7 +23,6 @@
 /lib/
 /shim/
 /web/
-/mac/
 /docs/
 /scripts/store_orders.rs
 

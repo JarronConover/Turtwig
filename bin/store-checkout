@@ -143,8 +143,8 @@ FACTS = """Facts about this a.box core that fork code often gets wrong:
   (for example `Event::ChatLive`). Detect such dependencies, then adapt them to what core has, or drop that
   part with a stated reason. Never leave code gated on state core never sets.
 - A covered window stops drawing (and so publishes no row bounds) unless the app runs with
-  `GPUI_DRAW_OCCLUDED=1` on an engine that has the draw-covered change (branch tj/draw-covered until it is
-  on main). The test instance is launched with it.
+  `GPUI_DRAW_OCCLUDED=1` on an engine that has the draw-covered change (an older one may not). The test
+  instance is launched with it.
 - User scripts are `scripts/<name>.rs` in the settings dir, each with `fn init()`, compiled to wasm a few
   seconds after a change; compile errors and panics go to `problems.txt` in that settings dir. SETTINGS.md
   in the settings dir is the reference for settings, patch ops, actions and the script API (`ab::`)."""
@@ -6271,7 +6271,7 @@ def rebuild(run, old, new, relaunch):
             return False, out, what
         what.append("daemon")
         if relaunch:
-            sh(["pkill", "-f", "[a]gent-boxd run"])
+            sh([str(Path(__file__).resolve().parent / "ext"), "end-daemon"], env=env)
     if app:
         cmd = [str(box.repo / "rust/app/bundle.sh")] if relaunch else boxed_cargo(box, "build", "--release", "-p", "agent-box-app")
         code, out = sh(cmd, cwd=box.repo / ("rust" if not relaunch else "."), env=env, timeout=3600)
@@ -7303,9 +7303,14 @@ def publish_source(box, args):
         if branch == "HEAD":
             branch = f"detached-{git(top, 'rev-parse', '--short', 'HEAD')[1].strip()}"
         src = {"repo": top, "dir": str(top), "branch": branch, "tip": git(top, "rev-parse", "HEAD")[1].strip()}
-    if git(src["repo"], "cat-file", "-e", f"{src['tip']}:rust/app/default-settings.jsonc")[0]:
+    if not is_abox(src["repo"], src["tip"]):
         raise Refused(f"{src['dir'] or src['branch']} is not an a.box checkout; publish an agent-box worktree or branch")
     return src
+
+
+def is_abox(repo, commit):
+    """Whether a commit is of a.box: it has core's default settings, or the one file they were in before layers."""
+    return any(not git(repo, "cat-file", "-e", f"{commit}:rust/app/{f}-settings.jsonc")[0] for f in ("core", "default"))
 
 
 SESSION_GAP_MS = 2 * 3600 * 1000
@@ -8107,8 +8112,8 @@ def box_layers(box):
 
 
 def core_defaults(root, box=None, layers=None):
-    """The settings a checkout's a.box starts from, with the box's layers on them: rust/app/default-settings.jsonc is only
-    core's part. From a checkout as old as that file being all of it, that file."""
+    """The settings a checkout's a.box starts from, with the box's layers on them: rust/app/core-settings.jsonc is only
+    core's part. From a checkout from before layers, rust/app/default-settings.jsonc, which was all of them."""
     try:
         import abxcfg  # noqa: PLC0415
         if hasattr(abxcfg, "app_defaults"):

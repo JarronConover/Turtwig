@@ -1,7 +1,7 @@
 """Edits someone made to a.box's default settings, as settings of their own.
 
-A fork that edited `default-settings.jsonc` has a copy of every default, and each a.box update is a merge. The same edits
-as entries in their settings.jsonc leave the defaults alone, so updates keep coming. `port` works that out from three
+A fork that edited `default-settings.jsonc` (core-settings.jsonc and a layer by now) has a copy of every default, and each
+a.box update is a merge. The same edits as entries in their settings.jsonc leave the defaults alone, so updates keep coming. `port` works that out from three
 versions of the defaults (the one the fork started from, the fork's, today's) and proves it: today's defaults with the
 new entries must give exactly today's defaults with the edits in them. What can't be said as settings is listed, never
 dropped quietly. `bin/core move` uses this; it reads and writes no files itself.

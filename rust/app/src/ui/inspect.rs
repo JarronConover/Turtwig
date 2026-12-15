@@ -238,7 +238,7 @@ impl Workspace {
         if self.inspect_at.is_some_and(|t| (t.elapsed().as_millis() as f64) < self.settings.num("inspect.interval_ms", 2000.)) {
             return;
         }
-        // Turning the context into JSON takes a frame's time (~14 ms with TJ's chats): not mid-gesture.
+        // Turning the context into JSON takes a frame's time (~14 ms with a few hundred chats): not mid-gesture.
         let defer_ms = self.settings.num("perf.defer_context_ms", 250.);
         if !now && crate::workspace::since_input_ms() < defer_ms && self.inspect_at.is_some_and(|t| t.elapsed().as_secs() < 10) {
             self.ctx_deferred.set(true);

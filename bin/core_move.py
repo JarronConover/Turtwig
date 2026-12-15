@@ -10,7 +10,7 @@
   core move undo                 before adopt: throw the new checkout away. After it: everything back as it was
 
 --from is the fork's checkout (default: this one). A fork without bin/core is moved from a fresh core checkout:
-`~/dev/a.box/bin/core move plan --from ~/dev/agent-box`. Chats, transcripts and the daemon's database are never touched.
+`~/dev/abox-core/bin/core move plan --from ~/dev/agent-box`. Chats, transcripts and the daemon's database are never touched.
 """
 import os
 import re
@@ -25,7 +25,7 @@ import abxcfg
 import corelib
 import settings_port
 from core_carry import Carry, Scratch
-from corelib import (CORE_NAME_RE, DEFAULTS, LOCKFILE, Box, GitError, Refused, build_and_check, contains, extensions_in, git, git_ok,
+from corelib import (CORE_NAME_RE, LOCKFILE, Box, GitError, Refused, build_and_check, contains, extensions_in, git, git_ok,
                      manifest_text, merge_base, now, plural, read_json, rebuild, rev, say, sc, shown_url, write_json)
 from jsonc import jsonc_load, top_insert, value_span, write_settings
 
@@ -42,7 +42,7 @@ def options(p, common):
     for name in ("plan", "apply", "try", "adopt", "undo"):
         s = sub.add_parser(name, parents=[common])
         if name in ("plan", "apply"):
-            s.add_argument("--from", dest="fork", metavar="DIR", help="the fork's checkout (default: this one)")
+            s.add_argument("--from", dest="fork", metavar="DIR", help="the fork's checkout (default: this one, or the one your a.box is built from when this is core with nothing of yours in it)")
             s.add_argument("--base", metavar="SHA", help="the commit the fork started from, when it can't be worked out")
             s.add_argument("--leave-out", action="append", default=[], metavar="PATH")
         if name == "apply":
@@ -71,12 +71,31 @@ class Fork:
         self.box = Box(self.path, settings)
         self.branch = self.box.main_branch()
         self.main = self.box.main()
-        if not self.main or not git_ok(self.path, "cat-file", "-e", f"{self.main}:{DEFAULTS}"):
+        if not self.main or not sc.is_abox(self.path, self.main):
             raise Refused("not_abox", f"{self.path} isn't an a.box checkout.")
 
     def author(self):
         name, email = (git(self.path, "config", f"user.{k}", ok=(0, 1)) for k in ("name", "email"))
         return {"name": name or "a.box", "email": email or "core-move@a.box.invalid"}
+
+
+def whose(args, repo, settings):
+    """The checkout to move: `--from`, else this one. Core as it was just cloned has nothing to move, so there it's the one a.box
+    is built from."""
+    if args.fork or getattr(args, "repo", None):
+        return args.fork or repo
+    here = Box(repo, settings)
+    try:
+        name, _ = here.core_remote()
+        newest = rev(repo, f"refs/remotes/{name}/main")
+        if not newest or not contains(repo, newest, here.main()):
+            return repo
+    except (Refused, GitError):
+        return repo
+    for d in (corelib.source_of(settings), Path("~/agent-box").expanduser()):
+        if d.is_dir() and git_ok(d, "rev-parse", "--git-dir") and sc.is_abox(d, "HEAD"):
+            return d
+    return repo
 
 
 def core_commit(tool, scratch, fetch=True):
@@ -258,14 +277,14 @@ def port_defaults(a, s):
         return
     a["layers"], a["set_layers"] = new_layers(s, a["tip"], mine)
     a["port"], a["settings"] = None, mine
-    edited = [x for c in (a["main"], a["wip"]) if c for x in c.defaults]
+    edited = a["edited"] = sorted({x for c in (a["main"], a["wip"]) if c for x in c.defaults})
     had = mine.get("layers") if isinstance(mine.get("layers"), list) else [CLASSIC]  # on a tree from before layers these are left out
     try:
         new = defaults_at(s, a["tip"], a["layers"])
         old = defaults_at(s, a["disk"], had)
         was = defaults_at(s, a["base"], had)
     except ValueError as e:
-        a["blockers"].append(f"The default settings in your fork don't parse ({e}). Fix {DEFAULTS} first.")
+        a["blockers"].append(f"The default settings in your fork don't parse ({e}). Fix {' and '.join(edited) or 'them'} first.")
         return
     port = settings_port.port(was, old, new, mine) if edited else {"merge": {}, "patch": [], "frozen": [], "both": [], "gone": [], "unplaced": [], "want": new}
     if edited and not port["merge"] and not port["patch"] and not port["gone"] and not port["unplaced"]:
@@ -314,12 +333,12 @@ def sort_out(a, s):
     if port:
         where = "Now in your settings.jsonc, so a.box's updates to the rest still reach you."
         for path, v in settings_port_leaves(port["merge"]):
-            items.append({"what": f"Default setting {path}: {'taken out' if v is None else short(v)}", "to": "template", "paths": [DEFAULTS], "note": where})
+            items.append({"what": f"Default setting {path}: {'taken out' if v is None else short(v)}", "to": "template", "paths": a["edited"], "note": where})
         for op in port["patch"]:
             what = next((k for k in ("insert", "remove", "move", "set") if k in op), "set")
             named = op.get("id") or (op["insert"].get("id") or op["insert"].get("type") or "a node" if what == "insert" else "")
             items.append({"what": f"Default layout: {dict(insert='added', remove='removed', move='moved', set='changed')[what]} {named}", "to": "template",
-                          "paths": [DEFAULTS], "note": where})
+                          "paths": a["edited"], "note": where})
         for f in port["frozen"]:
             notes.append(f"Your settings now hold all of the list {f}, because what you changed in it has no id. a.box's later changes to that one list won't reach you.")
         for b in port["both"][:20]:
@@ -407,7 +426,7 @@ def again(step, fork, tool):
 
 def plan(args, repo, settings):
     tool = Box(repo, settings)
-    fork = Fork(args.fork or repo, settings)
+    fork = Fork(whose(args, repo, settings), settings)
     with tempfile.TemporaryDirectory(prefix="core-move-") as d:
         s = Scratch(Path(d) / "scratch.git", fork.path, tool.repo)
         a = analyse(fork, tool, s, args)
@@ -466,7 +485,7 @@ def apply(args, repo, settings):
         args.leave_out = sorted({*move.state["leave_out"], *args.leave_out})
         args.base = move.state.get("said_base")
     else:
-        fork = Fork(args.fork or repo, settings)
+        fork = Fork(whose(args, repo, settings), settings)
         drop_tree(move.dir)
         move.dir.mkdir(parents=True, mode=0o700)
         move.state = None
@@ -732,6 +751,7 @@ def adopt(args, repo, settings):
     fork = Fork(st["fork"], settings)
     box = fork.box
     abxcfg.ignore_store_files(box.settings.parent)  # an older a.box would back the run folders up with its settings
+    corelib.need_own_app(box)
     with box.lock():
         box.ready_for_change()
         s = Scratch(move.dir / "scratch.git", fork.path, repo, move.checkout)
@@ -769,8 +789,6 @@ def adopt(args, repo, settings):
     if sys.platform == "darwin" or corelib.restart_pending(box):
         text.append("a.box restarts on the new build once you've been away from its window for a minute." if st["orders_script"] else
                     "Quit a.box and open it again to start the new build.")
-        if not git(fork.path, "ls-tree", "--name-only", st["main"], "packages/abox-classic", ok=(0, 128)):
-            text.append("Until it does, its window can look empty: the old build already reads core's default settings, and knows no layers.")
     ours = [c for c in git(fork.path, "log", "--format=%h %s", f"{st['core']}..{fork.branch}").splitlines()]
     if ours:
         text += ["", f"On top of core, waiting to be sent to it or yours to keep ({plural(len(ours), 'commit')}):"] + [f"  {c}" for c in ours[:15]]

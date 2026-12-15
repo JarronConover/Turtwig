@@ -53,7 +53,7 @@ mod tests {
     #[test]
     fn a_partial_section_keeps_the_other_defaults() {
         let s: TerminalSettings = serde_json::from_value(json!({"font_size": 15, "wheel": "tmux"})).unwrap();
-        assert_eq!((s.font_size, s.line_height, s.keep_views), (15., 1.25, 8));
+        assert_eq!((s.font_size, s.line_height, s.keep_views, s.font_family.as_str()), (15., 1.25, 8, "Menlo"));
         assert_eq!(s.extra["wheel"], "tmux");
         assert_eq!(s.keys["cmd-left"], "\u{1}");
         // A list of keys given replaces the whole list: one removed there must stay removed.

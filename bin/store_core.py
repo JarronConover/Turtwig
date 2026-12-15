@@ -785,7 +785,7 @@ def contribution_source(box, args):
     if code:
         raise CoreError(f"{d} is not a git checkout")
     top = Path(top.strip())
-    if sc.git(top, "cat-file", "-e", "HEAD:rust/app/default-settings.jsonc")[0]:
+    if not sc.is_abox(top, "HEAD"):
         raise CoreError(f"{top} is not an a.box checkout")
     changed = [l[3:] for l in sc.git(top, "status", "--porcelain")[1].splitlines() if l.strip()]
     if changed:

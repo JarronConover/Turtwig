@@ -1,16 +1,21 @@
 """bin/chat's agent templates and Codex session discovery, against a temporary HOME.
 Run: python3 -m unittest discover -s bin/tests"""
 
+import argparse
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HOME = tempfile.mkdtemp(prefix="abx-chat-test-")
 os.environ["HOME"] = HOME
@@ -217,29 +222,29 @@ class Dispatchers(unittest.TestCase):
         (self.LEDGER / f"{parent}.json").write_text(json.dumps({"events": events}))
 
     def test_the_newest_lock_the_session_owns(self):
-        self.lock("AIOPSUP-1", "s1", 100)
-        self.lock("AIOPSUP-2", "s1", 200)
-        self.lock("AIOPSUP-3", "s2", 300)
-        self.lock("AIOPSUP-9.feature", "s1", 900)
-        self.lock("AIOPSUP-9.watch", "s1", 900)
-        for p in ("AIOPSUP-1", "AIOPSUP-2", "AIOPSUP-3"):
-            self.ledger(p, ("AIOPSUP-5=verifying AIOPSUP-6=your review | ", 1))
-        self.assertEqual(chat.dispatcher_parent("s1"), "AIOPSUP-2")
+        self.lock("ABC-1", "s1", 100)
+        self.lock("ABC-2", "s1", 200)
+        self.lock("ABC-3", "s2", 300)
+        self.lock("ABC-9.feature", "s1", 900)
+        self.lock("ABC-9.watch", "s1", 900)
+        for p in ("ABC-1", "ABC-2", "ABC-3"):
+            self.ledger(p, ("ABC-5=verifying ABC-6=your review | ", 1))
+        self.assertEqual(chat.dispatcher_parent("s1"), "ABC-2")
         self.assertIsNone(chat.dispatcher_parent("s3"))
         self.assertIsNone(chat.dispatcher_parent(None))
 
     def test_a_finished_or_unknown_feature_is_left_alone(self):
-        self.lock("AIOPSUP-1", "s1", 100)
+        self.lock("ABC-1", "s1", 100)
         self.assertIsNone(chat.dispatcher_parent("s1"))
-        self.ledger("AIOPSUP-1", ("AIOPSUP-5=done AIOPSUP-6=done | ", 1))
+        self.ledger("ABC-1", ("ABC-5=done ABC-6=done | ", 1))
         self.assertIsNone(chat.dispatcher_parent("s1"))
         # The newer of printed and paused counts.
-        self.ledger("AIOPSUP-1", ("AIOPSUP-5=done AIOPSUP-6=done | ", 1), ("6=hold | fixcap", 2))
-        self.assertEqual(chat.dispatcher_parent("s1"), "AIOPSUP-1")
-        self.ledger("AIOPSUP-1", ("AIOPSUP-5=done AIOPSUP-6=merged/deploying |", 1))
-        self.assertEqual(chat.dispatcher_parent("s1"), "AIOPSUP-1")
-        self.ledger("AIOPSUP-1")
-        self.assertEqual(chat.dispatcher_parent("s1"), "AIOPSUP-1")
+        self.ledger("ABC-1", ("ABC-5=done ABC-6=done | ", 1), ("6=hold | fixcap", 2))
+        self.assertEqual(chat.dispatcher_parent("s1"), "ABC-1")
+        self.ledger("ABC-1", ("ABC-5=done ABC-6=merged/deploying |", 1))
+        self.assertEqual(chat.dispatcher_parent("s1"), "ABC-1")
+        self.ledger("ABC-1")
+        self.assertEqual(chat.dispatcher_parent("s1"), "ABC-1")
 
 
 class IdleStop(unittest.TestCase):
@@ -278,6 +283,81 @@ class IdleStop(unittest.TestCase):
                  "400 200 /bin/bash -c source ~/.claude/shell-snapshots/snapshot-bash-1.sh && sleep 900"]
         self.assertIsNone(chat.idle_for(self.chat, table))
         self.assertIsNotNone(chat.idle_for(self.chat, table[:3]))
+
+
+class Permissions(unittest.TestCase):
+    """A permission change never cuts off what the chat is doing."""
+
+    def setUp(self):
+        self.chat = {"id": "c0ffee00-0000-4000-8000-000000000000", "name": "n", "host": chat.HOST, "agent": "claude", "dir": HOME,
+                     "status": "running", "skip_permissions": True}
+        shutil.rmtree(chat.REGISTRY, ignore_errors=True)
+        register(self.chat)
+        self.db = sqlite3.connect(chat.AGENT_HOME / "boxd.db")
+        self.db.execute("DROP TABLE IF EXISTS events")
+        self.db.execute("CREATE TABLE events (seq INTEGER PRIMARY KEY, at REAL, event TEXT, session_id TEXT, payload TEXT)")
+        self.addCleanup(self.db.close)
+        self.restarts, self.waits = [], []
+        for name, fake in {"tmux_alive": lambda n: True, "launch": self.launch, "after_launch": lambda c: None,
+                           "run": lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""),
+                           "background": lambda *a: self.waits.append(a) if a[0] == "_restart_when_idle" else None}.items():
+            patched = mock.patch.object(chat, name, fake)
+            patched.start()
+            self.addCleanup(patched.stop)
+
+    def launch(self, c, **kw):
+        c.pop("restart_when_idle", None)
+        self.restarts.append(c["skip_permissions"])
+
+    def hook(self, event, **payload):
+        self.db.execute("INSERT INTO events (at, event, session_id, payload) VALUES (0, ?, ?, ?)", (event, self.chat["id"], json.dumps(payload)))
+        self.db.commit()
+
+    def set(self, mode):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            chat.cmd_permissions(argparse.Namespace(chat=self.chat["id"], mode=mode))
+        return chat.load(self.chat["id"])
+
+    def test_an_idle_chat_restarts_at_once(self):
+        self.hook("UserPromptSubmit")
+        self.hook("Stop", background_tasks=[{"type": "shell", "status": "completed"}])
+        self.set("ask")
+        self.assertEqual((self.restarts, self.waits), ([False], []))
+
+    def test_there_and_back_mid_turn_never_restarts(self):
+        self.hook("PostToolUse")
+        self.assertIn("restart_when_idle", self.set("ask"))
+        self.assertNotIn("restart_when_idle", self.set("skip"))
+        chat.cmd__restart_when_idle(argparse.Namespace(chat=self.chat["id"], at=float(self.waits[0][2])), poll=0)
+        self.assertEqual(self.restarts, [])
+
+    def test_waits_for_the_turn_and_its_background_agents(self):
+        self.hook("UserPromptSubmit")
+        self.set("ask")
+        then = iter([lambda: self.hook("Stop", background_tasks=[{"type": "subagent", "status": "running"}]),
+                     lambda: self.hook("PreToolUse", agent_id="a1"), lambda: self.hook("SessionStart", source="compact"),
+                     lambda: self.hook("Stop", background_tasks=[]),
+                     lambda: self.hook("UserPromptSubmit"),  # queued: it starts as the last turn ends
+                     lambda: self.hook("Stop", background_tasks=[]), lambda: None])
+        seen = []
+
+        def sleep(_):
+            seen.append(len(self.restarts))
+            next(then)()
+        with mock.patch.object(chat.time, "sleep", sleep):
+            chat.cmd__restart_when_idle(argparse.Namespace(chat=self.chat["id"], at=float(self.waits[0][2])))
+        self.assertEqual((self.restarts, seen), ([False], [0] * 7))
+        self.assertNotIn("restart_when_idle", chat.load(self.chat["id"]))
+
+    def test_an_interrupted_turn_is_not_working(self):
+        self.hook("PreToolUse")
+        path = chat.transcript(self.chat)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.addCleanup(path.unlink)
+        path.write_text(json.dumps({"type": "user", "timestamp": "2026-01-01T00:00:00Z", "message": {"content": "[Request interrupted by user]"}}) + "\n")
+        self.assertFalse(chat.working(self.chat))
+        path.write_text(json.dumps({"type": "assistant", "timestamp": "2026-01-01T00:00:00Z", "message": {"content": "hm"}}) + "\n")
+        self.assertTrue(chat.working(self.chat))
 
 
 if __name__ == "__main__":
