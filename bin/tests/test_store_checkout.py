@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -5327,6 +5328,47 @@ class YieldTests(CombinedCase):
                     mock.patch.object(sc, "yield_install_check", side_effect=lambda b, s: keep.unlink()) as gave:
                 sc.cmd_listen(self.box, mock.Mock(no_keepalive=False))
             gave.assert_called_once()
+
+    def test_the_live_link_tells_the_store_when_another_agent_is_connected(self):
+        self.box.runs.mkdir(exist_ok=True)
+        keep, file = self.box.runs / "link-keepalive", self.settings / "settings.jsonc"
+        keep.write_text("")
+        program = shutil.which("true")  # never started: neither kind can take a turn
+
+        def connect(kind, **more):
+            file.write_text(json.dumps({**more, **({"agent": {"kind": kind, "name": kind.title(), "command": [program]}} if kind else {})}))
+
+        def sent():
+            return [a and a["kind"] for a in (c["body"]["facts"]["agent"] for c in self.store.calls if c["body"] and c["body"].get("action") == "report_box")]
+
+        def until(want):
+            t0 = time.time()
+            while sent() != want and time.time() - t0 < 20:
+                time.sleep(0.05)
+            return sent()
+        seen = []
+
+        def person():
+            seen.append(until(["codex"]))
+            connect("command")
+            seen.append(until(["codex", "command"]))
+            connect("command", theme={"accent": "#fff"})  # not about the agent
+            time.sleep(2.5)
+            seen.append(sent())
+            connect(None)
+            seen.append(until(["codex", "command", None]))
+            keep.unlink()
+
+        def reader(url, token, q, gen):
+            q.put((gen, "event", ("hello", "{}")))
+            return mock.Mock()
+        connect("codex")
+        with mock.patch.object(sc, "LinkReader", side_effect=reader), mock.patch.object(sc.signal, "signal"), mock.patch.object(sc.signal, "pthread_sigmask"), \
+                mock.patch.object(sc, "next_work", return_value={"started": None}), mock.patch.object(sc, "box_facts", lambda box: {}), \
+                mock.patch.object(sc, "connected_agent", real_connected_agent):
+            threading.Thread(target=person, daemon=True).start()
+            sc.cmd_listen(self.box, mock.Mock(no_keepalive=False))
+        self.assertEqual(seen, [["codex"], ["codex", "command"], ["codex", "command"], ["codex", "command", None]])
 
 
 class NoParentRepoTests(BoxCase):

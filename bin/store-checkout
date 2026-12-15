@@ -105,6 +105,8 @@ from jsonc import (  # noqa: E402
     merge_leaves, object_members, remove_span, top_insert, value_span)
 import store_core  # noqa: E402  (what the store does with a.box core itself)
 store_core.bind(globals())
+import store_turn  # noqa: E402  (the website's designer on this box's agent)
+store_turn.bind(globals())
 import store_templates  # noqa: E402
 # Mirrors, the shared build folder and the clip encoder. Never inside ~/.agent-box/state: that is a git repo a.box pushes.
 CACHE = DEFAULT_CACHE = HOME / ".agent-box/store-cache"
@@ -1891,6 +1893,13 @@ def claude_bin(box):
     """The connected Claude Code's program, when the sandbox covers it as it is connected."""
     agent = connected_agent(box)
     return agent["command"][0] if agent and not agent_refusal(agent) and os.access(agent["command"][0], os.X_OK) else None
+
+
+def designer_agent(box=None):
+    """The agent that answers on the store's website: the connected one, {kind, name, path}. Options of its own make it the
+    person's own command: they could undo the limits of a turn."""
+    agent = connected_agent(box or types.SimpleNamespace(settings=DEFAULT_SETTINGS))
+    return agent and {"kind": agent["kind"] if len(agent["command"]) == 1 else "command", "name": agent["name"], "path": agent["command"][0]}
 
 
 def need_agent(run):
@@ -8179,25 +8188,29 @@ def box_facts(box):
     core_facts, core_caps = store_core.facts(box)
     # What the running binary says it can do goes first: the rest is read off its files, which an older core needs.
     own = [*store_core.names_list(insp.get("capabilities")), *core_caps]
-    caps |= {"runner:order-kinds:install", "runner:order-kinds:update", "runner:order-kinds:remove", "runner:install-check"}
+    caps |= {"runner:order-kinds:install", "runner:order-kinds:update", "runner:order-kinds:remove", "runner:install-check", store_turn.CAPABILITY}
     return {"coreSha": core, "boxName": name, "host": host,
             "aboxVersion": f"main@{core[:12]}", "capabilities": sorted([*dict.fromkeys(own), *sorted(caps - set(own))][:1000]), "scripts": scripts[:500],
             **({"core": core_facts} if core_facts else {}),
             "settingsPatchIds": list(dict.fromkeys(box.settings_summary().get("patch_ids", [])))[:500]}
 
 
+REPORTING = threading.Lock()  # the live link reports from more than one thread: facts read first must not arrive last
+
+
 def report_box(box, store, force=False):
     """Sends this box's facts when they changed, or every 5 minutes; returns the store's box record or None."""
-    f = box.runs / "box-facts.json"
-    last = read_json_file(f) or {}
-    facts = box_facts(box)
-    digest = json.dumps(facts, sort_keys=True)
-    if not force and last.get("digest") == digest and time.time() - last.get("sentAt", 0) < 300:
-        return last.get("box")
-    r = store.action("report_box", facts=facts)
-    box.runs.mkdir(parents=True, exist_ok=True)
-    f.write_text(json.dumps({"digest": digest, "sentAt": time.time(), "box": r.get("box")}) + "\n")
-    return r.get("box")
+    with REPORTING:
+        f = box.runs / "box-facts.json"
+        last = read_json_file(f) or {}
+        facts = {**box_facts(box), "agent": store_turn.facts(box, designer_agent(box))}
+        digest = json.dumps(facts, sort_keys=True)
+        if not force and last.get("digest") == digest and time.time() - last.get("sentAt", 0) < 300:
+            return last.get("box")
+        r = store.action("report_box", facts=facts)
+        box.runs.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps({"digest": digest, "sentAt": time.time(), "box": r.get("box")}) + "\n")
+        return r.get("box")
 
 
 def archive_stale(box, order):
@@ -8774,6 +8787,15 @@ def cmd_listen(box, args):
     def log(msg):
         print(f"{now()} {msg}", flush=True)
 
+    agent = agent_at = None
+
+    def settings_at():
+        with contextlib.suppress(OSError):
+            at = (box.settings / "settings.jsonc").stat()
+            return at.st_mtime_ns, at.st_size, at.st_ino
+
+    turns = store_turn.Turns(box, lambda: designer_agent(box), lambda store: report_box(box, store), log)
+
     def drop(state, **kv):
         nonlocal reader, gen
         if reader:
@@ -8825,11 +8847,13 @@ def cmd_listen(box, args):
                 attempt, retry_hint = 0, None
                 save(state="live", since=now(), box=payload.get("box") or st.get("box"), lastError=None, nextRetryAt=None)
                 log(f"live as {(payload.get('box') or {}).get('label')}")
+                agent_at, agent = settings_at(), designer_agent(box)
                 try:
                     last = read_json_file(box.runs / "box-facts.json") or {}
                     report_box(box, store, force=t - last.get("sentAt", 0) > 30)
                 except Exception as e:  # noqa: BLE001
                     log(f"report_box: {e}")
+                turns.look(store)
                 pending, pending_why, pending_at = True, {"event": "hello"}, t
             elif name in ("order", "undo", "update", "apply"):
                 pending, pending_why, pending_at = True, {"event": name, "orderId": payload.get("orderId")}, t
@@ -8842,6 +8866,8 @@ def cmd_listen(box, args):
                 if gave:
                     log(f"install check {gave} gave way to the {name}")
                 save(lastEventAt=now())
+            elif name in store_turn.EVENTS:
+                turns.take(name, payload, store)
             elif name == "revoked":
                 drop("revoked", lastError="Disconnected from store: this box's token was revoked")
                 log("token revoked")
@@ -8867,8 +8893,14 @@ def cmd_listen(box, args):
         if st["state"] == "live" and last_word and t - last_word > 45:
             drop("offline", lastError="no word from the store for 45s", nextRetryAt=t)
             next_try = t
+        if st["state"] == "live" and settings_at() != agent_at:  # the person may have connected another agent
+            was, agent_at, agent = agent, settings_at(), designer_agent(box)
+            if agent != was:
+                log("another agent is connected" if agent else "no agent is connected")
+                turns.look(store)
         if st["state"] == "live" and not pending and t - last_claim > 300:
             pending, pending_why, pending_at = True, {"event": "sweep"}, t  # a missed hint never waits long
+            turns.look(store)
         if pending and store is not None and st["state"] != "revoked":
             last_claim = t
             try:
@@ -9286,6 +9318,7 @@ def main():
     sub.add_parser("core-job").add_argument("file", help=argparse.SUPPRESS)
     sub.add_parser("next")
     sub.add_parser("restack", help="replay store adoptions on a moved origin main (a.box's updater runs this)")
+    sub.add_parser("designer-agent", help="whether the connected agent can answer on the store's website (bin/agent check)")
     sub.add_parser("report-box").add_argument("--force", action="store_true")
     p = sub.add_parser("runner", help="hello: say hello as this box's runner; install: make this machine a remote runner")
     p.add_argument("action", nargs="?", default="hello", choices=["hello", "install", "loop", "start", "restart", "stop", "status", "supervise"])
@@ -9409,6 +9442,10 @@ def cmd_main(box, store, args):
                               "reason": "no runnerToken in store.json; connect this box to the store again"}, indent=2))
             return 1
         print(json.dumps(runner_hello(box, runner, force=True), indent=2))
+        return 0
+    if args.cmd == "designer-agent":
+        store_turn.check(box, designer_agent(box))
+        print(json.dumps(store_turn.facts(box, designer_agent(box))))
         return 0
     if args.cmd == "report-box":
         if not store.ok:
