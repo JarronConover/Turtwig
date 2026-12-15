@@ -3345,7 +3345,7 @@
                   "props": { "text": "{{ .tab | ascii_upcase }}" },
                   "style": { "font_family": "{{ .settings.quest_journal.label_font }}", "font_size": 13.5, "color": "{{ if .data.questlog.tab == .tab then \"@text\" else \"@text_faint\" end }}" }
                 },
-                { "type": "box", "style": { "width": 34, "height": 2, "background": "{{ if .data.questlog.tab == .tab then .settings.quest_journal.trim else \"transparent\" end }}" } }
+                { "type": "box", "style": { "height": 2 }, "children": [{ "if": ".data.questlog.tab == .tab", "type": "JournalUnderline" }] }
               ]
             }
           ]
@@ -3418,6 +3418,12 @@
       ]
     },
 
+    "JournalUnderline": {
+      "about": "The mark under the chosen tab, in the quest list and in a quest's header.",
+      "type": "box",
+      "style": { "width": 34, "height": 2, "background": "{{ .settings.quest_journal.trim }}" }
+    },
+
     "JournalToggle": {
       "about": "A quest's two views of one pane, as tabs: its main chat or its quest log. Shows for a quest's chats, and each keeps its own choice (state.quest_view). props: chat.",
       "if": ".settings.quest_journal.enabled == true and .data.questlog.strips[.data.questlog.of[(.props.chat // \"\")] // \"\"] != null",
@@ -3446,10 +3452,10 @@
             },
             {
               "if": ".data.questlog.pages[.state.quest_view[(.props.chat // \"\")] // \"\"] == null",
-              "type": "box",
+              "type": "column",
               "motion": false,
-              "style": { "position": "absolute", "left": 0, "right": 0, "bottom": 0, "height": 9, "align": "center", "justify": "center" },
-              "children": [{ "type": "icon", "props": { "name": "journal-star", "size": 9, "color": "{{ .settings.quest_journal.trim }}" } }]
+              "style": { "position": "absolute", "left": 0, "right": 0, "bottom": 4, "align": "center" },
+              "children": [{ "type": "JournalUnderline" }]
             }
           ]
         },
@@ -3474,10 +3480,10 @@
             },
             {
               "if": ".data.questlog.pages[.state.quest_view[(.props.chat // \"\")] // \"\"] != null",
-              "type": "box",
+              "type": "column",
               "motion": false,
-              "style": { "position": "absolute", "left": 0, "right": 0, "bottom": 0, "height": 9, "align": "center", "justify": "center" },
-              "children": [{ "type": "icon", "props": { "name": "journal-star", "size": 9, "color": "{{ .settings.quest_journal.trim }}" } }]
+              "style": { "position": "absolute", "left": 0, "right": 0, "bottom": 4, "align": "center" },
+              "children": [{ "type": "JournalUnderline" }]
             }
           ]
         }

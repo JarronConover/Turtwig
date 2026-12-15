@@ -108,7 +108,6 @@ const GITLAB_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0
 fn journal_svg(name: &str) -> Option<&'static [u8]> {
     Some(match name {
         "journal-stars.svg" => include_bytes!("../icons/journal-stars.svg"),
-        "journal-star.svg" => include_bytes!("../icons/journal-star.svg"),
         _ => return None,
     })
 }
