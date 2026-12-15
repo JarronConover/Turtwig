@@ -43,6 +43,9 @@ STATE_FILE = Path.home() / ".local/state/redo/factory-ingest/state.json"
 TICKET_RE = re.compile(r"^[A-Z][A-Z0-9]*-\d+$")
 AM_TASK_RE = re.compile(r"^After Merge \d+ \(")
 _STATUS_MOD = None
+LABELS_TIMEOUT_S = 180  # ship.py labels waits on Cursor, GitLab and a.box: ~20s when quiet, over 60s on a loaded box
+LABELS_TIMEOUTS_TO_HEAL = 3  # this many in a row on one feature is a hang, not load
+_LABELS_TIMEOUTS = {}  # feature id -> labels timeouts in a row
 
 WAKE_EVENT = threading.Event()
 
@@ -371,8 +374,17 @@ def sync_feature(fid, fmeta, existing_legs=None, open_needs=None):
     if not SHIP_PY.exists() or not (LEDGER_DIR / f"{fid}.snapshot.json").exists():
         return []
 
-    r = subprocess.run([sys.executable, str(SHIP_PY), "labels", fid, "--json", "--dry-run"],
-                       capture_output=True, text=True, timeout=60)
+    try:
+        r = subprocess.run([sys.executable, str(SHIP_PY), "labels", fid, "--json", "--dry-run"],
+                           capture_output=True, text=True, timeout=LABELS_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        n = _LABELS_TIMEOUTS[fid] = _LABELS_TIMEOUTS.get(fid, 0) + 1
+        if n >= LABELS_TIMEOUTS_TO_HEAL:
+            raise
+        # A slow read says nothing about the legs: keep what the last pass wrote and try again next pass.
+        log(f"labels for {fid} took over {LABELS_TIMEOUT_S}s ({n} in a row); keeping its last synced state")
+        return [(l["id"], l.get("phase")) for l in (existing_legs or {}).values() if l.get("feature_id") == fid]
+    _LABELS_TIMEOUTS.pop(fid, None)
     watch = {}
     plan = {}
     if r.returncode == 0 and r.stdout.lstrip().startswith("["):
@@ -577,9 +589,10 @@ def heal_dead_claims(snap):
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def self_heal_exception(err_text, state):
-    """Uncapped self-healing for ingester/tooling bugs with exponential cooldown per unique error signature."""
-    sig = hashlib.sha1(err_text.encode("utf-8", "replace")).hexdigest()[:12]
+def self_heal_exception(err_text, state, key=None):
+    """Uncapped self-healing for ingester/tooling bugs with exponential cooldown per unique error signature
+    (`key` when given, for one cause whose traceback differs per feature)."""
+    sig = hashlib.sha1((key or err_text).encode("utf-8", "replace")).hexdigest()[:12]
     heals = state.setdefault("heals", {})
     rec = heals.get(sig, {"attempts": 0, "last_at": 0.0})
     now = time.time()
@@ -663,7 +676,8 @@ def run_pass(only_feature=None):
                 any_active = True
         except Exception as e:
             import traceback
-            self_heal_exception(traceback.format_exc(), state)
+            key = "labels-timeout" if isinstance(e, subprocess.TimeoutExpired) and "labels" in e.cmd else None
+            self_heal_exception(traceback.format_exc(), state, key=key)
     snap2 = factory_snapshot()
     heal_dead_claims(snap2)
     cleanup_shipped_features(snap2)

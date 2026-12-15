@@ -127,6 +127,38 @@ class FactoryIngestTests(unittest.TestCase):
             self.assertEqual(legs["L-BOX"], "needs_you", "box legs still park as before")
             self.assertEqual([c[2] for c in calls if c[0] == "need-post"], ["L-BOX"], "no need is raised for the Mac leg")
 
+    def test_labels_timeout_keeps_last_state_and_heals_once_when_it_persists(self):
+        with tempfile.TemporaryDirectory() as td:
+            ledger = Path(td)
+            feats = {"F-1": {}, "F-2": {}}
+            for fid in feats:
+                (ledger / f"{fid}.snapshot.json").write_text(json.dumps({"parent": fid, "issues": []}))
+            snap = {"features": [], "needs": [],
+                    "legs": [{"id": "L-1", "feature_id": "F-1", "title": "One", "phase": "verifying"}]}
+            calls, spawned = [], []
+
+            def run(cmd, **kw):
+                if "labels" in cmd:
+                    raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+                return mock.Mock(returncode=0, stdout="/usr/bin/claude\n", stderr="")
+
+            with mock.patch.object(self.mod, "LEDGER_DIR", ledger), \
+                 mock.patch.object(self.mod, "SHIP_PY", ledger / "F-1.snapshot.json"), \
+                 mock.patch.object(self.mod, "STATE_FILE", ledger / "state.json"), \
+                 mock.patch.object(self.mod, "factory_snapshot", return_value=snap), \
+                 mock.patch.object(self.mod, "discover_v2_features", return_value=feats), \
+                 mock.patch.object(self.mod, "load_status_rows", return_value=({}, None)), \
+                 mock.patch.object(self.mod.subprocess, "run", side_effect=run), \
+                 mock.patch.object(self.mod.subprocess, "Popen", side_effect=lambda *a, **k: spawned.append(a)), \
+                 mock.patch.object(self.mod, "factory_cmd", side_effect=lambda *a: calls.append(a)):
+                for _ in range(self.mod.LABELS_TIMEOUTS_TO_HEAL - 1):
+                    active, _ = self.mod.run_pass()
+                    self.assertTrue(active, "a feature with a live leg keeps the fast cadence")
+                self.assertEqual(spawned, [], "a slow read is load, not a bug")
+                self.mod.run_pass()
+                self.assertEqual(len(spawned), 1, "one healer for the cause, not one per feature")
+            self.assertFalse(any(c[0] in ("upsert-leg", "need-post") for c in calls), "legs keep their last state")
+
     def test_heal_dead_claims_releases_and_marks_drift(self):
         snap = {
             "legs": [
