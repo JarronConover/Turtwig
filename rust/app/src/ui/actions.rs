@@ -55,9 +55,6 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("project.move", "{repo?, index? | target: repo with zone}: reorder a project (repo defaults to `dragged`)"),
     ("section.assign", "{path, section}: move a worktree into a section (null = out of it)"),
     ("worktree.delete", "{path}"),
-    ("terminal.new", "{path?, id?, label?, command?, cwd?, host?}: a terminal tab under the worktree (a fresh shell, or `command`), in the worktree's folder on its machine unless cwd / host say otherwise"),
-    ("terminal.select / terminal.close", "{path?, id}: show or close a terminal tab (the last one can't be closed); `.selected.terminals` lists them"),
-    ("shell.open", "{task, output, label?, path?}: a terminal tab following a background shell's output file"),
     ("subagent.open", "{chat, agent, label?}: open a subagent's conversation (read-only) as a tab next to its chat; `.selected.background` lists running ones"),
     ("usage.refresh", "{host?}: fetch token usage from every machine (or one), the plans' limits, and models.dev rates now (`.usage` holds them; they also refresh every usage.refresh_secs)"),
     ("nav.back / nav.forward", "{steps?}: go back or forward through the worktrees and chats you've looked at, like a browser (`.app.nav.back` / `.forward` say whether you can; `.app.nav.visits` lists them)"),
@@ -98,7 +95,7 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("composer.dictate", "{chat?}: start macOS dictation into a chat's message box (what Edit > Start Dictation does there)"),
     ("composer.insert", "{chat?, text}: type text into a chat's message box at the caret, unsent (it stays a draft)"),
     ("composer.recall", "{chat?, by?: -1 | 1}: put an earlier message you sent back in the box (-1 older, 1 newer; past the newest empties it)"),
-    ("focus", "{area: composer | terminal | none, chat?, path?}: put typing in a chat's message box or a terminal (the active tab at `path`, default the selected worktree's; one just asked for is waited for)"),
+    ("focus", "{area: composer | none | an extension's (terminal), chat?, path?}: put typing in a chat's message box or in an extension's area of a worktree (a terminal: the active tab at `path`, default the selected worktree's; one just asked for is waited for)"),
     ("chat.attach_clipboard", "{chat?}: attach the files or image on the clipboard to a chat"),
     ("<a script action>", "any name a script registers with ab.action(name, fn) works as an action everywhere"),
     ("inspect.refresh", "write inspect.json now (`abx state` asks first; otherwise it's written every `inspect.interval_ms`)"),
@@ -1217,65 +1214,6 @@ impl Workspace {
                     }
                 }
             }
-            "terminal.new" => {
-                if let Some(path) = s("path").or_else(|| self.selected.clone()) {
-                    let mut tabs = self.term_tabs(&path);
-                    let id = s("id").unwrap_or_else(|| {
-                        let n = tabs.iter().filter_map(|t| t["id"].as_str()?.parse::<u32>().ok()).max().unwrap_or(1) + 1;
-                        n.to_string()
-                    });
-                    if !tabs.iter().any(|t| t["id"].as_str() == Some(id.as_str())) {
-                        let n = tabs.len() + 1;
-                        let mut tab = json!({"id": id, "label": s("label").unwrap_or_else(|| self.tr("terminal_n", "Terminal {n}", &[("n", &n.to_string())]))});
-                        // Its own folder and machine instead of the worktree's.
-                        for k in ["command", "cwd", "host"] {
-                            if let Some(v) = s(k) {
-                                tab[k] = Value::String(v);
-                            }
-                        }
-                        tabs.push(tab);
-                        self.set_state(format!("terms:{path}"), Value::Array(tabs));
-                    }
-                    self.set_state(format!("term_active:{path}"), Value::String(id));
-                    self.set_state("bottom_tab".into(), Value::String("terminal".into()));
-                    self.set_state("terminal_open".into(), Value::Bool(true));
-                }
-            }
-            "terminal.select" => {
-                if let (Some(path), Some(id)) = (s("path").or_else(|| self.selected.clone()), s("id")) {
-                    self.set_state(format!("term_active:{path}"), Value::String(id));
-                    self.set_state("bottom_tab".into(), Value::String("terminal".into()));
-                }
-            }
-            "terminal.close" => {
-                if let (Some(path), Some(id)) = (s("path").or_else(|| self.selected.clone()), s("id")) {
-                    let mut tabs = self.term_tabs(&path);
-                    if tabs.len() > 1 {
-                        let at = tabs.iter().position(|t| t["id"].as_str() == Some(id.as_str()));
-                        if let Some(i) = at {
-                            tabs.remove(i);
-                            if let Some(t) = self.terminals.remove(&Workspace::term_key(&path, &id)) {
-                                t.read(cx).kill();
-                            }
-                            if self.term_active(&path) == id {
-                                let next = tabs[i.min(tabs.len() - 1)]["id"].as_str().unwrap_or("1").to_string();
-                                self.set_state(format!("term_active:{path}"), Value::String(next));
-                            }
-                            self.set_state(format!("terms:{path}"), Value::Array(tabs));
-                        }
-                    }
-                }
-            }
-            "shell.open" => {
-                if let (Some(task), Some(output)) = (s("task"), s("output")) {
-                    let path = s("path").or_else(|| self.selected.clone());
-                    let label = s("label").unwrap_or_else(|| self.tr("background_shell", "Background shell", &[]));
-                    let quoted = format!("'{}'", output.replace('\'', "'\\''"));
-                    let open = json!({"do": "terminal.new", "path": path, "id": format!("task-{task}"), "label": label,
-                                      "command": format!("tail -n +1 -F {quoted}")});
-                    self.run_action(&open, window, cx);
-                }
-            }
             "subagent.open" => {
                 if let (Some(parent), Some(agent)) = (s("chat"), s("agent")) {
                     let id = format!("sub:{parent}:{agent}");
@@ -2096,11 +2034,10 @@ impl Workspace {
                 self.script_deliver(msg, window, cx);
                 rebuild = false;
             }
-            // Actions that live with the views they drive (transcript steps, the diff, terminals).
+            // Actions that live with the views they drive (transcript steps, the diff).
             other if crate::ui::trace_view::dispatch(self, other, a, window, cx) => {}
             other if crate::ui::quote_view::dispatch(self, other, a, window, cx) => {}
             other if crate::ui::diff_view::dispatch(self, other, a, window, cx) => {}
-            other if crate::terminal::dispatch(self, other, a, window, cx) => {}
             other if crate::ui::drive::dispatch(self, other, a, window, cx) => rebuild = false,
             other if self.ext_action(other, a, abox_ext::Caller::App, window, cx) => rebuild = false,
             // A script still building may register it: keep it for that script rather than drop it.
@@ -2110,7 +2047,10 @@ impl Workspace {
                     sc.hold(msg);
                 }
             }
-            other => self.exprs.note(format!("unknown action `{other}`")),
+            other => self.exprs.note(match crate::ext::offered(other) {
+                Some(ext) => crate::ext::needs(other, ext),
+                None => format!("unknown action `{other}`"),
+            }),
         }
         self.pending_motion = true;
         // A problem one of them noted shows in `.app.errors`, which is in there too.

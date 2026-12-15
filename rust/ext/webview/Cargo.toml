@@ -4,6 +4,11 @@ edition.workspace = true
 version.workspace = true
 description = "The `webview` node: native web pages laid over a.box's window"
 
+# What a.box says is missing when a layout asks for it in a build without this extension (bin/ext writes the list).
+[package.metadata.abox]
+nodes = ["webview"]
+actions = ["webview.load", "webview.back", "webview.forward", "webview.reload", "webview.stop", "webview.release", "webview.eval"]
+
 [dependencies]
 abox-ext = { path = "../../ext-api" }
 flume = "0.11"

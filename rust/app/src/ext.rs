@@ -3,12 +3,17 @@ gives it the workspace as a `Host`, and carries its wakes in. Which extensions e
 (rust/extensions.toml); nothing here names one. */
 
 use crate::ui::expr::to_val;
+use crate::remote::Remote;
 use crate::workspace::Workspace;
-use abox_ext::{AppExt, Caller, Host, Node, Wake};
+use abox_ext::{AppExt, Caller, Daemon, Facts, Host, Node, Place, Wake};
+use agent_box_protocol::ExtEvent;
 use gpui_kit::*;
 use serde_json::{json, Map, Value};
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::future::Future;
+use std::pin::Pin;
+use std::rc::Rc;
 
 pub fn exts() -> &'static [&'static dyn AppExt] {
     abox_exts::EXTS
@@ -34,15 +39,94 @@ struct Cx<'a, 'w, 'c> {
     cx: &'a mut Context<'c, Workspace>,
 }
 
-impl Host for Cx<'_, '_, '_> {
+impl Daemon for Remote {
+    fn send(&self, method: &str, params: Value) {
+        self.send_ext(method, params);
+    }
+    fn call(&self, method: &str, params: Value) -> Pin<Box<dyn Future<Output = Result<Value, String>>>> {
+        let answer = self.start_ext_call(method, params);
+        Box::pin(async move {
+            match answer.recv_async().await {
+                Ok(r) => r.map_err(|e| e.to_string()),
+                Err(_) => Err("disconnected".into()),
+            }
+        })
+    }
+}
+
+impl Facts for Workspace {
     fn setting(&self, path: &str) -> Option<Value> {
-        self.ws.settings.get(path).cloned()
+        self.settings.get(path).cloned()
+    }
+    fn theme(&self, name: &str) -> Option<Value> {
+        self.settings.theme.get(name).cloned()
+    }
+    fn color(&self, name: &str, default: &str) -> Hsla {
+        crate::ui::style::color(&Value::from(name), &self.settings.theme).unwrap_or_else(|| abox_ext::parse_color(default))
+    }
+    fn text(&self, key: &str, default: &str, vars: &[(&str, &str)]) -> String {
+        self.tr(key, default, vars)
+    }
+    fn state(&self, key: &str) -> Option<Value> {
+        self.state.get(key).cloned()
+    }
+    fn note(&self, text: String) {
+        self.exprs.note(text);
+    }
+    fn place(&self, path: Option<&str>) -> Option<Place> {
+        self.worktree(path.or(self.selected.as_deref())?).map(|w| Place { path: w.path.clone(), host: w.host.clone() })
+    }
+    fn recent_places(&self) -> Vec<String> {
+        self.recent_worktrees()
+    }
+    fn online(&self, host: Option<&str>) -> bool {
+        host.map_or(self.connected, |h| self.host_is_up(h))
+    }
+    fn daemon(&self, host: &str) -> Rc<dyn Daemon> {
+        Rc::new(self.remote_for_host(host))
+    }
+}
+
+impl Facts for Cx<'_, '_, '_> {
+    fn setting(&self, path: &str) -> Option<Value> {
+        self.ws.setting(path)
+    }
+    fn theme(&self, name: &str) -> Option<Value> {
+        Facts::theme(&*self.ws, name)
+    }
+    fn color(&self, name: &str, default: &str) -> Hsla {
+        self.ws.color(name, default)
+    }
+    fn text(&self, key: &str, default: &str, vars: &[(&str, &str)]) -> String {
+        self.ws.tr(key, default, vars)
+    }
+    fn state(&self, key: &str) -> Option<Value> {
+        Facts::state(&*self.ws, key)
     }
     fn note(&self, text: String) {
         self.ws.exprs.note(text);
     }
-    fn color(&self, name: &str, default: &str) -> Hsla {
-        crate::ui::style::color(&Value::from(name), &self.ws.settings.theme).unwrap_or_else(|| crate::settings::parse_color(default))
+    fn place(&self, path: Option<&str>) -> Option<Place> {
+        self.ws.place(path)
+    }
+    fn recent_places(&self) -> Vec<String> {
+        self.ws.recent_places()
+    }
+    fn online(&self, host: Option<&str>) -> bool {
+        self.ws.online(host)
+    }
+    fn daemon(&self, host: &str) -> Rc<dyn Daemon> {
+        self.ws.daemon(host)
+    }
+}
+
+impl Host for Cx<'_, '_, '_> {
+    fn facts(&self) -> &dyn Facts {
+        &*self.ws
+    }
+    fn set_state(&mut self, key: &str, value: Value) {
+        self.ws.set_state(key.into(), value);
+        self.cx.notify();
     }
     fn event(&mut self, name: &str, payload: Value) {
         let fields = payload.as_object().map(|o| o.iter().map(|(k, v)| (k.clone(), to_val(v))).collect()).unwrap_or_default();
@@ -67,6 +151,51 @@ impl Host for Cx<'_, '_, '_> {
     fn window(&mut self) -> (&mut Window, &mut App) {
         (self.window, self.cx)
     }
+}
+
+/** The extension in rust/ext that has a node type or action this build lacks. */
+pub fn offered(name: &str) -> Option<&'static str> {
+    abox_exts::OFFERS.iter().find(|(_, names)| names.contains(&name)).map(|(ext, _)| *ext)
+}
+
+/** What to say about a node, action or place to type that only a missing extension has. */
+pub fn needs(name: &str, ext: &str) -> String {
+    format!("`{name}` needs the {ext} extension, which this a.box was built without (`bin/ext add {ext}`, then rebuild).")
+}
+
+/** An event from the daemon on `host` that isn't core's. */
+pub fn daemon_event(host: &str, e: &ExtEvent, cx: &mut App) {
+    let own = e.event.strip_prefix("ext.").and_then(|r| r.split_once('.'));
+    for x in exts() {
+        match own {
+            Some((name, event)) if x.name() == name => x.daemon_event(host, event, &e.data, cx),
+            None if x.daemon_events().contains(&e.event.as_str()) => x.daemon_event(host, &e.event, &e.data, cx),
+            _ => {}
+        }
+    }
+}
+
+pub fn daemon_lost(host: &str, cx: &mut App) {
+    for e in exts() {
+        e.daemon_lost(host, cx);
+    }
+}
+
+pub fn app_started(cx: &mut App) {
+    for e in exts() {
+        e.app_started(cx);
+    }
+}
+
+pub fn window_opened(cx: &mut App) {
+    for e in exts() {
+        e.window_opened(cx);
+    }
+}
+
+/** Whether an extension adds this node type. */
+pub fn has_node(kind: &str) -> bool {
+    with_node(kind).is_some()
 }
 
 /** Whether an extension adds this action. */
@@ -122,7 +251,17 @@ impl Workspace {
     /** The content of an extension's node; None when no extension has that type. */
     pub(crate) fn ext_node(&mut self, kind: &str, id: &str, props: &Map<String, Value>, window: &mut Window, cx: &mut Context<Self>) -> Option<Vec<AnyElement>> {
         let e = with_node(kind)?;
-        Some(e.node(Node { kind, id, props, regions: crate::ui::region::owners() }, &mut Cx { ws: self, window, cx }))
+        Some(e.node(Node { kind, id, props, regions: crate::ui::region::owners(), frame: self.render_generation }, &mut Cx { ws: self, window, cx }))
+    }
+
+    /** `ext_node`, or one line saying which extension has it and isn't in this build. A type nobody has draws nothing. */
+    pub(crate) fn ext_node_or_note(&mut self, kind: &str, id: &str, props: &Map<String, Value>, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if let Some(drawn) = self.ext_node(kind, id, props, window, cx) {
+            return drawn;
+        }
+        let Some(ext) = offered(kind) else { return vec![] };
+        let text = self.tr("needs_extension", "This needs the {ext} extension, which this a.box was built without.", &[("ext", ext)]);
+        vec![div().p(px(14.)).text_size(px(13.)).text_color(Facts::color(self, "@text_muted", "#898a8e")).child(text).into_any_element()]
     }
 
     /** Runs an extension's action; false when none has it. */
@@ -137,6 +276,43 @@ impl Workspace {
         let Some(e) = exts().iter().find(|e| lists(e.calls(), name)) else { return false };
         e.call(name, args, id, &mut Cx { ws: self, window, cx });
         true
+    }
+
+    pub(crate) fn ext_settings_changed(&self, cx: &mut App) {
+        for e in exts() {
+            e.settings_changed(self, cx);
+        }
+    }
+
+    pub(crate) fn ext_place_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if exts().is_empty() {
+            return;
+        }
+        let Some(place) = self.place(None) else { return };
+        for e in exts() {
+            e.place_selected(&place, &mut Cx { ws: &mut *self, window: &mut *window, cx: &mut *cx });
+        }
+    }
+
+    /** What extensions add to the context: whole paths, `selected.x` or `x.y`. */
+    pub(crate) fn ext_context(&self) -> Vec<(&'static str, Value)> {
+        exts().iter().flat_map(|e| e.context(self)).collect()
+    }
+
+    pub(crate) fn ext_news(&self, kind: &str, props: &Value) -> u64 {
+        with_node(kind).map_or(0, |e| e.news(kind, props, self))
+    }
+
+    /** `focus {area}` for an area of an extension's; false when none has it. */
+    pub(crate) fn ext_focus(&mut self, area: &str, path: Option<&str>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(e) = exts().iter().find(|e| e.areas().contains(&area)) else { return false };
+        e.focus(area, path, &mut Cx { ws: self, window, cx });
+        true
+    }
+
+    /** inspect.json `views` of extensions. */
+    pub(crate) fn ext_views(&self, cx: &App) -> Vec<(&'static str, Value)> {
+        exts().iter().filter_map(|e| e.views(self, cx)).collect()
     }
 
     /** Carries extensions' wakes into the app (started once, with the first frame). */
@@ -184,9 +360,24 @@ impl Workspace {
     }
 }
 
+/** The area of an extension's that has the typing. */
+pub fn focused(window: &Window, cx: &App) -> Option<&'static str> {
+    exts().iter().find_map(|e| e.focused(window, cx))
+}
+
 #[cfg(test)]
 mod tests {
     use super::lists;
+
+    /** What bin/ext read from each extension's Cargo.toml is what the extension has. */
+    #[test]
+    fn offers_list_what_compiled_in_extensions_have() {
+        let all = |t: &'static [(&'static str, &'static str)]| t.iter().flat_map(|(n, _)| n.split(" / "));
+        for e in super::exts() {
+            let offer = abox_exts::OFFERS.iter().find(|(n, _)| *n == e.name()).map(|(_, names)| names.to_vec());
+            assert_eq!(offer, Some(all(e.nodes()).chain(all(e.actions())).collect()), "{}", e.name());
+        }
+    }
 
     #[test]
     fn a_table_row_may_hold_several_names() {

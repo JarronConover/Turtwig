@@ -1,7 +1,7 @@
 /*! A connection to an `agent-boxd`: `ssh <host> <daemon> connect` for the box, or `<daemon> connect`
 run here when the host is empty (this Mac). JSON lines both ways, reconnecting forever. Responses resolve the matching call; everything else arrives as `Incoming`. */
 
-use agent_box_protocol::{encode, Call, Event, Request, ServerMessage};
+use agent_box_protocol::{encode, Call, Event, ExtEvent, ExtRequest, Request, ServerMessage};
 use anyhow::{anyhow, Result};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -13,6 +13,8 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 pub enum Incoming {
+    /** One of an extension's, for `crate::ext::daemon_event`. */
+    Ext(ExtEvent),
     Connected,
     Disconnected(String),
     Event(Event),
@@ -153,11 +155,20 @@ impl Remote {
 
     /** Sends `call` immediately with an explicit liveness deadline and returns (req_id, rx). */
     pub fn start_call_with_timeout(&self, call: Call, timeout: Duration) -> (u64, flume::Receiver<Result<Value>>) {
+        self.start_line(timeout, |id| encode(&Request { id, call }))
+    }
+
+    /** A request core has no `Call` for: an extension's, or a newer daemon's. */
+    pub fn start_ext_call(&self, method: &str, params: Value) -> flume::Receiver<Result<Value>> {
+        self.start_line(Duration::from_secs(60), |id| encode(&ExtRequest { id, method: method.into(), params })).1
+    }
+
+    fn start_line(&self, timeout: Duration, line: impl FnOnce(u64) -> String) -> (u64, flume::Receiver<Result<Value>>) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = flume::bounded(1);
         let deadline = Instant::now() + timeout.max(Duration::from_secs(1));
         lock_or_recover(&self.pending).insert(id, Inflight { tx, deadline });
-        if self.out.send(encode(&Request { id, call })).is_err() {
+        if self.out.send(line(id)).is_err() {
             let removed = lock_or_recover(&self.pending).remove(&id);
             if let Some(inflight) = removed {
                 let _ = inflight.tx.send(Err(anyhow!("connection closed")));
@@ -166,10 +177,15 @@ impl Remote {
         (id, rx)
     }
 
-    /** Fire and forget, for input that doesn't need an answer (terminal keystrokes). */
+    /** Fire and forget, for what doesn't need an answer. */
     pub fn send(&self, call: Call) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let _ = self.out.send(encode(&Request { id, call }));
+    }
+
+    pub fn send_ext(&self, method: &str, params: Value) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let _ = self.out.send(encode(&ExtRequest { id, method: method.into(), params }));
     }
 
     /** Like `send`, but only the newest waiting copy per `key` goes out, after any calls (a mirrored file). */
@@ -332,8 +348,10 @@ fn session(
                     Ok(m) if !answered => {
                         answered = true;
                         let _ = in_tx.send(Incoming::Connected);
-                        if let ServerMessage::Event(e) = m {
-                            let _ = in_tx.send(Incoming::Event(e));
+                        match m {
+                            ServerMessage::Event(e) => drop(in_tx.send(Incoming::Event(e))),
+                            ServerMessage::Ext(e) => drop(in_tx.send(Incoming::Ext(e))),
+                            ServerMessage::Response(_) => {}
                         }
                     }
                     Ok(ServerMessage::Response(r)) => {
@@ -347,6 +365,9 @@ fn session(
                     }
                     Ok(ServerMessage::Event(e)) => {
                         let _ = in_tx.send(Incoming::Event(e));
+                    }
+                    Ok(ServerMessage::Ext(e)) => {
+                        let _ = in_tx.send(Incoming::Ext(e));
                     }
                     Err(e) => {
                         use std::io::Write as _;

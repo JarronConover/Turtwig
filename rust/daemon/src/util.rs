@@ -182,37 +182,6 @@ pub fn chat_session(chat_id: &str) -> String {
     format!("{}{}", crate::config::text("tmux_prefix", "chat-"), &chat_id[..end])
 }
 
-fn shell_base(path: &str) -> String {
-    format!("sh-{}", &sha1_smol::Sha1::from(realpath(path).as_bytes()).digest().to_string()[..10])
-}
-
-/** Terminal shells: `[{session, name (the extra shell's, null for the first), cwd, attached, created, command}]`,
-of one folder with `cwd`. */
-pub fn shell_sessions(cwd: Option<&str>) -> Vec<serde_json::Value> {
-    let fmt = "#{session_name}\t#{session_attached}\t#{session_created}\t#{pane_current_path}\t#{pane_current_command}";
-    let o = run("tmux", &["ls", "-F", fmt], &[], None, tmux_wait());
-    let base = cwd.map(shell_base);
-    o.stdout
-        .lines()
-        .filter_map(|l| {
-            let f: Vec<&str> = l.split('\t').collect();
-            let session = *f.first()?;
-            if !session.starts_with("sh-") {
-                return None;
-            }
-            let name = match &base {
-                Some(b) if session == b => None,
-                Some(b) => Some(session.strip_prefix(&format!("{b}-"))?.to_string()),
-                None => session.get(14..).map(str::to_string).filter(|s| !s.is_empty()),
-            };
-            Some(serde_json::json!({
-                "session": session, "name": name, "attached": f.get(1).is_some_and(|a| *a != "0"),
-                "created": f.get(2).and_then(|c| c.parse::<f64>().ok()), "cwd": f.get(3), "command": f.get(4),
-            }))
-        })
-        .collect()
-}
-
 /** The last `lines` lines of a file (reading at most its last 8MB). */
 pub fn tail(path: &Path, lines: usize) -> String {
     use std::io::{Seek, SeekFrom};
@@ -238,43 +207,4 @@ pub fn spawn_detached(program: &Path, args: &[&str]) -> std::io::Result<()> {
         });
     }
     cmd.spawn().map(|_| ())
-}
-
-/** A folder's terminal session (`sh-<sha1(realpath)[:10]>`, created on first use): its first shell, or another one `extra` names; `command` runs instead of a
-login shell (and the pane stays open after it ends). */
-pub fn shell_session(path: &str, extra: Option<&str>, command: Option<&str>) -> String {
-    let real = realpath(path);
-    let base = shell_base(path);
-    let name = match extra.filter(|e| !e.is_empty()) {
-        Some(e) => format!("{base}-{}", e.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect::<String>()),
-        None => base,
-    };
-    let target = format!("={name}");
-    if !run("tmux", &["has-session", "-t", &target], &[], None, tmux_wait()).ok {
-        let env = agent_box_dir().join("bin").join("agent-env");
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "bash".into());
-        let env = env.to_string_lossy();
-        let mut args = vec!["new-session", "-d", "-s", &name, "-c", &real, &env];
-        match command {
-            Some(c) => args.extend(["sh", "-c", c]),
-            None => args.extend([shell.as_str(), "-l"]),
-        }
-        run("tmux", &args, &[], None, tmux_wait() * 2);
-        run("tmux", &["set", "-t", &name, "status", "off"], &[], None, tmux_wait());
-        if command.is_some() {
-            run("tmux", &["set", "-t", &name, "remain-on-exit", "on"], &[], None, tmux_wait());
-        }
-        shell_options(&name);
-    }
-    name
-}
-
-/** A terminal session's tmux options from the daemon options: `terminal_mouse` (wheel scrolls tmux's
-history, drag selects; the app sends mouse events when it's on) and `terminal_history_limit` (lines). */
-pub fn shell_options(session: &str) {
-    let mouse = if crate::config::flag("terminal_mouse", false) { "on" } else { "off" };
-    run("tmux", &["set", "-t", session, "mouse", mouse], &[], None, tmux_wait());
-    if let Some(n) = crate::config::get("terminal_history_limit").and_then(|v| v.as_u64()) {
-        run("tmux", &["set", "-t", session, "history-limit", &n.to_string()], &[], None, tmux_wait());
-    }
 }

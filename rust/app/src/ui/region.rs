@@ -80,7 +80,7 @@ pub(crate) fn pop_owner() {
 pub(crate) struct Fingerprint(pub u64);
 
 /** Node types that draw from the workspace rather than the context, so they bring their own news. */
-pub(crate) const BUILTINS: &[&str] = &["transcript", "composer", "waiting", "screen", "terminal", "diff", "attachments"];
+pub(crate) const BUILTINS: &[&str] = &["transcript", "composer", "waiting", "screen", "diff", "attachments"];
 
 /** The context paths a node's expressions read, the built-ins inside it, and whether it reads it all. */
 #[derive(Default, Clone)]
@@ -111,7 +111,7 @@ fn walk(v: &Value, comps: &Map<String, Value>, paths: &mut BTreeSet<Vec<String>>
         Value::Array(a) => a.iter().for_each(|x| walk(x, comps, paths, builtins, all, seen)),
         Value::Object(o) => {
             if let Some(kind) = o.get("type").and_then(Value::as_str) {
-                if BUILTINS.contains(&kind) {
+                if BUILTINS.contains(&kind) || crate::ext::has_node(kind) {
                     builtins.push((kind.to_string(), o.get("props").cloned().unwrap_or(Value::Null)));
                 }
                 // A control bound to `props.state` reads `.state.<key>` (a templated key: any state).
@@ -462,9 +462,9 @@ impl Workspace {
             memo.hash(&path_value(ctx, p)).hash(&mut s);
         }
         drop(memo);
-        // Built-ins draw from the workspace, so any update to it is news to them. A terminal is a view of its own,
-        // which draws what its program writes.
-        if deps.builtins.iter().any(|(kind, _)| kind != "terminal") {
+        // Built-ins draw from the workspace, so any update to it is news to them. An extension's node says what its
+        // news is (`AppExt::news`).
+        if deps.builtins.iter().any(|(kind, _)| BUILTINS.contains(&kind.as_str())) {
             self.updates.hash(&mut s);
         }
         for (kind, props) in &deps.builtins {
@@ -501,16 +501,7 @@ impl Workspace {
                     (k, Rc::as_ptr(&d.files) as *const () as usize, d.loading, &d.error).hash(&mut s);
                 }
             }
-            // Which view the node shows, and what it would be made from.
-            "terminal" => {
-                let path = props.get("path").and_then(Value::as_str).or(self.selected.as_deref());
-                path.hash(&mut s);
-                if let Some(path) = path {
-                    let id = self.term_active(path);
-                    self.terminals.get(&Self::term_key(path, &id)).map(|t| t.entity_id()).hash(&mut s);
-                    (self.connected, self.worktree(path).is_some(), Value::Array(self.term_tabs(path)).to_string(), id).hash(&mut s);
-                }
-            }
+            k if !BUILTINS.contains(&k) => self.ext_news(k, props).hash(&mut s),
             _ => self.selected.hash(&mut s),
         }
         s.finish()

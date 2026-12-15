@@ -22,7 +22,7 @@ pub const CALLS: &[(&str, &str)] = &[
     ("fs.watch", "{path}: (via `ab::fs::watch(path, f)`) f(paths) runs when anything under path changes"),
     ("proc.spawn", "(via `ab::spawn(cmd, json!({cwd, env, stdin, shell}), f)`) a process on the Mac whose output streams in line by line to f; the returned handle's `write(data)` and `kill()` reach it"),
     ("proc.write / proc.kill", "{proc, data?}: write to a spawned process's stdin, or end it"),
-    ("inspect", "what inspect.json holds right now (layout, transcripts, terminals, scripts, dialog, ...)"),
+    ("inspect", "what inspect.json holds right now (layout, transcripts, views, scripts, dialog, ...)"),
     ("env", "{name}: an environment variable of the app's process"),
 ];
 

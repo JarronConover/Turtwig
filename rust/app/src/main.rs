@@ -38,7 +38,6 @@ mod macos {
 mod script;
 mod settings;
 mod system;
-mod terminal;
 mod transcript;
 mod usage;
 mod ui;
@@ -62,6 +61,7 @@ fn window_setting(key: &str) -> Option<serde_json::Value> {
 }
 
 fn open_main(cx: &mut App) {
+    ext::window_opened(cx);
     let num = |k: &str, d: f32| window_setting(k).and_then(|v| v.as_f64()).map(|v| v as f32).unwrap_or(d);
     let lights = window_setting("traffic_lights");
     let light = |k: &str, d: f32| lights.as_ref().and_then(|l| l.get(k)).and_then(|v| v.as_f64()).map(|v| v as f32).unwrap_or(d);
@@ -196,7 +196,7 @@ fn main() {
         }
         gpui_kit::init(cx);
         cx.set_http_client(std::sync::Arc::new(http_images::CurlClient));
-        terminal::init(cx);
+        ext::app_started(cx);
         // The component kit's light or dark look (the app's own colors are `theme`).
         let settings = settings::load().unwrap_or_default();
         let os = cx.window_appearance();

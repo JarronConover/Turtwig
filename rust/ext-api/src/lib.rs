@@ -8,6 +8,9 @@ reports back by queueing inside the extension and calling `wake(name)`: the app 
 
 use gpui_kit::*;
 use serde_json::{Map, Value};
+use std::future::Future;
+use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 /** Who ran an action. */
@@ -27,16 +30,54 @@ pub struct Node<'a> {
     pub props: &'a Map<String, Value>,
     /** The cached regions it is drawn inside, outermost first (see `AppExt::region_placed`). */
     pub regions: Vec<String>,
+    /** Counts the window's frames: a node drawn in the last one and this one was on screen all along. */
+    pub frame: u64,
+}
+
+/** A folder the app has open, and the machine (a name in settings `hosts`) it is on. */
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Place {
+    pub path: String,
+    pub host: String,
+}
+
+/** A machine's a.box daemon. Requests go out in the order they're made. The daemon half of an extension answers
+`ext.NAME.METHOD` (the `abox-ext-daemon` crate); it may be missing there, or of another version. */
+pub trait Daemon {
+    /** For input that needs no answer. */
+    fn send(&self, method: &str, params: Value);
+    /** Sent at once, whether or not the answer is waited for. An error is the daemon's, or the connection's. */
+    fn call(&self, method: &str, params: Value) -> Pin<Box<dyn Future<Output = Result<Value, String>>>>;
+}
+
+/** What the app knows, for hooks that only read it. */
+pub trait Facts {
+    /** A setting by dotted path. */
+    fn setting(&self, path: &str) -> Option<Value>;
+    /** A theme token's value (without its `@`), for the window's appearance. */
+    fn theme(&self, name: &str) -> Option<Value>;
+    /** A theme color (`@name` or a literal), else `default`. */
+    fn color(&self, name: &str, default: &str) -> Hsla;
+    /** The person's wording for `strings.KEY`, else `default`, with `{name}`s filled in. */
+    fn text(&self, key: &str, default: &str, vars: &[(&str, &str)]) -> String;
+    /** UI state, `.state.KEY` in expressions. */
+    fn state(&self, key: &str) -> Option<Value>;
+    /** A problem, shown where settings problems are. */
+    fn note(&self, text: String);
+    /** The open folder at `path`, or the selected one. */
+    fn place(&self, path: Option<&str>) -> Option<Place>;
+    /** The folders selected since the app started, newest first. */
+    fn recent_places(&self) -> Vec<String>;
+    /** Whether a machine's daemon is connected (None: any machine's). */
+    fn online(&self, host: Option<&str>) -> bool;
+    fn daemon(&self, host: &str) -> Rc<dyn Daemon>;
 }
 
 /** The app, while one of the extension's hooks runs. */
-pub trait Host {
-    /** A setting by dotted path. */
-    fn setting(&self, path: &str) -> Option<Value>;
-    /** A problem, shown where settings problems are. */
-    fn note(&self, text: String);
-    /** A theme color (`@name` or a literal), else `default`. */
-    fn color(&self, name: &str, default: &str) -> Hsla;
+pub trait Host: Facts {
+    fn facts(&self) -> &dyn Facts;
+    /** Sets UI state and remembers it, like `state.set`; null forgets it. */
+    fn set_state(&mut self, key: &str, value: Value);
     /** Raises an event: settings `events.NAME` handlers see the payload's fields, scripts' `ab::on` the payload. */
     fn event(&mut self, name: &str, payload: Value);
     /** Runs an action whose templates are already resolved. */
@@ -71,9 +112,22 @@ pub trait AppExt: Sync {
     fn calls(&self) -> &'static [(&'static str, &'static str)] {
         &[]
     }
+    /** The top-level settings sections it reads, with what each holds. */
+    fn settings(&self) -> &'static [(&'static str, &'static str)] {
+        &[]
+    }
 
     /** First thing in `main`, before the app exists (a helper process runs its work here and exits). */
     fn process_started(&self) {}
+    /** The app exists, its window doesn't yet: the place for `App::bind_keys`. */
+    fn app_started(&self, cx: &mut App) {}
+    /** The window opens, for the first time or after it was closed. Nothing kept from an earlier one works any
+    more (its daemon connections ended with it). */
+    fn window_opened(&self, cx: &mut App) {}
+    /** Settings were read: when the window opens, and again on each change. */
+    fn settings_changed(&self, app: &dyn Facts, cx: &mut App) {}
+    /** This folder is the selected one. Runs on every change to it or around it, not only when another is picked. */
+    fn place_selected(&self, place: &Place, host: &mut dyn Host) {}
 
     fn node(&self, node: Node, host: &mut dyn Host) -> Vec<AnyElement> {
         vec![]
@@ -87,6 +141,37 @@ pub trait AppExt: Sync {
     }
     /** After `wake(name)`, once for any number of wakes since the last. */
     fn woken(&self, host: &mut dyn Host) {}
+
+    /** Daemon events it takes besides `ext.NAME.*`, by their whole name: ones that were core's once. */
+    fn daemon_events(&self) -> &'static [&'static str] {
+        &[]
+    }
+    /** An event from its daemon half on `machine`. The window draws only what the extension itself updates. */
+    fn daemon_event(&self, machine: &str, event: &str, data: &Value, cx: &mut App) {}
+    /** The connection to a machine's daemon ended: what it was asked for is gone there too. */
+    fn daemon_lost(&self, machine: &str, cx: &mut App) {}
+
+    /** Values it adds to what expressions read: `selected.NAME`, or a name of its own. Computed whenever the context
+    is. */
+    fn context(&self, app: &dyn Facts) -> Vec<(&'static str, Value)> {
+        vec![]
+    }
+    /** A cached region holding one of its nodes draws again when this changes. Only for what the node's `props` (and
+    the expressions in them) don't show; a view of its own (`Entity`) draws its own news. */
+    fn news(&self, kind: &str, props: &Value, app: &dyn Facts) -> u64 {
+        0
+    }
+
+    /** What `focus {area}` and a key's `not_in` call the places in it that take typing. */
+    fn areas(&self) -> &'static [&'static str] {
+        &[]
+    }
+    /** `focus {area, path?}` for one of them: the folder's, by default the selected one's. */
+    fn focus(&self, area: &str, path: Option<&str>, host: &mut dyn Host) {}
+    /** The area that has the typing now. */
+    fn focused(&self, window: &Window, cx: &App) -> Option<&'static str> {
+        None
+    }
 
     /** A layer over the window's content, under core's palette, menus and dialogs. */
     fn layer(&self, host: &mut dyn Host) -> Option<AnyElement> {
@@ -107,6 +192,20 @@ pub trait AppExt: Sync {
     fn inspect(&self) -> Value {
         Value::Null
     }
+    /** What its views on screen show, for agents: a name in inspect.json's `views`, and the value. */
+    fn views(&self, app: &dyn Facts, cx: &App) -> Option<(&'static str, Value)> {
+        None
+    }
+}
+
+/** `#rrggbb` or `#rrggbbaa`; magenta when it's neither. */
+pub fn parse_color(hex: &str) -> Hsla {
+    let h = hex.trim_start_matches('#');
+    let v = u32::from_str_radix(h, 16).unwrap_or(0xff00ff);
+    let (hue, a) = if h.len() == 8 { (v >> 8, (v & 0xff) as f32 / 255.0) } else { (v, 1.0) };
+    let mut c: Hsla = rgb(hue).into();
+    c.a = a;
+    c
 }
 
 /** What reaches the app from elsewhere. */

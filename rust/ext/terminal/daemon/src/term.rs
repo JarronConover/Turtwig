@@ -1,8 +1,11 @@
-use agent_box_protocol::{encode, Event, ServerMessage};
+/*! One app's view of a tmux session: a PTY running `tmux attach`. */
+
+use crate::tmux::{shell_options, Tmux};
+use abox_ext_daemon::Conn;
 use base64::Engine;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use serde_json::json;
 use std::io::{Read, Write};
-use std::sync::mpsc::Sender;
 use std::sync::Mutex;
 
 pub struct Term {
@@ -12,6 +15,7 @@ pub struct Term {
     session: String,
     term_id: u64,
     tty: Option<String>,
+    tmux: Tmux,
 }
 
 /** A tmux client this daemon attached (any connection's): `sizes` is false while it has tmux's
@@ -26,10 +30,10 @@ struct Client {
 static CLIENTS: Mutex<Vec<Client>> = Mutex::new(Vec::new());
 
 /** Client flags (`attach -f`, `refresh-client -f`) need tmux 3.2. */
-fn client_flags() -> bool {
+fn client_flags(tmux: &Tmux) -> bool {
     static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OK.get_or_init(|| {
-        let v = crate::util::run("tmux", &["-V"], &[], None, crate::util::tmux_wait()).stdout;
+        let v = tmux.run(&["-V"]).stdout;
         let num: String = v.split_whitespace().nth(1).unwrap_or("").trim_start_matches("next-").chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
         let mut parts = num.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
         match (parts.next(), parts.next()) {
@@ -39,23 +43,23 @@ fn client_flags() -> bool {
     })
 }
 
-fn set_ignore_size(tty: &str, on: bool) -> bool {
+fn set_ignore_size(tmux: &Tmux, tty: &str, on: bool) -> bool {
     let flag = if on { "ignore-size" } else { "!ignore-size" };
-    crate::util::run("tmux", &["refresh-client", "-t", tty, "-f", flag], &[], None, crate::util::tmux_wait()).ok
+    tmux.run(&["refresh-client", "-t", tty, "-f", flag]).ok
 }
 
-/** A pty running `tmux attach` to `session`; output streams to `tx` as `TermOutput`. */
-pub fn open(term_id: u64, session: &str, cols: u16, rows: u16, tx: Sender<String>) -> anyhow::Result<Term> {
+/** A pty running `tmux attach` to `session`; its output goes to the app as `term_output`. */
+pub fn open(term_id: u64, session: &str, cols: u16, rows: u16, conn: Conn, tmux: Tmux) -> Result<Term, Box<dyn std::error::Error>> {
     if session.starts_with("sh-") {
-        crate::util::shell_options(session);
+        shell_options(&tmux, session);
     }
     // tmux's default ("external") drops a program's own OSC 52 copy (Claude Code's "c to copy"): set once.
     static CLIPBOARD: std::sync::Once = std::sync::Once::new();
     CLIPBOARD.call_once(|| {
-        crate::util::run("tmux", &["set-option", "-s", "set-clipboard", "on"], &[], None, crate::util::tmux_wait());
+        tmux.run(&["set-option", "-s", "set-clipboard", "on"]);
     });
     let pair = native_pty_system().openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })?;
-    let tty = pair.master.tty_name().map(|p| p.to_string_lossy().into_owned()).filter(|_| client_flags());
+    let tty = pair.master.tty_name().map(|p| p.to_string_lossy().into_owned()).filter(|_| client_flags(&tmux));
     // Another app already shows this session (a second a.box, a test instance): this view joins without
     // resizing the window until its app claims it (`claim`).
     let joins = tty.is_some() && CLIENTS.lock().unwrap().iter().any(|c| c.session == session);
@@ -84,24 +88,24 @@ pub fn open(term_id: u64, session: &str, cols: u16, rows: u16, tx: Sender<String
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     let data = base64::engine::general_purpose::STANDARD.encode(&buf[..n]);
-                    if tx.send(encode(&ServerMessage::Event(Event::TermOutput { term_id, data }))).is_err() {
+                    if !conn.push("term_output", json!({"term_id": term_id, "data": data})) {
                         break;
                     }
                 }
             }
         }
-        let _ = tx.send(encode(&ServerMessage::Event(Event::TermExit { term_id })));
+        conn.push("term_exit", json!({"term_id": term_id}));
     });
     if let Some(tty) = &tty {
         CLIENTS.lock().unwrap().push(Client { term_id, session: session.to_string(), tty: tty.clone(), sizes: !joins });
     }
-    Ok(Term { master: pair.master, writer, child, session: session.to_string(), term_id, tty })
+    Ok(Term { master: pair.master, writer, child, session: session.to_string(), term_id, tty, tmux })
 }
 
 impl Term {
     /** A terminal whose input is only written down. */
     #[cfg(test)]
-    pub fn recording(typed: std::sync::Arc<std::sync::Mutex<Vec<u8>>>) -> Term {
+    pub fn recording(typed: std::sync::Arc<std::sync::Mutex<Vec<u8>>>, tmux: Tmux) -> Term {
         struct Pen(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
         impl Write for Pen {
             fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
@@ -114,7 +118,12 @@ impl Term {
         }
         let pair = native_pty_system().openpty(PtySize { rows: 2, cols: 2, pixel_width: 0, pixel_height: 0 }).unwrap();
         let child = pair.slave.spawn_command(CommandBuilder::new("cat")).unwrap();
-        Term { master: pair.master, writer: Box::new(Pen(typed)), child, session: "sh-test".into(), term_id: 0, tty: None }
+        Term { master: pair.master, writer: Box::new(Pen(typed)), child, session: "sh-test".into(), term_id: 0, tty: None, tmux }
+    }
+
+    #[cfg(test)]
+    pub fn pid(&self) -> Option<u32> {
+        self.child.process_id()
     }
 
     pub fn is_chat(&self) -> bool {
@@ -126,8 +135,8 @@ impl Term {
         self.writer.flush()
     }
 
-    pub fn resize(&self, cols: u16, rows: u16) -> anyhow::Result<()> {
-        self.master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
+    pub fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
+        self.master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).map_err(|e| e.to_string())
     }
 
     /** The view the user is looking at sizes its session's window: this daemon's other clients of the
@@ -139,13 +148,13 @@ impl Term {
             let others: Vec<String> = clients.iter().filter(|c| c.session == self.session && c.term_id != self.term_id && c.sizes).map(|c| c.tty.clone()).collect();
             (others, clients.iter().any(|c| c.term_id == self.term_id && c.sizes))
         };
-        let quieted: Vec<String> = others.into_iter().filter(|t| set_ignore_size(t, true)).collect();
+        let quieted: Vec<String> = others.into_iter().filter(|t| set_ignore_size(&self.tmux, t, true)).collect();
         // Right after the attach, tmux may not know the client yet.
         let sized = mine || (0..10).any(|i| {
             if i > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            set_ignore_size(tty, false)
+            set_ignore_size(&self.tmux, tty, false)
         });
         let mut clients = CLIENTS.lock().unwrap();
         for c in clients.iter_mut() {
@@ -156,8 +165,6 @@ impl Term {
             }
         }
     }
-
-    pub fn close(self) {}
 }
 
 impl Drop for Term {
@@ -177,15 +184,15 @@ impl Drop for Term {
             .collect()
         };
         for tty in rest {
-            set_ignore_size(&tty, false);
+            set_ignore_size(&self.tmux, &tty, false);
         }
         // Attaching sized a chat's window to the app's view; give it back the size its agent started at
         // (resize-window pins the size, so unpin it for the next attach).
         if self.session.starts_with("chat-") {
             let target = format!("={}:", self.session);
-            let (cols, rows) = (crate::config::count("chat_tmux_cols", 220).to_string(), crate::config::count("chat_tmux_rows", 60).to_string());
-            crate::util::run("tmux", &["resize-window", "-t", &target, "-x", &cols, "-y", &rows], &[], None, crate::util::tmux_wait());
-            crate::util::run("tmux", &["set-option", "-wu", "-t", &target, "window-size"], &[], None, crate::util::tmux_wait());
+            let (cols, rows) = (self.tmux.count("chat_tmux_cols", 220).to_string(), self.tmux.count("chat_tmux_rows", 60).to_string());
+            self.tmux.run(&["resize-window", "-t", &target, "-x", &cols, "-y", &rows]);
+            self.tmux.run(&["set-option", "-wu", "-t", &target, "window-size"]);
         }
     }
 }
