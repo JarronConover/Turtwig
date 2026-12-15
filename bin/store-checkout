@@ -32,6 +32,10 @@
   store-checkout next                as the box: start an undo the store asked for, else a result to apply; then as
                                      this box's runner: `claim` the next order or install check, in the background
   store-checkout runner              say hello to the store as this box's runner; prints its capabilities
+  store-checkout runner install --store URL --token abr_... [--type coder]   make this machine (a Coder workspace,
+                                     any Linux or Mac) a remote checkout runner in one command: core clone, sandbox,
+                                     ~/.abox-runner/settings/store.json, and the supervised loop (tmux `abox-runner`).
+                                     `runner status|start|restart|stop` manage it; `runner loop` is the loop itself
   store-checkout report-box [--force]   tell the store what this box has (core, capabilities, scripts, patch ids);
                                      `next` does it when anything changed or every 5 minutes
   store-checkout connect --link URL [--yes] | --code ABCD-EFGH | (device code)   connect this box to the store
@@ -64,6 +68,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import tempfile
@@ -81,6 +86,9 @@ BIN = Path(__file__).resolve().parent
 CACHE = HOME / ".agent-box/state/store-cache"
 DEFAULT_REPO = HOME / "dev/agent-box"
 DEFAULT_SETTINGS = HOME / ".agent-box/state/settings"
+# A remote runner (`store-checkout runner install`): its store.json, core clone, worktrees and a user-local bubblewrap.
+RUNNER_HOME = Path(os.environ.get("ABOX_RUNNER_HOME") or HOME / ".abox-runner")
+RUNNER_BIN = RUNNER_HOME / "bin"
 # Env a nested `claude -p` must not inherit from a Claude session that started us.
 CLAUDE_ENV_DROP = ("CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT", "AI_AGENT", "CLAUDE_CODE_SESSION_ID",
                    "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_EXECPATH",
@@ -1349,7 +1357,7 @@ def child_env(for_claude=False, **extra):
         if SECRET_ENV_RE.search(k) and not k.startswith("GIT_CONFIG_"):
             continue
         env[k] = v
-    env.update(GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1", PATH=f"{BIN}:{HOME}/.cargo/bin:{env.get('PATH', '')}")
+    env.update(GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1", PATH=f"{BIN}:{RUNNER_BIN}:{HOME}/.cargo/bin:{env.get('PATH', '')}")
     env.update({k: str(v) for k, v in extra.items()})
     return env
 
@@ -1449,6 +1457,25 @@ class Budget:
         return {"limits": self.limits, "spent": self.spent, "totalUsd": round(self.total(), 2)}
 
 
+_SANDBOX = {}
+
+
+def sandbox_ready():
+    """Whether an agent's Bash really runs in Claude Code's OS sandbox. On Linux it needs bubblewrap and socat, and
+    without them Claude Code runs every command unsandboxed without a word, so a Linux runner checks first."""
+    if sys.platform == "darwin" or os.environ.get("STORE_CHECKOUT_NO_SANDBOX_CHECK") == "1":
+        return True, ""
+    if "r" not in _SANDBOX:
+        path = os.pathsep.join([str(RUNNER_BIN), os.environ.get("PATH", "")])
+        bwrap, socat = shutil.which("bwrap", path=path), shutil.which("socat", path=path)
+        if not bwrap or not socat:
+            _SANDBOX["r"] = (False, "no " + " or ".join(n for n, b in (("bubblewrap", bwrap), ("socat", socat)) if not b))
+        else:
+            code, out = sh([bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-net", "true"], timeout=20)
+            _SANDBOX["r"] = (code == 0, "" if code == 0 else f"bubblewrap can't start here: {out.strip()[-160:]}")
+    return _SANDBOX["r"]
+
+
 def claude_bin():
     """The claude CLI: on PATH, else where its installer puts it (a.box.app starts without ~/.local/bin on PATH)."""
     for c in (shutil.which("claude"), HOME / ".local/bin/claude", HOME / ".claude/local/claude", "/opt/homebrew/bin/claude"):
@@ -1468,6 +1495,10 @@ def claude(run, name, prompt, cwd, add_dirs=(), timeout=3600, phase=None):
     claude_cli = claude_bin()
     if not claude_cli:
         run.fail("This box's runner can't find the claude CLI (not on PATH or in ~/.local/bin), so no agent could run")
+    ok, why = sandbox_ready()
+    if not ok:
+        run.fail(f"This runner can't sandbox an agent's commands ({why}), so it runs no listing code. "
+                 "`store-checkout runner install` puts bubblewrap in ~/.abox-runner/bin.")
     env = child_env(for_claude=True, AGENT_BOX_SETTINGS_DIR=run.test_dir)  # a bare `abx` never reaches the real app
     # Not bypassPermissions: it approves every domain the sandbox asks about; acceptEdits keeps the allowlist.
     cmd = [claude_cli, "-p", "--permission-mode", "acceptEdits", "--output-format", "json",
@@ -1524,9 +1555,9 @@ def plan(run, force=False):
         return existing
     box, order = run.box, run.order
     run.set("planning", "Reading the listings and your box")
-    core = box.core_sha()
     if not run.worktree.exists():
         make_worktree(run, [])
+    core = git(run.worktree, "rev-parse", "HEAD")[1].strip() if order.get("runnerBase") else box.core_sha()
     prep_test_settings(run, run.before_dir, with_pieces=False)
     items = []
     for it in order.get("items") or []:
@@ -1542,12 +1573,17 @@ def plan(run, force=False):
                       "ref": it.get("ref") or "main", "note": it.get("note") or "", "codeLocations": it.get("codeLocations") or [],
                       "package": pkg, "repo_mirrors": caches})
     installed = []
-    if run.store:
+    if run.store and run.store.token:  # box-token only; a remote runner doesn't have it
         try:
             installed = run.store.action("list_installed").get("installed") or []
         except Exception as e:  # noqa: BLE001
             run.log(f"list_installed: {e}")
-    facts = {"core_sha": core, "box_scripts": box.scripts(), "box_settings": box.settings_summary(),
+    remote = order.get("runnerBox") or {}
+    summary = remote.get("settingsSummary") if isinstance(remote.get("settingsSummary"), dict) else {}
+    facts = {"core_sha": core, "box_scripts": summary.get("scripts") or box.scripts() if remote else box.scripts(),
+             "box_settings": summary or box.settings_summary(),
+             **({"runner": "remote: the box is someone else's machine; the settings copy below is this runner's, not the "
+                           "box's, and only box_settings describes the box"} if remote else {}),
              "user_preferences": order.get("userPreferences") or "",
              "already_installed_listings": [{k: i.get(k) for k in ("itemType", "slug", "title", "adoptedAt")} for i in installed]}
     out = run.dir / "plan.json"
@@ -1728,8 +1764,17 @@ def run_base(run):
     if not sha:
         return run.box.main_branch()
     sha = safe_sha(sha)
+    for remote in (run.order.get("runnerCoreRepo"), "origin"):
+        if not remote or not git(run.box.repo, "cat-file", "-e", f"{sha}^{{commit}}")[0]:
+            break
+        try:
+            remote = safe_url(remote) if remote != "origin" else remote
+        except Refused:
+            continue
+        git(run.box.repo, "fetch", "-q", "--no-tags", remote, sha, timeout=900)
     if git(run.box.repo, "cat-file", "-e", f"{sha}^{{commit}}")[0]:
-        git(run.box.repo, "fetch", "-q", "--no-tags", "origin")
+        run.fail(f"This runner can't get your box's core {sha[:12]} (not in {run.order.get('runnerCoreRepo') or 'origin'}); "
+                 "nothing was changed")
     return sha
 
 
@@ -3068,8 +3113,13 @@ def result_payload(run, bundle_id=None):
     on, the bundle of its branch, and which checks ran here and which the box still has to run."""
     pending = [str(x)[:80] for x in run.report.get("pendingChecks") or []][:100]
     pieces = [{k: v for k, v in p.items() if k != "item"} for p in load_pieces(run)][:100]
+    defs = [{"id": str(c["id"])[:80], "title": _txt(c.get("title") or c["id"], 200), "expect": _txt(c.get("expect"), 2000),
+             **({"setup": _txt(c["setup"], 2000)} if c.get("setup") else {}), "screenshot": bool(c.get("screenshot"))}
+            for c in checks_of(run.load("plan.json") or {"items": []}) if str(c.get("id")) in pending][:100]
     return {"baseCoreSha": run.report.get("baseCommitSha"), **({"bundleId": bundle_id} if bundle_id else {}), "pieces": pieces,
-            "verified": {"platform": platform_name(), "checks": result_checks(run.report.get("checks"), pending), "pending": pending}}
+            "verified": {"platform": platform_name(), "checks": result_checks(run.report.get("checks"), pending), "pending": pending,
+                         # The checks as this runner planned them; a plan may add checks the listing doesn't have.
+                         **({"checkDefs": defs} if defs else {})}}
 
 
 def make_bundle(run):
@@ -3214,6 +3264,11 @@ def apply_plan(run, got, pieces, pending):
     """A plan for adopting a remote result: its pieces (all under the first item) and the checks still to run here."""
     items = run.order.get("items") or [{"slug": "order"}]
     defs = {str(c.get("id")): c for it in items for c in ((it.get("install") or {}).get("behaviorChecks") or []) if isinstance(c, dict)}
+    for c in ((got.get("result") or {}).get("verified") or {}).get("checkDefs") or []:  # the runner's plan, when the store passes it
+        if isinstance(c, dict) and CHECK_ID_RE.match(str(c.get("id"))) and c.get("expect"):
+            defs[str(c["id"])] = {"id": str(c["id"]), "title": clean_text(c.get("title") or c["id"], 200),
+                                  "expect": clean_text(c["expect"], 2000), "screenshot": bool(c.get("screenshot")),
+                                  **({"setup": clean_text(c["setup"], 2000)} if c.get("setup") else {})}
     checks = [defs.get(i) or {"id": i, "title": i, "expect": f"Check {i} from the listing passes", "screenshot": True} for i in pending]
     summary = ((got.get("result") or {}).get("summary") or ((run.order.get("report") or {}).get("plan") or {}).get("summary")
                or f"{order_title(run.order)}, as {((got.get('runner') or {}).get('name') or 'its runner')} made it")
@@ -5106,6 +5161,8 @@ def claim_work(box, store):
         order["fix"] = {k: c["previous"].get(k) for k in ("round", "maxRounds", "failures", "message")}
     if not store.token and (c.get("box") or {}).get("coreSha"):  # not this order's box: build on the core it named
         order["runnerBase"] = c["box"]["coreSha"]
+        order["runnerCoreRepo"] = (c.get("core") or {}).get("repoUrl")
+        order["runnerBox"] = {k: c["box"].get(k) for k in ("id", "coreSha", "settingsSummary", "capabilities")}
     archive_stale(box, order)
     run = Run(box, order, store)
     try:
@@ -5578,6 +5635,231 @@ def cmd_listen(box, args):
             save()
 
 
+# ---------------------------------------------------------------- a remote runner: one-command install, the supervised loop
+
+RUNNER_SESSION = "abox-runner"
+RUNNER_TOKEN_RE = re.compile(r"^abr_[A-Za-z0-9_-]{20,128}$")
+CORE_REPO_URL = "git@gitlab.com:redo/redoapp/internal/ade/core.git"
+RUNNER_DOCS = ("SETTINGS.md", "settings.schema.json")  # reference for agents; a.box writes them, a runner has no a.box
+
+
+def runner_config():
+    return read_json_file(RUNNER_HOME / "runner.json") or {}
+
+
+def runner_log():
+    return RUNNER_HOME / "log/runner.log"
+
+
+def core_clone(dest, source=None):
+    """The runner's own agent-box checkout that order worktrees come off: a local clone (hardlinked objects) of an
+    agent-box checkout on this machine when there is one, else core from the forge. Its origin is core."""
+    if (dest / ".git").exists():
+        return "kept"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    local = source and (Path(source) / ".git").exists()
+    code, out = sh(["git", "clone", "-q", "--no-checkout", *(["--local", str(source)] if local else [CORE_REPO_URL]), str(dest)],
+                   timeout=1800)
+    if code:
+        die(f"could not clone agent-box core into {dest}: {out[-300:]}")
+    git(dest, "remote", "set-url", "origin", CORE_REPO_URL)
+    return f"cloned from {source if local else CORE_REPO_URL}"
+
+
+def install_deb_binary(package, binary):
+    """A distro binary unpacked into ~/.abox-runner/bin, no root needed (apt-get download + dpkg-deb)."""
+    if not (shutil.which("apt-get") and shutil.which("dpkg-deb")):
+        return f"no apt-get here; install {package} yourself"
+    with tempfile.TemporaryDirectory() as t:
+        code, out = sh(["apt-get", "download", package], cwd=t, timeout=300)
+        debs = sorted(Path(t).glob(f"{package}_*.deb"))
+        if code or not debs:
+            return f"apt-get download {package} failed: {out.strip()[-200:]}"
+        code, out = sh(["dpkg-deb", "-x", str(debs[0]), str(Path(t) / "x")], timeout=120)
+        found = Path(t) / "x/usr/bin" / binary
+        if code or not found.exists():
+            return f"{package} has no {binary}: {out.strip()[-200:]}"
+        RUNNER_BIN.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(found, RUNNER_BIN / binary)
+    return None
+
+
+def ensure_sandbox():
+    """Claude Code's sandbox on Linux needs bubblewrap and socat: put whatever is missing in ~/.abox-runner/bin."""
+    ok, why = sandbox_ready()
+    if ok:
+        return ok, why, []
+    path = os.pathsep.join([str(RUNNER_BIN), os.environ.get("PATH", "")])
+    notes = [n for pkg, b in (("bubblewrap", "bwrap"), ("socat", "socat")) if not shutil.which(b, path=path)
+             for n in [install_deb_binary(pkg, b)] if n]
+    _SANDBOX.clear()
+    ok, why = sandbox_ready()
+    return ok, why, notes
+
+
+def runner_loop_shell(cfg):
+    """The supervised loop: `runner loop`, started again 10 s after it ever exits, logging to ~/.abox-runner/log."""
+    script = cfg.get("bin") if cfg.get("bin") and Path(cfg["bin"]).exists() else str(Path(__file__).resolve())
+    argv = [sys.executable, script, "--repo", cfg["repo"], "--settings-dir", cfg["settings"], "runner", "loop"]
+    log = shlex.quote(str(runner_log()))
+    return (f"while :; do {' '.join(shlex.quote(a) for a in argv)} >> {log} 2>&1; "
+            f"echo \"$(date -u +%FT%TZ) runner loop exited ($?); starting it again in 10s\" >> {log}; sleep 10; done")
+
+
+def service_alive():
+    return bool(shutil.which("tmux")) and sh(["tmux", "has-session", "-t", f"={RUNNER_SESSION}"])[0] == 0
+
+
+def start_service(cfg, restart=True):
+    """Runs the loop in its own tmux session (`abox-runner`), the way a.box keeps its other services (factory-ingest)."""
+    runner_log().parent.mkdir(parents=True, exist_ok=True)
+    if not shutil.which("tmux"):
+        pid = subprocess.Popen(["bash", "-c", runner_loop_shell(cfg)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, start_new_session=True).pid
+        (RUNNER_HOME / "service.pid").write_text(f"{pid}\n")
+        return f"background process {pid} (no tmux here)"
+    if service_alive():
+        if not restart:
+            return f"tmux session {RUNNER_SESSION} (already running)"
+        sh(["tmux", "kill-session", "-t", f"={RUNNER_SESSION}"])
+    code, out = sh(["tmux", "new-session", "-d", "-s", RUNNER_SESSION, "bash", "-c", runner_loop_shell(cfg)])
+    if code:
+        die(f"could not start the runner's tmux session: {out[-300:]}")
+    return f"tmux session {RUNNER_SESSION}"
+
+
+def stop_service():
+    stopped = []
+    if service_alive():
+        sh(["tmux", "kill-session", "-t", f"={RUNNER_SESSION}"])
+        stopped.append(f"tmux session {RUNNER_SESSION}")
+    pidf = RUNNER_HOME / "service.pid"
+    if pidf.exists():
+        try:
+            os.killpg(int(pidf.read_text().strip()), signal.SIGTERM)
+            stopped.append("background loop")
+        except (ValueError, OSError):
+            pass
+        pidf.unlink(missing_ok=True)
+    return stopped
+
+
+def read_token(v):
+    if v == "-":
+        v = sys.stdin.readline()
+    v = (v or os.environ.get("ABOX_RUNNER_TOKEN") or "").strip()
+    if not RUNNER_TOKEN_RE.match(v):
+        die("give the runner token from the store's Connect an agent (abr_...): --token TOKEN, --token - (stdin) or $ABOX_RUNNER_TOKEN")
+    return v
+
+
+def cmd_runner_install(args):
+    """One command makes this machine a checkout runner: checks the token with the store (`hello`), clones core,
+    makes sure agents run sandboxed, writes ~/.abox-runner/settings/store.json (mode 600) and starts the loop."""
+    try:
+        url = store_origin(args.store or "")
+    except Refused as e:
+        die(f"--store: {e}")
+    token = read_token(args.token)
+    caps_now = capabilities()
+    try:
+        hi = Runner(url, token).hello(caps_now, host=box_names()[1])
+    except Exception as e:  # noqa: BLE001
+        die(f"the store did not take that runner token: {e}")
+    me = hi.get("runner") or {}
+    if args.type and me.get("type") and me["type"] != args.type:
+        print(f"store-checkout: the store has this runner as type {me['type']}, not {args.type}", file=sys.stderr)
+    repo, settings = RUNNER_HOME / "agent-box", RUNNER_HOME / "settings"
+    cloned = core_clone(repo, args.source or (DEFAULT_REPO if (DEFAULT_REPO / ".git").exists() else None))
+    settings.mkdir(parents=True, exist_ok=True)
+    for name in RUNNER_DOCS:
+        if (DEFAULT_SETTINGS / name).exists() and not (settings / name).exists():
+            shutil.copy2(DEFAULT_SETTINGS / name, settings / name)
+    f = settings / "store.json"
+    f.touch(mode=0o600)
+    f.chmod(0o600)
+    f.write_text(json.dumps({"url": url, "runnerToken": token}) + "\n")
+    ok, why, notes = ensure_sandbox()
+    cfg = {"url": url, "runner": {k: me.get(k) for k in ("id", "name", "type")}, "repo": str(repo), "settings": str(settings),
+           "bin": str(Path(__file__).resolve()), "installedAt": now(), "sandbox": "ok" if ok else why}
+    write_json(RUNNER_HOME / "runner.json", cfg)
+    box = Box(repo, settings)
+    ensure_identity(repo)
+    hello = runner_hello(box, Runner(url, token), force=True)
+    out = {"runner": cfg["runner"], "store": url, "capabilities": hello.get("capabilities"), "core": cloned,
+           "sandbox": cfg["sandbox"], **({"sandboxNotes": notes} if notes else {}), "log": str(runner_log())}
+    if not ok:
+        out["service"] = "not started: agents would run unsandboxed here"
+        print(json.dumps(out, indent=2))
+        return 1
+    out["service"] = "not started (--no-start)" if args.no_start else start_service(cfg)
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+def cmd_runner_loop(box, store, args):
+    """The runner's poll: `claim` every pollSeconds (15) when nothing runs, start the run detached, reap dead ones."""
+    box.runs.mkdir(parents=True, exist_ok=True)
+    lock = open(box.runs / "loop.lock", "a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        die("another runner loop is already running for this settings dir")
+    if not store.runner():
+        die(f"no runnerToken in {box.settings / 'store.json'}; run `store-checkout runner install`")
+    print(f"{now()} runner loop for {store.url} (pid {os.getpid()}, sandbox: {sandbox_ready()[1] or 'ok'})", flush=True)
+    last = None
+    while True:
+        try:
+            r = next_work(box, store, facts=False)
+        except Exception as e:  # noqa: BLE001
+            r = {"started": None, "reason": f"poll failed: {e}"[:300], "error": True}
+        line = json.dumps(r, sort_keys=True)
+        if line != last or r.get("started"):
+            print(f"{now()} {line}", flush=True)
+            last = line
+        reason = str(r.get("reason") or "")
+        hello = read_json_file(box.runs / "runner.json") or {}
+        delay = 300 if "HTTP 401" in reason else 60 if "HTTP 429" in reason else int(hello.get("pollSeconds") or 15)
+        write_json(box.runs / "loop.json", {"pid": os.getpid(), "at": now(), "last": r, "nextIn": delay})
+        if getattr(args, "once", False):
+            return 1 if r.get("error") else 0
+        time.sleep(max(5, min(delay, 600)))
+
+
+def cmd_runner_status(args):
+    cfg = runner_config()
+    if not cfg:
+        print(json.dumps({"installed": False}))
+        return 1
+    runs = Path(cfg["settings"]).parent / "store-checkouts"
+    recent = sorted((read_json_file(f) or {} for f in runs.glob("*/status.json")), key=lambda s: str(s.get("at")))[-5:]
+    print(json.dumps({"installed": True, "runner": cfg.get("runner"), "store": cfg.get("url"), "service": service_alive(),
+                      "loop": read_json_file(runs / "loop.json"), "hello": {k: (read_json_file(runs / "runner.json") or {}).get(k)
+                                                                             for k in ("capabilities", "runner", "pollSeconds")},
+                      "sandbox": sandbox_ready()[1] or "ok", "recent": [{k: s.get(k) for k in ("order", "status", "message", "at")}
+                                                                      for s in recent], "log": str(runner_log())}, indent=2))
+    return 0
+
+
+def cmd_runner_service(args):
+    """`runner start|stop|status|supervise` from ~/.abox-runner/runner.json; `supervise` is what a.box's boot runs."""
+    if args.action == "status":
+        return cmd_runner_status(args)
+    if args.action == "stop":
+        print(json.dumps({"stopped": stop_service()}))
+        return 0
+    cfg = runner_config()
+    if not cfg:
+        if args.action == "supervise":
+            return 0  # nothing installed: the boot service just ends
+        die("no runner here; run `store-checkout runner install --store URL --token TOKEN` first")
+    if args.action == "supervise":
+        os.execvp("bash", ["bash", "-c", runner_loop_shell(cfg)])
+    print(json.dumps({"service": start_service(cfg, restart=args.action == "restart")}))
+    return 0
+
+
 def load_run(box, store, args):
     if args.manifest:
         order = json.loads(Path(args.manifest).read_text())
@@ -5647,7 +5929,14 @@ def main():
     sub.add_parser("next")
     sub.add_parser("restack", help="replay store adoptions on a moved origin main (a.box's updater runs this)")
     sub.add_parser("report-box").add_argument("--force", action="store_true")
-    sub.add_parser("runner", help="this box's runner: say hello to the store and print its capabilities")
+    p = sub.add_parser("runner", help="hello: say hello as this box's runner; install: make this machine a remote runner")
+    p.add_argument("action", nargs="?", default="hello", choices=["hello", "install", "loop", "start", "restart", "stop", "status", "supervise"])
+    p.add_argument("--store", help="install: the store origin (https://..., or http://localhost for a dev store)")
+    p.add_argument("--token", help="install: the runner token from Connect an agent (abr_...; - reads stdin)")
+    p.add_argument("--type", choices=["coder", "other", "abox_local"], help="install: the runner type you picked in the store")
+    p.add_argument("--source", help="install: a local agent-box checkout to clone core from (default ~/dev/agent-box)")
+    p.add_argument("--no-start", action="store_true", help="install: write everything but start no loop")
+    p.add_argument("--once", action="store_true", help="loop: poll once and exit")
     p = sub.add_parser("instance")
     p.add_argument("op", choices=["start", "stop"])
     p.add_argument("--before", action="store_true")
@@ -5662,6 +5951,10 @@ def main():
     sub.add_parser("listen", help="hold the store's live stream open and claim work the moment it arrives").add_argument(
         "--no-keepalive", action="store_true", help="keep running without a.box refreshing store-checkouts/link-keepalive")
     args = ap.parse_args()
+    if args.cmd == "runner" and args.action == "install":
+        return cmd_runner_install(args)
+    if args.cmd == "runner" and args.action in ("start", "restart", "stop", "status", "supervise"):
+        return cmd_runner_service(args)
     box = Box(args.repo, args.settings_dir)
     Run.sargs = lambda self: f"--repo {self.box.repo} --settings-dir {self.box.settings} --order {self.short}"
     if args.cmd in ("instance", "sync-pieces"):
@@ -5699,6 +5992,8 @@ def cmd_main(box, store, args):
         return cmd_next(box, store, args)
     if args.cmd == "publish":
         return cmd_publish(box, store, args)
+    if args.cmd == "runner" and args.action == "loop":
+        return cmd_runner_loop(box, store, args)
     if args.cmd == "runner":
         runner = store.runner()
         if not runner:

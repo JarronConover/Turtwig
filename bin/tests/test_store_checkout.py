@@ -491,3 +491,162 @@ class CompileScriptTests(BoxCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RemoteRunnerTests(BoxCase):
+    """A runner that is not the order's box (a Coder workspace): runner token only, no box token."""
+
+    def setUp(self):
+        super().setUp()
+        (self.settings / "store.json").write_text(json.dumps({"url": self.store.url, "runnerToken": "abr_runnertoken"}))
+        self.core = self.tmp / "core"  # stands in for core on the forge: a commit the runner's clone lacks
+        git(self.tmp, "clone", "-q", str(self.repo), str(self.core))
+        git(self.core, "config", "user.email", "t@example.invalid")
+        git(self.core, "config", "user.name", "T")
+        (self.core / "NEW").write_text("box main moved on\n")
+        git(self.core, "add", "-A")
+        git(self.core, "commit", "-q", "-m", "three")
+        self.box_core = git(self.core, "rev-parse", "HEAD")
+        self.store.answers.update({
+            "hello": {"runner": {"id": "r2", "name": "Coder: tj-agents", "type": "coder"}, "pollSeconds": 15},
+            "claim": {"order": self.order(), "kind": "checkout", "core": {"repoUrl": str(self.core), "sha": self.box_core},
+                      "box": {"id": "b1", "coreSha": self.box_core, "capabilities": ["x"],
+                              "settingsSummary": {"boxName": "TJ's Mac", "scripts": ["quest_rail.rs"], "settingsPatchIds": []}}},
+            "progress": {"ok": True, "cancel": False},
+        })
+
+    def test_claims_with_only_runner_calls_and_keeps_the_box_it_builds_for(self):
+        with mock.patch.object(sc, "spawn_run", return_value=1):
+            r = sc.next_work(self.box, sc.Store(self.box), facts=False)
+        self.assertEqual(r["started"], "run")
+        self.assertEqual(self.store.ops(), ["runner/hello", "runner/claim", "runner/progress"])
+        saved = json.loads((self.box.runs / ORDER_ID[:8] / "order.json").read_text())
+        self.assertEqual(saved["runnerBase"], self.box_core)
+        self.assertEqual(saved["runnerCoreRepo"], str(self.core))
+        self.assertEqual(saved["runnerBox"]["settingsSummary"]["boxName"], "TJ's Mac")
+
+    def test_fetches_the_box_core_from_the_claims_repo(self):
+        with mock.patch.object(sc, "spawn_run", return_value=1):
+            sc.next_work(self.box, sc.Store(self.box), facts=False)
+        run = sc.Run(self.box, json.loads((self.box.runs / ORDER_ID[:8] / "order.json").read_text()), report=False)
+        self.assertEqual(sc.run_base(run), self.box_core)
+        sc.make_worktree(run, [])
+        self.assertEqual(git(run.worktree, "rev-parse", "HEAD"), self.box_core)
+        self.addCleanup(shutil.rmtree, run.worktree.parent, True)
+
+    def test_a_core_nowhere_to_be_had_fails_with_nothing_changed(self):
+        run = sc.Run(self.box, {**self.order(), "runnerBase": "f" * 40, "runnerCoreRepo": str(self.core)}, report=False)
+        with self.assertRaises(SystemExit):
+            sc.run_base(run)
+        self.assertIn("can't get your box's core", json.loads((run.dir / "report.json").read_text())["message"])
+
+    def test_loop_once_polls_as_a_runner(self):
+        self.store.answers["claim"] = {"order": None}
+        args = mock.Mock(once=True)
+        self.assertEqual(sc.cmd_runner_loop(self.box, sc.Store(self.box), args), 0)
+        self.assertEqual(self.store.ops(), ["runner/hello", "runner/claim"])
+        self.assertEqual(json.loads((self.box.runs / "loop.json").read_text())["nextIn"], 15)
+
+
+class SandboxTests(BoxCase):
+    def setUp(self):
+        super().setUp()
+        sc._SANDBOX.clear()
+        self.addCleanup(sc._SANDBOX.clear)
+
+    def test_linux_without_bubblewrap_is_not_sandboxed(self):
+        env = {k: v for k, v in os.environ.items() if k != "STORE_CHECKOUT_NO_SANDBOX_CHECK"}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(sc.sys, "platform", "linux"), \
+                mock.patch.object(sc.shutil, "which", side_effect=lambda b, path=None: None if b == "bwrap" else "/usr/bin/" + b):
+            ok, why = sc.sandbox_ready()
+        self.assertFalse(ok)
+        self.assertIn("bubblewrap", why)
+
+    def test_no_agent_runs_unsandboxed(self):
+        run = sc.Run(self.box, self.order(), report=False)
+        with mock.patch.object(sc, "sandbox_ready", return_value=(False, "no bubblewrap")), \
+                mock.patch.object(sc, "sh") as sh, self.assertRaises(SystemExit):
+            sc.claude(run, "plan1", "plan it", cwd=self.tmp)
+        self.assertFalse([c for c in sh.call_args_list if "-p" in c[0][0]])
+        self.assertIn("can't sandbox", json.loads((run.dir / "report.json").read_text())["message"])
+
+
+class RunnerInstallTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="sc-install-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.src = self.tmp / "agent-box"
+        git(self.tmp, "init", "-q", "-b", "main", str(self.src))
+        git(self.src, "-c", "user.email=t@example.invalid", "-c", "user.name=T", "commit", "-q", "--allow-empty", "-m", "one")
+        self.store = FakeStore()
+        self.addCleanup(self.store.close)
+        self.store.answers["hello"] = {"runner": {"id": "r2", "name": "Coder: tj-agents", "type": "coder"}, "pollSeconds": 15}
+        home = self.tmp / "runner"
+        for name, value in (("RUNNER_HOME", home), ("RUNNER_BIN", home / "bin"), ("DEFAULT_SETTINGS", self.tmp / "none")):
+            p = mock.patch.object(sc, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        env = mock.patch.dict(os.environ, {"ABOX_RUNNER_CAPS": "cargo_check,wasm_scripts", "STORE_CHECKOUT_NO_SANDBOX_CHECK": "1"})
+        env.start()
+        self.addCleanup(env.stop)
+        self.home = home
+
+    def install(self, token="abr_" + "x" * 30, **kw):
+        args = mock.Mock(store=self.store.url, token=token, type="coder", source=str(self.src), no_start=True, **kw)
+        with mock.patch("sys.stdout"):
+            return sc.cmd_runner_install(args)
+
+    def test_one_command_writes_the_runner_and_says_hello(self):
+        self.assertEqual(self.install(), 0)
+        store_json = self.home / "settings/store.json"
+        self.assertEqual(json.loads(store_json.read_text()), {"url": self.store.url, "runnerToken": "abr_" + "x" * 30})
+        self.assertEqual(store_json.stat().st_mode & 0o777, 0o600)
+        cfg = json.loads((self.home / "runner.json").read_text())
+        self.assertEqual(cfg["runner"]["name"], "Coder: tj-agents")
+        self.assertNotIn("abr_", json.dumps(cfg))
+        self.assertEqual(git(self.home / "agent-box", "config", "remote.origin.url"), sc.CORE_REPO_URL)
+        hellos = [c for c in self.store.calls if c["path"] == "/api/runner/hello"]
+        self.assertEqual(hellos[-1]["body"]["capabilities"], ["cargo_check", "wasm_scripts"])
+        self.assertTrue(all(c["path"].startswith("/api/runner/") for c in self.store.calls))
+
+    def test_a_token_the_store_refuses_writes_nothing(self):
+        self.store.answers["hello"] = (401, {"error": "RUNNER_TOKEN_REQUIRED"})
+        with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
+            self.install()
+        self.assertFalse((self.home / "settings/store.json").exists())
+
+    def test_not_a_runner_token(self):
+        with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
+            self.install(token="abx_" + "x" * 30)
+        self.assertEqual(self.store.calls, [])
+
+    def test_the_service_starts_the_loop_again_when_it_exits(self):
+        cmd = sc.runner_loop_shell({"repo": "/r", "settings": "/s", "bin": "/nowhere"})
+        self.assertTrue(cmd.startswith("while :; do "))
+        self.assertIn("runner loop", cmd)
+        self.assertIn("sleep 10; done", cmd)
+
+
+class CheckDefsTests(BoxCase):
+    def test_pending_checks_carry_the_plans_definitions(self):
+        run = sc.Run(self.box, self.order(via="runner"), sc.Store(self.box))
+        sc.pieces_dir(run).mkdir(parents=True, exist_ok=True)
+        (sc.pieces_dir(run) / "settings.json").write_text("[]")
+        run.save("plan.json", {"items": [{"slug": "sticky", "checks": [
+            {"id": "pins", "title": "Pins", "expect": "The bar pins the prompt", "screenshot": True},
+            {"id": "only-latest", "title": "Only the latest", "setup": "send two messages", "expect": "The newest is pinned", "screenshot": True},
+            {"id": "ran-here", "title": "Ran here", "expect": "x", "screenshot": False}]}]})
+        run.report.update(baseCommitSha=self.base, pendingChecks=["pins", "only-latest"])
+        defs = sc.result_payload(run)["verified"]["checkDefs"]
+        self.assertEqual([d["id"] for d in defs], ["pins", "only-latest"])
+        self.assertEqual(defs[1]["setup"], "send two messages")
+
+    def test_the_box_checks_with_the_runners_definitions(self):
+        run = sc.Run(self.box, self.order(), report=False)
+        got = {"result": {"verified": {"pending": ["pins", "only-latest", "unknown"], "checkDefs": [
+            {"id": "only-latest", "title": "Only the latest", "expect": "The newest is pinned", "screenshot": True},
+            {"id": "Bad Id", "expect": "ignored"}]}}}
+        checks = sc.apply_plan(run, got, [], ["pins", "only-latest", "unknown"])["items"][0]["checks"]
+        self.assertEqual(checks[0]["expect"], "The bar pins the prompt")  # the listing's own
+        self.assertEqual(checks[1]["expect"], "The newest is pinned")
+        self.assertIn("unknown", checks[2]["expect"])

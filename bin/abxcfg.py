@@ -81,6 +81,8 @@ BOX_BOOT = {
         {"name": "agent-box-gc", "cmd": "{agent_box_dir}/bin/git-gc"},
         {"name": "agent-box-memguard", "cmd": "{agent_box_dir}/bin/memguard"},
         {"name": "agent-box-factory", "cmd": "{agent_box_dir}/bin/factory-ingest --loop --webhook-port 8795 2>&1 | tee -a {agent_home}/log/factory-ingest.log"},
+        # A store checkout runner installed here (`store-checkout runner install`); ends at once when there is none.
+        {"name": "abox-runner", "cmd": "{agent_box_dir}/bin/store-checkout runner supervise"},
     ],
 }
 
