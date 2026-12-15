@@ -102,6 +102,7 @@ impl Shared {
 
     fn apply_event(&self, e: &agent_box_protocol::HookEvent) {
         model::apply_hook(&mut lock_or_recover(&self.states), e);
+        crate::background::apply(e);
     }
 }
 
@@ -131,7 +132,18 @@ pub fn run() -> anyhow::Result<()> {
         next_host_exec: AtomicU64::new(1),
     });
     for e in db::latest_per_session(&conn) {
-        shared.apply_event(&e);
+        model::apply_hook(&mut lock_or_recover(&shared.states), &e);
+    }
+    // A chat whose subagents' hooks came last: its own last event says what it's doing, and what it left running.
+    for session in model::live_sessions() {
+        crate::background::restore(&conn, &session);
+        // A subagent's unanswered question still waits on you.
+        let mut states = lock_or_recover(&shared.states);
+        if states.get(&session).is_none_or(|(st, _)| st != "waiting") {
+            if let Some(e) = db::latest_own(&conn, &session) {
+                model::apply_hook(&mut states, &e);
+            }
+        }
     }
     drop(conn);
 

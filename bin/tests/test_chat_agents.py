@@ -358,9 +358,9 @@ class Permissions(unittest.TestCase):
         self.db.execute("DROP TABLE IF EXISTS events")
         self.db.execute("CREATE TABLE events (seq INTEGER PRIMARY KEY, at REAL, event TEXT, session_id TEXT, payload TEXT)")
         self.addCleanup(self.db.close)
-        self.restarts, self.waits = [], []
+        self.restarts, self.waits, self.left = [], [], 0
         for name, fake in {"tmux_alive": lambda n: True, "launch": self.launch, "after_launch": lambda c: None,
-                           "run": lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""),
+                           "run": self.run_cmd,
                            "background": lambda *a: self.waits.append(a) if a[0] == "_restart_when_idle" else None}.items():
             patched = mock.patch.object(chat, name, fake)
             patched.start()
@@ -370,7 +370,13 @@ class Permissions(unittest.TestCase):
         c.pop("restart_when_idle", None)
         self.restarts.append(c["skip_permissions"])
 
+    def run_cmd(self, cmd, **kw):
+        out = json.dumps({"working": self.left, "watching": 0}) if cmd[1:2] == ["background"] else ""  # agent-boxd's answer
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+
     def hook(self, event, **payload):
+        if event == "Stop":
+            self.left = sum(t["status"] == "running" for t in payload["background_tasks"])
         self.db.execute("INSERT INTO events (at, event, session_id, payload) VALUES (0, ?, ?, ?)", (event, self.chat["id"], json.dumps(payload)))
         self.db.commit()
 

@@ -620,6 +620,20 @@ fn combine(turn: Option<String>, hook: Option<(String, Option<Value>)>) -> Optio
     }
 }
 
+/** The hook sessions of this host's chats that run now. */
+pub fn live_sessions() -> Vec<String> {
+    let alive = util::tmux_sessions();
+    let dir = util::agent_home().join("state").join("registry").join("chats");
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| serde_json::from_str::<Value>(&std::fs::read_to_string(e.path()).ok()?).ok())
+        .filter(|v| v["id"].as_str().is_some_and(|id| alive.contains(&util::chat_session(id))))
+        .filter_map(|v| crate::agents::session_key(&v))
+        .collect()
+}
+
 fn chats(states: &ChatStates) -> Vec<Chat> {
     let dir = util::agent_home().join("state").join("registry").join("chats");
     let here = hosts::here();
@@ -675,6 +689,8 @@ fn chats(states: &ChatStates) -> Vec<Chat> {
         let screen = track_screen(&id, pane.as_deref().filter(|_| state != "stopped" && waiting_on.is_none()).and_then(|p| on_own_screen(p, &agent)));
         let suggestion = if state == "idle" { pane.as_deref().and_then(suggestion) } else { None };
         let activity = track_activity(&id, pane.as_deref().filter(|_| state == "working").and_then(|p| pane_activity(p, &agent)));
+        // An idle chat can still have agents and commands running; `state` stays idle, so messages send as usual.
+        let activity = if state == "idle" { crate::background::status_line(&v, transcript.as_deref()) } else { activity };
         // A name nobody chose follows the agent's own title (auto_title), and the registry learns it.
         let mut name = s("name").unwrap_or_default();
         if config::flag("auto_title", true) && status != "archived" && crate::titles::auto_named(&v) {

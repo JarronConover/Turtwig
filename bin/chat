@@ -1126,7 +1126,12 @@ def working(chat):
     if event in ("SessionStart", "SessionEnd"):
         return False
     if event == "Stop":
-        return any(t.get("status") == "running" for t in payload.get("background_tasks") or [])
+        if not payload.get("background_tasks"):
+            return False
+        # The daemon's check (rust/daemon/src/background.rs), the one a.box shows: what was stopped by hand is over.
+        boxd = Path(__file__).resolve().parent.parent / "rust" / "target" / "release" / "agent-boxd"
+        left = run([str(boxd), "background", chat["id"]], check=False, capture_output=True)
+        return left.returncode != 0 or any(json.loads(left.stdout).values())
     if event and not interrupted(chat):
         return True
     table = run(["ps", "-A", "-o", "pid=,ppid=,command="], check=False, capture_output=True).stdout.splitlines()

@@ -240,6 +240,33 @@ pub fn latest_per_session(conn: &Connection) -> Vec<HookEvent> {
     st.query_map([], row).map(|it| it.flatten().collect()).unwrap_or_default()
 }
 
+const OWN: &str = "event NOT IN ('Notification', 'SubagentStop') AND json_extract(payload, '$.agent_id') IS NULL
+                   AND NOT (event = 'SessionStart' AND json_extract(payload, '$.source') IS 'compact')";
+
+/** A session's newest event of its own turns: a subagent's hooks carry its parent's session id. */
+pub fn latest_own(conn: &Connection, session: &str) -> Option<HookEvent> {
+    conn.query_row(&format!("SELECT seq, at, event, session_id, payload FROM events WHERE session_id = ?1 AND {OWN} ORDER BY seq DESC LIMIT 1"),
+                   params![session], row).optional().ok().flatten()
+}
+
+/** A session's events from its newest Stop, SessionStart or SessionEnd on, oldest first (the newest 5000). */
+pub fn since_last_stop(conn: &Connection, session: &str) -> Vec<HookEvent> {
+    let from: i64 = conn
+        .query_row(&format!("SELECT seq FROM events WHERE session_id = ?1 AND event IN ('Stop', 'SessionStart', 'SessionEnd') AND {OWN} ORDER BY seq DESC LIMIT 1"),
+                   params![session], |r| r.get(0))
+        .unwrap_or(i64::MAX);
+    let mut st = match conn.prepare(
+        "SELECT seq, at, event, session_id, payload FROM events WHERE session_id = ?1 AND (seq = ?2 OR (seq > ?2
+         AND event IN ('PreToolUse', 'PostToolUse', 'SubagentStop'))) ORDER BY seq = ?2 DESC, seq DESC LIMIT 5000",
+    ) {
+        Ok(s) => s,
+        Err(_) => return vec![],
+    };
+    let mut rows: Vec<HookEvent> = st.query_map(params![session, from], row).map(|it| it.flatten().collect()).unwrap_or_default();
+    rows.sort_by_key(|e| e.seq);
+    rows
+}
+
 pub fn max_seq(conn: &Connection) -> i64 {
     conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0)).unwrap_or(0)
 }
