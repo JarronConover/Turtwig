@@ -674,6 +674,8 @@ def refresh_quest_cards():
 def run_pass(only_feature=None):
     state = load_json(STATE_FILE, {}) or {}
     snap = factory_snapshot()
+    # Before the slow part: one pass over every feature can take many minutes when GitLab is slow.
+    heal_dead_claims(snap)
     existing_legs = {l["id"]: l for l in (snap.get("legs") or []) if l.get("id")}
     open_needs = snap.get("needs") or []
     features = discover_v2_features(snap, only_feature=only_feature)
@@ -687,6 +689,7 @@ def run_pass(only_feature=None):
             import traceback
             key = "labels-timeout" if isinstance(e, subprocess.TimeoutExpired) and "labels" in e.cmd else None
             self_heal_exception(traceback.format_exc(), state, key=key)
+        heal_dead_claims(factory_snapshot())
     snap2 = factory_snapshot()
     heal_dead_claims(snap2)
     cleanup_shipped_features(snap2)
