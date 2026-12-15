@@ -598,7 +598,8 @@ pub struct Workspace {
     pub(crate) _subscriptions: Vec<Subscription>,
 }
 
-/** The settings file as `settings.set` left it. The app has loaded that already, so the file watcher doesn't load
+/** The settings file as the app itself left it, right before loading it (`settings.set`, the settings panel's Save,
+a first start). The app has loaded that already, so the file watcher doesn't load
 it (and start every script) a second time. */
 pub(crate) struct OwnWrite;
 
@@ -1120,9 +1121,8 @@ impl Workspace {
         if light == self.settings.light {
             return;
         }
-        match settings::from_raw(self.settings.raw.clone()) {
-            Ok(mut s) => {
-                s.warnings = self.settings.warnings.clone();
+        match self.settings.rebuilt(self.settings.raw.clone()) {
+            Ok(s) => {
                 self.settings = std::rc::Rc::new(s);
                 self.settings_rev += 1;
                 self.settings_val = self.settings_context();
@@ -1183,7 +1183,7 @@ impl Workspace {
         if let Some(Value::Array(c)) = raw.get_mut("commands") {
             c.extend(self.overlay.commands.iter().cloned());
         }
-        match settings::from_raw(raw) {
+        match self.settings.rebuilt(raw) {
             Ok(mut s) => {
                 let mut w = base.1;
                 w.extend(warnings.drain(..).map(|x| format!("ab.patch: {x}")));
@@ -1744,7 +1744,7 @@ impl Workspace {
                     if p.file_name().map(|n| n.to_owned()) == name || (defaults_name.is_some() && p.file_name().map(|n| n.to_owned()) == defaults_name) {
                         let _ = tx.send(false);
                     } else if layers.as_ref().is_some_and(|d| p.starts_with(d)) {
-                        if !matches!(ev.kind, notify::EventKind::Access(_)) && p.extension().is_some_and(|e| e == "json" || e == "jsonc" || e == "rs") {
+                        if p.extension().is_some_and(|e| e == "json" || e == "jsonc" || e == "rs") {
                             let _ = tx.send(false);
                         }
                     } else if p.extension().is_some_and(|e| e == "svg") {
@@ -6043,7 +6043,7 @@ impl Workspace {
                         }))
                         .child(gpui_kit::component::button::Button::new("save-settings").label(ws.tr("settings_save", "Save", &[])).on_click(move |_, _, cx| {
                             let text = editor.read(cx).value().to_string();
-                            let _ = std::fs::write(settings::path(), text);
+                            let _ = OwnWrite::during(|| std::fs::write(settings::path(), text));
                             view.update(cx, |ws, cx| ws.reload_settings(cx));
                         })),
                 )

@@ -26,7 +26,7 @@ full at the end of this file. Change anything by overriding it in your settings 
 - Problems (bad JSON, failing expressions, unknown actions) show at the top of the settings panel and
   are written to `problems.txt` next to the settings file (it says `No problems.` when all is well).
   Agents: read it after each save.
-- The designer (the palette button at the top left, ⌘⇧D) is a chat with an agent that edits this file
+- The designer (the palette button at the top, ⌘⇧D) is a chat with an agent that edits this file
   while you watch. Each request first snapshots the file into `history/`; `settings.undo` restores.
 - Scripts and agents can drive the app: write an action (or a list of actions) to `run.json` next to
   the settings file, or to `run.d/<id>.json` (any number at once, run oldest first); the app runs each
@@ -69,7 +69,8 @@ in that order; a box with none is core alone. What a layer may do:
 
 A layer that isn't there, doesn't parse, or needs an extension this app lacks shows as a settings problem,
 and the box runs without what is missing. `box.json` beside your settings file remembers the box's first
-start: one that was in use before layers got `"layers": ["abox-classic"]`, so it stayed as it was.
+start: one that was in use before layers got `"layers": ["abox-classic"]`, so it stayed as it was, and settings
+without the key mean the same there. `"layers": []` is core alone on any box.
 
 ## Top-level keys
 
@@ -429,10 +430,8 @@ pub fn write_reference() {
     let _ = std::fs::write(dir.join("settings.schema.json"), serde_json::to_string_pretty(&schema()).unwrap_or_default());
     let p = settings::path();
     if !p.exists() {
-        let _ = std::fs::write(
-            &p,
-            "// a.box settings: everything here overrides the built-in defaults.\n// Reference: SETTINGS.md in this folder (for you and for agents).\n{\n  \"$schema\": \"./settings.schema.json\"\n}\n",
-        );
+        let start = "// a.box settings: everything here overrides the built-in defaults.\n// Reference: SETTINGS.md in this folder (for you and for agents).\n{\n  \"$schema\": \"./settings.schema.json\"\n}\n";
+        let _ = crate::workspace::OwnWrite::during(|| std::fs::write(&p, start));
     }
 }
 

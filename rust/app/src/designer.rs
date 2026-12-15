@@ -122,8 +122,7 @@ pub fn undo() -> bool {
     let mut files: Vec<PathBuf> = std::fs::read_dir(history_dir()).into_iter().flatten().flatten().map(|e| e.path()).collect();
     files.sort();
     let Some(last) = files.pop() else { return false };
-    let made = last.file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse().ok()).unwrap_or(i64::MAX);
-    crate::first_start::restore(&last, made).is_ok() && std::fs::remove_file(last).is_ok()
+    std::fs::copy(&last, settings::path()).is_ok() && std::fs::remove_file(last).is_ok()
 }
 
 impl Designer {

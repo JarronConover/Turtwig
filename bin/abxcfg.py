@@ -763,16 +763,20 @@ def app_settings_dir():
 
 
 def box_layers(settings_dir=None):
-    """The layers a box has, in order: `layers` in its settings.jsonc. A box from before layers whose app hasn't started
-    since (no box.json) has what the app will give it."""
+    """The layers a box has, in order: `layers` in its settings.jsonc. Without the key, a box in use before layers
+    (box.json says so, or there is none yet) has abox-classic, and a new one has none."""
     folder = Path(settings_dir or app_settings_dir())
     try:
         settings = jsonc((folder / "settings.jsonc").read_text())
     except (OSError, ValueError):
         settings = {}
     got = settings.get("layers") if isinstance(settings, dict) else None
-    if got is None and not (folder / "box.json").exists() and any((folder / f).exists() for f in ("settings.jsonc", "ui-state.json", "designer-session")):
-        return ["abox-classic"]
+    if got is None:
+        try:
+            used = json.loads((folder / "box.json").read_text())["existing"]
+        except (OSError, ValueError, KeyError, TypeError):
+            used = any((folder / f).exists() for f in ("settings.jsonc", "ui-state.json", "designer-session"))
+        return ["abox-classic"] if used else []
     return [x for x in got if isinstance(x, str)] if isinstance(got, list) else []
 
 

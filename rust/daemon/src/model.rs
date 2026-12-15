@@ -778,9 +778,18 @@ fn sync_status() -> Option<SyncStatus> {
     Some(SyncStatus { pending, queued, last_push_at: s("last_push_at"), error: s("error"), branch: s("branch") })
 }
 
+/** Whether this box can hold worktrees or chats: a bare one (no layer gives it a repo or an agent) starts no
+`sc` every few seconds to hear there are none. */
+fn has_work(options: &Value) -> bool {
+    ["repos", "agents"].iter().any(|k| options.get(k).and_then(Value::as_object).is_some_and(|m| !m.is_empty()))
+}
+
 pub fn build(caches: &Arc<Caches>, states: &ChatStates, last_seq: i64) -> Model {
-    let ws = sc_or_last(&["workspace", "list", "--json"]);
-    let secs = sc_or_last(&["section", "list", "--json"]);
+    let (ws, secs) = if has_work(&config::all()) {
+        (sc_or_last(&["workspace", "list", "--json"]), sc_or_last(&["section", "list", "--json"]))
+    } else {
+        (Value::Null, Value::Null)
+    };
     let chats = chats(states);
     let meta: HashMap<String, &Value> = secs
         .get("sections")
@@ -849,7 +858,7 @@ pub fn build(caches: &Arc<Caches>, states: &ChatStates, last_seq: i64) -> Model 
 
 #[cfg(test)]
 mod tests {
-    use super::{combine, input_ready, on_own_screen, own_screen, pane_activity, pane_waiting, parse_head, parse_remote, suggestion, track_activity, typed_input, GitInfo};
+    use super::{combine, has_work, input_ready, on_own_screen, own_screen, pane_activity, pane_waiting, parse_head, parse_remote, suggestion, track_activity, typed_input, GitInfo};
     use serde_json::json;
 
     #[test]
@@ -869,6 +878,14 @@ mod tests {
         let mut g = GitInfo::default();
         parse_head("## main", &mut g);
         assert_eq!((g.unpushed, g.behind_count, g.upstream), (0, 0, None));
+    }
+
+    #[test]
+    fn only_a_box_with_a_repo_or_an_agent_looks_for_worktrees() {
+        assert!(!has_work(&json!({})));
+        assert!(!has_work(&json!({"repos": {}, "agents": null})));
+        assert!(has_work(&json!({"repos": {"orchard": {}}})));
+        assert!(has_work(&json!({"agents": {"claude": {}}})));
     }
 
     #[test]
