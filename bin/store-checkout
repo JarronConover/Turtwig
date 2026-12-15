@@ -1717,7 +1717,7 @@ def fetch_crates(run, manifest, top):
     fetch = ["fetch", "--quiet", "--manifest-path", str(manifest)]
     if SANDBOX_EXEC.exists():
         cmd = cargo(*fetch, *(a for t in (toolchain() or ("", ""))[1:] + ("wasm32-unknown-unknown",) if t for a in ("--target", t)))
-        cmd, env = sandboxed(cmd, fetch_profile(run, manifest.parent)), child_env(TMPDIR=build_tmp(run), CARGO_NET_OFFLINE="false")
+        cmd, env = sandboxed(cmd, fetch_profile(run, manifest.parent)), child_env(TMPDIR=build_tmp(run), CARGO_NET_OFFLINE="false", GIT_CONFIG_GLOBAL="/dev/null")
     else:
         cmd, env = [*linux_jail(run, "/", writes=[RUNNER_HOME / "cache/cargo", top], net=True, env={"CARGO_NET_OFFLINE": "false"}), "cargo", *fetch], None
     code, out = sh(cmd, cwd="/", env=env, timeout=1200)
@@ -2616,7 +2616,8 @@ def build_engine(run):
                    cwd=wt / "rust", env=env, timeout=3600)
     run.log(f"build {'ok' if code == 0 else 'failed'} in {time.time() - t0:.0f}s")
     (run.dir / "build.log").write_text(out)
-    errors = "\n".join(l for l in out.splitlines() if "error" in l)[-6000:] or out[-4000:]
+    # Every link in the sandbox says it can't write xcrun's cache, which is harmless.
+    errors = "\n".join(l for l in out.splitlines() if "error" in l and "couldn't create cache file" not in l)[-6000:] or out[-4000:]
     return code == 0, errors
 
 
@@ -2629,7 +2630,7 @@ def compile_scripts(run):
     scripts = [p for p in load_pieces(run) if p.get("kind") == "script" and p.get("source")]
     if not scripts or "wasm_scripts" not in capabilities(run.box.repo):
         return True, ""
-    root = build_dir(run) / "scripts" if linux() else Path(os.environ.get("ABOX_SCRIPT_BUILD_DIR") or HOME / ".cache/abox-script-build")
+    root = build_dir(run) / "scripts"
     sdk = run.worktree / "rust/script-sdk"
     errors = []
     for p in scripts:
@@ -2645,7 +2646,7 @@ def compile_scripts(run):
         fetch_crates(run, d / "Cargo.toml", d)
         code, out = sh(jailed(run, cargo("build", "--release", "--quiet", "--target", "wasm32-unknown-unknown", "--message-format", "short",
                                          "--manifest-path", str(d / "Cargo.toml")), cwd="/", target=root / "target"),
-                       env=build_env(run, root / "target"), timeout=900)
+                       cwd="/", env=build_env(run, root / "target"), timeout=900)  # the runner's own folder may be hidden
         if code:
             lines = [l.replace(str(d / "src/script.rs"), f"scripts/{p['name']}").replace("src/script.rs", f"scripts/{p['name']}")
                      for l in out.splitlines() if "error" in l and not l.startswith("error: could not compile")][:12]
@@ -2730,6 +2731,7 @@ def prep_test_settings(run, target, with_pieces):
     apply_settings_pieces(f, [{"kind": "settings_merge", "value": {
         "app": {"auto_update": False, "default_host": "mac"}, "connection": {"env_push_seconds": 0, "ssh_host": ""},
         "window": {"activate_on_start": False, "remember_frame": True}, "store": {"orders": False},
+        "scripts_options": {"build_dir": str(run.dir / "script-build")},  # ~/.agent-box is out of its reach, and yours
         "daemon": {"agents": stub_agents(run, target)}}}], "test instance")
     # Far off every screen (GPUI_DRAW_OCCLUDED keeps it drawing): a test window never shows up in front of you.
     write_json(target / "window.json", {"x": -12000, "y": 200, "width": 1500, "height": 940})
@@ -2758,12 +2760,70 @@ def sb_paths(dirs=(), files=()):
     return " ".join([f"(subpath {q(d)})" for d in dirs] + [f"(literal {q(f)})" for f in files])
 
 
+# Your files and other programs' temporary ones (chat logs, caches): what a checkout runs sees none of them but what it is given.
+PRIVATE_DIRS = [Path(d) for d in ("/Users", "/Volumes", "/private/tmp", "/private/var/tmp", "/private/var/folders")]
+
+# Terminals: yours stay out of reach, the ones a sandboxed process opens itself (tmux) work.
+TTY_RULES = ('(deny file-read* file-write* file-ioctl (regex #"^/dev/ttys"))'
+             '(allow file-read* file-write* file-ioctl (require-all (regex #"^/dev/ttys") (extension "com.apple.sandbox.pty")))')
+
+# System services and processes that act for a sandboxed process from outside its sandbox: opening an app, scripting one,
+# changing preferences, and reading the login keychain (its items let /usr/bin/security in without asking).
+SERVICE_RULES = ('(deny lsopen appleevent-send user-preference-write)(deny signal)(allow signal (target same-sandbox))'
+                 '(deny mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd.xpc"))')
+
+
+def above(paths):
+    """Every folder above these paths, and every link on the way to them, as sandbox-exec names them."""
+    out = set()
+    for p in map(Path, paths):
+        out |= {*p.resolve().parents, *(c.parent.resolve() / c.name for c in (p, *p.parents) if c.is_symlink())}
+    return sorted(out)
+
+
+def sb_literals(paths):
+    return " ".join(f"(literal {json.dumps(str(p))})" for p in paths)
+
+
+def checkout_reads(run):
+    """What a checkout's code may read of your files, as on Linux: the toolchain, cargo's crates, the checkout with its
+    history, and the run folder."""
+    cargo_home, rustup = Path(os.environ.get("CARGO_HOME") or HOME / ".cargo"), Path(os.environ.get("RUSTUP_HOME") or HOME / ".rustup")
+    history = git_common_dir(run.worktree)
+    return [rustup, *(cargo_home / d for d in ("bin", "registry", "git")), run.worktree, *([history] if history else []), run.dir]
+
+
+def confined(run, reads, writes, files=()):
+    """sandbox-exec rules: of your files it reads only `reads` and `writes`, and it writes only to `writes` and `files`.
+    Hidden and protected paths stay so whatever those hold. A folder above one can't be renamed or cloned: the rules go
+    by path, so what is in it would come out from under them."""
+    hidden, held = hidden_paths(run.box), [run.box.repo, CACHE, passes_file(run.box)]
+    seen = [*reads, *writes]
+    return (f"(deny file-read* {sb_paths([*PRIVATE_DIRS, HOME])})(allow file-read* {sb_paths(seen, files)})"
+            f"(allow file-read-metadata {sb_literals(above([*seen, *files]))})"
+            f"(deny file-write*)(allow file-write* {sb_paths(writes, ['/dev/null', '/dev/dtracehelper', *files])}){TTY_RULES}"
+            f"(deny file-read* file-write* {sb_paths(*hidden)})"
+            f"(deny file-write-unlink file-clone {sb_literals(above([*PRIVATE_DIRS, HOME, *hidden[0], *hidden[1], *held]))}){SERVICE_RULES}")
+
+
+def instance_writes(run):
+    """Where a test instance writes: its settings copies, daemon, tmux, chats, script builds and shots, not the run's own records."""
+    dirs = [run.shots, *(run.dir / d for d in ("daemon", "daemon-before", "tmux", "transcripts", "chats", "script-build", "instance-tmp"))]
+    for d in dirs:
+        d.mkdir(parents=True, exist_ok=True)
+    return [run.test_dir, run.before_dir, *dirs]
+
+
 def instance_profile(run):
-    """sandbox-exec rules for a test instance: the listing code under test (scripts, shell actions) runs as you, but
-    can't read your settings dir (store.json), backups or credentials, nor write your agent-box checkout, the mirrors and
-    shared build folder, or the box's record of passed checks."""
-    return (f"(version 1)(allow default)(deny file-read* file-write* {sb_paths(*hidden_paths(run.box))})"
-            f"(deny file-write* {sb_paths([run.box.repo, CACHE], [passes_file(run.box)])})")
+    """sandbox-exec rules for a test instance: the listing code under test (scripts, shell actions) runs as you, but sees
+    only what a build does plus the box's own build, and writes only to the run's scratch folders. Scripts may call the
+    internet (`http`), but nothing on this Mac: no local port, and no socket but its own daemon's and tmux's."""
+    writes = instance_writes(run)
+    reads = [*checkout_reads(run), BIN, *(r / d for r in (run.box.repo, DEFAULT_REPO) for d in ("bin", "rust")), target_dir(run) / "release", HOME / "Library/Fonts"]
+    sockets = " ".join(f"(remote unix-socket {r})" for r in (sb_paths([w]) for w in writes))
+    return (f"(version 1)(allow default)(deny network-outbound (remote ip \"localhost:*\") (remote unix-socket))"
+            f"(allow network-outbound {sockets} (remote unix-socket (literal \"/private/var/run/mDNSResponder\")))"
+            f"{confined(run, reads, writes, ['/dev/ptmx', '/dev/tty'])}")
 
 
 def build_tmp(run):
@@ -2778,35 +2838,24 @@ def build_env(run, target):
     another name beside it and rename that, which sandbox-exec's rules refuse."""
     if SANDBOX_EXEC.exists():
         Path(target).mkdir(parents=True, exist_ok=True)
-        return child_env(CARGO_TARGET_DIR=target, CARGO_NET_OFFLINE="true", TMPDIR=build_tmp(run))
+        return child_env(CARGO_TARGET_DIR=target, CARGO_NET_OFFLINE="true", TMPDIR=build_tmp(run), GIT_CONFIG_GLOBAL="/dev/null")
     return child_env(CARGO_TARGET_DIR=target)
 
 
-def write_rules(run, dirs, files=()):
-    """No write but to `dirs` and `files`, and nothing hidden read. Denying writes everywhere also stops a rename of a
-    folder above a hidden one, which would bring its files out from under the rule."""
-    return (f"(deny file-write*)(allow file-write* {sb_paths(dirs, ['/dev/null', '/dev/dtracehelper', *files])})"
-            f"(deny file-read* file-write* {sb_paths(*hidden_paths(run.box))})")
-
-
-# System services that act for a sandboxed process from outside its sandbox: opening an app, scripting one, changing
-# preferences, and reading the login keychain (its items let /usr/bin/security in without asking).
-SERVICE_RULES = ('(deny lsopen appleevent-send user-preference-write)'
-                 '(deny mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd.xpc"))')
-
-
 def build_profile(run, target):
-    """sandbox-exec rules for building a checkout (build scripts and proc macros run as you), as tight as the Linux jail
-    where it matters: no network or unix sockets (a tmux or agent socket runs commands outside any sandbox), none of
-    SERVICE_RULES, and writes only to `target` and the build's temp folder. Other files of yours stay readable."""
-    return f"(version 1)(allow default)(deny network*){SERVICE_RULES}{write_rules(run, [target, build_tmp(run)])}"
+    """sandbox-exec rules for building a checkout (build scripts and proc macros run as you), as tight as the Linux jail:
+    it sees only `checkout_reads`, writes only to `target` and the build's temp folder, and has no network, unix sockets (a
+    tmux or agent socket runs commands outside any sandbox) or clipboard."""
+    return (f"(version 1)(allow default)(deny network*)(deny mach-lookup (global-name \"com.apple.pasteboard.1\"))"
+            f"{confined(run, checkout_reads(run), [target, build_tmp(run)])}")
 
 
 def fetch_profile(run, top):
     """sandbox-exec rules for `cargo fetch`: the network, and writes to cargo's downloads, not its bin, config or login."""
     home = Path(os.environ.get("CARGO_HOME") or HOME / ".cargo")
     locks = [home / f for f in (".package-cache", ".package-cache-mutate", ".global-cache", ".global-cache-journal", ".global-cache-wal", ".global-cache-shm")]
-    return f"(version 1)(allow default){write_rules(run, [home / 'registry', home / 'git', top, build_tmp(run)], locks)}"
+    reads = [*checkout_reads(run), *(home / f for f in ("config.toml", "config", "credentials.toml", "credentials"))]
+    return f"(version 1)(allow default){confined(run, reads, [home / 'registry', home / 'git', top, build_tmp(run)], locks)}"
 
 
 def sandboxed(cmd, profile):
@@ -2841,6 +2890,26 @@ def wait_instance_slot(run):
         time.sleep(20)
 
 
+def fetch_script_crates(run, settings):
+    """Downloads what the scripts of a test instance build with: it can't write cargo's downloads itself."""
+    try:
+        deps = (jsonc_load((settings / "settings.jsonc").read_text()).get("scripts_options") or {}).get("dependencies") or {}
+    except (OSError, ValueError):
+        deps = {}
+    if not any((settings / "scripts").glob("*.rs")):
+        return
+    toml = lambda v: "{" + ", ".join(f"{json.dumps(k)} = {toml(x)}" for k, x in v.items()) + "}" if isinstance(v, dict) else json.dumps(v)  # noqa: E731
+    text = ('[package]\nname = "abx_script_crates"\nversion = "0.1.0"\nedition = "2021"\n\n[lib]\npath = "lib.rs"\n\n[dependencies]\n'
+            + "".join(f"{json.dumps(k)} = {toml(v)}\n" for k, v in {**deps, "ab": {"path": str(run.worktree / "rust/script-sdk")}}.items()) + "\n[workspace]\n")
+    d = run.dir / "script-crates"
+    if (d / "Cargo.toml").exists() and (d / "Cargo.toml").read_text() == text:
+        return
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "lib.rs").write_text("")
+    (d / "Cargo.toml").write_text(text)
+    fetch_crates(run, d / "Cargo.toml", d)
+
+
 def start_instance(run, before=False):
     stop_instance(run)
     wait_instance_slot(run)
@@ -2856,12 +2925,14 @@ def start_instance(run, before=False):
     # Its own tmux server too: the chats it opens (stub agents, see prep_test_settings) never join yours.
     # AGENT_BOX_OPTIONS too: bin/chat in an a.box from before abxcfg honored AGENT_BOX_HOME reads ~/.agent-box.
     env = child_env(AGENT_BOX_SETTINGS_DIR=settings, AGENT_BOX_SOURCE=run.worktree, GPUI_DRAW_OCCLUDED=1, AGENT_BOX_HOME=home,
-                    TMUX_TMPDIR=instance_tmux(run), AGENT_BOX_OPTIONS=json.dumps({"agents": stub_agents(run, settings)}))
+                    TMUX_TMPDIR=instance_tmux(run), AGENT_BOX_OPTIONS=json.dumps({"agents": stub_agents(run, settings)}),
+                    TMPDIR=run.dir / "instance-tmp", CARGO_NET_OFFLINE="true", GIT_CONFIG_GLOBAL="/dev/null")
     env.pop("TMUX", None)
     log = open(run.dir / ("instance-before.log" if before else "instance.log"), "a")
     if not SANDBOX_EXEC.exists():
         return None, "no sandbox for a test instance on this machine"
-    p = subprocess.Popen([str(SANDBOX_EXEC), "-p", instance_profile(run), str(binary)], env=env, stdout=log, stderr=log, start_new_session=True)
+    fetch_script_crates(run, settings)
+    p = subprocess.Popen([str(SANDBOX_EXEC), "-p", instance_profile(run), str(binary)], cwd=run.dir, env=env, stdout=log, stderr=log, start_new_session=True)
     instance_pidfile(run, before).write_text(str(p.pid))
     for _ in range(120):
         if insp.exists() and p.poll() is None:
