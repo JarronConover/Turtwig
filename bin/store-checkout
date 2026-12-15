@@ -3075,12 +3075,12 @@ def scripts_settled(settings, names, t0, limit=90):
 
 def instance_problems(run, before, scripts=()):
     """Starts a test instance, waits for its scripts to build, and returns problems.txt's lines."""
-    t0 = time.time()
     pid, msg = start_instance(run, before=before)
     if not pid:
         return [f"the {'current' if before else 'new'} build did not start: {msg}"]
     settings = run.before_dir if before else run.test_dir
-    pending = scripts_settled(settings, scripts, t0)
+    # From launch, not from the call: waiting for the machine's one instance slot can take many minutes.
+    pending = scripts_settled(settings, scripts, instance_pidfile(run, before).stat().st_mtime)
     time.sleep(float(os.environ.get("STORE_CHECKOUT_SMOKE_SECONDS") or 5))
     f = settings / "problems.txt"
     text = f.read_text() if f.exists() else ""
