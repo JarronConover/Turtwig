@@ -6335,7 +6335,10 @@ impl Workspace {
     }
 
     fn handle_keys(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let pressed = e.keystroke.unparse();
+        let pressed = crate::pressed_key(&e.keystroke);
+        if self.mods.key_pressed() {
+            self.mods_changed(cx);
+        }
         if self.image_view.is_some() && pressed == "escape" {
             self.run_action(&json!({"do": "image.close"}), window, cx);
             cx.notify();

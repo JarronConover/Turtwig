@@ -33,6 +33,12 @@ jaq-std = "3.0"
 jaq-json = { version = "2.0", features = ["serde"] }
 wasmtime = { version = "49", default-features = false, features = ["cranelift", "runtime", "std", "parallel-compilation"] }
 
+# Linux GUI (Xvfb on the box): gpui-pre-platform needs a window backend feature.
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.9", features = ["runtime_shaders", "x11"] }
+cpal = "0.18"
+whisper-rs = "0.16"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSString", "NSError", "NSDictionary", "NSObject", "NSUserNotification", "NSData", "NSURL", "NSValue", "NSRange", "NSArray"] }

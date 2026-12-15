@@ -849,7 +849,7 @@ impl Workspace {
             super::drive::ui(|u| u.keys.push((id.clone(), keys.clone(), keyboard_click.clone())));
             let clicks = keyboard_click.is_some();
             el = el.track_focus(h).on_key_down(cx.listener(move |ws, e: &KeyDownEvent, window, cx| {
-                let pressed = e.keystroke.unparse();
+                let pressed = crate::pressed_key(&e.keystroke);
                 if let Some((_, a)) = keys.iter().find(|(k, _)| *k == pressed) {
                     ws.run_action(a, window, cx);
                     cx.stop_propagation();

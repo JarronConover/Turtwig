@@ -20,6 +20,20 @@ mod video;
 mod remote;
 #[cfg(target_os = "macos")]
 mod spelling;
+/** Off macOS (the Linux test box) there is no native spell checker or dictation, and no menu extras. */
+#[cfg(not(target_os = "macos"))]
+mod spelling {
+    use std::ops::Range;
+    pub fn misspelled(_: &str, _: Option<&str>) -> Vec<Range<usize>> { vec![] }
+    pub fn guesses(_: &str, _: Range<usize>, _: Option<&str>) -> Vec<String> { vec![] }
+    pub fn learn(_: &str) {}
+    pub fn shown(_: &str, found: Vec<Range<usize>>, _: &[Range<usize>], _: Option<usize>) -> Vec<Range<usize>> { found }
+}
+#[cfg(not(target_os = "macos"))]
+mod macos {
+    pub fn dedupe_menu_extras() {}
+    pub fn start_dictation() -> bool { false }
+}
 mod script;
 mod settings;
 mod system;
@@ -30,6 +44,15 @@ mod ui;
 mod workspace;
 
 use gpui_kit::*;
+
+/** A keystroke as settings spell keys: `cmd-` for the platform modifier on every OS (gpui unparses it as
+`super-` on Linux, where Super stands in for ⌘). */
+pub(crate) fn pressed_key(k: &Keystroke) -> String {
+    let s = k.unparse();
+    #[cfg(not(target_os = "macos"))]
+    let s = s.replacen("super-", "cmd-", 1);
+    s
+}
 
 /** Settings `window`: title, width, height, traffic_lights {x, y}, appearance ("dark" | "light" | "system"),
 remember_frame, activate_on_start. */
