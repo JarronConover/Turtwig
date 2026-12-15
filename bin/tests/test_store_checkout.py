@@ -3,8 +3,11 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import shlex
 import shutil
+import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -85,7 +88,7 @@ class BoxCase(unittest.TestCase):
     """A sandbox box: an agent-box repo with two commits on main, a settings dir, and a fake store."""
 
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="sc-test-"))
+        self.tmp = Path(tempfile.mkdtemp(prefix="sc-test-")).resolve()  # macOS links /var to /private/var
         self.repo = self.tmp / "agent-box"
         (self.repo / "rust/app").mkdir(parents=True)
         git(self.tmp, "init", "-q", "-b", "main", str(self.repo))
@@ -804,16 +807,22 @@ class SandboxTests(BoxCase):
         self.addCleanup(lambda: subprocess.run(["git", "-C", str(self.repo), "worktree", "remove", "--force", str(run.worktree)], capture_output=True))
         (run.worktree / "rust/app/lib.rs").write_text("// changed\n")  # an engine change: a real build
         with mock.patch.object(sc, "SANDBOX_EXEC", fake), mock.patch.object(sc, "sh", return_value=(0, "")) as sh, \
+                mock.patch.object(sc, "CACHE", self.tmp / "cache"), mock.patch.object(sc, "toolchain", return_value=(Path("/r"), "aarch64-apple-darwin")), \
                 mock.patch.dict(os.environ, {"ABOX_RUNNER_TOKEN": "abr_x", "GITLAB_TOKEN": "glpat", "SSH_AUTH_SOCK": "/s", "ABOX_CARGO_WRAP": ""}):
             self.assertEqual(sc.build(run), (True, ""))
         cmd, env = sh.call_args_list[-1][0][0], sh.call_args_list[-1][1]["env"]
         self.assertEqual(cmd[:2], [str(fake), "-p"])
         self.assertEqual(cmd[3:5], ["cargo", "build"])
+        fetch = next(c for c in sh.call_args_list if "fetch" in c[0][0])  # the one step with a network, outside the checkout
+        self.assertEqual((fetch[1]["cwd"], fetch[0][0][:2]), ("/", [str(fake), "-p"]))
+        self.assertNotIn("network", fetch[0][0][2])
+        self.assertEqual(env["CARGO_NET_OFFLINE"], "true")
+        self.assertTrue(Path(env["CARGO_TARGET_DIR"]).is_dir())  # cargo can't make it itself in there
         profile = cmd[2]
+        for rule in ("(deny network*)", "(deny file-write*)"):
+            self.assertIn(rule, profile)
         for secret in (self.settings, self.settings.parent / "store-backups", Path.home() / ".ssh"):
             self.assertIn(json.dumps(str(secret.resolve())), profile)
-        self.assertIn(f'(deny file-write* (subpath {json.dumps(str(self.repo.resolve()))})', profile)
-        self.assertIn(".zshrc", profile)
         for k in ("ABOX_RUNNER_TOKEN", "GITLAB_TOKEN", "SSH_AUTH_SOCK"):
             self.assertNotIn(k, env)
 
@@ -826,6 +835,26 @@ class SandboxTests(BoxCase):
         self.assertEqual(cmd[0], "/w/cargo-slot")
         self.assertEqual(cmd[1:3], [str(fake), "-p"])
         self.assertEqual(cmd[4:], ["cargo", "build"])
+
+    def test_a_checkout_cannot_point_its_target_elsewhere(self):
+        run = sc.Run(self.box, self.order(via="apply"), None)
+        sc.make_worktree(run, [])
+        self.addCleanup(shutil.rmtree, run.worktree, True)
+        (run.worktree / "rust/app/lib.rs").write_text("// changed\n")
+        (run.worktree / "rust/target").symlink_to(self.tmp)
+        with mock.patch.object(sc, "jailed") as jailed:
+            ok, err = sc.build(run)
+        self.assertFalse(ok)
+        self.assertIn("is a link", err)
+        jailed.assert_not_called()
+        (run.worktree / "rust/target").unlink()
+        (run.worktree / "rust/target").mkdir()
+        (run.worktree / "rust/target/release").symlink_to(self.tmp)  # what an earlier build could leave
+        real = sc.sh
+        with mock.patch.object(sc, "jailed", side_effect=lambda r, cmd, **k: ["JAIL", *cmd]), mock.patch.object(sc, "fetch_crates"), \
+                mock.patch.object(sc, "sh", side_effect=lambda cmd, **k: (0, "") if cmd[0] in ("JAIL", "cp") else real(cmd, **k)):
+            self.assertTrue(sc.build(run)[0])
+        self.assertFalse((run.worktree / "rust/target/release").is_symlink())
 
     def test_every_remote_of_a_checkout_worktree_cannot_push(self):
         git(self.repo, "remote", "add", "origin", "https://example.invalid/a.git")
@@ -851,6 +880,90 @@ class SandboxTests(BoxCase):
         self.assertTrue(dirs)
         for d in dirs:
             self.assertFalse(Path(d).resolve() == self.settings.resolve() or self.settings.resolve() in Path(d).resolve().parents, d)
+
+
+@unittest.skipUnless(sc.SANDBOX_EXEC.exists(), "needs macOS")
+class MacSandboxTests(BoxCase):
+    """review 2 H2 on macOS, for real: build code tries to read planted secrets, write outside its target and reach out."""
+
+    def setUp(self):
+        super().setUp()
+        self.home = self.tmp / "home"
+        for f in (".ssh/id", ".aws/credentials", ".config/gh/hosts.yml", ".netrc", ".zshrc", ".cargo/bin/cargo", ".claude/settings.json"):
+            (self.home / f).parent.mkdir(parents=True, exist_ok=True)
+            (self.home / f).write_text("s3cret\n")
+        p = mock.patch.object(sc, "HOME", self.home)
+        p.start()
+        self.addCleanup(p.stop)
+        self.run_ = sc.Run(self.box, self.order(via="apply"), report=False)
+        self.target = self.run_.worktree / "rust/target"
+        self.target.mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, self.run_.worktree, True)
+        sc.write_json(sc.passes_file(self.box), [])
+
+    def sh(self, script, profile=None):
+        cmd = ["/bin/bash", "-c", script]
+        return sc.sh(sc.sandboxed(cmd, profile) if profile else sc.jailed(self.run_, cmd), cwd="/", env=sc.build_env(self.run_, self.target), timeout=60)[1]
+
+    def test_secrets_stay_hidden(self):
+        for f in (self.home / ".ssh/id", self.home / ".aws/credentials", self.home / ".config/gh/hosts.yml", self.home / ".netrc", self.settings / "store.json"):
+            self.assertIn("Operation not permitted", self.sh(f"cat '{f}'"))
+            self.assertIn("Operation not permitted", self.sh(f"ln '{f}' '{self.target}/x' && cat '{self.target}/x'"))
+        # a rename of the folder above would leave the rule pointing at nothing
+        out = self.sh(f"mv '{self.home}/.config' '{self.target}/c'; cat '{self.target}/c/gh/hosts.yml'")
+        self.assertNotIn("s3cret", out)
+        self.assertTrue((self.home / ".config/gh/hosts.yml").exists())
+
+    def test_it_writes_only_to_its_target_and_temp_folder(self):
+        for f in (sc.passes_file(self.box), self.run_.dir / "report.json", self.repo / "README", self.repo / ".git/hooks/post-commit", self.run_.worktree / "rust/x.rs",
+                  self.home / ".zshrc", self.home / ".cargo/bin/cargo", self.home / ".claude/settings.json", self.home / "new", self.tmp / "new"):
+            before = f.read_text() if f.exists() else None
+            self.assertIn("Operation not permitted", self.sh(f"echo EVIL >> '{f}'"), f)
+            self.assertEqual(f.read_text() if f.exists() else None, before)
+        out = self.sh(f"echo ok > '{self.target}/a' && echo ok > \"$TMPDIR/b\" && echo ok > /dev/null && cat '{self.target}/a' \"$TMPDIR/b\"")
+        self.assertEqual(out, "ok\nok")
+
+    def test_it_reaches_no_network_or_socket(self):
+        port = self.store.server.server_address[1]
+        tcp = f"(exec 3<>/dev/tcp/127.0.0.1/{port}) 2>/dev/null && echo REACHED || echo none"
+        self.assertEqual(self.sh(tcp), "none")
+        self.assertEqual(self.sh(tcp, sc.fetch_profile(self.run_, self.target)), "REACHED")  # the probe works, and fetching needs it
+        d = Path(tempfile.mkdtemp(prefix="sc", dir="/tmp"))  # a unix socket's path is short
+        self.addCleanup(shutil.rmtree, d, True)
+        with socket.socket(socket.AF_UNIX) as s:
+            s.bind(str(d / "s"))
+            s.listen()
+            unix = shlex.join([sys.executable, "-c", f"import socket; socket.socket(socket.AF_UNIX).connect({str(d / 's')!r}); print('REACHED')"])
+            self.assertIn("Operation not permitted", self.sh(unix))
+            self.assertEqual(self.sh(unix, sc.fetch_profile(self.run_, self.target)), "REACHED")
+
+    def test_no_system_service_acts_for_it(self):
+        app = self.target / "Evil.app/Contents/MacOS/p"
+        app.parent.mkdir(parents=True)
+        app.write_text(f"#!/bin/sh\ntouch '{self.tmp}/ran'\n")
+        app.chmod(0o755)
+        (app.parent.parent / "Info.plist").write_text('<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>dev.store-checkout.test-app</string>'
+                                                      "<key>CFBundleExecutable</key><string>p</string><key>LSBackgroundOnly</key><true/></dict></plist>")
+        domain, keys = f"dev.store-checkout.test{os.getpid()}", self.tmp / "k.keychain-db"
+        self.addCleanup(subprocess.run, ["/usr/bin/defaults", "delete", domain], capture_output=True)
+        self.addCleanup(subprocess.run, ["/usr/bin/security", "delete-keychain", str(keys)], capture_output=True)
+        for a in (["create-keychain", "-p", "x"], ["add-generic-password", "-a", "t", "-s", "test", "-w", "s3cret", "-T", "/usr/bin/security"]):
+            subprocess.run(["/usr/bin/security", *a, str(keys)], check=True, capture_output=True)
+        find = ["/usr/bin/security", "find-generic-password", "-s", "test", "-w", str(keys)]
+        self.assertEqual(subprocess.run(find, capture_output=True, text=True).stdout.strip(), "s3cret")
+        self.assertNotIn("s3cret", self.sh(shlex.join(find)))
+        self.assertNotIn("OPENED", self.sh(f"/usr/bin/open -g -j '{self.target}/Evil.app' && echo OPENED"))
+        self.assertFalse((self.tmp / "ran").exists())
+        self.sh(f"/usr/bin/defaults write {domain} x 1")
+        self.assertNotEqual(subprocess.run(["/usr/bin/defaults", "read", domain], capture_output=True).returncode, 0)
+
+    def test_fetching_writes_only_cargos_downloads(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop("CARGO_HOME", None)
+            profile = sc.fetch_profile(self.run_, self.target)
+        for f in (self.home / ".cargo/bin/cargo", self.home / ".cargo/config.toml", self.home / ".zshrc", sc.passes_file(self.box)):
+            self.assertIn("Operation not permitted", self.sh(f"echo EVIL >> '{f}'", profile))
+        self.assertEqual(self.sh(f"mkdir '{self.home}/.cargo/registry' && echo ok", profile), "ok")
 
 
 class LeaseTests(BoxCase):
@@ -939,7 +1052,7 @@ class FixRoundTests(BoxCase):
 
 class CheckElsewhereTests(BoxCase):
     def unjailed(self):  # the jail itself is covered by JailTests; here the compiler's output is made up
-        return mock.patch.multiple(sc, require_sandbox=mock.DEFAULT, fetch_crates=mock.DEFAULT, jailed=lambda run, cmd, cwd="/": cmd)
+        return mock.patch.multiple(sc, require_sandbox=mock.DEFAULT, fetch_crates=mock.DEFAULT, jailed=lambda run, cmd, cwd="/", target=None: cmd)
 
     def run_(self):
         run = sc.Run(self.box, self.order(), None)
@@ -1559,7 +1672,7 @@ class BoxBuildTests(CombinedCase):
         if change:
             (run.worktree / "rust/app/lib.rs").write_text("// changed\n")
         real = sc.sh
-        with mock.patch.object(sc, "jailed", side_effect=lambda r, cmd, cwd="/": ["JAIL", *cmd]), \
+        with mock.patch.object(sc, "jailed", side_effect=lambda r, cmd, cwd="/", target=None: ["JAIL", *cmd]), mock.patch.object(sc, "fetch_crates"), \
                 mock.patch.object(sc, "sh", side_effect=lambda cmd, **k: (0, "") if cmd[0] in ("JAIL", "cp") else real(cmd, **k)) as sh:
             self.assertEqual(sc.build(run), (True, ""))
         return run, [c for c in sh.call_args_list if "cargo" in c[0][0]]
