@@ -6,6 +6,7 @@ import subprocess
 import sys
 import time
 import unittest
+from unittest import mock
 
 from core_fixture import BIN, WORKSPACE, CoreCase, jsonc, IN_CORE
 
@@ -203,6 +204,23 @@ class Updater(CoreCase):
         self.git(self.tmp, "clone", "-q", "--bare", str(self.src), str(fork))
         self.git(box, "reset", "-q", "--hard", self.core)
         self.assertEqual(minute("1", fork), ("updated", new), "the store doesn't know other origins")
+
+
+class OwnApp(CoreCase):
+    def test_another_checkouts_app_is_not_replaced(self):
+        """`bin/core update` in the core someone cloned only to move their fork."""
+        sys.path.insert(0, str(BIN))
+        import corelib
+
+        fork, core = self.clone(self.old_url, "fork"), self.clone(self.core_url, "abox-core")
+        (self.settings / "settings.jsonc").write_text(json.dumps({"app": {"source_dir": str(fork)}}))
+        with mock.patch.object(corelib.sys, "platform", "darwin"):
+            with self.assertRaises(corelib.Refused) as e:
+                corelib.need_own_app(corelib.Box(core, self.settings))
+            self.assertIn(f"{fork}/bin/core", str(e.exception))
+            corelib.need_own_app(corelib.Box(fork, self.settings))
+            (self.settings / "settings.jsonc").write_text(json.dumps({"app": {"source_dir": str(self.tmp / "gone")}}))
+            corelib.need_own_app(corelib.Box(core, self.settings))
 
 
 class StopDaemon(CoreCase):

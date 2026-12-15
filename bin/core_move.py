@@ -10,7 +10,7 @@
   core move undo                 before adopt: throw the new checkout away. After it: everything back as it was
 
 --from is the fork's checkout (default: this one). A fork without bin/core is moved from a fresh core checkout:
-`~/dev/a.box/bin/core move plan --from ~/dev/agent-box`. Chats, transcripts and the daemon's database are never touched.
+`~/dev/abox-core/bin/core move plan --from ~/dev/agent-box`. Chats, transcripts and the daemon's database are never touched.
 """
 import os
 import re
@@ -92,13 +92,7 @@ def whose(args, repo, settings):
             return repo
     except (Refused, GitError):
         return repo
-    try:
-        app = jsonc_load((here.settings / "settings.jsonc").read_text()).get("app")
-        said = [app["source_dir"]] if isinstance(app, dict) and isinstance(app.get("source_dir"), str) else []
-    except (OSError, ValueError, AttributeError):
-        said = []
-    for d in [*said, "~/dev/agent-box", "~/agent-box"]:
-        d = Path(d).expanduser()
+    for d in (corelib.source_of(settings), Path("~/agent-box").expanduser()):
         if d.is_dir() and git_ok(d, "rev-parse", "--git-dir") and sc.is_abox(d, "HEAD"):
             return d
     return repo
@@ -757,6 +751,7 @@ def adopt(args, repo, settings):
     fork = Fork(st["fork"], settings)
     box = fork.box
     abxcfg.ignore_store_files(box.settings.parent)  # an older a.box would back the run folders up with its settings
+    corelib.need_own_app(box)
     with box.lock():
         box.ready_for_change()
         s = Scratch(move.dir / "scratch.git", fork.path, repo, move.checkout)
