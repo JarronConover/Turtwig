@@ -82,6 +82,11 @@ sync_sessions() {
     done
   fi
   find "$s/hosts" -type f -size +"${max_mb}M" -print -delete 2> /dev/null | while read -r big; do log "too big for the remote, kept local only: $big"; done
+  # A snapshot stores a full copy of every transcript that grew, so one per turn that can't be pushed filled the
+  # box's disk (7 GB in 45 minutes). After a refused push, the next one waits. The files above are copied anyway.
+  local retry
+  retry=$(opt push_retry_minutes); retry=${retry:-60}
+  [ -n "$(find "$AGENT_HOME/push-pending" -mmin -"$retry" 2> /dev/null)" ] && return 0
   git -C "$s" add -A
   if git -C "$s" rev-parse -q --verify HEAD > /dev/null; then
     git -C "$s" diff --cached --quiet && [ ! -f "$AGENT_HOME/push-pending" ] && return 0
@@ -110,7 +115,7 @@ sync_sessions() {
     prune_remote
   else
     touch "$AGENT_HOME/push-pending"
-    log "push failed, retrying on the next turn: $err"
+    log "push failed, next try in ${retry}m: $err"
     sync_status "" "$err"
     # Over the cap, no push succeeds, so the prune after one never comes: prune now (every 15 minutes at most).
     case $err in *"exceeded the allocated storage"*) prune_remote 15 ;; esac
