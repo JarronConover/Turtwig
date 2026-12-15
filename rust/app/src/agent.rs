@@ -166,7 +166,14 @@ impl Workspace {
         cx.notify();
     }
 
-    fn agent_task(&mut self, what: &'static str, args: Vec<String>, cx: &mut Context<Self>, then: impl FnOnce(&mut Self, Value, &mut Context<Self>) + 'static) {
+    /** Runs `work` on bin/agent off the window's thread; its answer goes to `then`, its error into the panel. */
+    fn agent_task(
+        &mut self,
+        what: &'static str,
+        work: impl FnOnce(&Tool) -> Result<Value, (String, String)> + Send + 'static,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, Value, &mut Context<Self>) + 'static,
+    ) {
         if self.agents.busy.is_some() {
             return;
         }
@@ -174,7 +181,7 @@ impl Workspace {
         let tool = self.agent_tool();
         self.agents_changed(cx);
         cx.spawn(async move |this, cx| {
-            let said = cx.background_spawn(async move { tool.run(&args.iter().map(String::as_str).collect::<Vec<_>>()) }).await;
+            let said = cx.background_spawn(async move { work(&tool) }).await;
             this.update(cx, |ws, cx| {
                 ws.agents.busy = None;
                 match said {
@@ -189,7 +196,7 @@ impl Workspace {
     }
 
     pub(crate) fn find_agents(&mut self, cx: &mut Context<Self>) {
-        self.agent_task("find", vec!["find".into()], cx, |ws, found, _| ws.agents.found = Some(found));
+        self.agent_task("find", |tool| tool.run(&["find"]), cx, |ws, found, _| ws.agents.found = Some(found));
     }
 
     /** `agent.connect` {kind} or {command: text | [..], name?}, {slot?}; `agent.disconnect` {slot?}. */
@@ -216,11 +223,19 @@ impl Workspace {
         if let Some(slot) = text("slot") {
             args.push(format!("--slot={slot}"));
         }
-        self.agent_task(if connect { "connect" } else { "disconnect" }, args, cx, move |ws, _, cx| {
-            // Picked: the picker closes, and the settings reload brings the same answer again.
+        let work = move |tool: &Tool| {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            if connect {
+                // A program can take its time to answer. `OwnWrite` holds up `settings.set`, so that wait comes first.
+                tool.run(&[&args[..], &["--check"]].concat())?;
+            }
+            crate::workspace::OwnWrite::during(|| tool.run(&args))
+        };
+        self.agent_task(if connect { "connect" } else { "disconnect" }, work, cx, move |ws, _, cx| {
             ws.set_state("agent_picker".into(), Value::Bool(false));
             ws.set_state("agent_other".into(), Value::Bool(false));
-            ws.refresh_agent(cx);
+            // Reads the file bin/agent wrote, and asks it again who is connected.
+            ws.reload_settings(cx);
         });
     }
 

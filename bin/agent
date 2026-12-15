@@ -10,6 +10,7 @@ connected, and ask for one until then. Only this script reads and writes that ch
                                                  {"error": "no_agent", "message": "Connect an agent"} when there is none
   agent connect KIND [--slot S]                  connect Claude Code (claude) or Codex (codex), where it is installed
   agent connect --command 'CMD' [--name N] [--slot S]   or any command, once it answers --version
+                                                 (--check: only see that it answers, and write nothing)
   agent disconnect [--slot S]                    forget it (with --slot: only that slot's own one)
   agent keep --json                              once, on a box from before this: connect the agent it already used
 
@@ -229,7 +230,7 @@ def find(kinds=("claude", "codex")):
 
 # ---------------------------------------------------------------- connecting
 
-def connect(kind=None, command=None, name=None, slot=None):
+def connect(kind=None, command=None, name=None, slot=None, check=False):
     if command is not None:
         try:
             argv = shlex.split(command)
@@ -257,7 +258,8 @@ def connect(kind=None, command=None, name=None, slot=None):
             raise Problem(*(("no_answer", f"{there[0]} is there, but it didn't answer --version") if there
                             else ("not_found", f"{NAMES[kind]} isn't installed on this machine, or not in a usual place")))
         agent = {"kind": kind, "name": name or NAMES[kind], "command": found[0]["command"]}
-    edit([(SLOTS[slot] if slot else ("agent",), agent)])
+    if not check:
+        edit([(SLOTS[slot] if slot else ("agent",), agent)])
     return agent
 
 
@@ -310,6 +312,7 @@ def main(argv):
             s.add_argument("kind", nargs="?")
             s.add_argument("--command")
             s.add_argument("--name")
+            s.add_argument("--check", action="store_true")
     a = p.parse_args(argv)
     if a.do == "connect" and (a.kind is None) == (a.command is None):
         p.error("connect takes a kind or --command")
@@ -324,8 +327,8 @@ def main(argv):
                 raise NO_AGENT
             line = said(out)
         elif a.do == "connect":
-            out = connect(a.kind, a.command, a.name, a.slot)
-            line = f"Connected {said(out)}"
+            out = connect(a.kind, a.command, a.name, a.slot, a.check)
+            line = f"{said(out)} answers" if a.check else f"Connected {said(out)}"
         elif a.do == "disconnect":
             out = {"disconnected": disconnect(a.slot)}
             line = "Disconnected" if out["disconnected"] else "Nothing was connected"

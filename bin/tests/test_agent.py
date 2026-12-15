@@ -80,6 +80,8 @@ class Agent(unittest.TestCase):
     def test_connect_writes_one_key_and_keeps_the_file(self):
         self.file.write_text(MINE)
         path = self.claude()
+        self.assertEqual(self.ok("connect", "claude", "--check")["command"], [path])
+        self.assertEqual(self.file.read_text(), MINE)
         self.ok("connect", "claude")
         text = self.file.read_text()
         for line in MINE.splitlines()[:4]:
