@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -32,6 +33,7 @@ def load_script(name):
 
 sc = load_script("store-checkout")
 real_display_off, sc.display_off = sc.display_off, lambda: None  # no test waits for the display of the Mac it runs on
+real_login_out, sc.login_out = getattr(sc, "login_out", None), lambda box: None  # nor goes by the Claude login it runs with
 
 
 def git(repo, *args):
@@ -2436,6 +2438,151 @@ class LeaseTests(BoxCase):
         with mock.patch.object(sc, "spawn_run") as spawn:
             self.assertIsNone(sc.start_apply(self.box, sc.Store(self.box), {"order": self.order(), "result": {}}))
         spawn.assert_not_called()
+
+
+class LoginTests(BoxCase):
+    """Tonight's N2: an order failed because the runner's Claude login had 11 minutes left, which claude doesn't renew yet."""
+
+    def setUp(self):
+        super().setUp()
+        self.conf, self.clock, self.renews, self.passes = self.tmp / "claude", [1_800_000_000.0], [], []
+        self.works = True  # whether renewing does
+        self.conf.mkdir()
+        exe = self.tmp / "claude-cli"
+        exe.write_bytes(b"\x7fELF")
+        time_ = types.SimpleNamespace(**{**vars(sc.time), "time": lambda: self.clock[0], "sleep": self.tick})
+        env = {k: v for k, v in os.environ.items() if k not in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "STORE_CHECKOUT_WAIT_SECONDS")}
+        for p in (mock.patch.object(sc, "time", time_), mock.patch.dict(os.environ, {**env, "CLAUDE_CONFIG_DIR": str(self.conf)}, clear=True),
+                  mock.patch.multiple(sc, linux=lambda: True, require_sandbox=mock.DEFAULT, fetch_crates=mock.DEFAULT, stop_instance=mock.DEFAULT, login_out=real_login_out,
+                                      claude_bin=lambda: str(exe), agent_jail=lambda *a: (["jail"], {}), agent_settings=lambda *a: "{}", sh=self.sh)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.store.answers.update({"progress": {"ok": True, "cancel": False}, "result": {"ok": True}, "hello": {"runner": {"id": "r1"}},
+                                   "undo_requested": {"order": None}, "next_apply": {"order": None}})
+
+    def tick(self, secs):
+        self.clock[0] += max(secs, 1)
+
+    def login(self, left, token="sk-old"):
+        (self.conf / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {"accessToken": token, "refreshToken": "sk-refresh", "expiresAt": (self.clock[0] + left) * 1000}}))
+
+    def sh(self, cmd, **k):
+        if "haiku" in cmd:
+            left = json.loads((self.conf / ".credentials.json").read_text())["claudeAiOauth"]["expiresAt"] / 1000 - self.clock[0]
+            self.renews.append(round(left))
+            if self.works and left < 300:  # claude's own rule
+                self.login(8 * 3600, "sk-new")
+            return 0, "ok"
+        if cmd[0] == "jail":
+            self.passes.append((os.read(k["pass_fds"][0], 999).decode(), k["input"]))
+            return self.agent() if len(self.passes) == 1 else (0, "{}")
+        return 0, ""
+
+    def agent(self):
+        return 0, "{}"
+
+    def started(self, **order):
+        run = sc.Run(self.box, self.order(via="runner", **order), sc.Store(self.box))
+        run.set("adapting", "Adapting it")
+        return run
+
+    def labels(self):
+        return [c["body"].get("label") for c in self.store.calls if c["path"].endswith("runner/progress")]
+
+    def test_a_login_with_little_left_is_waited_for(self):
+        self.login(11 * 60)
+        run = self.started()
+        sc.claude(run, "adapt1", "adapt it", cwd=run.dir)
+        self.assertEqual([t for t, _ in self.passes], ["sk-new"])
+        self.assertEqual(len(self.renews), 1)  # not before claude would renew it
+        self.assertLess(self.renews[0], 300)
+        self.assertEqual([str(x)[:41] for x in self.labels()], ["Adapting it", "Waiting for this runner's Claude login to", "Adapting it"])
+        self.assertIsNone(run.waiting)
+
+    def test_one_with_enough_left_is_used_as_it_is(self):
+        self.login(16 * 60)
+        run = self.started()
+        sc.claude(run, "adapt1", "adapt it", cwd=run.dir)
+        self.assertEqual(([t for t, _ in self.passes], self.renews, self.labels()), (["sk-old"], [], ["Adapting it"]))
+
+    def test_an_order_goes_back_when_it_cannot_be_renewed(self):
+        for left in (11 * 60, -3600, None):
+            with self.subTest(left=left):
+                self.store.calls.clear()
+                self.works = False
+                self.login(left or 0)
+                if left is None:
+                    (self.conf / ".credentials.json").unlink()
+                run, t0 = self.started(), self.clock[0]
+                with self.assertRaises(SystemExit):
+                    sc.claude(run, "adapt1", "adapt it", cwd=run.dir)
+                self.assertEqual(self.passes, [])
+                self.assertNotIn("runner/result", self.store.ops())  # the store fails an order only on a result
+                self.assertNotIn("failed", [c["body"].get("status") for c in self.store.calls if c["body"]])
+                self.assertIn("kept and starts again", self.labels()[-1])
+                self.assertEqual(json.loads((run.dir / "status.json").read_text())["status"], "yielded")
+                self.assertLess(self.clock[0] - t0, 25 * 60)
+
+    def test_the_order_put_back_comes_again_with_its_failures(self):
+        self.works = False
+        self.login(11 * 60)
+        last = {"pieces": [{"kind": "script", "name": "sticky.rs", "source": "// adapted\n"}]}
+        self.store.answers["claim"] = {"order": self.order(), "kind": "fix", "previous": {
+            "round": 1, "maxRounds": 2, "message": "m", "result": last, "failures": [{"id": "pins", "passed": False, "note": "no card in tile view"}]}}
+        d, starts = self.box.runs / ORDER_ID[:8], []
+
+        def poll():
+            with mock.patch.object(sc, "spawn_run", side_effect=lambda *a: starts.append(a) or 1):
+                return sc.next_work(self.box, sc.Store(self.box), facts=False)
+        self.assertEqual(poll()["started"], "run")
+        run = sc.Run(self.box, json.loads((d / "order.json").read_text()), sc.Store(self.box))
+        with self.assertRaises(SystemExit):
+            sc.claude(run, "adapt1", "adapt it", cwd=run.dir)
+        claims = self.store.ops().count("runner/claim")
+        r = poll()  # its hold has lapsed, and the login is still out
+        self.assertIsNone(r["started"])
+        self.assertIn("Claude login", r["reason"])
+        self.assertEqual(self.store.ops().count("runner/claim"), claims)
+        self.works = True
+        self.tick(300)
+        self.assertEqual(poll()["started"], "run")
+        fix = json.loads((d / "order.json").read_text())["fix"]
+        self.assertEqual((fix["round"], [(f["id"], f["note"]) for f in fix["failures"]]), (1, [("pins", "no card in tile view")]))
+        self.assertEqual(json.loads((d / "previous-result.json").read_text()), last)
+
+    def test_a_pass_its_login_ran_out_on_goes_on(self):
+        self.login(16 * 60)
+        run = self.started()
+
+        def agent():
+            self.tick(20 * 60)
+            return 1, json.dumps({"is_error": True, "result": "API Error: 401 OAuth token has expired"})
+        self.agent = agent
+        sc.claude(run, "adapt1", "adapt it", cwd=run.dir)
+        self.assertEqual([t for t, _ in self.passes], ["sk-old", "sk-new"])
+        self.assertTrue(self.passes[1][1].endswith("adapt it"))
+        self.assertIn("cut off", self.passes[1][1])
+
+    def test_an_install_check_gives_its_claim_back(self):
+        self.works = False
+        self.login(60)
+        run = sc.Run(self.box, {**self.order(), "kind": "install_check", "localOnly": True}, None)
+        run.set("planning", "Planning")
+        with self.assertRaises(SystemExit):
+            sc.claude(run, "plan1", "plan it", cwd=run.dir)
+        self.assertEqual((run.report["status"], run.report["checks"]), ("yielded", []))
+        self.assertTrue(run.report["notRun"])  # what cmd_install_check gives a claim back for
+
+    def test_nothing_shows_the_login(self):
+        self.works = False
+        self.login(60)
+        run = self.started()
+        with self.assertRaises(SystemExit):
+            sc.claude(run, "adapt1", "adapt it", cwd=run.dir)
+        sc.login_out(self.box)
+        for f in self.box.runs.rglob("*"):
+            self.assertNotIn(b"sk-", f.read_bytes() if f.is_file() else b"", f)
+        self.assertNotIn("sk-", json.dumps([c["body"] for c in self.store.calls]))
 
 
 class FixRoundTests(BoxCase):

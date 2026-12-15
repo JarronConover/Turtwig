@@ -1256,6 +1256,20 @@ class Run:
         stop_instance(self)
         sys.exit(2)
 
+    def put_back(self, why):
+        """Ends a run that can't go on here through no fault of the order. It sends no result, so once the hold on the order
+        lapses the store gives it out again as it was: the same fix round, with what failed on the box."""
+        if order_kind(self.order) == "install_check":  # cmd_install_check gives its claim back
+            self.report.update(checks=[], notRun=f"{why}, so its checks could not run. No check failed.")
+            self.set("yielded", f"{self.report['notRun']} It runs again later.")
+            stop_instance(self)
+            sys.exit(2)
+        if not (self.runner or (self.store and self.order.get("via") == "apply")):
+            self.fail(f"{why}, so no agent could run. Nothing in your box changed.")
+        why = f"{why}. The order is kept and starts again once that is done"
+        self.set(self.report.get("status"), why)  # what the store shows until then
+        self.stop_for_store("yielded", why)
+
     def unchecked(self, why):
         """Ends a run whose checks could not run: none failed, so none is reported, and nothing goes in. An install check
         goes back to the queue instead (cmd_install_check)."""
@@ -1823,23 +1837,70 @@ def order_mirrors(run):
     return sorted({mirror_path(u) for u in urls if u and mirror_path(u).exists() and (LOCAL_REPOS or mirror_is(mirror_path(u), repo_name(u) in LOGIN_REPOS))})
 
 
+LOGIN_ENOUGH = 900  # seconds a login has left for a pass to start with it
+LOGIN_RENEWS = 290  # claude renews its login only in the last 5 minutes of it
+LOGIN_GIVE_UP = 600  # how long one that has run out may take to renew before the order goes back
+
+
 def claude_login():
-    """(env name for a file descriptor, secret) of this user's Claude login: an access token without its refresh token, or
-    an API key. On a descriptor it is in neither the agent's environment nor a file, so none of its tools can read it."""
+    """(env name for a file descriptor, secret, seconds left) of this user's Claude login: an access token without its refresh
+    token, or an API key. On a descriptor it is in neither the agent's environment nor a file, so none of its tools can read it."""
     if os.environ.get("ANTHROPIC_API_KEY"):
-        return "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR", os.environ["ANTHROPIC_API_KEY"]
+        return "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR", os.environ["ANTHROPIC_API_KEY"], float("inf")
     if os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
-        return "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", os.environ["CLAUDE_CODE_OAUTH_TOKEN"]
-    f = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude") / ".credentials.json"
-    for attempt in (1, 2):
-        login = (read_json_file(f) or {}).get("claudeAiOauth") or {}
-        if login.get("accessToken") and float(login.get("expiresAt") or 0) / 1000 - time.time() > 900:
-            return "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", login["accessToken"]
-        if attempt == 1 and login.get("refreshToken") and claude_bin():  # nearly out: any pass of the user's own claude renews it
-            with tempfile.TemporaryDirectory() as t:
-                sh([claude_bin(), "-p", "--model", "haiku", "--tools", "", "--strict-mcp-config", "--setting-sources", "", "Reply with ok"],
-                   cwd=t, env=child_env(for_claude=True), timeout=120)
-    return None, None
+        return "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", os.environ["CLAUDE_CODE_OAUTH_TOKEN"], float("inf")
+    login = (read_json_file(Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude") / ".credentials.json") or {}).get("claudeAiOauth") or {}
+    if not login.get("accessToken"):
+        return None, None, float("-inf")
+    return "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", login["accessToken"], float(login.get("expiresAt") or 0) / 1000 - time.time()
+
+
+def renew_login():
+    """Any pass of the user's own claude renews a login that is nearly out, so this runs a small one."""
+    if claude_bin():
+        with tempfile.TemporaryDirectory() as t:
+            sh([claude_bin(), "-p", "--model", "haiku", "--tools", "", "--strict-mcp-config", "--setting-sources", "", "Reply with ok"],
+               cwd=t, env=child_env(for_claude=True), timeout=120)
+
+
+def wait_for_login(run):
+    """`claude_login` with enough left for a pass. One with less can't be renewed yet, so this waits until it can, says so under
+    the run's status (the lease beat goes on), and puts the order back when it is gone or stays run out."""
+    t0, tried, before = time.time(), 0, None
+    while True:
+        var, secret, left = claude_login()
+        if secret and left <= LOGIN_RENEWS and time.time() - tried >= 60:
+            tried = time.time()
+            renew_login()
+            var, secret, left = claude_login()
+        if secret and left > LOGIN_ENOUGH:
+            break
+        if min(time.time() - t0, -left) > (LOGIN_GIVE_UP if secret else 5):  # a file being rewritten reads as no login
+            run.waiting = None
+            run.put_back("This runner's Claude login " + ("has run out and could not be renewed" if secret else "is missing") + " (`claude auth login` there)")
+        if not before:
+            before = (read_json_file(run.dir / "status.json") or {}).get("status"), (read_json_file(run.dir / "status.json") or {}).get("message")
+            run.waiting = "Waiting for this runner's Claude login to be renewed. It goes on by itself after that."
+            run.set(before[0] or "claimed", run.waiting)
+        time.sleep(float(os.environ.get("STORE_CHECKOUT_WAIT_SECONDS") or 30) if secret else 1)
+    run.waiting = None
+    if before:
+        run.log(f"the Claude login is good again after {(time.time() - t0) / 60:.0f} minutes")
+        run.set(before[0] or "claimed", before[1] or "Picked up")
+    return var, secret, left
+
+
+def login_out(box):
+    """Why this runner can't start an agent now, or None: an order it took would only wait, and go back."""
+    if not linux() or claude_login()[2] > LOGIN_RENEWS:
+        return None
+    f = box.runs / "login.json"
+    if claude_login()[1] and time.time() - (read_json_file(f) or {}).get("triedAt", 0) >= 300:
+        write_json(f, {"triedAt": time.time()})
+        renew_login()
+        if claude_login()[2] > LOGIN_RENEWS:
+            return None
+    return "this runner's Claude login is missing or has run out (`claude auth login` there); it takes no order until that is done"
 
 
 def agent_jail(run, phase, cwd, dirs):
@@ -1928,9 +1989,8 @@ def claude(run, name, prompt, cwd, add_dirs=(), timeout=3600, phase=None):
                 run.fail("This runner's claude is not the native build, which its sandbox needs (`claude install`); no agent could run")
         if phase == "adapt" and (run.worktree / "rust/Cargo.toml").exists():
             fetch_crates(run, run.worktree / "rust/Cargo.toml", run.worktree)
-        var, secret = claude_login()
-        if not secret:
-            run.fail("This runner's Claude login is missing or has run out (`claude auth login` there), so no agent could run")
+        var, secret, left = wait_for_login(run)
+        login_ends = time.time() + left
         jail, env = agent_jail(run, phase, cwd, [cwd, *add_dirs])
         cmd = [*jail, "--", str(HOME / ".local/bin/claude"), *cmd[1:],
                "--tools", "Read,Edit,Write,Bash"]
@@ -1967,6 +2027,10 @@ def claude(run, name, prompt, cwd, add_dirs=(), timeout=3600, phase=None):
         budget.add(phase, float(j.get("total_cost_usd") or 0), int(j.get("num_turns") or 0), stop)
         run.report["budget"] = budget.report()
         run.save("report.json", run.report)
+    if linux() and time.time() >= login_ends and (code or j.get("is_error")) and re.search(r"\b401\b|authenticat|oauth|/login", out, re.I):
+        run.log(f"agent `{name}` was cut off: its login ran out during the pass. Going on with a renewed one")
+        return claude(run, f"{name}-again", "An earlier pass of this same task was cut off when its login ran out. What it left is still there: look at that "
+                      f"first, and go on from it.\n\n{prompt}", cwd, add_dirs, timeout, phase)
     return code, result
 
 
@@ -6941,6 +7005,9 @@ class Publish:
         self.set("failed", reason)
         sys.exit(2)
 
+    def put_back(self, why):
+        self.fail(f"{why}. Nothing was published.")
+
 
 def publish_source(box, args):
     """What to publish: a worktree (its files as they are, commits up to HEAD) or a branch of the box's checkout.
@@ -7960,6 +8027,9 @@ def claim_work(box, store, checking=None):
         return {"started": None, "reason": "a publish on this box is waiting for its turn"}
     try:
         runner_hello(box, runner)
+        no_login = login_out(box)
+        if no_login:
+            return {"started": None, "reason": no_login}
         off = display_off()  # an install check would only wait for it, and hold the box meanwhile
         c = runner.claim(install_checks=not checking and not off) or {}
     except Exception as e:  # noqa: BLE001
