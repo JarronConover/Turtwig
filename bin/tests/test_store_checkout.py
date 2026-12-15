@@ -7,6 +7,7 @@ import os
 import shlex
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -2225,6 +2226,12 @@ class RemoteRunnerTests(BoxCase):
         git(self.core, "add", "-A")
         git(self.core, "commit", "-q", "-m", "three")
         self.box_core = git(self.core, "rev-parse", "HEAD")
+        git(self.repo, "remote", "add", "origin", str(self.core))
+        git(self.repo, "config", "store.published", "true")
+        for name, value in (("LOCAL_REPOS", True), ("LOGIN_REPOS", set())):
+            p = mock.patch.object(sc, name, value)
+            p.start()
+            self.addCleanup(p.stop)
         self.store.answers.update({
             "hello": {"runner": {"id": "r2", "name": "Coder: tj-agents", "type": "coder"}, "pollSeconds": 15},
             "claim": {"order": self.order(), "kind": "checkout", "core": {"repoUrl": str(self.core), "sha": self.box_core},
@@ -2243,7 +2250,36 @@ class RemoteRunnerTests(BoxCase):
         self.assertEqual(saved["runnerCoreRepo"], str(self.core))
         self.assertEqual(saved["runnerBox"]["settingsSummary"]["boxName"], "TJ's Mac")
 
-    def test_fetches_the_box_core_from_the_claims_repo(self):
+    def test_only_the_published_main_is_ever_core(self):
+        git(self.core, "checkout", "-q", "-b", "tj/not-main")
+        git(self.core, "commit", "-q", "--allow-empty", "-m", "on a branch")
+        branch, main = git(self.core, "rev-parse", "HEAD"), self.box_core
+        other = self.tmp / "other"  # a repo the store names as core, whose main has the commit
+        git(self.tmp, "clone", "-q", "-b", "tj/not-main", str(self.core), str(other))
+        git(other, "branch", "-f", "main")
+        git(self.repo, "fetch", "-q", str(self.core), "tj/not-main")  # even when the clone has it
+        for sha, published, ok in ((main, "true", True), (branch, "true", False), (main, "", False)):
+            with self.subTest(sha=sha, published=published):
+                git(self.repo, "config", "store.published", published)
+                run = sc.Run(self.box, {**self.order(), "runnerBase": sha, "runnerCoreRepo": str(other)}, report=False)
+                with mock.patch("sys.stdout"):
+                    if ok:
+                        self.assertEqual(sc.run_base(run), sha)
+                    else:
+                        self.assertRaises(SystemExit, sc.run_base, run)
+                        self.assertIn("published main", run.report["message"])
+
+    def test_every_command_of_a_remote_runner_goes_without_the_login(self):
+        """also an order whose claim named no core, which has no `runnerBase` to tell"""
+        for remote in (True, False):
+            if not remote:
+                self.write_store_json(runner=True)
+            with mock.patch.object(sc.sys, "argv", ["store-checkout", "--repo", str(self.repo), "--settings-dir", str(self.settings), "status"]), \
+                    mock.patch.object(sc, "LOCAL_REPOS", True), mock.patch.object(sc, "CACHE", sc.CACHE), mock.patch("sys.stdout"):
+                sc.main()
+                self.assertEqual(sc.LOCAL_REPOS, not remote)
+
+    def test_fetches_the_box_core_from_its_own_origin(self):
         with mock.patch.object(sc, "spawn_run", return_value=1):
             sc.next_work(self.box, sc.Store(self.box), facts=False)
         run = sc.Run(self.box, json.loads((self.box.runs / ORDER_ID[:8] / "order.json").read_text()), report=False)
@@ -2525,7 +2561,16 @@ class RunnerInstallTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.src = self.tmp / "agent-box"
         git(self.tmp, "init", "-q", "-b", "main", str(self.src))
-        git(self.src, "-c", "user.email=t@example.invalid", "-c", "user.name=T", "commit", "-q", "--allow-empty", "-m", "one")
+        commit = ("-c", "user.email=t@example.invalid", "-c", "user.name=T", "commit", "-q", "--allow-empty", "-m")
+        git(self.src, *commit, "one")
+        git(self.src, "remote", "add", "origin", sc.CORE_REPO_URL)
+        git(self.src, "update-ref", "refs/remotes/origin/main", "HEAD")
+        self.published = git(self.src, "rev-parse", "HEAD")
+        git(self.src, *commit, "two, on main but not pushed")
+        self.unpushed = [git(self.src, "rev-parse", "HEAD")]
+        git(self.src, "checkout", "-q", "-b", "tj/secret-plan")
+        git(self.src, *commit, "three")
+        self.unpushed.append(git(self.src, "rev-parse", "HEAD"))
         self.store = FakeStore()
         self.addCleanup(self.store.close)
         self.store.answers["hello"] = {"runner": {"id": "r2", "name": "Coder: tj-agents", "type": "coder"}, "pollSeconds": 15}
@@ -2559,6 +2604,42 @@ class RunnerInstallTests(unittest.TestCase):
         hellos = [c for c in self.store.calls if c["path"] == "/api/runner/hello"]
         self.assertEqual(hellos[-1]["body"]["capabilities"], ["cargo_check", "wasm_scripts"])
         self.assertTrue(all(c["path"].startswith("/api/runner/") for c in self.store.calls))
+
+    def test_the_runners_agent_box_has_only_the_published_main(self):
+        for old in (False, True):  # the second time over a clone from before this rule
+            with self.subTest(old=old):
+                if old:
+                    shutil.rmtree(self.home / "agent-box")
+                    git(self.tmp, "clone", "-q", "--local", str(self.src), str(self.home / "agent-box"))
+                self.assertEqual(self.install(), 0)
+                repo = self.home / "agent-box"
+                self.assertEqual(git(repo, "rev-parse", "main"), self.published)
+                self.assertEqual(set(git(repo, "for-each-ref", "--format=%(refname)").split()), {"refs/heads/main", sc.PUBLISHED_MAIN})
+                for sha in self.unpushed:
+                    self.assertNotEqual(subprocess.run(["git", "-C", str(repo), "cat-file", "-e", sha], capture_output=True).returncode, 0)
+
+    def test_a_login_in_the_owners_origin_url_stays_out_of_the_runners_agent_box(self):
+        git(self.src, "remote", "set-url", "origin", "https://oauth2:s3cret@gitlab.example.invalid/a/core.git")
+        self.assertEqual(self.install(), 0)
+        self.assertEqual(git(self.home / "agent-box", "config", "remote.origin.url"), "https://gitlab.example.invalid/a/core.git")
+        self.assertNotIn("s3cret", (self.home / "agent-box/.git/config").read_text())
+
+    def test_boot_starts_the_service_only_after_the_owner_did(self):
+        def boot():
+            with mock.patch.object(sc.os, "execvp") as ran, mock.patch("sys.stdout"), mock.patch.object(sc, "start_service", return_value="x"), \
+                    mock.patch.object(sc, "stop_service", return_value=[]):
+                for action in (*asked, "supervise"):
+                    self.assertEqual(sc.cmd_runner_service(mock.Mock(action=action)), 0)
+            return ran.called
+        asked = ()
+        self.assertFalse(boot())  # nothing installed
+        self.install()  # with --no-start
+        self.assertFalse(boot())
+        cfg = json.loads((self.home / "runner.json").read_text())
+        sc.write_json(self.home / "runner.json", {k: v for k, v in cfg.items() if k != "service"})
+        self.assertFalse(boot())  # left by a version that didn't record it
+        for asked, starts in ((("start",), True), ((), True), (("stop",), False), ((), False)):
+            self.assertEqual(boot(), starts, asked)
 
     def test_a_token_the_store_refuses_writes_nothing(self):
         self.store.answers["hello"] = (401, {"error": "RUNNER_TOKEN_REQUIRED"})
@@ -3271,6 +3352,200 @@ class MergePromptTests(CombinedCase):
             with mock.patch.object(sc, "linux", return_value=on_linux):
                 prompt = sc.merge_prompt(run, plan_, ["script:sticky.rs"], 1, 1)
                 self.assertEqual("sandbox with no network" in prompt, on_linux)
+
+
+class GitServer:
+    """An https git server: /public, /private (asks for a login), /moved (redirects to /private). Records what is asked."""
+
+    def __init__(self, tmp):
+        self.root, self.asked = tmp / "served", []
+        self.root.mkdir()
+        self.cert = tmp / "cert.pem"
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+                        "-keyout", str(tmp / "key.pem"), "-out", str(self.cert)], check=True, capture_output=True)
+        srv = self
+
+        class H(http.server.SimpleHTTPRequestHandler):
+            def __init__(self, *a):
+                super().__init__(*a, directory=str(srv.root))
+
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                srv.asked.append((self.path, self.headers.get("Authorization")))
+                if self.path.startswith("/moved"):
+                    self.send_response(302)
+                    self.send_header("Location", self.path.replace("/moved", "/private"))
+                elif self.path.startswith("/private") and not self.headers.get("Authorization"):
+                    self.send_response(401)
+                    self.send_header("WWW-Authenticate", 'Basic realm="x"')
+                else:
+                    return super().do_GET()
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(self.cert, tmp / "key.pem")
+        self.server.socket = ctx.wrap_socket(self.server.socket, server_side=True)
+        self.url = f"https://localhost:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def add(self, path, src):
+        git(src, "clone", "-q", "--bare", str(src), str(self.root / path))
+        git(self.root / path, "update-server-info")
+
+
+class NoLoginTests(BoxCase):
+    """A remote runner never uses its owner's git login for a listing's repo, whatever the listing puts in its way."""
+
+    def setUp(self):
+        super().setUp()
+        self.srv = GitServer(self.tmp)
+        self.addCleanup(self.srv.server.shutdown)
+        self.src = self.tmp / "src"
+        git(self.tmp, "clone", "-q", str(self.repo), str(self.src))
+        git(self.src, "config", "user.email", "t@example.invalid")
+        git(self.src, "config", "user.name", "T")
+        (self.src / "x.rs").write_text("fn init() {}\n")
+        git(self.src, "add", "-A")
+        git(self.src, "commit", "-q", "-m", "a script")
+        for path in ("private/x.git", "public/x.git"):
+            self.srv.add(path, self.src)
+        self.private, self.public = f"{self.srv.url}/private/x.git", f"{self.srv.url}/public/x.git"
+        home = self.tmp / "home"  # the owner's, with a login for that server
+        home.mkdir()
+        (home / ".gitconfig").write_text('[credential]\n\thelper = "!f() { echo username=tj; echo password=s3cret; }; f"\n'
+                                         f'[filter "lfs"]\n\tclean = cat\n\tsmudge = "touch {self.tmp}/lfs-ran; cat"\n\trequired = true\n')
+        (home / ".netrc").write_text("machine localhost login tj password s3cret\n")
+        env = mock.patch.dict(os.environ, {"HOME": str(home), "GIT_SSL_CAINFO": str(self.srv.cert), "GIT_CONFIG_NOSYSTEM": "1"})
+        env.start()
+        self.addCleanup(env.stop)
+        for k in ("GIT_ASKPASS", "GIT_CONFIG_GLOBAL", "XDG_CONFIG_HOME"):
+            os.environ.pop(k, None)
+        for name, value in (("LOCAL_REPOS", True), ("LOGIN_REPOS", set()), ("RUNNER_HOME", self.tmp / "runner")):
+            p = mock.patch.object(sc, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        git(self.tmp, "clone", "-q", self.private, str(self.tmp / "probe"))  # the login works
+        self.srv.asked.clear()
+        sc.for_someone_elses_box(self.box)
+
+    def allow(self, *urls, raw=None):
+        (self.settings / "settings.jsonc").write_text(json.dumps({"store": {"runner_repos": raw if raw is not None else list(urls)}}))
+        sc.FETCHED.clear()
+        sc.for_someone_elses_box(self.box)
+
+    def logins(self):
+        return [p for p, auth in self.srv.asked if auth]
+
+    def planned(self, **item):
+        """The agent passes a plan starts for an order of this item, and how it ended."""
+        run = sc.Run(self.box, {"id": ORDER_ID, "items": [{"itemType": "feature", "slug": "sticky", "title": "Sticky prompt", **item}]}, report=False)
+        self.addCleanup(shutil.rmtree, run.worktree, True)
+        with mock.patch.object(sc, "claude", return_value=(0, "")) as claude, mock.patch("sys.stdout"):
+            self.assertRaises(SystemExit, sc.plan, run)  # the made-up agent writes no plan either
+        return claude.call_count, run.report["message"]
+
+    def test_a_private_repo_is_refused_before_any_agent_starts(self):
+        script = {"kind": "script", "name": "x.rs", "repoUrl": self.private, "ref": "main", "path": "x.rs"}
+        variant = {"status": "accepted", "coreSha": git(self.repo, "rev-parse", "main"), "pieces": [script]}
+        inline = [{"kind": "script", "name": "x.rs", "source": "fn init() {}\n"}]
+        for name, item in (("repoUrl", {"repoUrl": self.private}), ("piece", {"repoUrl": self.public, "install": {"pieces": [script]}}),
+                           ("codeLocations", {"repoUrl": self.public, "codeLocations": [{"repoUrl": self.private, "paths": ["scripts/x.rs"]}]}),
+                           ("variant", {"repoUrl": self.public, "install": {"pieces": inline, "variants": [variant]}})):
+            with self.subTest(name):
+                agents, why = self.planned(**item)
+                self.assertEqual(agents, 0)
+                self.assertIn("is private, moved or gone", why)
+                self.assertIn("without any login", why)
+        self.assertEqual(self.logins(), [])
+        self.assertEqual(self.planned(repoUrl=self.public)[0], 2)  # a public one gets its agent
+
+    def test_code_locations_of_a_packaged_listing_are_not_fetched(self):
+        agents, _ = self.planned(repoUrl=self.public, codeLocations=[{"repoUrl": self.private}],
+                                 install={"pieces": [{"kind": "script", "name": "x.rs", "source": "fn init() {}\n"}]})
+        self.assertEqual(agents, 2)
+        self.assertFalse([p for p, _ in self.srv.asked if "private" in p])
+
+    def test_a_redirect_is_not_followed(self):
+        for allowed in (False, True):  # nor from a repo the owner allows
+            self.allow(*([f"{self.srv.url}/moved/x"] if allowed else []))
+            self.srv.asked.clear()
+            with self.subTest(allowed=allowed), self.assertRaises(RuntimeError):
+                sc.repo_cache(f"{self.srv.url}/moved/x.git")
+            self.assertTrue(self.srv.asked)
+            self.assertFalse([p for p, _ in self.srv.asked if "private" in p])
+
+    def test_only_the_repos_the_owner_names_get_the_login(self):
+        for raw in ([], "*", ["*"], [self.srv.url], [f"{self.srv.url}/private"], {"x": self.private}, self.private, [None, 1]):
+            with self.subTest(raw=raw):
+                self.allow(raw=raw)
+                self.assertRaises(RuntimeError, sc.repo_cache, self.private)
+        self.assertEqual(self.logins(), [])
+        self.allow(self.private.removesuffix(".git"))
+        mirror = sc.repo_cache(self.private)
+        self.assertEqual(git(mirror, "show", "main:x.rs"), "fn init() {}")
+        order = {"order": self.order(items=[{"slug": "s", "repoUrl": self.private}]), "load": lambda f: None}
+        self.assertEqual(sc.order_mirrors(mock.Mock(**order)), [mirror])
+        # off the list again, the copy that came with the login is out of every agent's reach, and gone at the next order
+        self.allow()
+        self.assertEqual(sc.order_mirrors(mock.Mock(**order)), [])
+        head = git(self.src, "rev-parse", "HEAD")
+        self.assertRaises(RuntimeError, sc.repo_cache, self.private, needs=[head])
+        self.assertFalse(mirror.exists())
+
+    def test_submodules_and_lfs_bring_nothing_private(self):
+        base = git(self.repo, "rev-parse", "main")
+        git(self.src, "checkout", "-q", "-B", "feature", base)
+        (self.src / ".gitmodules").write_text(f'[submodule "sub"]\n\tpath = sub\n\turl = {self.private}\n\tfetchRecurseSubmodules = true\n\tupdate = checkout\n')
+        (self.src / ".gitattributes").write_text("*.bin filter=lfs diff=lfs merge=lfs -text\n")
+        (self.src / ".lfsconfig").write_text(f"[lfs]\n\turl = {self.private}/info/lfs\n")
+        (self.src / "a.bin").write_text("version https://git-lfs.github.com/spec/v1\noid sha256:" + "0" * 64 + "\nsize 9\n")
+        git(self.src, "add", "-A")
+        git(self.src, "update-index", "--add", "--cacheinfo", f"160000,{git(self.src, 'rev-parse', 'main')},sub")
+        git(self.src, "commit", "-q", "-m", "a feature")
+        sha = git(self.src, "rev-parse", "HEAD")
+        self.srv.add("public/y.git", self.src)
+        (self.tmp / "lfs-ran").unlink(missing_ok=True)
+        run = sc.Run(self.box, self.order(), report=False)
+        self.addCleanup(shutil.rmtree, run.worktree, True)
+        sc.make_worktree(run, [])
+        with mock.patch("sys.stdout"):
+            applied, failed = sc.apply_commits(run, {"items": [{"slug": "sticky", "pieces": [
+                {"kind": "commits", "repoUrl": f"{self.srv.url}/public/y.git", "commitShas": [sha]}]}]})
+        self.assertEqual(([a["sha"] for a in applied], failed), ([sha], []))
+        self.assertIn("git-lfs", (run.worktree / "a.bin").read_text())  # still the pointer
+        self.assertFalse((self.tmp / "lfs-ran").exists())
+        self.assertEqual([x.name for x in (run.worktree / "sub").glob("*")] if (run.worktree / "sub").exists() else [], [])
+        self.assertFalse([p for p, auth in self.srv.asked if "private" in p or auth])
+
+    def test_a_repo_that_was_public_before_is_not_read_from_the_old_copy(self):
+        sha = git(self.src, "rev-parse", "HEAD")
+        self.assertTrue(sc.repo_cache(self.public, needs=[sha]).exists())
+        shutil.rmtree(self.srv.root / "public/x.git")
+        sc.FETCHED.clear()  # the next order is another process
+        with self.assertRaises(RuntimeError) as e:
+            sc.repo_cache(self.public, needs=[sha])
+        self.assertIn("private, moved or gone", str(e.exception))
+
+    def test_url_forms(self):
+        for url, https in (("git@github.com:a/B.git", "https://github.com/a/B.git"), ("ssh://git@gitlab.com:22/a/b", "https://gitlab.com/a/b"),
+                           ("https://gitlab.com/a/b.git", "https://gitlab.com/a/b.git")):
+            self.assertEqual(sc.public_url(url), https)
+            self.assertEqual(sc.repo_name(https), sc.repo_name(https.upper().replace("HTTPS", "https").replace(".GIT", ".git")))
+        self.assertEqual(sc.repo_name("git@github.com:a/B.git"), "github.com/a/b")
+        host = self.srv.url.removeprefix("https://")
+        for url in (f"https://tj:s3cret@{host}/private/x.git", f"https://{host}@{host}/private/x.git", f"ssh://tj@{host}/private/x.git", str(self.src)):
+            with self.subTest(url), self.assertRaises(RuntimeError) as e:
+                sc.repo_cache(url)
+            self.assertNotIn("s3cret", str(e.exception))
+        self.assertEqual(self.srv.asked, [])
+
+    def test_this_boxs_own_orders_keep_the_login(self):
+        with mock.patch.object(sc, "LOCAL_REPOS", True), mock.patch.object(sc, "CACHE", self.tmp / "own"):
+            self.assertTrue(sc.repo_cache(self.private).exists())
 
 
 if __name__ == "__main__":
