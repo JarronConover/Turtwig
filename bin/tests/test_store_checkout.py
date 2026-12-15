@@ -2988,6 +2988,73 @@ class DisplayTests(CombinedCase):
         smoke.assert_called_once()
         self.assertEqual(len(self.naps), 1)
 
+    def box_moves(self, rebuilt=True):
+        """What a.box's updater does: main moves, and the box's own build is replaced."""
+        (self.repo / "rust/app/lib.rs").write_text("// an a.box update\n")
+        git(self.repo, "commit", "-q", "-am", "a.box update")
+        if rebuilt:
+            (self.repo / "rust/target/release/agent-box").write_text("the new build\n")
+        self.off = None
+
+    def on_the_boxs_build(self, via):
+        """An order with no engine code, built, and what its test instances start (`self.started`)."""
+        git(self.repo, "reset", "-q", "--hard", self.core)
+        mine = self.repo / "rust/target/release/agent-box"
+        mine.parent.mkdir(parents=True, exist_ok=True)
+        mine.write_text("the old build\n")
+        run, self.started = self.ready(self.packaged(via=via)), []
+        sc.clean_build_folders(run)
+        self.assertEqual(sc.build(run), (True, ""))
+
+        def start(r, before=False):
+            b = mine if before else sc.build_binary(r)
+            self.started.append(b.read_text().strip() if b.exists() else f"no build at {b}")
+            sc.instance_pidfile(r, before).write_text("0")
+            (r.test_dir / "problems.txt").parent.mkdir(exist_ok=True)
+            return (1, "running") if b.exists() else (None, self.started[-1])
+        for p in (mock.patch.object(sc, "start_instance", side_effect=start), mock.patch.object(sc, "prep_test_settings"),
+                  mock.patch.dict(os.environ, {"STORE_CHECKOUT_SMOKE_SECONDS": "0"})):
+            p.start()
+            self.addCleanup(p.stop)
+        return run
+
+    def test_an_update_during_the_wait_leaves_the_order_its_build(self):
+        """review 5 S1: the checks and the load test looked for the box's build by today's main, and failed the order."""
+        def agent(run, name, prompt, **k):
+            code = sc.cmd_instance(self.box, mock.Mock(cmd="instance", op="start", order=run.short, before=False))
+            sc.write_json(run.dir / f"{name.replace('verify', 'verify-')}.json", {"checks": [{**self.PASS, "passed": code == 0}]})
+        for via in ("runner", "apply"):
+            for rebuilt in (False, True):
+                for what in ("checks", "load test"):
+                    with self.subTest(via=via, rebuilt=rebuilt, what=what):
+                        run = self.on_the_boxs_build(via)
+                        run.check_only = via == "apply"
+                        self.off, self.on_nap, self.naps = "off", lambda: self.box_moves(rebuilt), []
+                        with mock.patch.object(sc, "claude", side_effect=agent):
+                            if what == "checks":
+                                self.assertTrue(sc.verify_loop(self.box, run, self.plan_, self.args())[0][0]["passed"])
+                            else:
+                                self.assertEqual(sc.smoke(run), [])
+                        self.assertEqual((len(self.naps), self.started), (1, ["the old build"]))
+
+    def test_an_update_between_two_starts_changes_nothing(self):
+        run = self.on_the_boxs_build("runner")
+        args = mock.Mock(cmd="instance", op="start", order=run.short, before=False)
+        self.assertEqual(sc.cmd_instance(self.box, args), 0)
+        self.box_moves()
+        self.assertEqual(sc.cmd_instance(self.box, args), 0)
+        self.assertEqual(sc.build(run), (True, ""))  # nor does a rebuild an agent asks for compile anything
+        self.assertEqual(sc.cmd_instance(self.box, args), 0)
+        self.assertEqual(self.started, ["the old build"] * 3)
+
+    def test_the_recheck_before_it_goes_in_is_on_todays_main(self):
+        run = self.on_the_boxs_build("runner")
+        run.report.update(verified=True, settingsHashAtCheck=sc.settings_hash(self.box))
+        self.box_moves()
+        self.assertIn("today's main", sc.reverify(run))
+        self.assertEqual(self.started, ["the new build"])
+        self.assertEqual(git(run.worktree, "rev-parse", "HEAD"), git(self.repo, "rev-parse", "main"))
+
     def test_what_the_mac_says(self):
         def says(asleep, *users):
             import plistlib
@@ -3125,9 +3192,11 @@ class BoxBuildTests(CombinedCase):
     def test_scripts_and_settings_compile_nothing(self):
         run, cargo = self.built(False)
         self.assertEqual(cargo, [])
-        self.assertEqual(sc.build_binary(run), self.mine)
+        theirs = sc.build_binary(run)  # its own copy: an a.box update replaces the box's
+        self.assertEqual((theirs, theirs.read_text()), (sc.box_copy(run), "the box's build\n"))
+        self.assertIn(str(theirs.parent), sc.instance_profile(run))
         (run.worktree / "rust/app/lib.rs").write_text("// an agent changed it since\n")
-        self.assertNotEqual(sc.build_binary(run), self.mine)
+        self.assertNotEqual(sc.build_binary(run), theirs)
 
     def test_a_remote_results_engine_change_is_built_in_the_sandbox_apart_from_other_orders(self):
         run, cargo = self.built(True, via="apply")

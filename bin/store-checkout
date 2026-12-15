@@ -2539,11 +2539,22 @@ def target_dir(run):
     Keeps rust/target/release in the path, which instance guards match, and sits where no agent writes."""
     if run.order.get("via") == "apply":
         return run.worktree / "rust/target"
-    return builds_dir() / f"{run.short}-{hashlib.sha256(str(run.dir).encode()).hexdigest()[:8]}" / "rust/target"
+    return order_builds(run) / "rust/target"
 
 
 def builds_dir():
     return CACHE / "checkout-build"
+
+
+def order_builds(run):
+    """The build folder of one order, where no agent writes: what it compiles, and its copy of the box's build."""
+    return builds_dir() / f"{run.short}-{hashlib.sha256(str(run.dir).encode()).hexdigest()[:8]}"
+
+
+def box_copy(run):
+    """The order's own copy of the box's build, so an a.box update can't swap the engine it is tested on. `box-build` in
+    order_builds says which main it is of."""
+    return order_builds(run) / "box/rust/target/release/agent-box"
 
 
 def agent_target(run):
@@ -2564,13 +2575,14 @@ def clean_build_folders(run):
     """Before a run does anything: nothing an earlier run of this order built, so it can't stand in for this run's, and no
     build folders of finished runs."""
     (run.dir / "built-engine").unlink(missing_ok=True)
-    mine = target_dir(run)
+    mine = order_builds(run)
+    shutil.rmtree(mine, ignore_errors=True)
+    mine.mkdir(parents=True)
+    (mine / "run").write_text(str(run.dir))  # says whose it is, for prune_builds
     if run.order.get("via") == "apply":
-        (mine / "release/agent-box").unlink(missing_ok=True)
+        (target_dir(run) / "release/agent-box").unlink(missing_ok=True)
     else:
-        shutil.rmtree(mine.parents[1], ignore_errors=True)
-        mine.mkdir(parents=True)
-        (mine.parents[1] / "run").write_text(str(run.dir))  # says whose it is, for prune_builds
+        target_dir(run).mkdir(parents=True)
     prune_builds(run.box, keep=run)
 
 
@@ -2586,20 +2598,39 @@ def engine_state(run):
     return git(run.worktree, "rev-parse", f"{tree}:rust")[1].strip()
 
 
+def on_box_build(run):
+    """Whether the test instance runs the box's own build: the checkout's engine code is still that of the main the build
+    was chosen for. Not today's main, which an a.box update or an Undo can move while an order waits."""
+    mark = order_builds(run) / "box-build"
+    return mark.exists() and box_copy(run).exists() and not engine_changed(run, mark.read_text().strip())
+
+
 def build_binary(run):
     """The agent-box binary the test instance runs: the box's own build while the checkout changes no engine code."""
-    if (run.dir / "box-build").exists() and not engine_changed(run):
-        return run.box.repo / "rust/target/release/agent-box"
-    return target_dir(run) / "release/agent-box"
+    return box_copy(run) if on_box_build(run) else target_dir(run) / "release/agent-box"
 
 
 def use_box_build(run):
     """No engine change against the box's main: the test instance runs the box's own build, and nothing compiles. Read
     from the worktree, not from what a plan or another runner says it changed."""
-    if not (run.box.repo / "rust/target/release/agent-box").exists() or engine_changed(run):
+    mine, copy, mark, core = run.box.repo / "rust/target/release/agent-box", box_copy(run), order_builds(run) / "box-build", run.box.core_sha()
+    if on_box_build(run):
+        run.log(f"no engine change: still testing on the box's own build of {mark.read_text()[:12]} (nothing to compile)")
+        return True
+    mark.unlink(missing_ok=True)
+    if not mine.exists() or engine_changed(run, core):
         return False
-    (run.dir / "box-build").write_text(run.box.core_sha() + "\n")
-    run.log(f"no engine change: testing on this box's own build of {run.box.core_sha()[:12]} (nothing to compile)")
+    try:
+        was = mine.stat()
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(mine, copy)
+        if (was.st_ino, was.st_size, was.st_mtime_ns) != (mine.stat().st_ino, mine.stat().st_size, mine.stat().st_mtime_ns):
+            raise OSError("it was rebuilt meanwhile")
+    except OSError as e:
+        run.log(f"can't use the box's own build ({e}); building the checkout")
+        return False
+    mark.write_text(core + "\n")
+    run.log(f"no engine change: testing on this box's own build of {core[:12]} (nothing to compile)")
     return True
 
 
@@ -2622,7 +2653,6 @@ def build_engine(run):
     """Builds the checkout where a.box can run; elsewhere type-checks it for macOS and compiles its scripts to wasm.
     A checkout with no engine change against the box's main uses the box's own build."""
     caps = capabilities(run.box.repo)
-    (run.dir / "box-build").unlink(missing_ok=True)
     if "build_abox" not in caps:
         if engine_changed(run, run.report.get("baseCommitSha") if run.order.get("runnerBase") else None):
             return check_elsewhere(run, caps)
@@ -2851,7 +2881,7 @@ def instance_profile(run):
     only what a build does plus the box's own build, and writes only to the run's scratch folders. Scripts may call the
     internet (`http`), but nothing on this Mac: no local port, and no socket but its own daemon's and tmux's."""
     writes = instance_writes(run)
-    reads = [*checkout_reads(run), BIN, *(r / d for r in (run.box.repo, DEFAULT_REPO) for d in ("bin", "lib", "rust", "scripts", "shim", "web")), target_dir(run) / "release", HOME / "Library/Fonts"]
+    reads = [*checkout_reads(run), BIN, *(r / d for r in (run.box.repo, DEFAULT_REPO) for d in ("bin", "lib", "rust", "scripts", "shim", "web")), target_dir(run) / "release", box_copy(run).parent, HOME / "Library/Fonts"]
     sockets = " ".join(f"(remote unix-socket {r})" for r in (sb_paths([w]) for w in writes))
     return (f"(version 1)(allow default)(deny network-outbound (remote ip \"localhost:*\") (remote unix-socket))"
             f"(allow network-outbound {sockets} (remote unix-socket (literal \"/private/var/run/mDNSResponder\")))"
@@ -4039,7 +4069,7 @@ def run_change(box, run, args):
     run.report["budget"] = run.budget.report()
     clean_build_folders(run)
     shutil.rmtree(run.shots, ignore_errors=True)
-    for f in [*run.agent_dir.glob("adapt-*.json"), *run.dir.glob("verify-*.json"), run.dir / "undo.json", run.dir / "listings.json", run.dir / "box-build"]:
+    for f in [*run.agent_dir.glob("adapt-*.json"), *run.dir.glob("verify-*.json"), run.dir / "undo.json", run.dir / "listings.json"]:
         f.unlink(missing_ok=True)
     for k in ("verified", "checks", "before", "after", "adaptations", "undo", "forcedUnits", "unitOutcomes", "verdict", "pendingChecks", "skipped", "notRun"):
         run.report.pop(k, None)
@@ -4190,7 +4220,7 @@ def cmd_run(box, run, args):
     run.set("applying", "Making your branch and applying the pieces", branch=run.branch)
     clean_build_folders(run)
     shutil.rmtree(run.shots, ignore_errors=True)
-    for f in [*run.agent_dir.glob("adapt-*.json"), *run.dir.glob("verify-*.json"), run.dir / "undo.json", run.dir / "listings.json", run.dir / "box-build"]:
+    for f in [*run.agent_dir.glob("adapt-*.json"), *run.dir.glob("verify-*.json"), run.dir / "undo.json", run.dir / "listings.json"]:
         f.unlink(missing_ok=True)
     for k in ("verified", "checks", "before", "after", "adaptations", "undo", "pendingChecks", "skipped", "asPublished", "notRun"):
         run.report.pop(k, None)
@@ -4348,7 +4378,7 @@ def recheck(run):
     """After an adaptation round: a build, and when that is the box's own build (no engine change) the pieces' load
     test on it, which is what sent a scripts-and-settings order to the agent."""
     ok, err = build(run)
-    if not ok or not (run.dir / "box-build").exists():
+    if not ok or not on_box_build(run):
         return ok, err
     problems = smoke(run)
     return not problems, "\n".join(problems)
