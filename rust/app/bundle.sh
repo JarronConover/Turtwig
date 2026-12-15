@@ -9,6 +9,8 @@ app="$HOME/Applications/a.box.app"
 rm -rf "$app" "$HOME/Applications/Agent Box.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp target/release/agent-box "$app/Contents/MacOS/AgentBox"
+# Which commit this is, for inspect.json and `bin/core status`.
+printf '{"sha": "%s"}\n' "$(git rev-parse HEAD)" > "$app/Contents/Resources/build.json"
 # The bundle icon comes from the settings' logo, like the Dock icon the running app shows.
 iconset=$(mktemp -d)/AppIcon.iconset
 "$app/Contents/MacOS/AgentBox" --iconset "$iconset" && iconutil -c icns "$iconset" -o "$app/Contents/Resources/AppIcon.icns"

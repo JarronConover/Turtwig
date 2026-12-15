@@ -64,6 +64,7 @@ class MoveCase(CoreCase):
         self.step("apply", *apply_args)
         a = self.step("adopt")
         self.assertEqual((a["status"], a["previousMainSha"], a["newMainSha"]), ("adopted", self.git(self.fork, "rev-parse", "refs/core-move/before^"), self.main()))
+        self.assertIn("window can look empty", a["text"])
         (self.settings / "box.json").write_text('{"version": 1, "existing": true}')  # what a.box writes when it starts
         self.assertEqual(self.step("undo")["status"], "undone")
         self.assertSame(was, self.seen(self.fork))

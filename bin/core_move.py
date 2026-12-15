@@ -769,6 +769,8 @@ def adopt(args, repo, settings):
     if sys.platform == "darwin" or corelib.restart_pending(box):
         text.append("a.box restarts on the new build once you've been away from its window for a minute." if st["orders_script"] else
                     "Quit a.box and open it again to start the new build.")
+        if not git(fork.path, "ls-tree", "--name-only", st["main"], "packages/abox-classic", ok=(0, 128)):
+            text.append("Until it does, its window can look empty: the old build already reads core's default settings, and knows no layers.")
     ours = [c for c in git(fork.path, "log", "--format=%h %s", f"{st['core']}..{fork.branch}").splitlines()]
     if ours:
         text += ["", f"On top of core, waiting to be sent to it or yours to keep ({plural(len(ours), 'commit')}):"] + [f"  {c}" for c in ours[:15]]

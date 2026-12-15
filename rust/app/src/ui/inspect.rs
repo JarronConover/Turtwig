@@ -299,6 +299,7 @@ impl Workspace {
             "layout": layout.into_iter().map(|(k, b)| json!({"id": k, "x": b[0], "y": b[1], "w": b[2], "h": b[3]})).collect::<Vec<_>>(),
             "scripts": self.scripts_json(),
             "extensions": crate::ext::inspect(),
+            "build": build(),
             "capabilities": capabilities().map(|(n, _)| n).collect::<Vec<_>>(),
         })
     }
@@ -437,6 +438,17 @@ pub const CAPABILITIES: &[(&str, &str)] = &[
     ("ext:app", "native extensions in the app (`rust/extensions.toml`, `bin/ext`)"),
     ("terminal:focus_path", "`focus {area: terminal, path}` gives typing to the active terminal tab at that path; without it the call goes to the selected worktree's"),
 ];
+
+/** The commit the running app was built from, as bundle.sh wrote it beside the app (null for a plain cargo build). Read
+once: an update replaces the file while this app still runs. */
+fn build() -> &'static Value {
+    static BUILD: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    BUILD.get_or_init(|| {
+        let exe = std::env::current_exe().unwrap_or_default();
+        let file = exe.parent().and_then(|p| p.parent()).map(|p| p.join("Resources/build.json"));
+        file.and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null)
+    })
+}
 
 /** This box's capabilities: core's, then its extensions'. */
 pub(crate) fn capabilities() -> impl Iterator<Item = (&'static str, &'static str)> {

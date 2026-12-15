@@ -261,6 +261,8 @@ def update(box, args):
         ready_file, failed_file = box.state / "ready.json", box.state / "failed.json"
         key = {"to": to, "main": main, "settings": sc.settings_hash(box)}
         if args.auto:
+            if box.core_remote()[0] != "origin":
+                raise Refused("not_origin", "This box follows its own origin, not core.")
             if (read_json(box.settings / "store.json") or {}).get("token"):
                 raise Refused("store_updates", "The store brings this box its core updates.")
             if rev(box.repo, HELD) == to:

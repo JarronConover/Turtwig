@@ -88,7 +88,7 @@ def pairs(a, b, name=""):
                 if sa[i] in both or not isinstance(a[i], (dict, list)):
                     continue
                 alike = [(difflib.SequenceMatcher(None, sa[i], sb[j], autojunk=False).quick_ratio(), -j) for j in range(at, j2)
-                         if sb[j] not in both and type(a[i]) is type(b[j])]
+                         if sb[j] not in both and type(a[i]) is type(b[j]) and not (node_id(a[i]) and node_id(b[j]))]
                 if alike and max(alike)[0] >= 0.5:
                     out[i] = -max(alike)[1]
                     at = out[i] + 1
@@ -138,10 +138,26 @@ def merge_lists(base, mine, new, path, log):
     def entry(i, j):
         e = base[i]
         return merge3(e, mine[j], new[pn[i]], (*path, node_id(e) or i), log)
-    if [pm[i] for i in sorted(pm)] != sorted(pm.values()):  # the person moved entries
-        if len(pn) != len(base) or len(new) != len(base) or [pn[i] for i in sorted(pn)] != sorted(pn.values()):
+    if [pm[i] for i in sorted(pm)] != sorted(pm.values()):  # the person moved entries: their order, with what core added in it
+        if [pn[i] for i in sorted(pn)] != sorted(pn.values()):
             return None
-        return [entry(back_m[j], j) if j in back_m else e for j, e in enumerate(mine)]
+        theirs, at = {}, -1
+        for j, e in enumerate(new):
+            at = back_n[j] if back_n.get(j) in pm else at
+            if j not in back_n:
+                theirs.setdefault(at, []).append(e)
+        out = list(theirs.get(-1, []))
+        for j, e in enumerate(mine):
+            i = back_m.get(j)
+            if i is None:
+                out.append(e)
+            elif i in pn:
+                out += [entry(i, j), *theirs.get(i, [])]
+            else:
+                out += theirs.get(i, [])
+                if not same(base[i], e):
+                    log.gone.append({"path": words((*path, node_id(e) or i)), "value": e})
+        return out
     added, at = {}, -1  # the person's new entries, by the entry of `base` they follow that is still there
     for j, e in enumerate(mine):
         if j in back_m:
@@ -360,11 +376,27 @@ def at(v, path):
     return v
 
 
+def one_each(name, entries, core):
+    """A list of keys or commands with one entry for each: settings can't hold two for the same key and condition. The
+    later one stays, unless core itself has both."""
+    out = []
+    for e in entries:
+        i = next((i for i, x in enumerate(out) if _same_entry(name, x, e) and not (any(same(x, c) for c in core) and any(same(e, c) for c in core))), None)
+        if i is None:
+            out.append(e)
+        else:
+            out[i] = e
+    return out
+
+
 def port(base, mine, new, user=None):
     """The person's edits to the defaults (base to mine) as settings over today's defaults (`new`). `user`: what their
     settings.jsonc has now, which stands above. Returns {merge, patch, frozen, both, gone, unplaced, want}."""
     log = Log()
     want = merge3(base, mine, new, (), log)
+    for name in LISTS:
+        if isinstance(want.get(name), list) and isinstance(new.get(name), list):
+            want[name] = one_each(name, want[name], new[name])
     seen = merge_settings(copy.deepcopy(new), {k: copy.deepcopy(v) for k, v in (user or {}).items() if k != "patch"})
     ids = {i: max(n, count_ids(new).get(i, 0)) for i, n in count_ids(seen).items()}
     total, unplaced = Ported(), []

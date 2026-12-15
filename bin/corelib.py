@@ -265,6 +265,11 @@ def build_and_check(box, wt, log, name="core-update"):
     """Builds a checkout and loads it in a test copy of the box: (None, "") or ("build_failed" | "check_failed", why)."""
     log.parent.mkdir(parents=True, exist_ok=True)
     log.write_text("")
+    with layers_in(box, wt):
+        return try_build(box, wt, log, name)
+
+
+def try_build(box, wt, log, name):
     stand_in = injected("build", wt, log)
     if stand_in:
         if not stand_in[0]:
@@ -273,7 +278,7 @@ def build_and_check(box, wt, log, name="core-update"):
         return (None, "") if ok else ("check_failed", last_line(out))
     if sys.platform != "darwin":  # a machine that only runs the daemon
         say("Building the daemon")
-        ok, out = build_daemon(wt, box.state / "target")
+        ok, out = build_daemon(box, wt, box.state / "target")
         log.write_text(out)
         return (None, "") if ok else ("build_failed", last_line(out))
     say("Building it (a few minutes when Rust code changed)")
@@ -289,10 +294,45 @@ def build_and_check(box, wt, log, name="core-update"):
     return ("check_failed", "; ".join(problems)[:600]) if problems else (None, "")
 
 
-def build_daemon(wt, target=None):
-    env = {**os.environ, "PATH": f"{Path.home()}/.cargo/bin:{os.environ.get('PATH', '')}", **({"CARGO_TARGET_DIR": str(target)} if target else {})}
-    code, out = sc.sh(sc.cargo("build", "--release", "-p", "agent-boxd"), cwd=Path(wt) / "rust", env=env, timeout=3600)
+def build_daemon(box, wt, target=None):
+    """The daemon of a checkout, with the extensions the box's layers need (`bin/ext cargo`) where it has that."""
+    env = {**os.environ, "PATH": f"{Path.home()}/.cargo/bin:{os.environ.get('PATH', '')}", "AGENT_BOX_SETTINGS_DIR": str(box.settings),
+           **({"CARGO_TARGET_DIR": str(target)} if target else {})}
+    ext, cmd = Path(wt) / "bin/ext", sc.cargo("build", "--release", "-p", "agent-boxd")
+    if ext.is_file() and "ext cargo" in ext.read_text():
+        cmd = [sys.executable, "-B", str(ext), "cargo", "build", "--release", "-p", "agent-boxd"]
+    code, out = sc.sh(cmd, cwd=Path(wt) / "rust", env=env, timeout=3600)
     return code == 0, out
+
+
+@contextlib.contextmanager
+def layers_in(box, wt):
+    """A checkout with the extensions the box's layers need compiled in while it is built and tried, as the box's own build has
+    them (`bin/ext cargo`). Its files are as they were afterwards."""
+    ext = Path(wt) / "bin/ext"
+
+    def run(*args):
+        r = subprocess.run([sys.executable, "-B", str(ext), *args], capture_output=True, text=True, env={**os.environ, "AGENT_BOX_SETTINGS_DIR": str(box.settings)})
+        return r.returncode == 0, r.stdout
+    ok, listed = run("list", "--layers") if ext.is_file() else (False, "")
+    has = extensions_in((Path(wt) / "rust/extensions.toml").read_text()) if ok else {}
+    extra = [x.split(" ", 1) for x in listed.splitlines() if x and x.split(" ", 1)[0] not in has] if ok else []
+    if not extra:
+        yield
+        return
+    made = [p for p in git(wt, "ls-files", "-co", "--exclude-standard", "-z").split("\0") if GENERATED_RE.match(p)] + [LOCKFILE]
+    was = {p: (Path(wt) / p).read_bytes() for p in made if (Path(wt) / p).is_file()}
+    try:
+        for name, path in extra:
+            if not run("add", name, path)[0]:
+                raise GitError(f"bin/ext add {name} failed in {wt}")
+        yield
+    finally:
+        for p, data in was.items():
+            (Path(wt) / p).write_bytes(data)
+        # Cargo.lock without them again, but with what the checkout's own code added.
+        if not os.environ.get("ABOX_CORE_BUILD"):
+            sc.sh(sc.cargo("metadata", "--format-version", "1", "--offline"), cwd=Path(wt) / "rust", timeout=300)
 
 
 def rebuild(box, old, new, log, relaunch=True):
@@ -307,7 +347,7 @@ def rebuild(box, old, new, log, relaunch=True):
     if sys.platform != "darwin":
         if not any(c.startswith(sc.DAEMON_PATHS) for c in git(box.repo, "diff", "--name-only", old, new).splitlines()):
             return True, "", []
-        ok, out = build_daemon(box.repo)
+        ok, out = build_daemon(box, box.repo)
         log.write_text(out)
         if ok and relaunch and sc.real_box(box):
             sc.sh(["pkill", "-f", "[a]gent-boxd run"])  # its supervisor starts the new one
