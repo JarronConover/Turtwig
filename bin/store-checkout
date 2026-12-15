@@ -2575,10 +2575,13 @@ def clean_build_folders(run):
     """Before a run does anything: nothing an earlier run of this order built, so it can't stand in for this run's, and no
     build folders of finished runs."""
     (run.dir / "built-engine").unlink(missing_ok=True)
-    mine = order_builds(run)
-    shutil.rmtree(mine, ignore_errors=True)
-    mine.mkdir(parents=True)
-    (mine / "run").write_text(str(run.dir))  # says whose it is, for prune_builds
+    mine, new = order_builds(run), builds_dir() / f".new-{os.getpid()}"
+    for d in (mine, new):
+        shutil.rmtree(d, ignore_errors=True)
+    new.mkdir(parents=True)
+    (new / "run").write_text(str(run.dir))  # says whose it is and who works in it, for prune_builds
+    (new / "pid").write_text(str(os.getpid()))
+    os.replace(new, mine)
     if run.order.get("via") == "apply":
         (target_dir(run) / "release/agent-box").unlink(missing_ok=True)
     else:
@@ -5525,6 +5528,10 @@ def reverify(run):
                      "Try again in the store runs it fresh on today's main.")
     else:
         run.set("adopting", "Checks passed, but your settings changed since; checking again")
+        ok, err = (True, "") if build_binary(run).exists() else build(run)  # deleted when the run that checked it ended
+        if not ok:
+            run.fail(f"Checks passed, but it could not be built again to check it with your new settings ({(err.strip().splitlines() or ['see build.log'])[-1][:300]}). "
+                     "Nothing was adopted; Try again in the store runs it fresh.")
     problems = smoke(run)
     if problems:
         run.fail(f"Checks passed, but on today's box the pieces load with problems: {'; '.join(problems)[:400]}. "
@@ -6011,6 +6018,7 @@ def cmd_restack(box, args):
                   "Your box keeps its current build; undo the order that conflicts to take the update.", "store-restack")
         return 1
     check = StackRun(box, stack_worktree(box))
+    clean_build_folders(check)
     ok, err = build(check)
     problems = [] if not ok else smoke(check)
     if not ok or problems:
@@ -7277,6 +7285,8 @@ def next_work(box, store, facts=True):
                 pid = start_apply(box, store, got)
                 return {"started": "apply", "order": got["order"].get("id"), "pid": pid}
         r = claim_work(box, store, checking)
+        if not checking and not r.get("started"):
+            prune_builds(box)  # what a run that was stopped left
         return {**r, "busy": True} if checking and not r.get("started") else r
 
 
@@ -7975,20 +7985,50 @@ def cmd_runner_install(args):
 
 
 def prune_builds(box, keep=None):
-    """A finished run's build folders go (gigabytes after an engine change); a fix round builds again."""
-    def finished(d):
-        s = read_json_file(d / "status.json") or {}
-        return not (keep and d == keep.dir) and (s.get("status") not in ACTIVE or not alive(s.get("pid")))
-    for d in box.runs.glob("*/build"):
-        if finished(d.parent):
-            shutil.rmtree(d, ignore_errors=True)
-    for d in builds_dir().glob("*"):
-        whose = d / "run"  # another settings dir's run can be at work here too; a folder without one was every order's
-        run_dir = Path(whose.read_text()) if whose.is_file() else None
-        if d.is_dir() and not d.is_symlink() and (run_dir is None or finished(run_dir)):
-            if run_dir:
-                (run_dir / "built-engine").unlink(missing_ok=True)
-            shutil.rmtree(d, ignore_errors=True)
+    """Deletes the builds of runs that are over (gigabytes after an engine change); a fix round builds again. One stays
+    while the process that made it or its run's is alive, or while any command names it: a test copy, a cargo."""
+    me, live = os.getpid(), {keep.dir} if keep else set()
+    try:
+        commands = subprocess.run(["ps", "-axww", "-o", "command="], capture_output=True, timeout=30).stdout.decode(errors="replace")
+    except (OSError, subprocess.TimeoutExpired):
+        return  # nothing says what runs: next time
+
+    def in_use(run_dir, pid=None):
+        s = read_json_file(run_dir / "status.json") or {}
+        return run_dir in live or (alive(pid) and int(pid) != me) or (alive(s.get("pid")) and (int(s["pid"]) != me or s.get("status") in ACTIVE))
+
+    def said(f):
+        try:
+            return f.read_text().strip()
+        except OSError:  # not there, or another run's prune got to it first
+            return None
+
+    def drop(d):
+        if not d.is_dir() or d.is_symlink() or str(d) in commands:
+            return False
+        gone = builds_dir() / f".old-{me}-{time.time_ns()}"  # moved away first: its run can start again while this deletes
+        try:
+            gone.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(d, gone)
+        except OSError:
+            gone = d
+        shutil.rmtree(gone, ignore_errors=True)
+        return True
+    for d in list(builds_dir().glob("*")):
+        if d.name.startswith(".new-") and alive(d.name[5:]):
+            continue
+        whose, pid = said(d / "run"), said(d / "pid")
+        if whose and in_use(Path(whose), pid):  # another settings dir's run can be at work here too
+            live.add(Path(whose))
+        elif drop(d) and whose:  # a folder without a name in it was every order's
+            (Path(whose) / "built-engine").unlink(missing_ok=True)
+    for d in [x for x in box.runs.glob("*") if x.is_dir()]:
+        if in_use(d):
+            continue
+        drop(d / "build")
+        wt = box.repo.parent / "agent-box-worktrees" / f"checkout-{d.name}"
+        if d.name not in {x.name for x in live} and not (wt / "rust").is_symlink():
+            drop(wt / "rust/target")  # where a remote result is built
     old = OLD_CACHE / "checkout-build"  # the shared one from before the cache moved
     if CACHE == DEFAULT_CACHE and old.is_dir() and not old.is_symlink():
         shutil.rmtree(old, ignore_errors=True)
@@ -8009,8 +8049,6 @@ def cmd_runner_loop(box, store, args):
     while True:
         try:
             r = next_work(box, store, facts=False)
-            if not r.get("started"):
-                prune_builds(box)
         except Exception as e:  # noqa: BLE001
             r = {"started": None, "reason": f"poll failed: {e}"[:300], "error": True}
         line = json.dumps(r, sort_keys=True)
@@ -8161,7 +8199,14 @@ def main():
         return {"connect": cmd_connect, "disconnect": cmd_disconnect, "listen": cmd_listen}[args.cmd](box, args)
     ensure_identity(box.repo)
     store = Store(box, args.store_url)
-    return cmd_main(box, store, args)
+    try:
+        return cmd_main(box, store, args)
+    finally:
+        if args.cmd in ("run", "adopt", "apply", "install-check", "publish", "restack"):
+            try:
+                prune_builds(box)
+            except Exception as e:  # noqa: BLE001  (the run's own outcome stands)
+                print(f"store-checkout: could not delete finished builds: {e}", file=sys.stderr)
 
 
 def cmd_instance(box, args):

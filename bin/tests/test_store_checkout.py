@@ -2035,6 +2035,108 @@ class CacheTests(BoxCase):
         sc.prune_builds(self.box)
         self.assertEqual([sc.target_dir(r).exists() for r in runs], [False, True, False])
 
+    def finished_remote(self, oid, status="adopted", pid=0):
+        """A remote order that was built in its worktree, and is over."""
+        run = sc.Run(self.box, {**self.order(), "id": oid + ORDER_ID[1:], "via": "apply"}, report=False)
+        sc.make_worktree(run, [])
+        self.addCleanup(shutil.rmtree, run.worktree, True)
+        sc.clean_build_folders(run)
+        for f in (sc.target_dir(run) / "release/agent-box", run.dir / "build/tmp/x"):
+            f.parent.mkdir(parents=True)
+            f.write_text("gigabytes\n")
+        run.save("status.json", {"status": status, "pid": pid})
+        return run
+
+    def builds(self, run):
+        return [d.exists() for d in (sc.order_builds(run), run.worktree / "rust/target", run.dir / "build")]
+
+    def someone(self, *cmd):
+        p = subprocess.Popen(cmd or ["sleep", "60"], stdin=subprocess.PIPE)
+        self.addCleanup(p.stdin.close)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        return p
+
+    def test_a_remote_orders_build_goes_from_its_worktree_once_it_is_over(self):
+        """review 5 S3: an adopted one kept gigabytes for good."""
+        run = self.finished_remote("1")
+        sc.prune_builds(self.box)
+        self.assertEqual(self.builds(run), [False] * 3)
+        self.assertTrue((run.worktree / "rust/app/lib.rs").exists())
+        self.assertEqual(list(sc.builds_dir().glob("*")), [])
+
+    def test_a_build_something_running_uses_stays(self):
+        working = self.someone()
+        over, ending, starting, by_hand = (self.finished_remote(n, pid=working.pid) for n in "1234")
+        over.save("status.json", {"status": "adopted", "pid": 0})
+        by_hand.save("status.json", {"status": "failed", "pid": 0})
+        (starting.dir / "status.json").unlink()  # it has built before its first report
+        (sc.order_builds(starting) / "pid").write_text(str(working.pid))
+        self.someone("bash", "-c", "read", str(sc.target_dir(by_hand) / "release/agent-box"))
+        sc.prune_builds(self.box)
+        self.assertEqual([self.builds(r) for r in (over, ending, starting)], [[False] * 3, [True] * 3, [True] * 3])
+        self.assertTrue(sc.target_dir(by_hand).exists())
+        other = sc.Run(sc.Box(self.repo, self.tmp / "other/settings"), over.order, report=False)  # the same order, at work elsewhere: one worktree
+        sc.clean_build_folders(other)
+        (sc.order_builds(other) / "pid").write_text(str(working.pid))
+        (over.worktree / "rust/target").mkdir()
+        sc.prune_builds(self.box)
+        self.assertTrue((over.worktree / "rust/target").exists())
+
+    def test_a_link_in_a_worktree_leads_nowhere(self):
+        run, mine = self.finished_remote("1"), self.repo / "rust/target/release/agent-box"
+        mine.parent.mkdir(parents=True)
+        mine.write_text("the box's build\n")
+        shutil.rmtree(run.worktree / "rust")
+        (run.worktree / "rust").symlink_to(self.repo / "rust")
+        sc.prune_builds(self.box)
+        self.assertTrue(mine.exists())
+        (run.worktree / "rust").unlink()
+        (run.worktree / "rust").mkdir()
+        (run.worktree / "rust/target").symlink_to(self.repo / "rust/target")
+        sc.prune_builds(self.box)
+        self.assertTrue(mine.exists())
+
+    def test_a_runs_builds_go_when_it_ends(self):
+        for how in (None, SystemExit(2)):
+            with self.subTest(how=how):
+                def ran(box, store, args):
+                    run = self.finished_remote("1", "failed" if how else "adopted", os.getpid())
+                    self.assertEqual(self.builds(run), [True] * 3)
+                    self.run_ = run
+                    if how:
+                        raise how
+                with mock.patch.object(sc, "cmd_main", side_effect=ran), mock.patch.object(
+                        sys, "argv", ["store-checkout", "--repo", str(self.repo), "--settings-dir", str(self.settings), "apply", "1"]):
+                    if how:
+                        with self.assertRaises(SystemExit):
+                            sc.main()
+                    else:
+                        sc.main()
+                self.assertEqual(self.builds(self.run_), [False] * 3)
+
+    def test_an_idle_poll_deletes_what_a_stopped_run_left(self):
+        run = self.finished_remote("1", "cancelled")
+        self.store.answers.update({"hello": {"runner": {"id": "r1"}}, "claim": {"order": None}})
+        self.assertIsNone(sc.next_work(self.box, sc.Store(self.box), facts=False)["started"])
+        self.assertEqual(self.builds(run), [False] * 3)
+
+    def test_a_restack_keeps_its_build_while_it_works(self):
+        seen = []
+
+        def build(check):
+            (sc.target_dir(check) / "release").mkdir(parents=True, exist_ok=True)
+            with mock.patch.object(sc.os, "getpid", return_value=1 << 30):  # another run ends meanwhile
+                sc.prune_builds(self.box)
+            seen.append(sc.target_dir(check).exists())
+            return False, "error"
+        git(self.repo, "update-ref", "refs/remotes/origin/main", git(self.repo, "commit-tree", "HEAD^{tree}", "-p", self.base, "-m", "theirs"))
+        with mock.patch.object(sc, "build", side_effect=build), mock.patch.object(sc, "commit_order", return_value="x"), \
+                mock.patch.object(sc, "adopted_orders", return_value={"x": self.tmp}), mock.patch.object(sc, "replay", return_value=(self.base, None)):
+            self.assertEqual(sc.cmd_restack(self.box, None), 1)
+        self.addCleanup(shutil.rmtree, self.repo.parent / "agent-box-worktrees", True)
+        self.assertEqual(seen, [True])
+
     def test_remotes_at_a_mirror_that_moved_or_went_are_removed(self):
         here = sc.mirrors() / "here.git"
         here.mkdir(parents=True)
@@ -3043,7 +3145,7 @@ class DisplayTests(CombinedCase):
         run = self.ready()
         run.report.update(verified=True, settingsHashAtCheck="old")
         self.off = "off"
-        with mock.patch.object(sc, "smoke", return_value=[]) as smoke:
+        with mock.patch.object(sc, "smoke", return_value=[]) as smoke, mock.patch.object(sc, "build", return_value=(True, "")):
             self.assertIn("today's settings", sc.reverify(run))
         smoke.assert_called_once()
         self.assertEqual(len(self.naps), 1)
@@ -3106,6 +3208,14 @@ class DisplayTests(CombinedCase):
         self.assertEqual(sc.build(run), (True, ""))  # nor does a rebuild an agent asks for compile anything
         self.assertEqual(sc.cmd_instance(self.box, args), 0)
         self.assertEqual(self.started, ["the old build"] * 3)
+
+    def test_a_load_test_after_its_build_was_deleted_builds_again(self):
+        """review 5 S3: the run that checked it is over, and so is its build; your settings changed since."""
+        run = self.on_the_boxs_build("runner")
+        run.report.update(verified=True, settingsHashAtCheck="old")
+        shutil.rmtree(sc.order_builds(run))
+        self.assertIn("today's settings", sc.reverify(run))
+        self.assertEqual(self.started, ["the old build"])
 
     def test_the_recheck_before_it_goes_in_is_on_todays_main(self):
         run = self.on_the_boxs_build("runner")
