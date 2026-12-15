@@ -4329,11 +4329,19 @@ def publish_check(box, pub, item, pieces, checks, args, written_on=None):
     return rep
 
 
-def wait_turn(box, pub, limit=3 * 3600):
-    """One run at a time on a box (one test instance, one release build): wait while a checkout or publish runs."""
+def wait_turn(box, pub, store=None, limit=3 * 3600):
+    """One run at a time on a box (one test instance, one release build): wait while a checkout or publish runs.
+    A background install check gives way to this publish, as it does to orders."""
     t0 = time.time()
     while True:
         s = busy(box, besides=os.getpid())
+        if s and store is not None and (read_json_file(box.runs / "spawned.json") or {}).get("kind") == "install_check":
+            try:
+                if yield_install_check(box, store):
+                    pub.log("a background install check gave way to this publish")
+                    continue
+            except Exception as e:  # noqa: BLE001
+                pub.log(f"yield: {e}")
         if not s:
             return
         if time.time() - t0 > limit:
@@ -4427,7 +4435,7 @@ def cmd_publish(box, store, args):
         draft["behaviorChecks"] = cached["behaviorChecks"]
         pub.log(f"reusing the check that passed on core {box.core_sha()[:12]} for these same pieces")
     else:
-        wait_turn(box, pub)
+        wait_turn(box, pub, store if store.ok else None)
         pub.set("verifying", f"Checking {draft['title']} on core in a test instance")
         rep = publish_check(box, pub, item, pkg["pieces"], draft["behaviorChecks"], args, written_on=base)
         if rep.get("verified") and rep.get("status") != "failed":
