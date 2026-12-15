@@ -50,6 +50,11 @@ fn set_ignore_size(tmux: &Tmux, tty: &str, on: bool) -> bool {
 
 /** A pty running `tmux attach` to `session`; its output goes to the app as `term_output`. */
 pub fn open(term_id: u64, session: &str, cols: u16, rows: u16, conn: Conn, tmux: Tmux) -> Result<Term, Box<dyn std::error::Error>> {
+    // `attach` below doesn't go through the daemon's own `run`, which refuses this too: without its TMUX_TMPDIR folder tmux
+    // falls back to the person's own server, and what is typed here would land in their real sessions.
+    if let Some(dir) = std::env::var_os("TMUX_TMPDIR").filter(|d| !d.is_empty() && !std::path::Path::new(d).is_dir()) {
+        return Err(format!("no tmux folder {}", dir.to_string_lossy()).into());
+    }
     if session.starts_with("sh-") {
         shell_options(&tmux, session);
     }

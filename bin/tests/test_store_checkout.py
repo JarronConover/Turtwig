@@ -3053,6 +3053,30 @@ class JailTests(BoxCase):
         self.assert_nothing_taken(out)
         self.assertIn("home: .cargo", out)
 
+    def test_an_order_is_built_with_what_the_boxs_layers_need(self):
+        """in a jail that can't read which layers those are, with a real cargo"""
+        wt = self.run_.worktree
+        ext = "pub trait T: Sync { fn name(&self) -> &'static str; }\n"
+        crate = lambda name, deps="": f'[package]\nname = "{name}"\nversion.workspace = true\nedition.workspace = true\n[dependencies]\n{deps}'  # noqa: E731
+        for f, text in {
+                "Cargo.toml": '[workspace]\nresolver = "2"\nmembers = ["app", "ext-api", "exts", "ext/*"]\n[workspace.package]\nversion = "0.1.0"\nedition = "2021"\n',
+                "Cargo.lock": "version = 3\n", "extensions.toml": "[extensions]\n", "script-sdk/src/lib.rs": "", "ext-api/Cargo.toml": crate("abox-ext"),
+                "ext-api/src/lib.rs": ext.replace("T: Sync", "AppExt: Sync"), "ext/terminal/Cargo.toml": crate("abox-ext-terminal", 'abox-ext = { path = "../../ext-api" }\n'),
+                "ext/terminal/src/lib.rs": "pub struct E;\nimpl abox_ext::AppExt for E { fn name(&self) -> &'static str { \"terminal\" } }\npub static EXT: E = E;\n",
+                "app/Cargo.toml": crate("agent-box-app", 'abox-exts = { path = "../exts" }\nabox-ext = { path = "../ext-api" }\n') + '[[bin]]\nname = "agent-box"\npath = "src/main.rs"\n',
+                "app/src/main.rs": 'use abox_ext::AppExt;\nfn main() { for e in abox_exts::EXTS { let e: &dyn AppExt = *e; print!("{}", e.name()); } }\n'}.items():
+            (wt / "rust" / f).parent.mkdir(parents=True, exist_ok=True)
+            (wt / "rust" / f).write_text(text)
+        (wt / "bin").mkdir(exist_ok=True)
+        shutil.copy2(sc.BIN / "ext", wt / "bin/ext")
+        subprocess.run([sys.executable, str(wt / "bin/ext"), "sync"], check=True, capture_output=True)
+        for layers, has in (["abox-classic"], "terminal"), ([], ""):
+            (self.settings / "settings.jsonc").write_text(json.dumps({"layers": layers}))
+            with mock.patch.object(sc, "runs_here", return_value=True):
+                ok, err = sc.build(self.run_)
+            self.assertTrue(ok, err)
+            self.assertEqual(subprocess.run([str(sc.build_dir(self.run_) / "target/release/agent-box")], capture_output=True, text=True).stdout, has)
+
     def test_build_scripts_and_include_str_of_a_script_compile(self):
         sdk = self.run_.worktree / "rust/script-sdk"
         (sdk / "src").mkdir(parents=True)

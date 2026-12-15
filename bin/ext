@@ -8,7 +8,8 @@
   ext check               exit 1 when they don't match it
   ext cargo ARGS...       cargo, with the extensions this box's layers need compiled in as well: what builds the
                           a.box you run (`ext cargo build --release -p agent-box-app`). A plain `cargo build` has
-                          only rust/extensions.toml. Nothing in the checkout changes: it builds in rust/target/boxed.
+                          only rust/extensions.toml. Nothing in the checkout changes: it builds from a copy made of
+                          links, `boxed` in the target folder. `ext cargo --all ARGS...` has every extension here.
   ext renew-daemon        end this machine's running daemon when it lacks an extension this box needs; the app
                           (or its tmux service) starts the new one. Nothing happens when it has them all.
   ext end-daemon          end this box's running daemon (the one on its own socket, no other box's), so a newly built
@@ -19,9 +20,11 @@ With a daemon half, a crate abox-ext-NAME-daemon in its `daemon` folder has anot
 An `sdk.rs` in it joins the script SDK: its public functions are reachable as `ab::FUNCTION`. What it lists in
 Cargo.toml under [package.metadata.abox] (nodes, actions) is what an a.box without it says is missing.
 
+ABOX_LAYERS ("abox-classic other", or empty for none) says what the box's layers are where its settings can't be read.
+
 Generated: rust/exts, rust/exts-daemon and rust/script-sdk/src/ext.rs.
 """
-import json, os, re, shutil, signal, socket, struct, subprocess, sys
+import hashlib, json, os, re, shutil, signal, socket, struct, subprocess, sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -160,9 +163,11 @@ def folders():
 
 
 def layers():
-    """This box's layers; None when nothing here says. In order: the person's settings, what their app last told the
+    """This box's layers; None when nothing here says. In order: ABOX_LAYERS, the person's settings, what their app last told the
     daemon here, and whether the settings folder was in use before there were layers: such a box has what is now the
     classic one until `layers` says otherwise (rust/app/src/first_start.rs)."""
+    if "ABOX_LAYERS" in os.environ:
+        return os.environ["ABOX_LAYERS"].split()
     home, settings = folders()
     for f in (settings / "settings.jsonc", home / "config.json"):
         found = named_in(f)
@@ -215,11 +220,12 @@ def mirror(real, shadow, own):
         link(shadow / n, real / n)
 
 
-def boxed(exts):
+def boxed(exts, target):
     """A workspace beside the checkout's, the same but for the generated files, which have `exts`. The checkout stays as
     committed: a.box's own update stops at a checkout with changes in it. Links keep one copy of the sources, and the
     vendored crates keep their real path, so cargo shares everything it can with a plain build."""
-    top = RUST / "target/boxed"
+    # A target folder that checkouts share has one per checkout: another's build would turn the links around under this one's.
+    top = target / ("boxed" if target == RUST / "target" else f"boxed-{hashlib.sha256(str(ROOT).encode()).hexdigest()[:8]}")
     if top.is_symlink():
         top.unlink()
     files = wanted(exts)
@@ -235,20 +241,24 @@ def boxed(exts):
 
 
 def cargo(args):
+    every = args[0] == "--all"
+    args, note = (args[1:], "") if every else (args, " (this box's layers)")
     # A machine nobody's settings describe, building only the daemon: a box another machine's app is about to use.
     packages = [b for a, b in zip(args, args[1:]) if a in ("-p", "--package")]
     exts, base = with_layers(read(), [CLASSIC] if packages == ["agent-boxd"] else []), read()
+    if every:
+        exts = {**{f.parent.name: f"ext/{f.parent.name}" for f in sorted((RUST / "ext").glob("*/Cargo.toml"))}, **base}
     tool = shutil.which("cargo") or str(Path.home() / ".cargo/bin/cargo")
     wrap = os.environ.get("ABOX_CARGO_WRAP")
     cmd = ([wrap] if wrap and os.access(wrap, os.X_OK) else []) + [tool, *args]
     if exts != base:
         for n in exts.keys() - base.keys():
-            if (RUST / exts[n] / "sdk.rs").is_file():
+            if not every and (RUST / exts[n] / "sdk.rs").is_file():
                 print(f"ext: scripts can't reach what {n} adds to `ab` until `bin/ext add {n}`: they build with rust/script-sdk as it is in the checkout", file=sys.stderr)
         at = next((i for i, a in enumerate(cmd) if a == "--"), len(cmd))
         target = Path(os.environ.get("CARGO_TARGET_DIR") or RUST / "target").absolute()
-        cmd[at:at] = ["--manifest-path", str(boxed(exts)), "--target-dir", str(target)]
-        print(f"ext: with {', '.join(exts)} (this box's layers)", file=sys.stderr)
+        cmd[at:at] = ["--manifest-path", str(boxed(exts, target)), "--target-dir", str(target)]
+        print(f"ext: with {', '.join(exts)}{note}", file=sys.stderr)
     return subprocess.run(cmd, cwd=RUST).returncode
 
 
