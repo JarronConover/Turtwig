@@ -20,6 +20,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -221,14 +222,84 @@ def pull_state(force=False):
         return
     if not force and time.time() - PULLED["at"] < option("state_pull_reuse_secs", 20):
         return
-    git_state("pull", "-q", "--rebase", "--autostash", "origin", abxcfg.state_branch(), check=False)
+    branch = abxcfg.state_branch()
     unstick_state()
+    if git_state("fetch", "-q", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}", check=False).returncode == 0:
+        merge_state(f"refs/remotes/origin/{branch}")
     PULLED["at"] = time.time()
 
 
+# The app's own folder in the state repo. Where the app runs, it is the only one that writes it.
+APP_FOLDER = "settings"
+
+
+def app_runs_here():
+    return sys.platform == "darwin"
+
+
+def merge_state(theirs):
+    """Merge the pulled commit without checking anything else out: the app reads this folder as it changes, so
+    a rebase (older files for a moment, then these again) showed its old settings. Only files that differ in
+    the result are written. A change both sides made takes the pulled copy; the app's folder stays as it is
+    where the app runs."""
+    for last in (False, True):
+        if git_state("merge-base", "--is-ancestor", theirs, "HEAD", check=False).returncode == 0:
+            return True
+        ours = git_state("rev-parse", "HEAD").stdout.strip()
+        new = merged_commit(ours, git_state("rev-parse", theirs).stdout.strip())
+        git_state("update-index", "-q", "--refresh", check=False)
+        if new:
+            untrack_ignored(ours, new)
+        done = new and git_state("read-tree", "-m", "-u", ours, new, check=False).returncode == 0
+        if done:
+            return git_state("update-ref", "-m", "merge the pulled state", "HEAD", new, ours, check=False).returncode == 0
+        if not last:
+            commit_changes("this machine's changes before a pull")
+    move_log("couldn't merge the pulled state; trying again at the next pull", tag="state")
+    return False
+
+
+def untrack_ignored(ours, new):
+    """Files the other machine stopped tracking because they're ignored now (caches) stay on this disk."""
+    git = lambda text, *args: run(["git", "-C", str(STATE_DIR), *args], capture_output=True, check=False, input=text).stdout  # noqa: E731
+    gone = git(None, "diff", "--name-only", "--no-renames", "--diff-filter=D", "-z", ours, new)
+    kept = gone and git(gone, "check-ignore", "--no-index", "-z", "--stdin")
+    if kept:
+        git(kept, "update-index", "--force-remove", "-z", "--stdin")
+
+
+def merged_commit(ours, theirs):
+    """The commit that merges `theirs` into `ours`, built in an index of its own."""
+    r = git_state("merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", ours, theirs, check=False)
+    if r.returncode not in (0, 1):
+        return None
+    tree, *taken = [x for x in r.stdout.split("\0") if x]
+    with tempfile.TemporaryDirectory(dir=AGENT_HOME) as tmp:
+        git = lambda *args, **kw: run(["git", "-C", str(STATE_DIR), *args], capture_output=True, check=False,  # noqa: E731
+                                      env={**git_net_env(), "GIT_INDEX_FILE": str(Path(tmp) / "index")}, **kw)
+        git("read-tree", tree)
+        keep = APP_FOLDER if app_runs_here() else None
+        for path in taken:
+            if keep and path.startswith(f"{keep}/"):
+                continue
+            git("rm", "-f", "-q", "--cached", "--ignore-unmatch", "--", path)
+            git("update-index", "-z", "--index-info", input=git("ls-tree", "-z", theirs, "--", path).stdout)
+        if keep:
+            git("rm", "-r", "-f", "-q", "--cached", "--ignore-unmatch", "--", keep)
+            git("update-index", "-z", "--index-info", input=git("ls-tree", "-r", "-z", ours, "--", keep).stdout)
+        tree = git("write-tree").stdout.strip()
+    if not tree:
+        return None
+    if tree == git_state("rev-parse", f"{theirs}^{{tree}}").stdout.strip() \
+            and git_state("merge-base", "--is-ancestor", ours, theirs, check=False).returncode == 0:
+        return theirs
+    made = git_state("commit-tree", tree, "-p", ours, "-p", theirs, "-m", "merge the pulled state", check=False)
+    return made.stdout.strip() or None
+
+
 def unstick_state():
-    """A pull whose rebase or autostash doesn't apply cleanly leaves conflicted files, and every later pull
-    and push fails on them: take the pulled copy of each, finish the rebase (or call off one that still
+    """A rebase or autostash that didn't apply cleanly (pulls were rebases once) leaves conflicted files, and
+    every later pull and push fails on them: take the pulled copy of each, finish the rebase (or call off one that still
     can't go on), and say so in agent-box.log."""
     git_dir = STATE_DIR / ".git"
     rebasing = lambda: (git_dir / "rebase-merge").exists() or (git_dir / "rebase-apply").exists()
@@ -262,14 +333,18 @@ def remote_called():
     PULLED["at"] = 0.0
 
 
-def commit_state(message):
-    """Commit and push the state branch (`state_push_tries` tries, `state_push_wait_secs` apart); a failed
-    push retries next write."""
-    unstick_state()
+def commit_changes(message):
     abxcfg.ignore_store_files(STATE_DIR, shared=True)
     git_state("add", "-A")
     if git_state("diff", "--cached", "--quiet", check=False).returncode != 0:
         git_state("commit", "-q", "-m", message)
+
+
+def commit_state(message):
+    """Commit and push the state branch (`state_push_tries` tries, `state_push_wait_secs` apart); a failed
+    push retries next write."""
+    unstick_state()
+    commit_changes(message)
     if not abxcfg.state_repo_url():
         return
     # Push first: a pull is only needed when another machine pushed since this one last pulled.

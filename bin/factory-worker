@@ -12,6 +12,7 @@ any running worker. Each worker:
 import argparse
 import json
 import os
+import re
 import shlex
 import socket
 import subprocess
@@ -120,6 +121,28 @@ def renew_claim(stop, leg, owner, kind):
             print(f"factory-worker: couldn't renew the claim on {leg}: {e}", flush=True)
 
 
+def release_dead_claim(leg, conflict):
+    """Frees `leg` when the worker that holds it was on this host and is gone, as after a restart. True when freed."""
+    m = re.search(r"claimed by (pid:(\d+)@([^\s\"]+))", conflict or "")
+    if not m or m.group(3) != host_tag():
+        return False
+    try:
+        cmdline = Path(f"/proc/{m.group(2)}/cmdline").read_bytes()
+    except OSError:
+        # No /proc (a Mac) or no such process: ask the kernel.
+        try:
+            os.kill(int(m.group(2)), 0)
+            return False
+        except ProcessLookupError:
+            cmdline = b""
+        except OSError:
+            return False
+    if b"factory-worker" in cmdline:
+        return False
+    print(f"factory-worker: {m.group(1)} held {leg} but is gone; taking over", flush=True)
+    return factory_cmd("release", leg, "--owner", m.group(1)).returncode == 0
+
+
 def cmd_run(args):
     spec_path = Path(args.spec)
     spec = json.loads(spec_path.read_text())
@@ -132,6 +155,8 @@ def cmd_run(args):
 
     # 1. Atomic per-leg claim (replaces feature-level locks).
     r = factory_cmd("claim", leg, owner, kind, "--ttl", str(CLAIM_TTL_SECS))
+    if r.returncode == 3 and release_dead_claim(leg, r.stdout):
+        r = factory_cmd("claim", leg, owner, kind, "--ttl", str(CLAIM_TTL_SECS))
     if r.returncode == 3:
         print(f"factory-worker: leg {leg} already claimed ({r.stdout.strip()}); skipping", flush=True)
         return 3

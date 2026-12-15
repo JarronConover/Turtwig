@@ -187,6 +187,23 @@ class FactoryIngestTests(unittest.TestCase):
         self.assertEqual(calls[1][:5], ("upsert-leg", "L-1", "F-1", "Leg 1", "--phase"))
         self.assertEqual(calls[1][5], "drift")
 
+    def test_dead_claims_are_released_before_the_slow_part_of_a_pass(self):
+        snap = {"features": [], "needs": [],
+                "legs": [{"id": "L-1", "feature_id": "F-1", "title": "One", "claim_owner": "pid:999999@box"}]}
+        order = []
+        with tempfile.TemporaryDirectory() as td, \
+             mock.patch.object(self.mod, "STATE_FILE", Path(td) / "state.json"), \
+             mock.patch.object(self.mod, "factory_snapshot", return_value=snap), \
+             mock.patch.object(self.mod, "discover_v2_features", return_value={"F-1": {}}), \
+             mock.patch.object(self.mod, "sync_feature", side_effect=lambda *a, **k: order.append("sync") or []), \
+             mock.patch.object(self.mod, "refresh_quest_cards"), \
+             mock.patch.object(self.mod, "local_host_tag", return_value="box"), \
+             mock.patch.object(self.mod, "pid_alive", return_value=False), \
+             mock.patch.object(self.mod.subprocess, "Popen"), \
+             mock.patch.object(self.mod, "factory_cmd", side_effect=lambda *a: order.append(a[0])):
+            self.mod.run_pass()
+        self.assertLess(order.index("release"), order.index("sync"))
+
     def test_self_heal_has_no_retry_cap_and_respects_cooldown(self):
         with tempfile.TemporaryDirectory() as td:
             sf = Path(td) / "state.json"
@@ -333,6 +350,36 @@ class FactoryWorkerAndOrchEndToEndTests(unittest.TestCase):
             snap = json.loads(snap_r.stdout)
             self.assertEqual(len(snap["legs"]), 1)
             self.assertIsNone(snap["legs"][0]["claim_owner"], "claim should be released on exit")
+
+
+class DeadClaimTakeoverTests(unittest.TestCase):
+    def conflict(self, pid, host):
+        return json.dumps({"error": f"leg L-1 claimed by pid:{pid}@{host} (fix)", "ok": False})
+
+    def takeover(self, conflict):
+        mod = load_script("factory-worker")
+        calls = []
+
+        def cmd(*a):
+            calls.append(a)
+            return mock.Mock(returncode=0)
+
+        with mock.patch.object(mod, "factory_cmd", side_effect=cmd), mock.patch.object(mod, "host_tag", return_value="box"):
+            return mod.release_dead_claim("L-1", conflict), calls
+
+    def test_only_a_gone_worker_on_this_host_loses_its_claim(self):
+        gone = subprocess.Popen([sys.executable, "-c", ""])
+        gone.wait()
+        self.assertEqual(self.takeover(self.conflict(gone.pid, "box")),
+                         (True, [("release", "L-1", "--owner", f"pid:{gone.pid}@box")]))
+        self.assertEqual(self.takeover(self.conflict(gone.pid, "other")), (False, []), "another host's worker can't be checked")
+        self.assertEqual(self.takeover('{"ok":false}'), (False, []))
+        live = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "factory-worker"])
+        try:
+            self.assertEqual(self.takeover(self.conflict(live.pid, "box")), (False, []), "a running worker keeps its leg")
+        finally:
+            live.kill()
+            live.wait()
 
 
 class FactoryDetailAndBridgeTests(unittest.TestCase):
