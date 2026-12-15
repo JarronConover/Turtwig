@@ -1964,12 +1964,12 @@ class CacheTests(BoxCase):
         here = sc.mirrors() / "here.git"
         here.mkdir(parents=True)
         for name, url in (("store-old", sc.OLD_CACHE / "x.git"), ("store-gone", sc.mirrors() / "gone.git"), ("store-here", here),
-                          ("store-web", "https://example.invalid/x"), ("origin", "/nowhere")):
+                          ("store-web", "https://example.invalid/x"), ("origin", "/nowhere"), ("store-usb", "/Volumes/unplugged/x.git")):
             git(self.repo, "remote", "add", name, str(url))
         run = sc.Run(self.box, self.order(), None)
         sc.make_worktree(run, [])
         self.addCleanup(shutil.rmtree, run.worktree, True)
-        self.assertEqual(set(git(self.repo, "remote").split()), {"store-here", "store-web", "origin"})
+        self.assertEqual(set(git(self.repo, "remote").split()), {"store-here", "store-web", "origin", "store-usb"})  # review 4 R8: a person's own stays
 
     def test_the_state_repo_never_takes_store_json(self):
         state = self.tmp / "state"

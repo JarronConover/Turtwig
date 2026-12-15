@@ -1297,10 +1297,11 @@ def mirrors():
 
 
 def drop_stale_remotes(repo):
-    """The `store-*` remotes earlier checkouts left that point at a mirror which moved or is gone."""
+    """The `store-*` remotes earlier checkouts left that point at a mirror which moved or is gone. One that points anywhere
+    else is the person's own, also when its folder is missing (a disk that isn't plugged in)."""
     for line in git(repo, "config", "--get-regexp", r"^remote\.store-.*\.url$")[1].splitlines():
         key, _, url = line.partition(" ")
-        if url.startswith("/") and (Path(url).is_relative_to(OLD_CACHE) or not Path(url).exists()):
+        if Path(url).is_relative_to(OLD_CACHE) or (Path(url).is_relative_to(CACHE) and not Path(url).exists()):
             git(repo, "remote", "remove", key.removeprefix("remote.").removesuffix(".url"))
 
 
