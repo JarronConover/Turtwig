@@ -23,7 +23,9 @@
     "tab_bg": "#22262e",
     "diff_hunk_bg": "#21252c",
     "diff_file_bg": "#29292b",
-    "merged": "#8b5cf6"
+    "merged": "#8b5cf6",
+    // Meters running high; the recording light.
+    "alarm": "@danger", "recording": "@diff_del"
   },
 
   "state": {
@@ -58,7 +60,6 @@
         { "type": "FactoryOrchDrawer", "id": "factory-orch-drawer" },
         { "type": "ChangesPanel", "id": "changes-panel", "if": ".state.changes_place == \"right\" and .selected.worktree", "region": true },
         { "type": "DesignerPanel", "id": "designer", "if": ".state.designer_open", "region": true },
-        { "type": "JournalPane", "id": "journal-pane" },
         { "type": "Confirm", "id": "confirm" },
         { "type": "Setup", "id": "setup" }
       ]
@@ -66,6 +67,55 @@
   },
 
   "components": {
+    "ModelPicker": {
+      "about": "The agent and model a chat runs on, and the menu to change them. props: chat, compact (just the model's name).",
+      "type": "row",
+      "tooltip": "{{ (.agents[.props.chat.agent].name // .props.chat.agent) + \": the model it runs on. Click to switch model or agent\" }}",
+      "style": { "min_width": 0, "gap": 5, "align": "center", "font_size": 12, "color": "@text_muted", "cursor": "pointer", "hover": { "color": "@text" } },
+      // The model picker (chat.switch_model): this agent's models switch in place; another agent's
+      // start a chat there that takes this tab, carrying the conversation over once there is one.
+      "menu_on": "click",
+      "menu": [
+        {
+          "for": ".props.chat as $c | (.agents[$c.agent].models // [])", "as": "m",
+          "label": "{{ .m.label // .m.id }}", "checked": "(.props.chat.model // \"\") == .m.id",
+          "do": { "do": "chat.switch_model", "chat": "{{ .props.chat.id }}", "model": "{{ .m.id }}" }
+        },
+        {
+          "label": "Default model", "checked": "(.props.chat.model // \"\") == \"\"",
+          "do": { "do": "chat.switch_model", "chat": "{{ .props.chat.id }}", "model": "" }
+        },
+        { "separator": true },
+        {
+          "if": "(.agents[.props.chat.agent].skip_permissions_args // [] | length) > 0",
+          "label": "Skip permissions (turbo)",
+          "checked": ".props.chat.skip_permissions == true",
+          "do": { "do": "chat.skip_permissions", "chat": "{{ .props.chat.id }}" }
+        },
+        { "separator": true },
+        {
+          "for": ".props.chat as $c | .agents | to_entries | map(select(.key != $c.agent and (.value.models // [] | length) > 0))", "as": "a",
+          "label": "{{ if .props.chat.last_message != null then \"Continue in \" + (.a.value.name // .a.key) + \" ⇄\" else \"Switch to \" + (.a.value.name // .a.key) end }}",
+          "icon": "{{ .a.value.icon // \"bot\" }}",
+          "items": [
+            {
+              "for": ".a.value.models", "as": "m", "label": "{{ .m.label // .m.id }}",
+              "do": {
+                "do": "if", "cond": "{{ .props.chat.state == \"working\" or .props.chat.state == \"waiting\" }}",
+                "then": { "do": "confirm", "title": "Switch “{{ .props.chat.name }}” to {{ .a.value.name // .a.key }}?", "text": "It's still working. Switching stops it and continues the conversation in a new {{ .a.value.name // .a.key }} chat.", "confirm": "Stop and switch", "cancel": "Keep it running", "then": [{ "do": "if", "cond": "{{ (.props.tile // \"\") != \"\" }}", "then": { "do": "tiles.claim_new_chat", "id": "{{ .props.tile }}", "chat": "{{ .props.chat.id }}" } }, { "do": "chat.switch_model", "chat": "{{ .props.chat.id }}", "agent": "{{ .a.key }}", "model": "{{ .m.id }}" }] },
+                "else": [{ "do": "if", "cond": "{{ (.props.tile // \"\") != \"\" }}", "then": { "do": "tiles.claim_new_chat", "id": "{{ .props.tile }}", "chat": "{{ .props.chat.id }}" } }, { "do": "chat.switch_model", "chat": "{{ .props.chat.id }}", "agent": "{{ .a.key }}", "model": "{{ .m.id }}" }]
+              }
+            }
+          ]
+        }
+      ],
+      "children": [
+        { "type": "icon", "props": { "name": "{{ .agents[.props.chat.agent].icon // \"bot\" }}", "size": 12 } },
+        { "type": "text", "props": { "text": "{{ .agents[.props.chat.agent] as $a | (if .props.compact then \"\" else ({\"anthropic\": \"Anthropic\", \"openai\": \"OpenAI\", \"google\": \"Google\"}[$a.provider // \"\"] // $a.name // .props.chat.agent) + \" · \" end) + ((.props.chat.model // \"\") as $m | ($a.models // [] | map(select(.id == $m)) | first | .label) // (if $m != \"\" then $m else null end) // (.props.chat.model_used as $u | (($a.models // []) | map(select(((.label // \"?\") | ascii_downcase | split(\" \") | join(\"-\") | split(\".\") | join(\"-\")) as $s | ($u // \"\") | endswith($s))) | first | .label) // $u) // $a.model // \"default model\") }}" }, "style": { "truncate": true, "min_width": 0 } },
+        { "type": "icon", "props": { "name": "chevron-down", "size": 11 } }
+      ]
+    },
+
     // Core's bare home, which views.main above replaces.
     "BoxStrip": null,
     "EmptyBox": null,
@@ -86,6 +136,7 @@
               "children": [
                 { "type": "IconButton", "id": "sidebar-toggle", "props": { "icon": "panel-left", "tooltip": "Hide sidebar  ⌘\\", "do": { "do": "state.toggle", "key": "sidebar_open" } } },
                 { "type": "DesignerButton", "id": "designer-button" },
+                { "type": "JournalMetaButton", "id": "meta-main-button" },
                 { "id": "sidebar-drag", "type": "spacer", "style": { "height": "full" }, "on": { "mouse_down": "window.move", "double_click": "window.zoom" } }
               ]
             },
@@ -553,7 +604,7 @@
       "style": {
         "width": "{{ .props.size // 16 }}", "height": "{{ .props.size // 16 }}", "shrink": 0,
         "radius": "{{ if (.props.size // 16) > 18 then 5 else 4 end }}", "align": "center", "justify": "center",
-        "background": "hsl({{ .props.hue // 210 }}, 24, 26)", "color": "hsl({{ .props.hue // 210 }}, 25, 76)",
+        "background": "hsl({{ (.props.hue // 210) as $h | if .settings.quest_journal.enabled == true and ($h < 40 or $h > 329) then 45 else $h end }}, 24, 26)", "color": "hsl({{ (.props.hue // 210) as $h | if .settings.quest_journal.enabled == true and ($h < 40 or $h > 329) then 45 else $h end }}, 25, 76)",
         "font_size": "{{ if (.props.size // 16) > 18 then 13 else 9.5 end }}"
       },
       "children": [{ "type": "text", "props": { "text": "{{ .props.letter }}" } }]
@@ -586,6 +637,7 @@
       "children": [
         { "if": ".state.sidebar_open | not", "type": "IconButton", "id": "sidebar-toggle", "props": { "icon": "panel-left", "size": 24, "tooltip": "Show sidebar  ⌘\\", "do": { "do": "state.toggle", "key": "sidebar_open" } } },
         { "if": ".state.sidebar_open | not", "type": "DesignerButton", "id": "designer-button", "style": { "margin": [0, 8, 0, 0] } },
+        { "if": ".state.sidebar_open | not", "type": "JournalMetaButton", "id": "meta-main-button", "style": { "margin": [0, 8, 0, -8] } },
         {
           "id": "nav-buttons",
           "type": "row",
@@ -696,7 +748,7 @@
         {
           "if": ".inbox.unread > 0",
           "type": "box",
-          "style": { "position": "absolute", "top": -2, "right": -4, "min_width": 15, "height": 15, "padding": [0, 4], "radius": 8, "align": "center", "justify": "center", "background": "@accent", "font_size": 10, "font_weight": "semibold", "color": "#ffffff" },
+          "style": { "position": "absolute", "top": -2, "right": -4, "min_width": 15, "height": 15, "padding": [0, 4], "radius": 8, "align": "center", "justify": "center", "background": "@accent", "font_size": 10, "font_weight": "semibold", "color": "@on_accent" },
           "on": { "click": { "do": "state.toggle", "key": "inbox_open" } },
           "children": [{ "type": "text", "props": { "text": "{{ .inbox.unread }}" } }]
         },
@@ -771,8 +823,32 @@
       "type": "column",
       "style": { "background": "@card", "border": 1, "border_color": "@line", "radius": 13, "overflow": "hidden" },
       "children": [
-        { "type": "ChatTabs" },
         {
+          "if": ".settings.quest_journal.enabled == true and .data.questlog.strips[.data.questlog.of[.selected.chat.id // \"\"] // \"\"] != null",
+          "id": "quest-header",
+          "type": "row",
+          "style": { "height": 34, "shrink": 0, "padding": [0, 14], "align": "stretch" },
+          // Equal sides, so the toggle sits at the middle of the pane and a long name gives way to it.
+          "children": [
+            {
+              "type": "row",
+              "style": { "grow": 1, "basis": 0, "min_width": 0, "align": "center" },
+              "children": [{ "type": "text", "props": { "text": "{{ .data.questlog.strips[.data.questlog.of[.selected.chat.id // \"\"] // \"\"].name // .selected.worktree.title }}" }, "style": { "font_size": 12.5, "font_weight": "semibold", "truncate": true, "min_width": 0 } }]
+            },
+            { "type": "JournalToggle", "props": { "chat": "{{ .selected.chat.id }}" } },
+            { "type": "box", "style": { "grow": 1, "basis": 0, "min_width": 0 } }
+          ]
+        },
+        {
+          "if": ".settings.quest_journal.enabled == true and .data.questlog.strips[.data.questlog.of[.selected.chat.id // \"\"] // \"\"] != null and .data.questlog.pages[.state.quest_view[.selected.chat.id // \"\"] // \"\"] == null",
+          "type": "row",
+          "style": { "height": 30, "shrink": 0, "padding": [0, 4, 0, 6], "align": "stretch", "border_bottom": 1, "border_color": "@line" },
+          "children": [{ "type": "JournalTabs", "props": { "chat": "{{ .selected.chat.id }}" } }]
+        },
+        { "if": "(.settings.quest_journal.enabled == true and .data.questlog.strips[.data.questlog.of[.selected.chat.id // \"\"] // \"\"] != null) | not", "type": "ChatTabs" },
+        { "if": ".data.questlog.pages[.state.quest_view[.selected.chat.id // \"\"] // \"\"] != null", "type": "JournalPage", "id": "quest-log-page", "props": { "q": "{{ .data.questlog.pages[.state.quest_view[.selected.chat.id // \"\"] // \"\"] }}" } },
+        {
+          "if": ".data.questlog.pages[.state.quest_view[.selected.chat.id // \"\"] // \"\"] == null",
           "type": "column",
           "style": { "grow": 1, "min_height": 0, "position": "relative" },
           "children": [
@@ -877,10 +953,10 @@
                       "id": "composer-dictating",
                       "type": "row",
                       "tooltip": "Listening. Click to put the words in (⌘⇧M); Esc throws it away.",
-                      "style": { "height": 28, "shrink": 0, "padding": [0, 10], "gap": 7, "radius": 14, "align": "center", "border": 1, "border_color": "@diff_del", "cursor": "pointer", "font_size": 12.5, "color": "@text", "hover": { "background": "@hover" } },
+                      "style": { "height": 28, "shrink": 0, "padding": [0, 10], "gap": 7, "radius": 14, "align": "center", "border": 1, "border_color": "@recording", "cursor": "pointer", "font_size": 12.5, "color": "@text", "hover": { "background": "@hover" } },
                       "on": { "click": { "do": "dictation.toggle", "chat": "{{ .selected.chat.id }}" } },
                       "children": [
-                        { "type": "box", "style": { "width": 8, "height": 8, "radius": 4, "background": "@diff_del" } },
+                        { "type": "box", "style": { "width": 8, "height": 8, "radius": 4, "background": "@recording" } },
                         {
                           "type": "row", "style": { "gap": 2, "align": "center", "height": 16 },
                           "children": [
@@ -919,7 +995,7 @@
                       "tooltip": "Steer  ↩   (joins current turn after this step)",
                       "style": { "width": 28, "height": 28, "shrink": 0, "radius": 14, "align": "center", "justify": "center", "background": "@accent", "cursor": "pointer", "hover": { "opacity": 0.85 } },
                       "on": { "click": { "do": "composer.send", "chat": "{{ .selected.chat.id }}" } },
-                      "children": [{ "type": "icon", "props": { "name": "arrow-up", "size": 15, "color": "#ffffff" } }]
+                      "children": [{ "type": "icon", "props": { "name": "arrow-up", "size": 15, "color": "@on_accent" } }]
                     },
                     {
                       "if": ".selected.chat.state == \"working\"",
@@ -937,59 +1013,11 @@
                       "tooltip": "Send  ↩   (⇧↩ new line)",
                       "style": { "width": 28, "height": 28, "shrink": 0, "radius": 14, "align": "center", "justify": "center", "background": "@accent", "cursor": "pointer", "hover": { "opacity": 0.85 } },
                       "on": { "click": { "do": "composer.send", "chat": "{{ .selected.chat.id }}" } },
-                      "children": [{ "type": "icon", "props": { "name": "arrow-up", "size": 15, "color": "#ffffff" } }]
+                      "children": [{ "type": "icon", "props": { "name": "arrow-up", "size": 15, "color": "@on_accent" } }]
                     }
                   ]
                 },
-                {
-                  "if": ".selected.chat.kind != \"subagent\"",
-                  "id": "composer-model",
-                  "type": "row",
-                  "tooltip": "{{ (.agents[.selected.chat.agent].name // .selected.chat.agent) + \": the model it runs on. Click to switch model or agent\" }}",
-                  "style": { "padding": [6, 6, 0, 6], "gap": 5, "align": "center", "font_size": 12, "color": "@text_muted", "cursor": "pointer", "hover": { "color": "@text" } },
-                  // The model picker (chat.switch_model): this agent's models switch in place; another agent's
-                  // start a chat there that takes this tab, carrying the conversation over once there is one.
-                  "menu_on": "click",
-                  "menu": [
-                    {
-                      "for": ".selected.chat as $c | (.agents[$c.agent].models // [])", "as": "m",
-                      "label": "{{ .m.label // .m.id }}", "checked": "(.selected.chat.model // \"\") == .m.id",
-                      "do": { "do": "chat.switch_model", "chat": "{{ .selected.chat.id }}", "model": "{{ .m.id }}" }
-                    },
-                    {
-                      "label": "Default model", "checked": "(.selected.chat.model // \"\") == \"\"",
-                      "do": { "do": "chat.switch_model", "chat": "{{ .selected.chat.id }}", "model": "" }
-                    },
-                    { "separator": true },
-                    {
-                      "if": "(.agents[.selected.chat.agent].skip_permissions_args // [] | length) > 0",
-                      "label": "Skip permissions (turbo)",
-                      "checked": ".selected.chat.skip_permissions == true",
-                      "do": { "do": "chat.skip_permissions", "chat": "{{ .selected.chat.id }}" }
-                    },
-                    { "separator": true },
-                    {
-                      "for": ".selected.chat as $c | .agents | to_entries | map(select(.key != $c.agent and (.value.models // [] | length) > 0))", "as": "a",
-                      "label": "{{ if .selected.chat.last_message != null then \"Continue in \" + (.a.value.name // .a.key) + \" ⇄\" else \"Switch to \" + (.a.value.name // .a.key) end }}",
-                      "icon": "{{ .a.value.icon // \"bot\" }}",
-                      "items": [
-                        {
-                          "for": ".a.value.models", "as": "m", "label": "{{ .m.label // .m.id }}",
-                          "do": {
-                            "do": "if", "cond": "{{ .selected.chat.state == \"working\" or .selected.chat.state == \"waiting\" }}",
-                            "then": { "do": "confirm", "title": "Switch “{{ .selected.chat.name }}” to {{ .a.value.name // .a.key }}?", "text": "It's still working. Switching stops it and continues the conversation in a new {{ .a.value.name // .a.key }} chat.", "confirm": "Stop and switch", "cancel": "Keep it running", "then": { "do": "chat.switch_model", "chat": "{{ .selected.chat.id }}", "agent": "{{ .a.key }}", "model": "{{ .m.id }}" } },
-                            "else": { "do": "chat.switch_model", "chat": "{{ .selected.chat.id }}", "agent": "{{ .a.key }}", "model": "{{ .m.id }}" }
-                          }
-                        }
-                      ]
-                    }
-                  ],
-                  "children": [
-                    { "type": "icon", "props": { "name": "{{ .agents[.selected.chat.agent].icon // \"bot\" }}", "size": 12 } },
-                    { "type": "text", "props": { "text": "{{ .agents[.selected.chat.agent] as $a | ({\"anthropic\": \"Anthropic\", \"openai\": \"OpenAI\", \"google\": \"Google\"}[$a.provider // \"\"] // $a.name // .selected.chat.agent) + \" · \" + ((.selected.chat.model // \"\") as $m | ($a.models // [] | map(select(.id == $m)) | first | .label) // (if $m != \"\" then $m else null end) // .selected.chat.model_used // $a.model // \"default model\") }}" } },
-                    { "type": "icon", "props": { "name": "chevron-down", "size": 11 } }
-                  ]
-                },
+                { "if": ".selected.chat.kind != \"subagent\"", "type": "ModelPicker", "id": "composer-model", "style": { "padding": [6, 6, 0, 6] }, "props": { "chat": "{{ .selected.chat }}" } },
                 {
                   "if": "(.selected.background | length) > 0",
                   "id": "background-work",
@@ -1039,7 +1067,7 @@
           "style": { "direction": "row", "align": "stretch", "basis": "auto", "shrink": 1, "min_width": 0 },
           "children": [
             {
-              "for": ".app.drag as $d | .selected.chats | map(select(.open and (($d.kind == \"chat\" and $d.value == .id) | not)))", "as": "c", "key": "(.state.tab_key_alias // {})[.c.id] // .c.id", "id": "chat-tab", "region": true,
+              "for": ".app.drag as $d | (if .settings.quest_journal.enabled == true then .data.questlog.of // {} else {} end) as $of | (.selected.chat.id // \"\") as $me | .selected.chats | map(select(.open and $of[.id] == $of[$me] and (($d.kind == \"chat\" and $d.value == .id) | not)))", "as": "c", "key": "(.state.tab_key_alias // {})[.c.id] // .c.id", "id": "chat-tab", "region": true,
               "type": "row",
               "style": {
                 "position": "relative", "gap": 6, "padding": [0, 4, 0, 10], "align": "center", "font_size": 13, "cursor": "pointer", "shrink": 0,
@@ -1060,6 +1088,7 @@
                 { "label": "Fork chat", "do": { "do": "chat.fork", "chat": "{{ .c.id }}" } },
                 { "if": "(.agents[.c.agent].skip_permissions_args // [] | length) > 0", "label": "Skip permissions (turbo)", "checked": ".c.skip_permissions == true", "do": { "do": "chat.skip_permissions", "chat": "{{ .c.id }}" } },
                 { "if": ".c.id | startswith(\"sub:\") | not", "label": "Rename…", "do": { "do": "chat.rename", "chat": "{{ .c.id }}" } },
+                { "label": "Move to quest…", "icon": "scroll-text", "if": ".settings.quest_journal.enabled == true and (.data.questlog.of[.c.id] // \"\") != \"*\" and .data.questlog.strips[.data.questlog.of[.c.id] // \"\"].main != .c.id", "items": [{ "for": ".data.questlog.targets // []", "as": "mq", "label": "{{ .mq.name }}", "checked": ".data.questlog.of[.c.id] == .mq.id", "do": { "do": "questlog.move_chat", "chat": "{{ .c.id }}", "quest": "{{ .mq.id }}" } }] },
                 { "separator": true },
                 { "label": "Close tab", "do": { "do": "if", "cond": "{{ .c.state == \"working\" or .c.state == \"waiting\" }}", "then": { "do": "confirm", "title": "Stop “{{ .c.name }}”?", "text": "It's still working. Closing the tab stops its {{ .agents[.c.agent].name // \"agent\" }} process; the chat stays under the clock to reopen later.", "confirm": "Stop and close", "cancel": "Keep it running", "then": { "do": "chat.close", "chat": "{{ .c.id }}" } }, "else": { "do": "chat.close", "chat": "{{ .c.id }}" } } },
                 { "label": "Archive", "do": { "do": "chat.archive", "chat": "{{ .c.id }}" } }
@@ -1186,59 +1215,7 @@
                 { "type": "IconButton", "if": ".state.chat_history_open", "id": "chat-history-button-above", "layer": "above", "motion": false, "style": { "position": "absolute", "top": 0, "left": 0 }, "props": { "icon": "archive-restore", "size": 24, "tooltip": "Closed chats in this worktree", "do": { "do": "state.toggle", "key": "chat_history_open" } } }
               ]
             },
-            {
-              "if": ".state.chat_history_open and (.app.dragging | not)",
-              "type": "box",
-              "layer": "top",
-              "style": { "position": "absolute", "left": -4000, "top": -4000, "width": 9000, "height": 9000 },
-              "on": { "click": { "do": "state.set", "key": "chat_history_open", "value": false } }
-            },
-            {
-              "if": ".state.chat_history_open",
-              "id": "chat-history-panel",
-              "type": "column",
-              "layer": "top",
-              "style": {
-                "position": "absolute", "top": 30, "right": 0, "width": 320, "max_height": 420, "padding": 6, "gap": 4,
-                "radius": 10, "border": 1, "border_color": "@line", "background": "@card", "shadow": "lg"
-              },
-              "animate": { "from": { "opacity": 0, "y": -4 }, "duration": 120 },
-              "children": [
-                {
-                  "type": "row",
-                  "style": { "gap": 8, "align": "center", "padding": [2, 8] },
-                  "children": [
-                    { "type": "icon", "props": { "name": "search", "size": 13, "color": "@text_faint" } },
-                    { "id": "chat-history-search", "type": "input", "props": { "state": "chat_history_query", "placeholder": "Search closed chats", "autofocus": true, "appearance": false }, "style": { "grow": 1, "font_size": 13 } }
-                  ]
-                },
-                { "type": "divider" },
-                {
-                  "id": "chat-history-list",
-                  "type": "scroll",
-                  "style": { "max_height": 360, "gap": 2 },
-                  "children": [
-                    {
-                      "if": "(.state.chat_history_query // \"\" | ascii_downcase) as $q | .selected.chats | map(select((.open | not) and ((.name // \"\") | ascii_downcase | contains($q)))) | length == 0",
-                      "type": "text", "props": { "text": "No closed chats match." }, "style": { "padding": [6, 8], "font_size": 13, "color": "@text_faint" }
-                    },
-                    {
-                      "for": "(.state.chat_history_query // \"\" | ascii_downcase) as $q | .selected.chats | map(select((.open | not) and ((.name // \"\") | ascii_downcase | contains($q)))) | sort_by(.last_activity // \"\") | reverse", "as": "c", "key": ".c.id",
-                      "type": "row",
-                      "style": { "height": 32, "padding": [0, 8], "gap": 8, "align": "center", "radius": 6, "cursor": "pointer", "font_size": 13, "hover": { "background": "@hover" } },
-                      "tooltip": "Reopen (resumes it on {{ .hosts[.c.host].label // .c.host }})",
-                      "on": { "click": [{ "do": "chat.open", "chat": "{{ .c.id }}" }, { "do": "state.set", "key": "chat_history_open", "value": false }] },
-                      "children": [
-                        { "type": "HostIcon", "props": { "host": "{{ .c.host }}", "size": 12 } },
-                        { "type": "AgentIcon", "props": { "agent": "{{ .c.agent }}", "size": 12 } },
-                        { "type": "text", "props": { "text": "{{ .c.name }}" }, "style": { "grow": 1, "truncate": true } },
-                        { "type": "text", "props": { "text": "{{ .c.age_text }}" }, "style": { "font_size": 12, "color": "@text_faint", "shrink": 0 } }
-                      ]
-                    }
-                  ]
-                }
-              ]
-            }
+            { "if": ".state.chat_history_open", "type": "ClosedChats", "props": { "key": "chat_history_open", "chats": "{{ .selected.chats | map(select(.open | not)) | sort_by(.last_activity // \"\") | reverse }}" } }
           ]
         }
       ]
@@ -1437,12 +1414,12 @@
         "opacity": "{{ if .props.disabled then 0.45 else 1 end }}",
         "border": "{{ if .props.primary then 0 else 1 end }}", "border_color": "@line",
         "background": "{{ if .props.primary then \"@accent\" else \"@pill\" end }}",
-        "color": "{{ if .props.primary then \"#ffffff\" else \"@text\" end }}",
+        "color": "{{ if .props.primary then \"@on_accent\" else \"@text\" end }}",
         "hover": { "opacity": "{{ if .props.disabled then 0.45 else 0.88 end }}" }, "active": { "opacity": 0.75 }
       },
       "on": { "click": "{{ if .props.disabled or .props.busy then null else .props.do end }}" },
       "children": [
-        { "if": ".props.busy", "type": "spinner", "props": { "size": "xsmall", "color": "{{ if .props.primary then \"#ffffff\" else \"@accent\" end }}" } },
+        { "if": ".props.busy", "type": "spinner", "props": { "size": "xsmall", "color": "{{ if .props.primary then \"@on_accent\" else \"@accent\" end }}" } },
         { "if": ".props.icon and (.props.busy | not)", "type": "icon", "props": { "name": "{{ .props.icon }}", "size": 14 } },
         { "type": "text", "props": { "text": "{{ .props.text }}" } }
       ]
@@ -2061,7 +2038,7 @@
       "about": "One small vertical bar, `p` percent full, colored by `level`.",
       "type": "column",
       "style": { "width": 4, "height": 14, "radius": 1, "background": "@hover", "justify": "end" },
-      "children": [{ "type": "box", "style": { "width": 4, "radius": 1, "height": "{{ ([.props.p, 7] | max | floor | tostring) + \"%\" }}", "background": "{{ {\"danger\": \"@danger\", \"warning\": \"@warning\"}[.props.level] // \"@text_muted\" }}" } }]
+      "children": [{ "type": "box", "style": { "width": 4, "radius": 1, "height": "{{ ([.props.p, 7] | max | floor | tostring) + \"%\" }}", "background": "{{ {\"danger\": \"@alarm\", \"warning\": \"@warning\"}[.props.level] // \"@text_muted\" }}" } }]
     },
 
     "SystemMeter": {
@@ -2073,18 +2050,18 @@
           "children": [
             { "type": "text", "props": { "text": "{{ .props.label }}" }, "style": { "width": 92, "shrink": 0 } },
             { "type": "text", "props": { "text": "{{ .props.m.detail }}" }, "style": { "grow": 1, "min_width": 0, "truncate": true, "color": "@text_faint", "font_size": 12 } },
-            { "type": "text", "props": { "text": "{{ (.props.m.percent | floor | tostring) + \"%\" }}" }, "style": { "font_family": "@font_mono", "color": "{{ {\"danger\": \"@danger\", \"warning\": \"@warning\"}[.props.m.level] // \"@text\" }}" } }
+            { "type": "text", "props": { "text": "{{ (.props.m.percent | floor | tostring) + \"%\" }}" }, "style": { "font_family": "@font_mono", "color": "{{ {\"danger\": \"@alarm\", \"warning\": \"@warning\"}[.props.m.level] // \"@text\" }}" } }
           ]
         },
         {
           "if": "(.props.history // [] | length) > 1",
           "type": "row", "style": { "height": 22, "gap": 1, "align": "end", "justify": "end", "radius": 3, "background": "@hover", "padding": [0, 2] },
-          "children": [{ "for": ".props.history", "as": "v", "type": "box", "style": { "width": 4, "shrink": 0, "radius": 1, "height": "{{ ([.v, 4] | max | floor | tostring) + \"%\" }}", "background": "{{ {\"danger\": \"@danger\", \"warning\": \"@warning\"}[(if .v >= (.settings.system.danger_percent // 90) then \"danger\" elif .v >= (.settings.system.warning_percent // 80) then \"warning\" else \"ok\" end)] // \"@text_faint\" }}" } }]
+          "children": [{ "for": ".props.history", "as": "v", "type": "box", "style": { "width": 4, "shrink": 0, "radius": 1, "height": "{{ ([.v, 4] | max | floor | tostring) + \"%\" }}", "background": "{{ {\"danger\": \"@alarm\", \"warning\": \"@warning\"}[(if .v >= (.settings.system.danger_percent // 90) then \"danger\" elif .v >= (.settings.system.warning_percent // 80) then \"warning\" else \"ok\" end)] // \"@text_faint\" }}" } }]
         },
         {
           "if": "(.props.history // [] | length) <= 1",
           "type": "box", "style": { "height": 6, "radius": 3, "background": "@hover" },
-          "children": [{ "type": "box", "style": { "height": 6, "radius": 3, "width": "{{ (.props.m.percent | floor | tostring) + \"%\" }}", "background": "{{ {\"danger\": \"@danger\", \"warning\": \"@warning\"}[.props.m.level] // \"@text_muted\" }}" } }]
+          "children": [{ "type": "box", "style": { "height": 6, "radius": 3, "width": "{{ (.props.m.percent | floor | tostring) + \"%\" }}", "background": "{{ {\"danger\": \"@alarm\", \"warning\": \"@warning\"}[.props.m.level] // \"@text_muted\" }}" } }]
         }
       ]
     },
@@ -2190,7 +2167,7 @@
         {
           "type": "IconButton", "id": "usage-plan-button",
           "props": {
-            "icon_size": 18, "icon_color": "{{ {\"danger\": \"@danger\", \"warning\": \"@warning\", \"ok\": \"@success\"}[.usage.plan.meter.level] // \"@text_muted\" }}",
+            "icon_size": 18, "icon_color": "{{ {\"danger\": \"@alarm\", \"warning\": \"@warning\", \"ok\": \"@success\"}[.usage.plan.meter.level] // \"@text_muted\" }}",
             "icon": "{{ .usage.plan.meter.icon // \"circle-gauge\" }}", "size": 26,
             "tooltip": "{{ if .usage.plan.meter then .usage.plan.meter.provider_name + \" \" + .usage.plan.meter.name + \": \" + ((.usage.plan.meter.left | floor) | tostring) + \"% left\" else \"Plan usage\" end }}",
             "do": [{ "do": "state.toggle", "key": "usage_plan_open" }, { "do": "state.set", "key": "usage_cost_open", "value": false }, { "do": "state.set", "key": "system_open", "value": false }]
@@ -2199,7 +2176,7 @@
         {
           "type": "IconButton", "if": ".state.usage_plan_open", "id": "usage-plan-button-above", "layer": "above", "motion": false, "style": { "position": "absolute", "top": 0, "left": 0 },
           "props": {
-            "icon_size": 18, "icon_color": "{{ {\"danger\": \"@danger\", \"warning\": \"@warning\", \"ok\": \"@success\"}[.usage.plan.meter.level] // \"@text_muted\" }}",
+            "icon_size": 18, "icon_color": "{{ {\"danger\": \"@alarm\", \"warning\": \"@warning\", \"ok\": \"@success\"}[.usage.plan.meter.level] // \"@text_muted\" }}",
             "icon": "{{ .usage.plan.meter.icon // \"circle-gauge\" }}", "size": 26,
             "tooltip": "{{ if .usage.plan.meter then .usage.plan.meter.provider_name + \" \" + .usage.plan.meter.name + \": \" + ((.usage.plan.meter.left | floor) | tostring) + \"% left\" else \"Plan usage\" end }}",
             "do": [{ "do": "state.toggle", "key": "usage_plan_open" }, { "do": "state.set", "key": "usage_cost_open", "value": false }, { "do": "state.set", "key": "system_open", "value": false }]
@@ -2239,13 +2216,13 @@
                         "type": "row", "style": { "gap": 8, "align": "center" },
                         "children": [
                           { "type": "text", "props": { "text": "{{ .l.name }}" }, "style": { "grow": 1 } },
-                          { "type": "text", "props": { "text": "{{ .l.left | floor }}% left" }, "style": { "color": "{{ {\"danger\": \"@danger\", \"warning\": \"@warning\", \"ok\": \"@success\"}[.l.level] // \"@text_muted\" }}" } },
+                          { "type": "text", "props": { "text": "{{ .l.left | floor }}% left" }, "style": { "color": "{{ {\"danger\": \"@alarm\", \"warning\": \"@warning\", \"ok\": \"@success\"}[.l.level] // \"@text_muted\" }}" } },
                           { "if": ".l.resets_in", "type": "text", "props": { "text": "Resets in {{ .l.resets_in }}" }, "style": { "color": "@text_faint", "font_size": 12 } }
                         ]
                       },
                       {
                         "type": "box", "style": { "height": 6, "radius": 3, "background": "@hover" },
-                        "children": [{ "type": "box", "style": { "height": 6, "radius": 3, "width": "{{ (.l.left | floor | tostring) + \"%\" }}", "background": "{{ {\"danger\": \"@danger\", \"warning\": \"@warning\", \"ok\": \"@success\"}[.l.level] // \"@text_muted\" }}" } }]
+                        "children": [{ "type": "box", "style": { "height": 6, "radius": 3, "width": "{{ (.l.left | floor | tostring) + \"%\" }}", "background": "{{ {\"danger\": \"@alarm\", \"warning\": \"@warning\", \"ok\": \"@success\"}[.l.level] // \"@text_muted\" }}" } }]
                       }
                     ]
                   }
@@ -2359,7 +2336,7 @@
       "children": [
         {
           "type": "box", "style": { "width": 30, "height": 30, "shrink": 0, "radius": 15, "align": "center", "justify": "center", "background": "@window", "border": 1, "border_color": "@line" },
-          "children": [{ "type": "icon", "props": { "name": "{{ .usage.plan.meters[.props.mode].icon // \"circle-gauge\" }}", "size": 18, "color": "{{ {\"danger\": \"@danger\", \"warning\": \"@warning\", \"ok\": \"@success\"}[.usage.plan.meters[.props.mode].level] // \"@text_muted\" }}" } }]
+          "children": [{ "type": "icon", "props": { "name": "{{ .usage.plan.meters[.props.mode].icon // \"circle-gauge\" }}", "size": 18, "color": "{{ {\"danger\": \"@alarm\", \"warning\": \"@warning\", \"ok\": \"@success\"}[.usage.plan.meters[.props.mode].level] // \"@text_muted\" }}" } }]
         },
         {
           "type": "column", "style": { "grow": 1, "shrink": 1, "min_width": 0, "gap": 1 },
@@ -2790,15 +2767,82 @@
       ]
     },
 
-    // The quest journal (`quest_journal.enabled`): JournalLog is the sidebar, JournalPane the opened quest.
+    // The closed chats popup with its search, under the button that opened it (put it in that button's `position: relative` row).
+    "ClosedChats": {
+      "about": "A popup of closed chats with a search; clicking one reopens it. Show it with `if` on the node that uses it. props: chats (newest first), key (the state that holds it open), tile? (reopen into this tile).",
+      "type": "box",
+      "motion": false,
+      "style": { "position": "absolute", "left": 0, "right": 0, "top": 0, "bottom": 0 },
+      "children": [
+        {
+          "if": ".app.dragging | not",
+          "type": "box",
+          "layer": "top",
+          "style": { "position": "absolute", "left": -4000, "top": -4000, "width": 9000, "height": 9000 },
+          "on": { "click": { "do": "state.set", "key": "{{ .props.key }}", "value": false } }
+        },
+        {
+          "id": "chat-history-panel",
+          "type": "column",
+          "layer": "top",
+          "style": {
+            "position": "absolute", "top": 30, "right": 0, "width": 320, "max_height": 420, "padding": 6, "gap": 4,
+            "radius": 10, "border": 1, "border_color": "@line", "background": "@card", "shadow": "lg"
+          },
+          "animate": { "from": { "opacity": 0, "y": -4 }, "duration": 120 },
+          "children": [
+            {
+              "type": "row",
+              "style": { "gap": 8, "align": "center", "padding": [2, 8] },
+              "children": [
+                { "type": "icon", "props": { "name": "search", "size": 13, "color": "@text_faint" } },
+                { "id": "chat-history-search", "type": "input", "props": { "state": "chat_history_query", "placeholder": "Search closed chats", "autofocus": true, "appearance": false }, "style": { "grow": 1, "font_size": 13 } }
+              ]
+            },
+            { "type": "divider" },
+            {
+              "id": "chat-history-list",
+              "type": "scroll",
+              "style": { "max_height": 360, "gap": 2 },
+              "children": [
+                {
+                  "if": "(.state.chat_history_query // \"\" | ascii_downcase) as $q | .props.chats // [] | map(select((.name // \"\") | ascii_downcase | contains($q))) | length == 0",
+                  "type": "text", "props": { "text": "No closed chats match." }, "style": { "padding": [6, 8], "font_size": 13, "color": "@text_faint" }
+                },
+                {
+                  "for": "(.state.chat_history_query // \"\" | ascii_downcase) as $q | .props.chats // [] | map(select((.name // \"\") | ascii_downcase | contains($q)))", "as": "c", "key": ".c.id",
+                  "type": "row",
+                  "style": { "height": 32, "padding": [0, 8], "gap": 8, "align": "center", "radius": 6, "cursor": "pointer", "font_size": 13, "hover": { "background": "@hover" } },
+                  "tooltip": "Reopen (resumes it on {{ .hosts[.c.host].label // .c.host }})",
+                  "on": { "click": [{ "do": "if", "cond": "{{ (.props.tile // \"\") != \"\" }}", "then": { "do": "tiles.reopen_chat_in_tile", "id": "{{ .props.tile }}", "chat": "{{ .c.id }}", "host": "{{ .c.host }}" }, "else": { "do": "chat.open", "chat": "{{ .c.id }}" } }, { "do": "state.set", "key": "{{ .props.key }}", "value": false }] },
+                  "children": [
+                    { "type": "HostIcon", "props": { "host": "{{ .c.host }}", "size": 12 } },
+                    { "type": "AgentIcon", "props": { "agent": "{{ .c.agent }}", "size": 12 } },
+                    { "type": "text", "props": { "text": "{{ .c.name }}" }, "style": { "grow": 1, "truncate": true } },
+                    { "type": "text", "props": { "text": "{{ .c.age_text }}" }, "style": { "font_size": 12, "color": "@text_faint", "shrink": 0 } }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+
+    // The quest journal (`quest_journal.enabled`): JournalLog is the sidebar. JournalTabs and JournalPage sit in the
+    // pane of a quest's chat: its header, and the quest's log in the chat's place.
     "JournalRule": {
       "about": "A thin line across with a label in the middle. props: text.",
       "type": "row",
       "style": { "align": "center", "gap": 10, "padding": [4, 0] },
       "children": [
-        { "type": "box", "style": { "grow": 1, "height": 1, "background": "#e9e6df26" } },
-        { "type": "text", "props": { "text": "{{ .props.text }}" }, "style": { "font_family": "{{ .settings.quest_journal.label_font }}", "font_size": 12, "color": "@text_faint" } },
-        { "type": "box", "style": { "grow": 1, "height": 1, "background": "#e9e6df26" } }
+        { "type": "box", "style": { "grow": 1, "height": 1, "background": "{{ .settings.quest_journal.trim }}", "opacity": 0.35 } },
+        {
+          "type": "text",
+          "props": { "text": "{{ .props.text }}" },
+          "style": { "font_family": "{{ .settings.quest_journal.label_font }}", "font_size": 13.5, "font_weight": "medium", "color": "@text_muted" }
+        },
+        { "type": "box", "style": { "grow": 1, "height": 1, "background": "{{ .settings.quest_journal.trim }}", "opacity": 0.35 } }
       ]
     },
 
@@ -2806,38 +2850,149 @@
       "about": "A line of journal text. props: text, size?, color?, italic?.",
       "type": "text",
       "props": { "text": "{{ .props.text }}" },
-      "style": { "grow": 1, "min_width": 0, "font_family": "{{ .settings.quest_journal.font }}", "font_size": "{{ .props.size // 16 }}", "line_height": 1.4, "italic": "{{ .props.italic == true }}", "color": "{{ .props.color // \"@text\" }}" }
+      "style": { "grow": 1, "min_width": 0, "font_family": "{{ .settings.quest_journal.font }}", "font_size": "{{ .props.size // 14.5 }}", "line_height": 1.5, "italic": false, "color": "{{ .props.color // \"@text\" }}" }
+    },
+
+    "JournalBar": {
+      "about": "A quest's progress: how full, colored by its one state (amber needs you, purple being worked on, green done and live, gray paused or not started, red broken with nobody on it), with the words under it. props: q.",
+      "if": ".props.q.bar != null",
+      "type": "column",
+      "style": { "gap": 3, "padding": [3, 0, 0, 0] },
+      "children": [
+        {
+          "type": "box",
+          "style": { "position": "relative", "height": 5, "radius": 3, "width": "full" },
+          "children": [
+            {
+              "type": "box",
+              "style": { "position": "absolute", "left": 0, "top": 0, "width": "full", "height": 5, "radius": 3, "background": "{{ {\"yours\":\"@warning\",\"active\":\"@merged\",\"done\":\"@success\",\"broken\":\"@danger\"}[.props.q.bar.state] // \"@text_faint\" }}", "opacity": 0.25 }
+            },
+            {
+              "type": "box",
+              "style": { "position": "absolute", "left": 0, "top": 0, "height": 5, "radius": 3, "width": "{{ .props.q.bar.width }}", "background": "{{ {\"yours\":\"@warning\",\"active\":\"@merged\",\"done\":\"@success\",\"broken\":\"@danger\"}[.props.q.bar.state] // \"@text_faint\" }}" }
+            }
+          ]
+        },
+        {
+          "type": "row",
+          "style": { "justify": "between", "gap": 10 },
+          "children": [
+            {
+              "type": "text",
+              "props": { "text": "{{ .props.q.bar.label }}" },
+              "style": { "shrink": 0, "font_family": "{{ .settings.quest_journal.font }}", "font_size": 13.5, "color": "{{ {\"yours\":\"@warning\",\"active\":\"@merged\",\"done\":\"@success\",\"broken\":\"@danger\"}[.props.q.bar.state] // \"@text_muted\" }}" }
+            },
+            { "type": "text", "props": { "text": "{{ .props.q.bar.count }}" }, "style": { "font_family": "{{ .settings.quest_journal.font }}", "font_size": 13.5, "color": "@text_faint" } }
+          ]
+        }
+      ]
     },
 
     "JournalRow": {
-      "about": "One quest in the journal's list: its name and what's happening now. props: q.",
+      "about": "One quest in the journal's list: its name, what it's for and how far along it is. props: q.",
       "type": "column",
       "id": "quest-row:{{ .props.q.id }}",
-      "style": { "position": "relative", "gap": 4, "padding": [11, 20], "cursor": "pointer", "hover": { "background": "#ffffff0a" }, "background": "{{ if .data.questlog.quest.id == .props.q.id then \"#ffffff0d\" else \"transparent\" end }}" },
+      "style": {
+        "position": "relative",
+        "gap": 3,
+        "padding": [8, 20],
+        "cursor": "pointer",
+        "hover": { "background": "#ffffff0a" },
+        "background": "{{ if .app.drag.kind == \"chat\" and .app.drop.key == (\"journal:\" + .props.q.id) then \"@selection\" elif .data.questlog.quest.id == .props.q.id then \"#ffffff0d\" else \"transparent\" end }}"
+      },
       "drag": { "kind": "quest", "value": "{{ .props.q.id }}", "label": "{{ .props.q.name }}" },
       "drop_key": "journal:{{ .props.q.id }}",
       "drop_zones": "edges",
-      "tooltip": "Click to read its quest log · right-click for more",
+      "tooltip": "Click to open its chat · right-click for more",
       "on": {
-        "click": { "do": "questlog.open", "id": "{{ .props.q.id }}", "page_only": true },
-        "drop_item": { "accept": "quest", "valid": ".dragged != .props.q.id", "do": { "do": "questlog.move", "target": "{{ .props.q.id }}" } }
+        "click": { "do": "questlog.open", "id": "{{ .props.q.id }}" },
+        "drop_item": [
+          { "accept": "quest", "valid": ".dragged != .props.q.id", "do": { "do": "questlog.move", "target": "{{ .props.q.id }}" } },
+          { "accept": "chat", "valid": ".props.q.source != \"chat\"", "do": { "do": "questlog.move_chat", "quest": "{{ .props.q.id }}" } }
+        ]
       },
       "menu": [
-        { "label": "Open chat", "icon": "message-square", "do": { "do": "questlog.open", "id": "{{ .props.q.id }}" } },
-        { "label": "Read the quest log", "icon": "scroll-text", "do": { "do": "questlog.open", "id": "{{ .props.q.id }}", "page_only": true } },
-        { "if": ".props.q.completed | not", "label": "{{ if .props.q.tracked then \"Stop tracking\" else \"Track\" end }}", "icon": "eye", "do": { "do": "questlog.track", "id": "{{ .props.q.id }}" } },
+        { "label": "Open chat", "icon": "message-square", "do": { "do": "questlog.open", "id": "{{ .props.q.id }}", "log": false } },
+        { "label": "Read the quest log", "icon": "scroll-text", "do": { "do": "questlog.open", "id": "{{ .props.q.id }}", "log": true }, "if": ".props.q.source != \"chat\"" },
+        {
+          "if": ".props.q.source == \"chat\" and (.data.questlog.of[.props.q.main_chat // \"\"] // \"\") != \"*\"",
+          "label": "Move to quest…",
+          "icon": "scroll-text",
+          "items": [
+            {
+              "for": ".data.questlog.targets // []",
+              "as": "mq",
+              "label": "{{ .mq.name }}",
+              "do": { "do": "questlog.move_chat", "chat": "{{ .props.q.main_chat }}", "quest": "{{ .mq.id }}" }
+            }
+          ]
+        },
+        {
+          "if": ".props.q.completed | not",
+          "label": "{{ if .props.q.tracked then \"Stop tracking\" else \"Track\" end }}",
+          "icon": "eye",
+          "do": { "do": "questlog.track", "id": "{{ .props.q.id }}" }
+        },
         { "label": "{{ if .props.q.is_main then \"Mark as sidequest\" else \"Mark as main story\" end }}", "icon": "star", "do": { "do": "questlog.kind", "id": "{{ .props.q.id }}" } },
-        { "if": ".props.q.virtual", "label": "Merge back into its quest", "icon": "git-merge", "do": { "do": "questlog.branch", "leg": "{{ .props.q.leg_id }}", "merge": true, "parent": "{{ .props.q.main_id }}" } },
-        { "if": ".props.q.virtual | not", "label": "Add a sub-quest", "icon": "plus", "do": [{ "do": "state.set", "key": "quest_add_target", "value": "{{ .props.q.id }}" }, { "do": "form", "title": "Add a sub-quest", "fields": [{ "label": "Sub-quest name" }], "then": { "do": "questlog.add_sub", "name": "{{ .inputs[0] }}" } }] },
-        { "label": "New quest", "icon": "square-plus", "do": { "do": "form", "title": "New quest", "fields": [{ "label": "Quest name" }, { "label": "Repo", "value": "{{ .settings.worktree.default_repo }}" }], "then": { "do": "questlog.new", "name": "{{ .inputs[0] }}", "repo": "{{ .inputs[1] }}" } } },
+        {
+          "if": ".props.q.virtual",
+          "label": "Merge back into its quest",
+          "icon": "git-merge",
+          "do": { "do": "questlog.branch", "leg": "{{ .props.q.leg_id }}", "merge": true, "parent": "{{ .props.q.main_id }}" }
+        },
+        {
+          "if": ".props.q.virtual | not",
+          "label": "Add a sub-quest",
+          "icon": "plus",
+          "do": [
+            { "do": "state.set", "key": "quest_add_target", "value": "{{ .props.q.id }}" },
+            { "do": "form", "title": "Add a sub-quest", "fields": [{ "label": "Sub-quest name" }], "then": { "do": "questlog.add_sub", "name": "{{ .inputs[0] }}" } }
+          ]
+        },
+        {
+          "label": "New quest",
+          "icon": "square-plus",
+          "do": {
+            "do": "form",
+            "title": "New quest",
+            "fields": [{ "label": "Quest name" }, { "label": "Repo", "value": "{{ .settings.worktree.default_repo }}" }],
+            "then": { "do": "questlog.new", "name": "{{ .inputs[0] }}", "repo": "{{ .inputs[1] }}" }
+          }
+        },
         { "separator": true },
         { "label": "Move up", "icon": "arrow-up", "do": { "do": "questlog.move", "id": "{{ .props.q.id }}", "delta": -1 } },
         { "label": "Move down", "icon": "arrow-down", "do": { "do": "questlog.move", "id": "{{ .props.q.id }}", "delta": 1 } }
       ],
       "children": [
-        { "type": "DropLine", "props": { "key": "journal:{{ .props.q.id }}" } },
-        { "type": "text", "props": { "text": "{{ .props.q.name }}" }, "style": { "truncate": true, "font_family": "{{ .settings.quest_journal.label_font }}", "font_size": 18, "font_weight": "medium", "color": "{{ if .props.q.is_main then \"@text\" else \"@text_muted\" end }}" } },
-        { "type": "text", "props": { "text": "{{ .props.q.status }}" }, "style": { "truncate": 3, "font_family": "{{ .settings.quest_journal.font }}", "font_size": 15, "italic": true, "line_height": 1.35, "color": "{{ if .props.q.status_you then \"@warning\" else \"@text_muted\" end }}" } }
+        { "type": "DropLine", "props": { "key": "journal:{{ .props.q.id }}" }, "if": ".app.drag.kind != \"chat\"" },
+        {
+          "type": "row",
+          "style": { "align": "center", "gap": 8 },
+          "children": [
+            {
+              "type": "text",
+              "props": { "text": "{{ .props.q.name }}" },
+              "style": { "truncate": true, "font_family": "{{ .settings.quest_journal.label_font }}", "font_size": 16.5, "font_weight": "medium", "color": "{{ if .props.q.is_main then \"@text\" else \"@text_muted\" end }}", "grow": 1, "min_width": 0 }
+            },
+            {
+              "if": ".props.q.source != \"chat\"",
+              "type": "IconButton",
+              "id": "quest-log-button",
+              "props": { "icon": "scroll-text", "size": 22, "icon_size": 14, "tooltip": "Read the quest log", "do": { "do": "questlog.open", "id": "{{ .props.q.id }}", "log": true } }
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "props": { "text": "{{ .props.q.subtitle // .props.q.what // \"\" }}" },
+          "style": { "font_family": "{{ .settings.quest_journal.font }}", "font_size": 14, "line_height": 1.35, "color": "@text_muted" }
+        },
+        { "type": "JournalBar", "props": { "q": "{{ .props.q }}" } },
+        {
+          "if": ".data.questlog.quest.id == .props.q.id",
+          "type": "box",
+          "style": { "position": "absolute", "left": 0, "top": 0, "bottom": 0, "width": 3, "background": "{{ .settings.quest_journal.trim }}" }
+        }
       ]
     },
 
@@ -2848,16 +3003,20 @@
       "children": [
         {
           "type": "row",
-          "style": { "align": "center", "gap": 12, "padding": [4, 18, 10, 18] },
+          "style": { "align": "center", "gap": 12, "padding": [2, 18, 7, 18] },
           "children": [
-            { "type": "box", "style": { "grow": 1, "height": 1, "background": "#e9e6df26" } },
-            { "type": "text", "props": { "text": "QUESTS" }, "style": { "font_family": "{{ .settings.quest_journal.label_font }}", "font_size": 25 } },
-            { "type": "box", "style": { "grow": 1, "height": 1, "background": "#e9e6df26" } }
+            { "type": "box", "style": { "grow": 1, "height": 1, "background": "{{ .settings.quest_journal.trim }}", "opacity": 0.35 } },
+            {
+              "type": "text",
+              "props": { "text": "QUESTS" },
+              "style": { "font_family": "{{ .settings.quest_journal.label_font }}", "font_size": 22, "color": "{{ .settings.quest_journal.trim }}" }
+            },
+            { "type": "box", "style": { "grow": 1, "height": 1, "background": "{{ .settings.quest_journal.trim }}", "opacity": 0.35 } }
           ]
         },
         {
           "type": "row",
-          "style": { "justify": "center", "gap": 20, "padding": [2, 0, 8, 0] },
+          "style": { "justify": "center", "gap": 20, "padding": [0, 0, 5, 0] },
           "children": [
             {
               "for": "[\"untracked\", \"tracking\", \"completed\"]",
@@ -2868,8 +3027,12 @@
               "style": { "align": "center", "gap": 4, "cursor": "pointer" },
               "on": { "click": { "do": "questlog.tab", "tab": "{{ .tab }}" } },
               "children": [
-                { "type": "text", "props": { "text": "{{ .tab | ascii_upcase }}" }, "style": { "font_family": "{{ .settings.quest_journal.label_font }}", "font_size": 13.5, "color": "{{ if .data.questlog.tab == .tab then \"@text\" else \"@text_faint\" end }}" } },
-                { "type": "box", "style": { "width": 34, "height": 1, "background": "{{ if .data.questlog.tab == .tab then \"@text\" else \"transparent\" end }}" } }
+                {
+                  "type": "text",
+                  "props": { "text": "{{ .tab | ascii_upcase }}" },
+                  "style": { "font_family": "{{ .settings.quest_journal.label_font }}", "font_size": 13.5, "color": "{{ if .data.questlog.tab == .tab then \"@text\" else \"@text_faint\" end }}" }
+                },
+                { "type": "box", "style": { "height": 2 }, "children": [{ "if": ".data.questlog.tab == .tab", "type": "JournalUnderline" }] }
               ]
             }
           ]
@@ -2879,7 +3042,12 @@
           "type": "scroll",
           "style": { "grow": 1, "min_height": 0 },
           "children": [
-            { "if": ".data.questlog.empty", "type": "text", "props": { "text": "{{ .data.questlog.empty_text }}" }, "style": { "font_family": "{{ .settings.quest_journal.font }}", "italic": true, "font_size": 15, "color": "@text_muted", "text_align": "center", "padding": [24, 20] } },
+            {
+              "if": ".data.questlog.empty",
+              "type": "text",
+              "props": { "text": "{{ .data.questlog.empty_text }}" },
+              "style": { "font_family": "{{ .settings.quest_journal.font }}", "italic": false, "font_size": 14, "color": "@text_muted", "text_align": "center", "padding": [24, 20] }
+            },
             { "if": ".data.questlog.mains | length > 0", "type": "box", "style": { "padding": [2, 14, 0, 14] }, "children": [{ "type": "JournalRule", "props": { "text": "MAIN STORY" } }] },
             { "for": ".data.questlog.mains", "as": "q", "key": ".q.id", "type": "JournalRow", "props": { "q": "{{ .q }}" } },
             { "if": ".data.questlog.sides | length > 0", "type": "box", "style": { "padding": [2, 14, 0, 14] }, "children": [{ "type": "JournalRule", "props": { "text": "SIDEQUESTS" } }] },
@@ -2897,86 +3065,619 @@
       "on": { "click": { "do": "questlog.open_sub", "chat": "{{ .props.o.chat // \"\" }}", "path": "{{ .props.o.path // \"\" }}", "sub": "{{ .props.o.sub }}", "title": "{{ .props.o.title }}" } },
       "tooltip": "{{ if .props.q.virtual or .props.q.total > 1 then \"Click to open its chat · right-click for more\" else \"Click to open its chat\" end }}",
       "menu": [
-        { "if": "(.props.q.virtual | not) and .props.q.total > 1", "label": "Branch into its own quest", "icon": "git-branch", "do": { "do": "questlog.branch", "leg": "{{ .props.o.id }}", "parent": "{{ .props.q.id }}" } },
-        { "if": ".props.q.virtual", "label": "Merge back into its quest", "icon": "git-merge", "do": { "do": "questlog.branch", "leg": "{{ .props.o.id }}", "merge": true, "parent": "{{ .props.q.main_id }}" } }
+        {
+          "if": "(.props.q.virtual | not) and .props.q.total > 1",
+          "label": "Branch into its own quest",
+          "icon": "git-branch",
+          "do": { "do": "questlog.branch", "leg": "{{ .props.o.id }}", "parent": "{{ .props.q.id }}" }
+        },
+        {
+          "if": ".props.q.virtual",
+          "label": "Merge back into its quest",
+          "icon": "git-merge",
+          "do": { "do": "questlog.branch", "leg": "{{ .props.o.id }}", "merge": true, "parent": "{{ .props.q.main_id }}" }
+        }
       ],
       "children": [
-        { "type": "box", "style": { "width": 10, "height": 10, "margin": [6, 0, 0, 0], "shrink": 0, "border": 1, "border_color": "{{ if .props.o.state == \"done\" then \"@text_faint\" elif .props.o.state == \"yours\" then \"@warning\" else \"@text_muted\" end }}", "background": "{{ if .props.o.state == \"done\" then \"@text_faint\" elif .props.o.state == \"yours\" then \"@warning\" else \"transparent\" end }}" } },
+        {
+          "type": "box",
+          "style": {
+            "width": 10,
+            "height": 10,
+            "margin": [6, 0, 0, 0],
+            "shrink": 0,
+            "border": 1,
+            "border_color": "{{ if .props.o.state == \"done\" then \"@success\" elif .props.o.state == \"yours\" then \"@warning\" elif .props.o.state == \"active\" then \"@merged\" elif .props.o.state == \"broken\" then \"@danger\" else \"@text_muted\" end }}",
+            "background": "{{ if .props.o.state == \"done\" then \"@success\" elif .props.o.state == \"yours\" then \"@warning\" elif .props.o.state == \"active\" then \"@merged\" elif .props.o.state == \"broken\" then \"@danger\" else \"transparent\" end }}"
+          }
+        },
         {
           "type": "column",
           "style": { "grow": 1, "min_width": 0, "gap": 2 },
           "children": [
             { "type": "JournalText", "props": { "text": "{{ .props.o.title }}", "color": "{{ if .props.o.state == \"done\" then \"@text_muted\" else \"@text\" end }}" } },
-            { "type": "JournalText", "props": { "text": "{{ .props.o.line }}", "size": 14, "italic": true, "color": "{{ if .props.o.state == \"yours\" then \"@warning\" elif .props.o.state == \"done\" then \"@text_faint\" else \"@text_muted\" end }}" } }
+            {
+              "type": "JournalText",
+              "props": { "text": "{{ .props.o.line }}", "size": 13, "color": "{{ if .props.o.state == \"yours\" then \"@warning\" elif .props.o.state == \"active\" then \"@merged\" elif .props.o.state == \"broken\" then \"@danger\" else \"@text_muted\" end }}" }
+            }
           ]
         }
       ]
     },
 
-    "JournalPane": {
-      "about": "The opened quest over the chat pane: what it is, what's happened, what's next, its sub-quests and its whole log by day. Esc closes it.",
-      "if": ".settings.quest_journal.enabled == true and .data.questlog.has_data and .data.questlog.is_open and .state.quest_pane_open == true",
-      "type": "column",
-      "occlude": true,
-      "style": { "position": "absolute", "top": 0, "bottom": 0, "right": 0, "left": "{{ if .state.sidebar_open then (if .settings.quest_journal.enabled == true and .data.questlog.has_data then ([.state.sidebar_width, .settings.quest_journal.min_width] | max) else .state.sidebar_width end) else 0 end }}", "background": "@window", "color": "@text" },
-      "animate": { "from": { "opacity": 0 }, "duration": 140 },
-      "children": [{ "type": "JournalPage", "props": { "q": "{{ .data.questlog.quest }}" } }]
+    "JournalUnderline": {
+      "about": "The mark under the chosen tab, in the quest list and in a quest's header.",
+      "type": "box",
+      "style": { "width": 34, "height": 2, "background": "{{ .settings.quest_journal.trim }}" }
+    },
+
+    "JournalToggle": {
+      "about": "A quest's two views of one pane, as tabs: its main chat or its quest log. Shows for a quest's chats, and each keeps its own choice (state.quest_view). props: chat.",
+      "if": ".settings.quest_journal.enabled == true and .data.questlog.strips[.data.questlog.of[(.props.chat // \"\")] // \"\"] != null",
+      "id": "quest-view",
+      "type": "row",
+      "style": { "height": "full", "shrink": 0, "align": "stretch" },
+      "children": [
+        {
+          "id": "quest-view-chat",
+          "type": "row",
+          "style": {
+            "position": "relative",
+            "height": "full",
+            "padding": [0, 9],
+            "align": "center",
+            "cursor": "pointer",
+            "color": "{{ if .data.questlog.pages[.state.quest_view[(.props.chat // \"\")] // \"\"] == null then \"@text\" else \"@text_faint\" end }}",
+            "hover": { "color": "@text" }
+          },
+          "on": { "click": { "do": "questlog.view", "chat": "{{ .props.chat }}" } },
+          "children": [
+            {
+              "type": "text",
+              "props": { "text": "Chat" },
+              "style": { "font_family": "{{ .settings.quest_journal.font }}", "font_size": 13.5, "font_weight": "{{ if .data.questlog.pages[.state.quest_view[(.props.chat // \"\")] // \"\"] == null then \"semibold\" else \"normal\" end }}" }
+            },
+            {
+              "if": ".data.questlog.pages[.state.quest_view[(.props.chat // \"\")] // \"\"] == null",
+              "type": "column",
+              "motion": false,
+              "style": { "position": "absolute", "left": 0, "right": 0, "bottom": 4, "align": "center" },
+              "children": [{ "type": "JournalUnderline" }]
+            }
+          ]
+        },
+        {
+          "id": "quest-view-log",
+          "type": "row",
+          "style": {
+            "position": "relative",
+            "height": "full",
+            "padding": [0, 9],
+            "align": "center",
+            "cursor": "pointer",
+            "color": "{{ if .data.questlog.pages[.state.quest_view[(.props.chat // \"\")] // \"\"] != null then \"@text\" else \"@text_faint\" end }}",
+            "hover": { "color": "@text" }
+          },
+          "on": { "click": { "do": "questlog.view", "chat": "{{ .props.chat }}", "quest": "{{ .state.quest_view[(.props.chat // \"\")] // .data.questlog.of[(.props.chat // \"\")] }}" } },
+          "children": [
+            {
+              "type": "text",
+              "props": { "text": "Quest log" },
+              "style": { "font_family": "{{ .settings.quest_journal.font }}", "font_size": 13.5, "font_weight": "{{ if .data.questlog.pages[.state.quest_view[(.props.chat // \"\")] // \"\"] != null then \"semibold\" else \"normal\" end }}" }
+            },
+            {
+              "if": ".data.questlog.pages[.state.quest_view[(.props.chat // \"\")] // \"\"] != null",
+              "type": "column",
+              "motion": false,
+              "style": { "position": "absolute", "left": 0, "right": 0, "bottom": 4, "align": "center" },
+              "children": [{ "type": "JournalUnderline" }]
+            }
+          ]
+        }
+      ]
+    },
+
+    "JournalTabs": {
+      "about": "The row under a quest's header: its open chats as tabs (one menu when the pane is narrow), + for a new chat in the quest, its closed chats under the clock, and the worktree the chat on screen works in. props: chat, tile? (tile id; none: the single chat view), w? (the pane's width).",
+      "if": ".settings.quest_journal.enabled == true and .data.questlog.strips[.data.questlog.of[(.props.chat // \"\")] // \"\"] != null",
+      "id": "quest-tabs",
+      "type": "row",
+      "style": { "height": "full", "grow": 1, "min_width": 0, "align": "stretch" },
+      "children": [
+        {
+          "if": ".data.questlog.pages[.state.quest_view[(.props.chat // \"\")] // \"\"] == null and (((((.props.chat // \"\") as $me | .data.questlog.strips[.data.questlog.of[(.props.chat // \"\")] // \"\"].tabs // [] | map(select(.open or .id == $me))) | length) as $n | $n > 1 and (.props.w // 1100) < 130 + $n * 150) | not)",
+          "id": "quest-tabs-scroll",
+          "type": "scroll",
+          "props": { "axis": "x", "handle": "quest_tabs:{{ (.props.tile // \"\") }}" },
+          "style": { "direction": "row", "align": "stretch", "basis": "auto", "shrink": 1, "min_width": 0 },
+          "children": [
+            {
+              "for": "((.props.chat // \"\") as $me | .data.questlog.strips[.data.questlog.of[(.props.chat // \"\")] // \"\"].tabs // [] | map(select(.open or .id == $me)))",
+              "as": "c",
+              "key": ".c.id",
+              "id": "quest-tab",
+              "type": "row",
+              "style": {
+                "position": "relative",
+                "gap": 5,
+                "padding": [0, 4, 0, 8],
+                "align": "center",
+                "font_size": 12,
+                "cursor": "pointer",
+                "shrink": 0,
+                "color": "{{ if .c.id == .props.chat then \"@text\" else \"@age\" end }}",
+                "hover": { "color": "@text" }
+              },
+              "tooltip": "{{ .c.name }} · {{ .c.worktree }} · {{ .hosts[.c.host].label // .c.host }} · {{ .c.state }}",
+              "drag": { "kind": "chat", "value": "{{ .c.id }}", "label": "{{ .c.name }}" },
+              "drop_key": "qtab:{{ .c.id }}",
+              "drop_zones": "edges_x",
+              "on": {
+                "click": {
+                  "do": "if",
+                  "cond": "{{ (.props.tile // \"\") != \"\" }}",
+                  "then": { "do": "tiles.switch_chat", "id": "{{ .props.tile }}", "chat": "{{ .c.id }}" },
+                  "else": { "do": "chat.show", "chat": "{{ .c.id }}" }
+                },
+                "drop_item": { "accept": "chat", "valid": ".dragged != .c.id", "do": { "do": "questlog.move_tab", "target": "{{ .c.id }}" } }
+              },
+              "menu": [
+                { "if": "(.props.tile // \"\") != \"\"", "label": "Open in its own tile", "icon": "layout-grid", "do": { "do": "tiles.open", "chat": "{{ .c.id }}" } },
+                { "label": "Fork chat", "icon": "git-fork", "do": { "do": "chat.fork", "chat": "{{ .c.id }}" } },
+                {
+                  "if": "(.agents[.c.agent].skip_permissions_args // [] | length) > 0",
+                  "label": "Skip permissions (turbo)",
+                  "checked": ".c.skip_permissions == true",
+                  "do": { "do": "chat.skip_permissions", "chat": "{{ .c.id }}" }
+                },
+                { "label": "Rename…", "icon": "pencil", "do": { "do": "chat.rename", "chat": "{{ .c.id }}" } },
+                {
+                  "label": "Move to quest…",
+                  "icon": "scroll-text",
+                  "if": ".settings.quest_journal.enabled == true and (.data.questlog.of[.c.id] // \"\") != \"*\" and .data.questlog.strips[.data.questlog.of[.c.id] // \"\"].main != .c.id",
+                  "items": [
+                    {
+                      "for": ".data.questlog.targets // []",
+                      "as": "mq",
+                      "label": "{{ .mq.name }}",
+                      "checked": ".data.questlog.of[.c.id] == .mq.id",
+                      "do": { "do": "questlog.move_chat", "chat": "{{ .c.id }}", "quest": "{{ .mq.id }}" }
+                    }
+                  ]
+                },
+                {
+                  "label": "Take out of this quest",
+                  "icon": "undo-2",
+                  "if": ".settings.quest_journal.enabled == true and .c.moved",
+                  "do": { "do": "questlog.move_chat", "chat": "{{ .c.id }}" }
+                },
+                { "separator": true },
+                {
+                  "label": "Close tab",
+                  "icon": "x",
+                  "do": {
+                    "do": "if",
+                    "cond": "{{ .c.state == \"working\" or .c.state == \"waiting\" }}",
+                    "then": {
+                      "do": "confirm",
+                      "title": "Stop “{{ .c.name }}”?",
+                      "text": "It's still working. Closing the tab stops its process; the chat stays under the clock to reopen later.",
+                      "confirm": "Stop and close",
+                      "cancel": "Keep it running",
+                      "then": { "do": "questlog.close_tab", "chat": "{{ .c.id }}" }
+                    },
+                    "else": { "do": "questlog.close_tab", "chat": "{{ .c.id }}" }
+                  }
+                }
+              ],
+              "children": [
+                { "type": "DropLineX", "props": { "key": "qtab:{{ .c.id }}" } },
+                { "type": "HostIcon", "props": { "host": "{{ .c.host }}", "size": 11 } },
+                { "type": "AgentIcon", "props": { "agent": "{{ .c.agent }}", "size": 11 } },
+                { "type": "text", "props": { "text": "{{ .c.name }}" }, "style": { "max_width": 175, "min_width": 0, "truncate": true } },
+                { "if": ".c.state == \"working\"", "type": "spinner", "props": { "size": "xsmall" } },
+                { "if": ".c.state == \"waiting\"", "type": "icon", "props": { "name": "bell", "size": 11, "color": "@warning" } },
+                {
+                  "id": "quest-tab-close",
+                  "type": "box",
+                  "style": {
+                    "width": 16,
+                    "height": 16,
+                    "radius": 3,
+                    "align": "center",
+                    "justify": "center",
+                    "opacity": "{{ if .c.id == .props.chat then 0.85 else 0.4 end }}",
+                    "hover": { "background": "@hover", "opacity": 1 }
+                  },
+                  "tooltip": "Close tab (stops the chat)",
+                  "on": {
+                    "click": {
+                      "do": "if",
+                      "cond": "{{ .c.state == \"working\" or .c.state == \"waiting\" }}",
+                      "then": {
+                        "do": "confirm",
+                        "title": "Stop “{{ .c.name }}”?",
+                        "text": "It's still working. Closing the tab stops its process; the chat stays under the clock to reopen later.",
+                        "confirm": "Stop and close",
+                        "cancel": "Keep it running",
+                        "then": { "do": "questlog.close_tab", "chat": "{{ .c.id }}" }
+                      },
+                      "else": { "do": "questlog.close_tab", "chat": "{{ .c.id }}" }
+                    }
+                  },
+                  "children": [{ "type": "icon", "props": { "name": "x", "size": 10, "color": "@text_muted" } }]
+                },
+                {
+                  "if": ".c.id == .props.chat and (((.props.chat // \"\") as $me | .data.questlog.strips[.data.questlog.of[(.props.chat // \"\")] // \"\"].tabs // [] | map(select(.open or .id == $me))) | length) > 1",
+                  "type": "box",
+                  "motion": false,
+                  "style": { "position": "absolute", "left": 8, "right": 8, "bottom": 0, "height": 1, "background": "@accent" }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "if": ".data.questlog.pages[.state.quest_view[(.props.chat // \"\")] // \"\"] == null and ((((.props.chat // \"\") as $me | .data.questlog.strips[.data.questlog.of[(.props.chat // \"\")] // \"\"].tabs // [] | map(select(.open or .id == $me))) | length) as $n | $n > 1 and (.props.w // 1100) < 130 + $n * 150)",
+          "id": "quest-tabs-menu",
+          "type": "row",
+          "style": { "gap": 5, "padding": [0, 6], "align": "center", "font_size": 12, "cursor": "pointer", "shrink": 1, "min_width": 0, "color": "@text", "hover": { "background": "@hover" } },
+          "tooltip": "This quest's chats",
+          "menu_on": "click",
+          "menu": [
+            {
+              "for": "((.props.chat // \"\") as $me | .data.questlog.strips[.data.questlog.of[(.props.chat // \"\")] // \"\"].tabs // [] | map(select(.open or .id == $me)))",
+              "as": "c",
+              "label": "{{ .c.name }}  ({{ .c.worktree }})",
+              "checked": ".c.id == .props.chat",
+              "do": {
+                "do": "if",
+                "cond": "{{ (.props.tile // \"\") != \"\" }}",
+                "then": { "do": "tiles.switch_chat", "id": "{{ .props.tile }}", "chat": "{{ .c.id }}" },
+                "else": { "do": "chat.show", "chat": "{{ .c.id }}" }
+              }
+            },
+            { "separator": true },
+            {
+              "for": "((.props.chat // \"\") as $me | .data.questlog.strips[.data.questlog.of[(.props.chat // \"\")] // \"\"].tabs // [] | map(select(.id == $me)))",
+              "as": "c",
+              "label": "Close “{{ .c.name }}”",
+              "icon": "x",
+              "do": {
+                "do": "if",
+                "cond": "{{ .c.state == \"working\" or .c.state == \"waiting\" }}",
+                "then": {
+                  "do": "confirm",
+                  "title": "Stop “{{ .c.name }}”?",
+                  "text": "It's still working. Closing the tab stops its process; the chat stays under the clock to reopen later.",
+                  "confirm": "Stop and close",
+                  "cancel": "Keep it running",
+                  "then": { "do": "questlog.close_tab", "chat": "{{ .c.id }}" }
+                },
+                "else": { "do": "questlog.close_tab", "chat": "{{ .c.id }}" }
+              }
+            }
+          ],
+          "children": [
+            {
+              "for": "((.props.chat // \"\") as $me | .data.questlog.strips[.data.questlog.of[(.props.chat // \"\")] // \"\"].tabs // [] | map(select(.id == $me)))",
+              "as": "c",
+              "key": ".c.id",
+              "type": "row",
+              "style": { "gap": 5, "align": "center", "min_width": 0, "shrink": 1 },
+              "children": [
+                { "type": "HostIcon", "props": { "host": "{{ .c.host }}", "size": 11 } },
+                { "type": "AgentIcon", "props": { "agent": "{{ .c.agent }}", "size": 11 } },
+                { "type": "text", "props": { "text": "{{ .c.name }}" }, "style": { "max_width": 175, "min_width": 0, "truncate": true } },
+                { "if": ".c.state == \"working\"", "type": "spinner", "props": { "size": "xsmall" } },
+                { "if": ".c.state == \"waiting\"", "type": "icon", "props": { "name": "bell", "size": 11, "color": "@warning" } }
+              ]
+            },
+            {
+              "type": "text",
+              "props": { "text": "{{ ((.props.chat // \"\") as $me | .data.questlog.strips[.data.questlog.of[(.props.chat // \"\")] // \"\"].tabs // [] | map(select(.open or .id == $me))) | length }}" },
+              "style": { "font_size": 10.5, "color": "@text_muted", "shrink": 0 }
+            },
+            { "type": "icon", "props": { "name": "chevron-down", "size": 10 } }
+          ]
+        },
+        {
+          "if": ".data.questlog.pages[.state.quest_view[(.props.chat // \"\")] // \"\"] == null",
+          "type": "row",
+          "style": { "align": "center", "shrink": 0, "padding": [0, 2] },
+          "children": [
+            {
+              "id": "quest-chat-new",
+              "type": "row",
+              "style": {
+                "height": 20,
+                "align": "center",
+                "shrink": 0,
+                "radius": 4,
+                "color": "@text_muted",
+                "cursor": "pointer",
+                "hover": { "color": "@text", "background": "@hover" },
+                "padding": [0, 5]
+              },
+              "tooltip": "New chat in this quest",
+              "on": { "click": { "do": "questlog.new_chat", "quest": "{{ .data.questlog.strips[.data.questlog.of[(.props.chat // \"\")] // \"\"].id }}", "tile": "{{ (.props.tile // \"\") }}" } },
+              "menu": [
+                {
+                  "for": ".agents | to_entries | map(select((.value.models // [] | length) > 0))",
+                  "as": "a",
+                  "label": "{{ .a.value.name // .a.key }}",
+                  "icon": "{{ .a.value.icon // \"bot\" }}",
+                  "items": [
+                    {
+                      "for": ".a.value.models",
+                      "as": "m",
+                      "label": "{{ .m.label // .m.id }}",
+                      "checked": "(.state.last_chat_agent // \"\") == .a.key and (.state.last_chat_model // \"\") == .m.id",
+                      "do": { "do": "questlog.new_chat", "quest": "{{ .data.questlog.strips[.data.questlog.of[(.props.chat // \"\")] // \"\"].id }}", "tile": "{{ (.props.tile // \"\") }}", "agent": "{{ .a.key }}", "model": "{{ .m.id }}" }
+                    },
+                    { "separator": true },
+                    {
+                      "label": "Default model",
+                      "checked": "(.state.last_chat_agent // \"\") == .a.key and (.state.last_chat_model // \"\") == \"\"",
+                      "do": { "do": "questlog.new_chat", "quest": "{{ .data.questlog.strips[.data.questlog.of[(.props.chat // \"\")] // \"\"].id }}", "tile": "{{ (.props.tile // \"\") }}", "agent": "{{ .a.key }}" }
+                    }
+                  ]
+                }
+              ],
+              "children": [{ "type": "icon", "props": { "name": "plus", "size": 12 } }]
+            },
+            {
+              "id": "quest-chat-new-menu",
+              "type": "row",
+              "style": {
+                "height": 20,
+                "align": "center",
+                "shrink": 0,
+                "radius": 4,
+                "color": "@text_muted",
+                "cursor": "pointer",
+                "hover": { "color": "@text", "background": "@hover" },
+                "padding": [0, 3]
+              },
+              "tooltip": "New chat with provider / model…",
+              "menu_on": "click",
+              "menu": [
+                {
+                  "for": ".agents | to_entries | map(select((.value.models // [] | length) > 0))",
+                  "as": "a",
+                  "label": "{{ .a.value.name // .a.key }}",
+                  "icon": "{{ .a.value.icon // \"bot\" }}",
+                  "items": [
+                    {
+                      "for": ".a.value.models",
+                      "as": "m",
+                      "label": "{{ .m.label // .m.id }}",
+                      "checked": "(.state.last_chat_agent // \"\") == .a.key and (.state.last_chat_model // \"\") == .m.id",
+                      "do": { "do": "questlog.new_chat", "quest": "{{ .data.questlog.strips[.data.questlog.of[(.props.chat // \"\")] // \"\"].id }}", "tile": "{{ (.props.tile // \"\") }}", "agent": "{{ .a.key }}", "model": "{{ .m.id }}" }
+                    },
+                    { "separator": true },
+                    {
+                      "label": "Default model",
+                      "checked": "(.state.last_chat_agent // \"\") == .a.key and (.state.last_chat_model // \"\") == \"\"",
+                      "do": { "do": "questlog.new_chat", "quest": "{{ .data.questlog.strips[.data.questlog.of[(.props.chat // \"\")] // \"\"].id }}", "tile": "{{ (.props.tile // \"\") }}", "agent": "{{ .a.key }}" }
+                    }
+                  ]
+                }
+              ],
+              "children": [{ "type": "icon", "props": { "name": "chevron-down", "size": 10 } }]
+            }
+          ]
+        },
+        { "type": "spacer" },
+        {
+          "if": ".data.questlog.pages[.state.quest_view[(.props.chat // \"\")] // \"\"] == null and (.data.questlog.strips[.data.questlog.of[(.props.chat // \"\")] // \"\"].closed_count // 0) > 0",
+          "type": "row",
+          "style": { "position": "relative", "align": "center", "shrink": 0 },
+          "children": [
+            {
+              "id": "quest-chat-closed",
+              "type": "row",
+              "style": {
+                "height": 20,
+                "align": "center",
+                "shrink": 0,
+                "radius": 4,
+                "color": "@text_muted",
+                "cursor": "pointer",
+                "hover": { "color": "@text", "background": "@hover" },
+                "padding": [0, 5],
+                "gap": 3,
+                "font_size": 11
+              },
+              "tooltip": "Closed chats in this quest",
+              "on": {
+                "click": [
+                  { "do": "state.set", "key": "quest_closed_open", "value": "{{ (.props.tile // \"\") | if . == \"\" then \"single\" else . end }}" },
+                  { "do": "state.set", "key": "chat_history_query", "value": "" }
+                ]
+              },
+              "children": [
+                { "type": "icon", "props": { "name": "clock", "size": 11 } },
+                { "type": "text", "props": { "text": "{{ .data.questlog.strips[.data.questlog.of[(.props.chat // \"\")] // \"\"].closed_count }}" } }
+              ]
+            },
+            {
+              "if": ".state.quest_closed_open == ((.props.tile // \"\") | if . == \"\" then \"single\" else . end)",
+              "type": "ClosedChats",
+              "props": { "chats": "{{ .data.questlog.strips[.data.questlog.of[(.props.chat // \"\")] // \"\"].closed }}", "key": "quest_closed_open", "tile": "{{ (.props.tile // \"\") }}" }
+            }
+          ]
+        },
+        {
+          "if": ".data.questlog.pages[.state.quest_view[(.props.chat // \"\")] // \"\"] == null and (.props.tile // \"\") == \"\"",
+          "for": "((.props.chat // \"\") as $me | .data.questlog.strips[.data.questlog.of[(.props.chat // \"\")] // \"\"].tabs // [] | map(select(.id == $me)))",
+          "as": "c",
+          "key": ".c.id",
+          "id": "quest-worktree",
+          "type": "row",
+          "style": { "gap": 4, "padding": [0, 6], "align": "center", "shrink": 1, "min_width": 0, "font_size": 11, "color": "@text_faint" },
+          "tooltip": "This chat works in {{ .c.worktree }} on {{ .hosts[.c.host].label // .c.host }}. Changes and Terminal show that worktree.",
+          "children": [
+            { "type": "icon", "props": { "name": "git-branch", "size": 10 } },
+            { "type": "text", "props": { "text": "{{ .c.worktree }}" }, "style": { "max_width": "{{ if (.props.w // 9999) < 560 then 70 else 170 end }}", "min_width": 0, "truncate": true } }
+          ]
+        }
+      ]
+    },
+
+    "JournalMetaButton": {
+      "about": "Beside the designer button while the quest journal is on: goes to the Meta Main chat, the one over every quest. A dot when it's waiting on you.",
+      "if": ".settings.quest_journal.enabled == true",
+      "type": "box",
+      "style": {
+        "position": "relative",
+        "width": 26,
+        "height": 26,
+        "shrink": 0,
+        "radius": 6,
+        "align": "center",
+        "justify": "center",
+        "cursor": "pointer",
+        "background": "{{ if .data.quest.meta_chat_selected then \"@selection\" else \"transparent\" end }}",
+        "hover": { "background": "@hover" },
+        "active": { "opacity": 0.7 }
+      },
+      "tooltip": "Open your main chat",
+      "on": { "click": "quest.open_meta" },
+      "children": [
+        { "type": "icon", "props": { "name": "messages-square", "size": 15, "color": "{{ if .data.quest.meta_chat_selected then \"@text\" else \"@text_muted\" end }}" } },
+        {
+          "if": ".data.quest.meta_chat_state == \"waiting\"",
+          "type": "box",
+          "style": { "position": "absolute", "top": 3, "right": 3, "width": 6, "height": 6, "radius": 3, "background": "@warning" }
+        }
+      ]
+    },
+
+    "JournalSky": {
+      "about": "A few faint stars at the edge of a pane while the quest journal is on, clear of its text. Goes first in a `position: relative` node.",
+      "if": ".settings.quest_journal.enabled == true",
+      "type": "box",
+      "region": true,
+      "motion": false,
+      "style": { "position": "absolute", "top": 0, "right": 0, "width": 400, "height": 400, "opacity": 0.4 },
+      "children": [{ "type": "icon", "props": { "name": "journal-stars", "size": 400, "color": "#c9d2ff" } }]
     },
 
     "JournalPage": {
-      "about": "A quest's page, inside JournalPane. props: q.",
+      "about": "A quest's log, in place of its chat: how far along it is, what's happened, what's next, its sub-quests and its whole log by day. props: q.",
       "type": "column",
-      "style": { "grow": 1, "min_height": 0 },
+      "style": { "grow": 1, "min_height": 0, "position": "relative" },
       "children": [
         {
           "type": "scroll",
           "id": "quest-page",
-          "style": { "grow": 1, "min_height": 0, "align": "center", "padding": [52, 40, 40, 40] },
+          "style": { "grow": 1, "min_height": 0, "align": "center", "padding": [26, 32, 36, 32] },
           "children": [
             {
               "type": "column",
-              "style": { "width": "full", "max_width": 760, "gap": 18 },
+              "style": { "width": "full", "max_width": 760, "gap": 14 },
               "children": [
+                { "type": "JournalText", "props": { "text": "{{ .props.q.name }}", "size": 27 } },
+                { "type": "JournalBar", "props": { "q": "{{ .props.q }}" } },
+                { "if": ".props.q.what != \"\"", "type": "JournalText", "props": { "text": "{{ .props.q.what }}", "size": 15.5 } },
                 {
-                  "type": "row",
-                  "style": { "align": "end", "gap": 20 },
-                  "children": [
-                    { "type": "JournalText", "props": { "text": "{{ .props.q.name }}", "size": 32 } },
-                    { "type": "text", "id": "quest-open-chat", "props": { "text": "Open chat" }, "style": { "shrink": 0, "font_family": "{{ .settings.quest_journal.font }}", "font_size": 16, "color": "@accent", "cursor": "pointer", "text_decoration": "underline", "hover": { "color": "@text" } }, "tooltip": "Go to this quest's main chat", "on": { "click": { "do": "questlog.open", "id": "{{ .props.q.id }}" } } },
-                    { "type": "text", "id": "quest-close", "props": { "text": "Close" }, "style": { "shrink": 0, "font_family": "{{ .settings.quest_journal.font }}", "font_size": 16, "color": "@accent", "cursor": "pointer", "text_decoration": "underline", "hover": { "color": "@text" } }, "tooltip": "Back to the chat  Esc", "on": { "click": { "do": "state.set", "key": "quest_pane_open", "value": false } } }
-                  ]
+                  "type": "JournalText",
+                  "props": { "text": "{{ .props.q.status }}", "size": 15.5, "color": "{{ if .props.q.status_you then \"@warning\" elif .props.q.completed then \"@success\" elif .props.q.bar.state == \"broken\" then \"@danger\" elif any(.props.q.objectives[]?; .state == \"active\") then \"@merged\" else \"@text_muted\" end }}" }
                 },
-                { "if": ".props.q.what != \"\"", "type": "JournalText", "props": { "text": "{{ .props.q.what }}", "size": 17 } },
-                { "type": "JournalText", "props": { "text": "{{ .props.q.status }}", "size": 17, "italic": true, "color": "{{ if .props.q.status_you then \"@warning\" else \"@text_muted\" end }}" } },
                 {
                   "type": "row",
-                  "style": { "gap": 32, "align": "start" },
+                  "style": { "gap": 24, "align": "start", "wrap": true },
                   "children": [
                     {
                       "type": "column",
-                      "style": { "grow": 1, "basis": 0, "min_width": 0, "gap": 6 },
+                      "style": { "grow": 1, "basis": 260, "min_width": 0, "gap": 6 },
                       "children": [
                         { "type": "JournalRule", "props": { "text": "WHAT'S HAPPENED" } },
-                        { "if": ".props.q.has_done | not", "type": "JournalText", "props": { "text": "Nothing finished yet.", "italic": true, "color": "@text_muted" } },
+                        { "if": ".props.q.has_done | not", "type": "JournalText", "props": { "text": "Nothing finished yet.", "color": "@text_muted" } },
                         {
-                          "for": ".props.q.done_list", "as": "d", "key": ".d", "type": "row", "style": { "gap": 8, "align": "start" },
+                          "for": ".props.q.done_items // .props.q.done_list",
+                          "as": "d",
+                          "key": ".d | tostring",
+                          "type": "row",
+                          "style": { "gap": 8, "align": "start", "padding": [0, 0, 3, 0] },
                           "children": [
-                            { "type": "text", "props": { "text": "✓" }, "style": { "font_size": 12, "color": "@success", "padding": [3, 0, 0, 0] } },
-                            { "type": "JournalText", "props": { "text": "{{ .d }}" } }
+                            { "type": "text", "props": { "text": "✓" }, "style": { "font_size": 14, "color": "@success", "padding": [0, 0, 0, 0], "shrink": 0, "line_height": 1.35 } },
+                            {
+                              "type": "column",
+                              "style": { "grow": 1, "min_width": 0, "gap": 1 },
+                              "children": [
+                                {
+                                  "if": "(.d.title? // \"\") != \"\"",
+                                  "type": "text",
+                                  "props": { "text": "{{ (.d.title? // \"\") }}" },
+                                  "style": { "font_family": "{{ .settings.quest_journal.font }}", "font_size": 14.5, "line_height": 1.35, "color": "@text", "font_weight": "medium" }
+                                },
+                                {
+                                  "if": "(.d.title? // \"\") != \"\"",
+                                  "type": "text",
+                                  "props": { "text": "{{ (.d.text? // .d) }}" },
+                                  "style": { "font_family": "{{ .settings.quest_journal.font }}", "font_size": 13, "line_height": 1.35, "color": "@text_muted" }
+                                },
+                                {
+                                  "if": "(.d.title? // \"\") == \"\"",
+                                  "type": "text",
+                                  "props": { "text": "{{ (.d.text? // .d) }}" },
+                                  "style": { "font_family": "{{ .settings.quest_journal.font }}", "font_size": 14.5, "line_height": 1.35, "color": "@text" }
+                                }
+                              ]
+                            }
                           ]
                         }
                       ]
                     },
                     {
                       "type": "column",
-                      "style": { "grow": 1, "basis": 0, "min_width": 0, "gap": 6 },
+                      "style": { "grow": 1, "basis": 260, "min_width": 0, "gap": 6 },
                       "children": [
                         { "type": "JournalRule", "props": { "text": "WHAT'S NEXT" } },
                         {
-                          "for": ".props.q.next_list", "as": "n", "key": ".n", "type": "row", "style": { "gap": 8, "align": "start" },
+                          "for": ".props.q.next_items // .props.q.next_list",
+                          "as": "n",
+                          "key": ".n | tostring",
+                          "type": "row",
+                          "style": { "gap": 8, "align": "start", "padding": [0, 0, 3, 0] },
                           "children": [
-                            { "type": "text", "props": { "text": "›" }, "style": { "font_size": 16, "color": "{{ if (.n | startswith(\"You \")) or (.n | contains(\"for you\")) then \"@warning\" else \"@text\" end }}" } },
-                            { "type": "JournalText", "props": { "text": "{{ .n }}", "color": "{{ if (.n | startswith(\"You \")) or (.n | contains(\"for you\")) then \"@warning\" else \"@text\" end }}" } }
+                            {
+                              "type": "text",
+                              "props": { "text": "›" },
+                              "style": {
+                                "font_size": 14,
+                                "color": "{{ if ((.n.text? // .n) | startswith(\"You \")) or ((.n.text? // .n) | contains(\"for you\")) then \"@warning\" else \"@text\" end }}",
+                                "line_height": 1.35,
+                                "shrink": 0,
+                                "padding": [0, 0, 0, 0]
+                              }
+                            },
+                            {
+                              "type": "column",
+                              "style": { "grow": 1, "min_width": 0, "gap": 1 },
+                              "children": [
+                                {
+                                  "if": "(.n.title? // \"\") != \"\"",
+                                  "type": "text",
+                                  "props": { "text": "{{ (.n.title? // \"\") }}" },
+                                  "style": { "font_family": "{{ .settings.quest_journal.font }}", "font_size": 14.5, "line_height": 1.35, "color": "@text", "font_weight": "medium" }
+                                },
+                                {
+                                  "if": "(.n.title? // \"\") != \"\"",
+                                  "type": "text",
+                                  "props": { "text": "{{ (.n.text? // .n) }}" },
+                                  "style": { "font_family": "{{ .settings.quest_journal.font }}", "font_size": 13, "line_height": 1.35, "color": "@text_muted" }
+                                },
+                                {
+                                  "if": "(.n.title? // \"\") == \"\"",
+                                  "type": "text",
+                                  "props": { "text": "{{ (.n.text? // .n) }}" },
+                                  "style": { "font_family": "{{ .settings.quest_journal.font }}", "font_size": 14.5, "line_height": 1.35, "color": "@text" }
+                                }
+                              ]
+                            }
                           ]
                         },
                         { "if": ".props.q.has_reward", "type": "JournalRule", "props": { "text": "REWARD" } },
@@ -2991,20 +3692,63 @@
                   "children": [
                     { "type": "JournalRule", "props": { "text": "SUB-QUESTS" } },
                     { "for": ".props.q.objectives", "as": "o", "key": ".o.id", "type": "JournalSub", "props": { "o": "{{ .o }}", "q": "{{ .props.q }}" } },
-                    { "if": ".props.q.virtual | not", "type": "row", "style": { "padding": [6, 6] }, "children": [{ "type": "text", "id": "quest-add-sub", "props": { "text": "Add a sub-quest" }, "style": { "shrink": 0, "font_family": "{{ .settings.quest_journal.font }}", "font_size": 16, "color": "@accent", "cursor": "pointer", "text_decoration": "underline", "hover": { "color": "@text" } }, "tooltip": "Starts a new worktree and chat for it", "on": { "click": [{ "do": "state.set", "key": "quest_add_target", "value": "{{ .props.q.id }}" }, { "do": "form", "title": "Add a sub-quest", "fields": [{ "label": "Sub-quest name" }], "then": { "do": "questlog.add_sub", "name": "{{ .inputs[0] }}" } }] } }] }
+                    {
+                      "if": ".props.q.virtual | not",
+                      "type": "row",
+                      "style": { "padding": [6, 6] },
+                      "children": [
+                        {
+                          "type": "text",
+                          "id": "quest-add-sub",
+                          "props": { "text": "Add a sub-quest" },
+                          "style": {
+                            "shrink": 0,
+                            "font_family": "{{ .settings.quest_journal.font }}",
+                            "font_size": 14.5,
+                            "color": "{{ .settings.quest_journal.trim }}",
+                            "cursor": "pointer",
+                            "text_decoration": "underline",
+                            "hover": { "color": "@text" }
+                          },
+                          "tooltip": "Starts a new worktree and chat for it",
+                          "on": {
+                            "click": [
+                              { "do": "state.set", "key": "quest_add_target", "value": "{{ .props.q.id }}" },
+                              { "do": "form", "title": "Add a sub-quest", "fields": [{ "label": "Sub-quest name" }], "then": { "do": "questlog.add_sub", "name": "{{ .inputs[0] }}" } }
+                            ]
+                          }
+                        }
+                      ]
+                    }
                   ]
                 },
                 { "type": "JournalRule", "props": { "text": "QUEST LOG" } },
-                { "if": ".props.q.has_log | not", "type": "JournalText", "props": { "text": "Nothing written in the log yet.", "italic": true, "color": "@text_muted" } },
+                { "if": ".props.q.has_log | not", "type": "JournalText", "props": { "text": "Nothing written in the log yet.", "color": "@text_muted" } },
                 {
-                  "for": ".props.q.log_days", "as": "g", "key": ".g.day", "type": "column", "style": { "gap": 10, "padding": [4, 0, 8, 0] },
+                  "for": ".props.q.log_days",
+                  "as": "g",
+                  "key": ".g.day",
+                  "type": "column",
+                  "style": { "gap": 10, "padding": [4, 0, 8, 0] },
                   "children": [
-                    { "type": "text", "props": { "text": "{{ .g.day | ascii_upcase }}" }, "style": { "font_family": "{{ .settings.quest_journal.label_font }}", "font_size": 14, "color": "@text_faint" } },
                     {
-                      "for": ".g.items", "as": "e", "key": ".e.time + .e.text", "type": "row", "style": { "gap": 18, "align": "start" },
+                      "type": "text",
+                      "props": { "text": "{{ .g.day | ascii_upcase }}" },
+                      "style": { "font_family": "{{ .settings.quest_journal.label_font }}", "font_size": 13.5, "color": "@text_faint" }
+                    },
+                    {
+                      "for": ".g.items",
+                      "as": "e",
+                      "key": ".e.time + .e.text",
+                      "type": "row",
+                      "style": { "gap": 18, "align": "start" },
                       "children": [
-                        { "type": "text", "props": { "text": "{{ .e.time }}" }, "style": { "width": 72, "shrink": 0, "font_family": "{{ .settings.quest_journal.label_font }}", "font_size": 14, "color": "@text_faint", "padding": [2, 0, 0, 0] } },
-                        { "type": "JournalText", "props": { "text": "{{ .e.text }}", "size": 17 } }
+                        {
+                          "type": "text",
+                          "props": { "text": "{{ .e.time }}" },
+                          "style": { "width": 72, "shrink": 0, "font_family": "{{ .settings.quest_journal.label_font }}", "font_size": 13.5, "color": "@text_faint", "padding": [2, 0, 0, 0] }
+                        },
+                        { "type": "JournalText", "props": { "text": "{{ .e.text }}", "size": 15.5 } }
                       ]
                     }
                   ]
@@ -3778,9 +4522,9 @@
     // Dictation: start, or stop and put the words in; Esc while it listens throws the recording away.
     { "key": "cmd-shift-m", "if": ".selected.chat", "do": { "do": "dictation.toggle", "chat": "{{ .app.dictation.chat // .selected.chat.id }}" } },
     { "key": "escape", "if": ".app.dictation.state == \"recording\"", "do": "dictation.cancel" },
-    { "key": "escape", "if": ".settings.quest_journal.enabled == true and .state.quest_pane_open == true", "do": { "do": "state.set", "key": "quest_pane_open", "value": false } },
     { "key": "escape", "if": ".state.setup_step == \"tour\"", "do": { "do": "state.set", "key": "setup_step", "value": "done" } },
-    { "key": "cmd-w", "if": ".selected.chat", "do": { "do": "if", "cond": "{{ .selected.chat.state == \"working\" or .selected.chat.state == \"waiting\" }}", "then": { "do": "confirm", "title": "Stop “{{ .selected.chat.name }}”?", "text": "It's still working. Closing the tab stops its {{ .agents[.selected.chat.agent].name // \"agent\" }} process; the chat stays under the clock to reopen later.", "confirm": "Stop and close", "cancel": "Keep it running", "then": { "do": "chat.close", "chat": "{{ .selected.chat.id }}" } }, "else": { "do": "chat.close", "chat": "{{ .selected.chat.id }}" } } }
+    { "key": "cmd-w", "if": ".selected.chat and ((.settings.quest_journal.enabled == true and .data.questlog.strips[.data.questlog.of[.selected.chat.id // \"\"] // \"\"] != null) | not)", "do": { "do": "if", "cond": "{{ .selected.chat.state == \"working\" or .selected.chat.state == \"waiting\" }}", "then": { "do": "confirm", "title": "Stop “{{ .selected.chat.name }}”?", "text": "It's still working. Closing the tab stops its {{ .agents[.selected.chat.agent].name // \"agent\" }} process; the chat stays under the clock to reopen later.", "confirm": "Stop and close", "cancel": "Keep it running", "then": { "do": "chat.close", "chat": "{{ .selected.chat.id }}" } }, "else": { "do": "chat.close", "chat": "{{ .selected.chat.id }}" } } },
+    { "key": "cmd-w", "if": ".selected.chat and .settings.quest_journal.enabled == true and .data.questlog.strips[.data.questlog.of[.selected.chat.id // \"\"] // \"\"] != null", "do": { "do": "if", "cond": "{{ .selected.chat.state == \"working\" or .selected.chat.state == \"waiting\" }}", "then": { "do": "confirm", "title": "Stop “{{ .selected.chat.name }}”?", "text": "It's still working. Closing the tab stops its {{ .agents[.selected.chat.agent].name // \"agent\" }} process; the chat stays under the clock to reopen later.", "confirm": "Stop and close", "cancel": "Keep it running", "then": { "do": "questlog.close_tab", "chat": "{{ .selected.chat.id }}" } }, "else": { "do": "questlog.close_tab", "chat": "{{ .selected.chat.id }}" } } }
   ],
 
   "commands": [
@@ -4170,12 +4914,14 @@
     "select_order": "[.projects[].items[].path] + [.sections[] | select(.collapsed | not) | .items[].path]"
   },
 
-  // The quest journal: the sidebar lists all your work as quests, and clicking one opens its story over the
-  // chat. Off: projects and worktrees, as usual. The command palette has both ("Sidebar: …").
+  // The quest journal: the sidebar lists all your work as quests. Clicking one opens its main chat, with a
+  // toggle to its quest log in the same pane. Off: projects and worktrees, as usual. The command palette has both ("Sidebar: …").
   "quest_journal": {
     "enabled": false,
-    "font": "Baskerville",
-    "label_font": "Avenir Next Condensed",
+    "font": "@font_ui",
+    "label_font": "@font_ui",
+    // Headings, rules, links and the open quest.
+    "trim": "#d4c5a0",
     // The sidebar is at least this wide while the journal is on.
     "min_width": 420,
     "sidebar_color": "#0b0c0d",
@@ -4184,7 +4930,13 @@
       "font_ui": "Baskerville",
       "window": "#0e0f10", "card": "#16181a", "line": "#2c2f32",
       "text": "#ece9e2", "text_muted": "#bdb8af", "text_faint": "#948f87", "age": "#bdb8af",
-      "accent": "#cfc6b0", "warning": "#e2c27e", "success": "#a9a59e",
+      "accent": "#d4c5a0", "warning": "#e2c27e", "success": "#a9a59e", "claude": "#d4c5a0",
+      // Red is only for what broke: these would otherwise be red.
+      "on_accent": "#14110b", "alarm": "@warning", "confirm": "@accent", "on_confirm": "#14110b", "recording": "@warning", "spelling": "@text_faint", "notice": "@text_muted",
+      "menu": { "danger": "@text" },
+      // Around the selected tile.
+      "shadows": { "journal_lit": { "color": "#e6cf9a3a", "x": 0, "y": 0, "blur": 14, "spread": 0 } },
+      "drag_preview": { "border_color": "#d4c5a0" },
       "hover": "#1c1e20", "selection": "#232629", "selection_border": "#2c2f32",
       "pill": "#16181a", "pill_hover": "#1c1e20", "user_bubble": "#16181a", "code_bg": "#16181a",
       "composer": "#16181a", "waiting_bg": "#1c1e20", "tab_border": "#2c2f32", "tab_bg": "#16181a",
