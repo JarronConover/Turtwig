@@ -4597,6 +4597,9 @@
 
   // The built-in store_orders script: with <settings dir>/store.json ({"url", "token"}), picks up this box's
   // store checkouts and runs bin/store-checkout for them. false turns it off.
+  // Only you can set these (a template may not): "test_internet": true lets the test copies a checkout runs in reach the
+  // internet. "runner_repos": ["https://..."], in ~/.abox-runner/settings/settings.jsonc on a remote runner, names the
+  // private repos it may read with your git login; any order that names one can then read it.
   "store": { "orders": true },
 
   // Each machine's daemon and scripts (sent to it on connect and when settings change; kept in

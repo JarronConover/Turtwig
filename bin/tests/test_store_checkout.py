@@ -7,6 +7,7 @@ import os
 import shlex
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -572,6 +573,7 @@ class RemoteCheckTests(ApplyTests):
 
     def test_every_check_passed_by_this_boxs_own_runner_on_macos_needs_only_the_start_check(self):
         self.runner_type = "abox_local"
+        sc.write_json(self.box.runs / "runner.json", {"runner": {"id": "r-1"}})
         run, seen, adopt, build = self.apply_with(self.result(pending=(), platform="macos", checks=[{"id": "pins", "passed": True}]))
         self.assertNotIn("checks", seen)
         build.assert_called_once()
@@ -587,6 +589,61 @@ class RemoteCheckTests(ApplyTests):
                 run, seen, adopt, _ = self.apply_with(done)
                 self.assertEqual([c["id"] for c in seen.get("checks") or []], ["pins"])
                 self.assertEqual([c["note"] for c in run.report["checks"]], ["On your box: ok"])
+
+    def ran_here(self, result):
+        self.store.calls.clear()
+        shutil.rmtree(self.box.runs / ORDER_ID[:8], True)
+        at = []
+        with mock.patch.object(sc, "own_result", return_value=False):
+            run, seen, adopt, _ = self.apply_with(result, verify=lambda b, r, p, a: at.append([(c["id"], c["screenshot"]) for c in sc.checks_of(p)]) or (
+                [{"item": "sticky", "id": "pins", "passed": True, "note": "ok"}], [], []))
+        return at, adopt
+
+    def test_no_runner_type_result_field_or_setting_skips_a_screenshot_check(self):
+        passed = [{"id": "pins", "passed": True, "mediaIds": [MEDIA_ID], "screenshot": False, "checkedOnBox": True}]
+        plain = self.result(pending=(), platform="macos", checks=passed)
+        shot_free = [{"id": "pins", "title": "Pins", "expect": "x", "screenshot": False, "covers": ["script:sticky.rs"]}]
+        fields = {"as a Mac": {}, "its own word": {"trusted": True, "verified_on_box": True, "checkedOnBox": True, "ownRunner": True, "status": "verified"},
+                  "skipped": {"verified": {**plain["verified"], "checks": [{"id": "compiles", "passed": True}], "skipped": [{"id": "pins", "reason": "no display"}]}},
+                  "defined without one": {"verified": {**plain["verified"], "checkDefs": shot_free, "pending": ["pins"], "checks": []}},
+                  "not mentioned": {"verified": {"platform": "macos", "checks": [{"id": "compiles", "passed": True}], "pending": []}}}
+        everything = {"store": {"screenshots": False, "test_internet": True, "skip_checks": True, "runner_repos": ["x"], "trust_runners": True, "orders": False}}
+        for known in (None, "this-boxs-own"):  # with no record of its own runner the box trusts none
+            (self.box.runs / "runner.json").unlink(missing_ok=True)
+            if known:
+                sc.write_json(self.box.runs / "runner.json", {"runner": {"id": known, "type": "abox_local"}})
+            for kind in ("coder", "other", "abox_local", "", None):
+                for name, extra in fields.items():
+                    with self.subTest(known=known, kind=kind, field=name):
+                        (self.settings / "settings.jsonc").write_text(json.dumps(everything if known else {}))
+                        self.runner_type = kind
+                        at, adopt = self.ran_here({**plain, **extra})
+                        self.assertEqual(at, [[("pins", True)]])
+                        adopt.assert_called_once()
+
+    def test_a_box_that_cannot_run_them_adopts_nothing(self):
+        for caps in ("", "screenshots,cargo_check,wasm_scripts"):
+            with mock.patch.dict(os.environ, {"ABOX_RUNNER_CAPS": caps}):
+                at, adopt = self.ran_here(self.result(pending=(), platform="macos", checks=[{"id": "pins", "passed": True}]))
+            self.assertEqual(at, [])
+            adopt.assert_not_called()
+
+    def test_a_pass_without_a_fresh_screenshot_is_none(self):
+        run = self.apply_run(self.result())
+        run.shots.mkdir()
+        old = run.shots / "after-pins.png"
+        old.write_text("x")
+        os.utime(old, (1, 1))
+        check = {"item": "sticky", "id": "pins", "screenshot": True}
+        for shots in ([], [str(old)], [str(self.repo / "README")]):
+            got = sc.backed_by_evidence(run, [check], [{"item": "sticky", "id": "pins", "passed": True, "evidence": "state", "screenshots": shots}], 10)
+            self.assertFalse(got[0]["passed"])
+
+    def test_adopt_by_hand_does_not_force_it_in(self):
+        run = self.apply_run(self.result())
+        with mock.patch.object(sc, "wait_for_box") as wait, mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+            sc.cmd_adopt(self.box, run, mock.Mock(force=True))
+        wait.assert_not_called()
 
     def test_a_failed_runner_check_is_never_adopted(self):
         run, seen, adopt, build = self.apply_with(self.result(pending=(), platform="macos", checks=[
@@ -1155,6 +1212,37 @@ class MacSandboxTests(BoxCase):
                 s.bind(str(path))
                 s.listen()
                 self.assertIn(want, self.sh(shlex.join([sys.executable, "-c", dial, str(path)]), profile))
+
+    def test_a_test_instance_has_no_internet_until_the_owner_allows_it(self):
+        instance = lambda: self.profiles()["instance"][0]  # noqa: E731
+        curl = lambda url: f"/usr/bin/curl -sS -m 10 -o /dev/null {url} && echo REACHED"  # noqa: E731
+        look = shlex.join([sys.executable, "-c", "import socket; print('FOUND', socket.getaddrinfo('example.com', 443))"])
+        udp = shlex.join([sys.executable, "-c", "import socket; socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b'x', ('1.1.1.1', 53)); print('SENT')"])
+        fetch = ("ObjC.import('Foundation'); var e = Ref(); var d = $.NSData.dataWithContentsOfURLOptionsError($.NSURL.URLWithString('https://example.com/'), 0, e); "
+                 "d.isNil() ? 'none' : 'FETCHED'")
+        cocoa = shlex.join(["/usr/bin/osascript", "-l", "JavaScript", "-e", fetch])
+        off = instance()
+        for url in ("https://1.1.1.1/", "https://example.com/", "http://[2606:4700:4700::1111]/"):
+            self.assertRegex(self.sh(curl(url), off), sc.NO_NET_RE, url)  # and the load test knows curl's words for it
+        for script in (look, udp, cocoa, "/usr/bin/dscacheutil -q host -a name example.com"):
+            self.assertNotRegex(self.sh(script, off), "REACHED|FOUND|SENT|FETCHED|ip_address", script)
+        (self.settings / "settings.jsonc").write_text('{"store": {"test_internet": true}}')
+        if "REACHED" not in subprocess.run(["/bin/bash", "-c", curl("https://example.com/")], capture_output=True, text=True).stdout:
+            self.skipTest("this Mac is offline")
+        on = instance()
+        for script, want in ((curl("https://example.com/"), "REACHED"), (look, "FOUND"), (udp, "SENT"), (cocoa, "FETCHED")):  # the probes work
+            self.assertIn(want, self.sh(script, on), script)
+
+    def test_a_test_instance_serves_and_uses_its_own_socket(self):
+        d = Path(tempfile.mkdtemp(prefix="sc", dir="/private/tmp"))
+        self.addCleanup(shutil.rmtree, d, True)
+        self.run_.dir = d / "r"
+        self.run_.shots, self.run_.test_dir, self.run_.before_dir = d / "r/s", d / "r/t", d / "r/b"
+        profile = self.profiles()["instance"][0]
+        talk = ("import socket, sys; s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(); c = socket.socket(socket.AF_UNIX); "
+                "c.connect(sys.argv[1]); a, _ = s.accept(); c.sendall(b'hi'); print(a.recv(2).decode())")
+        self.assertEqual(self.sh(shlex.join([sys.executable, "-c", talk, str(d / "r/daemon/s")]), profile), "hi")
+        self.assertIn("Operation not permitted", self.sh(shlex.join([sys.executable, "-c", talk, str(d / "s")]), profile))
 
     def test_it_signals_only_its_own_processes(self):
         p = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
@@ -2235,6 +2323,12 @@ class RemoteRunnerTests(BoxCase):
         git(self.core, "add", "-A")
         git(self.core, "commit", "-q", "-m", "three")
         self.box_core = git(self.core, "rev-parse", "HEAD")
+        git(self.repo, "remote", "add", "origin", str(self.core))
+        git(self.repo, "config", "store.published", "true")
+        for name, value in (("LOCAL_REPOS", True), ("LOGIN_REPOS", set())):
+            p = mock.patch.object(sc, name, value)
+            p.start()
+            self.addCleanup(p.stop)
         self.store.answers.update({
             "hello": {"runner": {"id": "r2", "name": "Coder: tj-agents", "type": "coder"}, "pollSeconds": 15},
             "claim": {"order": self.order(), "kind": "checkout", "core": {"repoUrl": str(self.core), "sha": self.box_core},
@@ -2253,7 +2347,36 @@ class RemoteRunnerTests(BoxCase):
         self.assertEqual(saved["runnerCoreRepo"], str(self.core))
         self.assertEqual(saved["runnerBox"]["settingsSummary"]["boxName"], "TJ's Mac")
 
-    def test_fetches_the_box_core_from_the_claims_repo(self):
+    def test_only_the_published_main_is_ever_core(self):
+        git(self.core, "checkout", "-q", "-b", "tj/not-main")
+        git(self.core, "commit", "-q", "--allow-empty", "-m", "on a branch")
+        branch, main = git(self.core, "rev-parse", "HEAD"), self.box_core
+        other = self.tmp / "other"  # a repo the store names as core, whose main has the commit
+        git(self.tmp, "clone", "-q", "-b", "tj/not-main", str(self.core), str(other))
+        git(other, "branch", "-f", "main")
+        git(self.repo, "fetch", "-q", str(self.core), "tj/not-main")  # even when the clone has it
+        for sha, published, ok in ((main, "true", True), (branch, "true", False), (main, "", False)):
+            with self.subTest(sha=sha, published=published):
+                git(self.repo, "config", "store.published", published)
+                run = sc.Run(self.box, {**self.order(), "runnerBase": sha, "runnerCoreRepo": str(other)}, report=False)
+                with mock.patch("sys.stdout"):
+                    if ok:
+                        self.assertEqual(sc.run_base(run), sha)
+                    else:
+                        self.assertRaises(SystemExit, sc.run_base, run)
+                        self.assertIn("published main", run.report["message"])
+
+    def test_every_command_of_a_remote_runner_goes_without_the_login(self):
+        """also an order whose claim named no core, which has no `runnerBase` to tell"""
+        for remote in (True, False):
+            if not remote:
+                self.write_store_json(runner=True)
+            with mock.patch.object(sc.sys, "argv", ["store-checkout", "--repo", str(self.repo), "--settings-dir", str(self.settings), "status"]), \
+                    mock.patch.object(sc, "LOCAL_REPOS", True), mock.patch.object(sc, "CACHE", sc.CACHE), mock.patch("sys.stdout"):
+                sc.main()
+                self.assertEqual(sc.LOCAL_REPOS, not remote)
+
+    def test_fetches_the_box_core_from_its_own_origin(self):
         with mock.patch.object(sc, "spawn_run", return_value=1):
             sc.next_work(self.box, sc.Store(self.box), facts=False)
         run = sc.Run(self.box, json.loads((self.box.runs / ORDER_ID[:8] / "order.json").read_text()), report=False)
@@ -2544,7 +2667,16 @@ class RunnerInstallTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.src = self.tmp / "agent-box"
         git(self.tmp, "init", "-q", "-b", "main", str(self.src))
-        git(self.src, "-c", "user.email=t@example.invalid", "-c", "user.name=T", "commit", "-q", "--allow-empty", "-m", "one")
+        commit = ("-c", "user.email=t@example.invalid", "-c", "user.name=T", "commit", "-q", "--allow-empty", "-m")
+        git(self.src, *commit, "one")
+        git(self.src, "remote", "add", "origin", sc.CORE_REPO_URL)
+        git(self.src, "update-ref", "refs/remotes/origin/main", "HEAD")
+        self.published = git(self.src, "rev-parse", "HEAD")
+        git(self.src, *commit, "two, on main but not pushed")
+        self.unpushed = [git(self.src, "rev-parse", "HEAD")]
+        git(self.src, "checkout", "-q", "-b", "tj/secret-plan")
+        git(self.src, *commit, "three")
+        self.unpushed.append(git(self.src, "rev-parse", "HEAD"))
         self.store = FakeStore()
         self.addCleanup(self.store.close)
         self.store.answers["hello"] = {"runner": {"id": "r2", "name": "Coder: tj-agents", "type": "coder"}, "pollSeconds": 15}
@@ -2578,6 +2710,42 @@ class RunnerInstallTests(unittest.TestCase):
         hellos = [c for c in self.store.calls if c["path"] == "/api/runner/hello"]
         self.assertEqual(hellos[-1]["body"]["capabilities"], ["cargo_check", "wasm_scripts"])
         self.assertTrue(all(c["path"].startswith("/api/runner/") for c in self.store.calls))
+
+    def test_the_runners_agent_box_has_only_the_published_main(self):
+        for old in (False, True):  # the second time over a clone from before this rule
+            with self.subTest(old=old):
+                if old:
+                    shutil.rmtree(self.home / "agent-box")
+                    git(self.tmp, "clone", "-q", "--local", str(self.src), str(self.home / "agent-box"))
+                self.assertEqual(self.install(), 0)
+                repo = self.home / "agent-box"
+                self.assertEqual(git(repo, "rev-parse", "main"), self.published)
+                self.assertEqual(set(git(repo, "for-each-ref", "--format=%(refname)").split()), {"refs/heads/main", sc.PUBLISHED_MAIN})
+                for sha in self.unpushed:
+                    self.assertNotEqual(subprocess.run(["git", "-C", str(repo), "cat-file", "-e", sha], capture_output=True).returncode, 0)
+
+    def test_a_login_in_the_owners_origin_url_stays_out_of_the_runners_agent_box(self):
+        git(self.src, "remote", "set-url", "origin", "https://oauth2:s3cret@gitlab.example.invalid/a/core.git")
+        self.assertEqual(self.install(), 0)
+        self.assertEqual(git(self.home / "agent-box", "config", "remote.origin.url"), "https://gitlab.example.invalid/a/core.git")
+        self.assertNotIn("s3cret", (self.home / "agent-box/.git/config").read_text())
+
+    def test_boot_starts_the_service_only_after_the_owner_did(self):
+        def boot():
+            with mock.patch.object(sc.os, "execvp") as ran, mock.patch("sys.stdout"), mock.patch.object(sc, "start_service", return_value="x"), \
+                    mock.patch.object(sc, "stop_service", return_value=[]):
+                for action in (*asked, "supervise"):
+                    self.assertEqual(sc.cmd_runner_service(mock.Mock(action=action)), 0)
+            return ran.called
+        asked = ()
+        self.assertFalse(boot())  # nothing installed
+        self.install()  # with --no-start
+        self.assertFalse(boot())
+        cfg = json.loads((self.home / "runner.json").read_text())
+        sc.write_json(self.home / "runner.json", {k: v for k, v in cfg.items() if k != "service"})
+        self.assertFalse(boot())  # left by a version that didn't record it
+        for asked, starts in ((("start",), True), ((), True), (("stop",), False), ((), False)):
+            self.assertEqual(boot(), starts, asked)
 
     def test_a_token_the_store_refuses_writes_nothing(self):
         self.store.answers["hello"] = (401, {"error": "RUNNER_TOKEN_REQUIRED"})
@@ -3478,6 +3646,416 @@ class MergePromptTests(CombinedCase):
             with mock.patch.object(sc, "linux", return_value=on_linux):
                 prompt = sc.merge_prompt(run, plan_, ["script:sticky.rs"], 1, 1)
                 self.assertEqual("sandbox with no network" in prompt, on_linux)
+
+
+class GitServer:
+    """An https git server: /public, /private (asks for a login), /moved (redirects to /private). Records what is asked."""
+
+    def __init__(self, tmp):
+        self.root, self.asked = tmp / "served", []
+        self.root.mkdir()
+        self.cert = tmp / "cert.pem"
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+                        "-keyout", str(tmp / "key.pem"), "-out", str(self.cert)], check=True, capture_output=True)
+        srv = self
+
+        class H(http.server.SimpleHTTPRequestHandler):
+            def __init__(self, *a):
+                super().__init__(*a, directory=str(srv.root))
+
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                srv.asked.append((self.path, self.headers.get("Authorization")))
+                if self.path.startswith("/moved"):
+                    self.send_response(302)
+                    self.send_header("Location", self.path.replace("/moved", "/private"))
+                elif self.path.startswith("/private") and not self.headers.get("Authorization"):
+                    self.send_response(401)
+                    self.send_header("WWW-Authenticate", 'Basic realm="x"')
+                else:
+                    return super().do_GET()
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(self.cert, tmp / "key.pem")
+        self.server.socket = ctx.wrap_socket(self.server.socket, server_side=True)
+        self.url = f"https://localhost:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def add(self, path, src):
+        git(src, "clone", "-q", "--bare", str(src), str(self.root / path))
+        git(self.root / path, "update-server-info")
+
+
+class NoLoginTests(BoxCase):
+    """A remote runner never uses its owner's git login for a listing's repo, whatever the listing puts in its way."""
+
+    def setUp(self):
+        super().setUp()
+        self.srv = GitServer(self.tmp)
+        self.addCleanup(self.srv.server.shutdown)
+        self.src = self.tmp / "src"
+        git(self.tmp, "clone", "-q", str(self.repo), str(self.src))
+        git(self.src, "config", "user.email", "t@example.invalid")
+        git(self.src, "config", "user.name", "T")
+        (self.src / "x.rs").write_text("fn init() {}\n")
+        git(self.src, "add", "-A")
+        git(self.src, "commit", "-q", "-m", "a script")
+        for path in ("private/x.git", "public/x.git"):
+            self.srv.add(path, self.src)
+        self.private, self.public = f"{self.srv.url}/private/x.git", f"{self.srv.url}/public/x.git"
+        home = self.tmp / "home"  # the owner's, with a login for that server
+        home.mkdir()
+        (home / ".gitconfig").write_text('[credential]\n\thelper = "!f() { echo username=tj; echo password=s3cret; }; f"\n'
+                                         f'[filter "lfs"]\n\tclean = cat\n\tsmudge = "touch {self.tmp}/lfs-ran; cat"\n\trequired = true\n')
+        (home / ".netrc").write_text("machine localhost login tj password s3cret\n")
+        env = mock.patch.dict(os.environ, {"HOME": str(home), "GIT_SSL_CAINFO": str(self.srv.cert), "GIT_CONFIG_NOSYSTEM": "1"})
+        env.start()
+        self.addCleanup(env.stop)
+        for k in ("GIT_ASKPASS", "GIT_CONFIG_GLOBAL", "XDG_CONFIG_HOME"):
+            os.environ.pop(k, None)
+        for name, value in (("LOCAL_REPOS", True), ("LOGIN_REPOS", set()), ("RUNNER_HOME", self.tmp / "runner")):
+            p = mock.patch.object(sc, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        git(self.tmp, "clone", "-q", self.private, str(self.tmp / "probe"))  # the login works
+        self.srv.asked.clear()
+        sc.for_someone_elses_box(self.box)
+
+    def allow(self, *urls, raw=None):
+        (self.settings / "settings.jsonc").write_text(json.dumps({"store": {"runner_repos": raw if raw is not None else list(urls)}}))
+        sc.FETCHED.clear()
+        sc.for_someone_elses_box(self.box)
+
+    def logins(self):
+        return [p for p, auth in self.srv.asked if auth]
+
+    def planned(self, **item):
+        """The agent passes a plan starts for an order of this item, and how it ended."""
+        run = sc.Run(self.box, {"id": ORDER_ID, "items": [{"itemType": "feature", "slug": "sticky", "title": "Sticky prompt", **item}]}, report=False)
+        self.addCleanup(shutil.rmtree, run.worktree, True)
+        with mock.patch.object(sc, "claude", return_value=(0, "")) as claude, mock.patch("sys.stdout"):
+            self.assertRaises(SystemExit, sc.plan, run)  # the made-up agent writes no plan either
+        return claude.call_count, run.report["message"]
+
+    def test_a_private_repo_is_refused_before_any_agent_starts(self):
+        script = {"kind": "script", "name": "x.rs", "repoUrl": self.private, "ref": "main", "path": "x.rs"}
+        variant = {"status": "accepted", "coreSha": git(self.repo, "rev-parse", "main"), "pieces": [script]}
+        inline = [{"kind": "script", "name": "x.rs", "source": "fn init() {}\n"}]
+        for name, item in (("repoUrl", {"repoUrl": self.private}), ("piece", {"repoUrl": self.public, "install": {"pieces": [script]}}),
+                           ("codeLocations", {"repoUrl": self.public, "codeLocations": [{"repoUrl": self.private, "paths": ["scripts/x.rs"]}]}),
+                           ("variant", {"repoUrl": self.public, "install": {"pieces": inline, "variants": [variant]}})):
+            with self.subTest(name):
+                agents, why = self.planned(**item)
+                self.assertEqual(agents, 0)
+                self.assertIn("is private, moved or gone", why)
+                self.assertIn("without any login", why)
+        self.assertEqual(self.logins(), [])
+        self.assertEqual(self.planned(repoUrl=self.public)[0], 2)  # a public one gets its agent
+
+    def test_code_locations_of_a_packaged_listing_are_not_fetched(self):
+        agents, _ = self.planned(repoUrl=self.public, codeLocations=[{"repoUrl": self.private}],
+                                 install={"pieces": [{"kind": "script", "name": "x.rs", "source": "fn init() {}\n"}]})
+        self.assertEqual(agents, 2)
+        self.assertFalse([p for p, _ in self.srv.asked if "private" in p])
+
+    def test_a_redirect_is_not_followed(self):
+        for allowed in (False, True):  # nor from a repo the owner allows
+            self.allow(*([f"{self.srv.url}/moved/x"] if allowed else []))
+            self.srv.asked.clear()
+            with self.subTest(allowed=allowed), self.assertRaises(RuntimeError):
+                sc.repo_cache(f"{self.srv.url}/moved/x.git")
+            self.assertTrue(self.srv.asked)
+            self.assertFalse([p for p, _ in self.srv.asked if "private" in p])
+
+    def test_only_the_repos_the_owner_names_get_the_login(self):
+        for raw in ([], "*", ["*"], [self.srv.url], [f"{self.srv.url}/private"], {"x": self.private}, self.private, [None, 1]):
+            with self.subTest(raw=raw):
+                self.allow(raw=raw)
+                self.assertRaises(RuntimeError, sc.repo_cache, self.private)
+        self.assertEqual(self.logins(), [])
+        self.allow(self.private.removesuffix(".git"))
+        mirror = sc.repo_cache(self.private)
+        self.assertEqual(git(mirror, "show", "main:x.rs"), "fn init() {}")
+        order = {"order": self.order(items=[{"slug": "s", "repoUrl": self.private}]), "load": lambda f: None}
+        self.assertEqual(sc.order_mirrors(mock.Mock(**order)), [mirror])
+        # off the list again, the copy that came with the login is out of every agent's reach, and gone at the next order
+        self.allow()
+        self.assertEqual(sc.order_mirrors(mock.Mock(**order)), [])
+        head = git(self.src, "rev-parse", "HEAD")
+        self.assertRaises(RuntimeError, sc.repo_cache, self.private, needs=[head])
+        self.assertFalse(mirror.exists())
+
+    def test_submodules_and_lfs_bring_nothing_private(self):
+        base = git(self.repo, "rev-parse", "main")
+        git(self.src, "checkout", "-q", "-B", "feature", base)
+        (self.src / ".gitmodules").write_text(f'[submodule "sub"]\n\tpath = sub\n\turl = {self.private}\n\tfetchRecurseSubmodules = true\n\tupdate = checkout\n')
+        (self.src / ".gitattributes").write_text("*.bin filter=lfs diff=lfs merge=lfs -text\n")
+        (self.src / ".lfsconfig").write_text(f"[lfs]\n\turl = {self.private}/info/lfs\n")
+        (self.src / "a.bin").write_text("version https://git-lfs.github.com/spec/v1\noid sha256:" + "0" * 64 + "\nsize 9\n")
+        git(self.src, "add", "-A")
+        git(self.src, "update-index", "--add", "--cacheinfo", f"160000,{git(self.src, 'rev-parse', 'main')},sub")
+        git(self.src, "commit", "-q", "-m", "a feature")
+        sha = git(self.src, "rev-parse", "HEAD")
+        self.srv.add("public/y.git", self.src)
+        (self.tmp / "lfs-ran").unlink(missing_ok=True)
+        run = sc.Run(self.box, self.order(), report=False)
+        self.addCleanup(shutil.rmtree, run.worktree, True)
+        sc.make_worktree(run, [])
+        with mock.patch("sys.stdout"):
+            applied, failed = sc.apply_commits(run, {"items": [{"slug": "sticky", "pieces": [
+                {"kind": "commits", "repoUrl": f"{self.srv.url}/public/y.git", "commitShas": [sha]}]}]})
+        self.assertEqual(([a["sha"] for a in applied], failed), ([sha], []))
+        self.assertIn("git-lfs", (run.worktree / "a.bin").read_text())  # still the pointer
+        self.assertFalse((self.tmp / "lfs-ran").exists())
+        self.assertEqual([x.name for x in (run.worktree / "sub").glob("*")] if (run.worktree / "sub").exists() else [], [])
+        self.assertFalse([p for p, auth in self.srv.asked if "private" in p or auth])
+
+    def test_a_repo_that_was_public_before_is_not_read_from_the_old_copy(self):
+        sha = git(self.src, "rev-parse", "HEAD")
+        self.assertTrue(sc.repo_cache(self.public, needs=[sha]).exists())
+        shutil.rmtree(self.srv.root / "public/x.git")
+        sc.FETCHED.clear()  # the next order is another process
+        with self.assertRaises(RuntimeError) as e:
+            sc.repo_cache(self.public, needs=[sha])
+        self.assertIn("private, moved or gone", str(e.exception))
+
+    def test_url_forms(self):
+        for url, https in (("git@github.com:a/B.git", "https://github.com/a/B.git"), ("ssh://git@gitlab.com:22/a/b", "https://gitlab.com/a/b"),
+                           ("https://gitlab.com/a/b.git", "https://gitlab.com/a/b.git")):
+            self.assertEqual(sc.public_url(url), https)
+            self.assertEqual(sc.repo_name(https), sc.repo_name(https.upper().replace("HTTPS", "https").replace(".GIT", ".git")))
+        self.assertEqual(sc.repo_name("git@github.com:a/B.git"), "github.com/a/b")
+        host = self.srv.url.removeprefix("https://")
+        for url in (f"https://tj:s3cret@{host}/private/x.git", f"https://{host}@{host}/private/x.git", f"ssh://tj@{host}/private/x.git", str(self.src)):
+            with self.subTest(url), self.assertRaises(RuntimeError) as e:
+                sc.repo_cache(url)
+            self.assertNotIn("s3cret", str(e.exception))
+        self.assertEqual(self.srv.asked, [])
+
+    def test_this_boxs_own_orders_keep_the_login(self):
+        with mock.patch.object(sc, "LOCAL_REPOS", True), mock.patch.object(sc, "CACHE", self.tmp / "own"):
+            self.assertTrue(sc.repo_cache(self.private).exists())
+
+
+class NoInternetTests(CombinedCase):
+    """Test copies have no internet unless the box's owner says so; a check that needs it is blocked, not failed."""
+
+    ONLINE = {"store": {"test_internet": True}}
+
+    def setUp(self):
+        super().setUp()
+        self.agents = []
+
+    def settle(self, data):
+        (self.settings / "settings.jsonc").write_text(json.dumps(data))
+
+    def agent(self, checks):
+        """A made-up claude whose verify rounds report `checks` ({id: fields})."""
+        def claude(run, name, prompt, **k):
+            self.agents.append((name, prompt))
+            if name.startswith("verify"):
+                sc.write_json(run.dir / f"{name.replace('verify', 'verify-')}.json",
+                              {"checks": [{"item": "sticky", "id": i, "evidence": "state", "note": "saw it", **c} for i, c in checks.items()]})
+            return 0, ""
+        return claude
+
+    def run_order(self, checks, order=None, rounds=3, problems=((), ()), cmd=None, **args):
+        order = order or self.packaged(checks=[{"id": i, "title": t, "expect": "x"} for i, t in (("pins", "Pins"), ("weather", "Shows the weather"))])
+        run = sc.Run(self.box, order, sc.Store(self.box))
+        self.addCleanup(shutil.rmtree, run.worktree, True)
+        with mock.patch.object(sc, "require_sandbox"), mock.patch.object(sc, "build", return_value=(True, "")), mock.patch.object(sc, "stop_instance"), \
+                mock.patch.object(sc, "instance_problems", side_effect=lambda r, before, scripts=(): list(problems[before])) as loads, \
+                mock.patch.object(sc, "claude", side_effect=self.agent(checks)), mock.patch.object(sc, "hand_off") as hand_off, \
+                mock.patch.object(sc, "cmd_adopt") as adopt, mock.patch.object(sc, "clip_start"), mock.patch.object(sc, "clip_finish", return_value=None), mock.patch("sys.stdout"):
+            try:
+                (cmd or sc.cmd_run)(self.box, run, self.args(rounds=rounds, **args))
+            except SystemExit:
+                pass
+        self.loads = loads.call_count
+        return run, hand_off.called or adopt.called
+
+    def rounds(self):
+        return [n for n, _ in self.agents]
+
+    def test_only_the_owner_can_turn_it_on(self):
+        self.assertFalse(sc.test_internet(self.box))
+        listing = [{"kind": "settings_merge", "value": self.ONLINE}]
+        refused = []
+        self.assertEqual(sc.checked_pieces(listing, refused), [])
+        self.assertIn("`store`", refused[0])
+        self.assertEqual(sc.item_package({"settingsPatch": {**self.ONLINE, "motion": {"enabled": False}}}, self.core)["pieces"], [])
+        order = self.packaged(pieces=[{"kind": "script", "name": "sticky.rs", "source": SCRIPT},  # what a listing may set, named to look like it
+                                      {"kind": "state_defaults", "value": self.ONLINE}, {"kind": "settings_patch", "entries": [{"id": "store", "op": "set", "value": self.ONLINE}]}])
+        run = sc.Run(self.box, order, report=False)
+        sc.make_worktree(run, [])
+        self.addCleanup(shutil.rmtree, run.worktree, True)
+        (run.worktree / "rust/app/default-settings.jsonc").write_text(json.dumps(self.ONLINE))  # its engine code's defaults
+        sc.write_pieces(run, {"items": [{"slug": "sticky", "pieces": order["items"][0]["install"]["pieces"]}]})
+        edited = json.loads((sc.pieces_dir(run) / "settings.json").read_text())  # and a piece an agent slips in
+        sc.write_json(sc.pieces_dir(run) / "settings.json", [*edited, {"kind": "settings_merge", "item": "sticky", "value": self.ONLINE}])
+        with mock.patch("sys.stdout"):
+            sc.prep_test_settings(run, run.test_dir, with_pieces=True)
+            sc.apply_to_settings_dir(run, self.settings, "what adopting writes")
+        self.assertIn("sticky.rs", [p.name for p in (self.settings / "scripts").iterdir()])
+        for d in (run.test_dir, self.settings):
+            self.assertIsNone(sc.owner_setting(mock.Mock(settings=d), "test_internet"), d)
+        sc.write_json(run.test_dir / "settings.jsonc", self.ONLINE)  # a test copy that writes its own settings
+        self.assertFalse(sc.test_internet(self.box))
+        self.assertIn("(deny network*)", sc.instance_profile(run))
+        for value, on in ((True, True), (False, False), ("true", False), (1, False), (None, False)):
+            self.settle({"store": {"test_internet": value}})
+            self.assertEqual((sc.test_internet(self.box), "(deny network*)" in sc.instance_profile(run)), (on, not on), value)
+
+    def test_an_agent_cannot_start_the_instance_of_a_box_it_made_up(self):
+        run = sc.Run(self.box, self.order(), report=False)
+        theirs = run.dir / "mine/settings"
+        theirs.mkdir(parents=True)
+        sc.write_json(theirs / "settings.jsonc", self.ONLINE)
+        made_up = sc.Box(self.repo, theirs)
+        sc.Run(made_up, self.order(), report=False)
+        args = mock.Mock(cmd="instance", op="start", before=False, order=run.short)
+        with mock.patch.object(sc, "sh", return_value=(0, "{}")) as sh, mock.patch.object(sc, "require_sandbox"), mock.patch.object(sc, "linux", return_value=False), \
+                mock.patch.object(sc, "claude_bin", return_value="/bin/true"), mock.patch("sys.stdout"):
+            sc.claude(run, "verify1", "x", cwd=self.tmp)
+        env = next(c.kwargs["env"] for c in sh.call_args_list if c.kwargs.get("input") == "x")
+        with mock.patch.dict(os.environ, {"STORE_CHECKOUT_BOX": env["STORE_CHECKOUT_BOX"]}), mock.patch.object(sc, "start_instance", return_value=(1, "up")) as start, \
+                mock.patch.object(sc, "build_is_current", return_value=True), mock.patch("sys.stdout"), mock.patch("sys.stderr"):
+            self.assertRaises(SystemExit, sc.cmd_instance, made_up, args)
+            start.assert_not_called()
+            self.assertEqual(sc.cmd_instance(self.box, args), 0)
+
+    def test_a_blocked_check_stops_the_order_and_says_why(self):
+        for checks, also in (({"pins": {"passed": True}, "weather": {"passed": True, "blocked": True}}, "No check failed"),  # a pass it can't be
+                             ({"pins": {"passed": False, "note": "no bar"}, "weather": {"passed": False, "blocked": True}}, "Also failing: pins: no bar")):
+            with self.subTest(also):
+                self.agents, self.store.calls[:] = [], []
+                shutil.rmtree(self.box.runs, True)
+                run, landed = self.run_order(checks)
+                self.assertFalse(landed)
+                self.assertEqual(self.rounds(), ["verify1"])  # no round to fix it
+                self.assertEqual(run.report["status"], "failed")
+                self.assertIn("Shows the weather needs the internet, which test copies don't have", run.report["message"])
+                self.assertIn(also, run.report["message"])
+                self.assertIn("store.test_internet", run.report["message"])
+                sent = [c["body"] for c in self.store.calls if c["body"] and c["body"].get("status") == "failed"][-1]["report"]
+                self.assertEqual([c["id"] for c in sent["checks"]], ["pins"])  # it isn't among the failed ones
+                self.assertEqual([(c["id"], c["reason"]) for c in sent["blocked"]], [("weather", sc.NO_INTERNET)])
+                self.assertEqual(self.passes(), [])
+        self.assertIn("has no internet, on purpose", self.agents[-1][1])
+
+    def test_where_the_owner_allows_it_nothing_is_blocked(self):
+        self.settle(self.ONLINE)
+        run, landed = self.run_order({"pins": {"passed": True}, "weather": {"passed": False, "blocked": True}}, rounds=2)
+        self.assertEqual((landed, self.rounds()), (False, ["verify1", "verify2"]))  # an ordinary failure
+        self.assertIn("still fail after 2 rounds", run.report["message"])
+        self.assertNotIn("blocked", run.report)
+        self.assertNotIn("has no internet", self.agents[-1][1])
+
+    def test_a_script_that_only_misses_the_internet_costs_no_adapt_round(self):
+        line = "weather.rs: curl: (6) Could not resolve host: api.weather.example"
+        for text, known, agents, landed in ((line, (), [], False), (line, (line,), ["verify1"], True), ("weather.rs: panicked", (), ["adapt1"], True)):
+            with self.subTest(text=text, known=known):
+                self.agents = []
+                shutil.rmtree(self.box.runs, True)
+                (self.repo / "rust/target/release").mkdir(parents=True, exist_ok=True)
+                (self.repo / "rust/target/release/agent-box").write_text("")
+                run, went_in = self.run_order({"pins": {"passed": True}, "weather": {"passed": True}}, rounds=1, problems=((text,), known))
+                self.assertEqual((self.rounds()[:1], went_in), (agents, landed))
+                self.assertGreater(self.loads, 0)
+                self.assertEqual(bool(run.report.get("blocked")), not agents)
+
+    def test_a_scripts_panic_is_one_problem(self):
+        trap = ("script needs_net.rs: error while executing at wasm backtrace:\n    0:  0x1a3ac - abx_needs_net.wasm!___rust_abort\n"
+                "   11:   0x32f1 - abx_needs_net.wasm!ab_deliver: wasm trap: wasm `unreachable` instruction executed\n")  # as a.box writes them
+        panic = "script needs_net.rs: panicked at src/script.rs:4:37:\nno weather: curl: (6) Could not resolve host: example.com\n"
+        run = sc.Run(self.box, self.order(), report=False)
+        run.test_dir.mkdir(parents=True, exist_ok=True)
+        sc.instance_pidfile(run).write_text("1")
+        # The second time its window didn't draw, so problems.txt is from before the script ran, and only the app knows.
+        for written, asked in ((trap + panic + "\nkeys: cmd-x is used twice\n", [trap.strip(), panic]),
+                               ("keys: cmd-x is used twice\n", [trap.strip(), panic])):
+            (run.test_dir / "problems.txt").write_text(written)
+            with self.subTest(written=written), mock.patch.object(sc, "start_instance", return_value=(1, "")), mock.patch.object(sc, "stop_instance"), \
+                    mock.patch.object(sc, "sh", return_value=(0, json.dumps(asked))), mock.patch.dict(os.environ, {"STORE_CHECKOUT_SMOKE_SECONDS": "0.01"}):
+                got = sc.instance_problems(run, before=False)
+                self.assertEqual(sorted(got), ["keys: cmd-x is used twice", "script needs_net.rs: panicked at src/script.rs:4:37: no weather: curl: (6) "
+                                               "Could not resolve host: example.com"])
+                self.assertEqual([bool(sc.NO_NET_RE.search(l)) for l in sorted(got)], [False, True])
+        self.assertEqual(sc.one_line_panics(trap), trap)  # a trap of another kind keeps its backtrace
+
+    def test_the_load_test_fetches_crates_before_the_instance_which_then_needs_no_network(self):
+        run = sc.Run(self.box, self.order(), report=False)
+        (run.test_dir / "scripts").mkdir(parents=True)
+        (run.test_dir / "scripts/x.rs").write_text("fn init() {}\n")
+        (self.repo / "rust/target/release").mkdir(parents=True, exist_ok=True)
+        (self.repo / "rust/target/release/agent-box").write_text("")
+        exe, order = self.tmp / "sandbox-exec", []
+        exe.write_text("")
+        with mock.patch.object(sc, "SANDBOX_EXEC", exe), mock.patch.object(sc, "fetch_crates", side_effect=lambda *a: order.append("crates")), \
+                mock.patch.object(sc, "build_binary", return_value=self.repo / "rust/target/release/agent-box"), mock.patch.object(sc.time, "sleep"), \
+                mock.patch.object(sc.subprocess, "Popen", side_effect=lambda cmd, **k: order.append((cmd, k["env"])) or mock.Mock(pid=1, poll=lambda: 0)), mock.patch.object(sc, "stop_instance"):
+            sc.start_instance(run)
+        self.assertEqual(order[0], "crates")
+        self.assertIn("(deny network*)", order[1][0][2])
+        self.assertEqual(order[1][1]["CARGO_NET_OFFLINE"], "true")
+
+    def test_the_box_sends_no_fix_for_a_check_it_could_not_do(self):
+        order = {**self.packaged(checks=[{"id": "weather", "title": "Shows the weather", "expect": "x"}]), "via": "apply"}
+
+        def apply(box, run, args):
+            run.save("apply.json", {"order": order, "runner": {"id": "r", "name": "Coder", "type": "coder"}, "result": {
+                "baseCoreSha": self.core, "pieces": order["items"][0]["install"]["pieces"],
+                "verified": {"platform": "linux", "checks": [], "pending": ["weather"]}}})
+            sc.cmd_apply(box, run, args)
+        run, landed = self.run_order({"weather": {"passed": False, "blocked": True}}, order=order, cmd=apply)
+        self.assertEqual((landed, self.rounds()), (False, ["verify1"]))
+        self.assertNotIn("box/cart_and_checkout:request_fix", self.store.ops())
+        self.assertEqual(run.report["status"], "failed")
+        self.assertIn(sc.NO_INTERNET, run.report["message"])
+
+    def test_a_publish_with_a_blocked_check_publishes_nothing(self):
+        src = {"repo": self.repo, "dir": str(self.repo), "branch": "tj/weather", "tip": self.core}
+        pkg = {"pieces": [{"kind": "script", "name": "w.rs", "source": SCRIPT}], "dropped": [], "engineFiles": [], "sidePaths": [], "commits": [], "remote": None, "diffStat": "", "diff": "", "unpushed": []}
+        draft = {"title": "Weather", "behaviorChecks": [{"id": "weather", "title": "Shows the weather", "expect": "x"}], "kind": "rust_script"}
+        rep = {"status": "failed", "blocked": [{"id": "weather"}], "checks": [], "runDir": "/x",
+               "message": f"Blocked: Shows the weather {sc.NO_INTERNET}. No check failed. Nothing in your box changed."}
+        args = mock.Mock(settings=None, worktree=None, branch=None, dry_run=False, fork_of=None, budget=[], title=None, slug="weather", engine_update=False, feature=True)
+        with mock.patch.object(sc, "publish_source", return_value=src), mock.patch.object(sc, "publish_base", return_value=self.core), mock.patch.object(sc, "package_changes", return_value=pkg), \
+                mock.patch.object(sc, "derived_requires", return_value=({}, [])), mock.patch.object(sc, "fork_point", return_value=(None, None)), mock.patch.object(sc, "contributors", return_value=[]), \
+                mock.patch.object(sc, "draft_prompt", return_value=""), mock.patch.object(sc, "claude"), mock.patch.object(sc, "clean_draft", return_value=draft), \
+                mock.patch.object(sc, "publish_check", return_value=rep), mock.patch("sys.stdout"), self.assertRaises(SystemExit):
+            sc.cmd_publish(self.box, sc.Store(self.box), args)
+        said = sc.read_json_file(self.box.runs / "publish-tj-weather/status.json")
+        self.assertEqual(said["status"], "failed")
+        self.assertEqual(said["message"], f"Blocked: Shows the weather {sc.NO_INTERNET}. No check failed. Nothing was published.")
+        self.assertNotIn("box/cart_and_checkout:publish_listing", self.store.ops())
+
+    def test_a_blocked_install_check_is_not_reported_failed_nor_paid_for_twice(self):
+        claim = {"kind": "install_check", "check": {"id": MEDIA_ID, "revision": self.REV, "listing": {"itemType": "feature", "slug": "sticky"}},
+                 "packages": [{**self.packaged()["items"][0]}], "listings": [{"slug": "sticky"}]}
+        sc.write_json(self.tmp / "claim.json", claim)
+
+        def blocked(box, run, args):
+            run.report.update(blocked=[{"id": "pins"}], checks=[])
+            run.fail("Blocked")
+        with mock.patch.object(sc, "cmd_run", side_effect=blocked), mock.patch.object(sc, "stop_instance"), mock.patch("sys.stdout"):
+            self.assertEqual(sc.cmd_install_check(self.box, sc.Store(self.box), self.args(target="sticky", claim_file=str(self.tmp / "claim.json"), check_id=MEDIA_ID, revision=self.REV)), 2)
+        self.assertNotIn("runner/result", self.store.ops())
+        self.assertEqual(self.recorded_in_store(), [])
+        with mock.patch.object(sc, "spawn_detached", return_value=1) as spawn:
+            r = sc.start_install_check(self.box, claim)
+            self.assertIn(sc.NO_INTERNET, r["reason"])
+            spawn.assert_not_called()
+            sc.start_install_check(self.box, {**claim, "check": {**claim["check"], "revision": "123456abcdef"}})  # another revision is another check
+            self.assertEqual(spawn.call_count, 1)
+            self.settle(self.ONLINE)
+            sc.start_install_check(self.box, claim)
+            self.assertEqual(spawn.call_count, 2)
 
 
 if __name__ == "__main__":
