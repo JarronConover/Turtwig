@@ -435,6 +435,7 @@ pub const CAPABILITIES: &[(&str, &str)] = &[
     ("notify:actions", "`notify {text, title?, kind?, actions?}` and `notify.dismiss`"),
     ("perf:frame_hist", "inspect `perf.frame_hist`, `frame_ms_sum`, `slow_log`"),
     ("ext:app", "native extensions in the app (`rust/extensions.toml`, `bin/ext`)"),
+    ("terminal:focus_path", "`focus {area: terminal, path}` gives typing to the active terminal tab at that path; without it the call goes to the selected worktree's"),
 ];
 
 /** This box's capabilities: core's, then its extensions'. */

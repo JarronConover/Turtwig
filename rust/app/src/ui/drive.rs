@@ -180,6 +180,19 @@ pub(crate) fn with_args(action: &Value, extra: &[(&str, Value)]) -> Value {
     a
 }
 
+/** Brings row `ix` into view, scrolling no further than needed. GPUI works that out from the heights of the rows on
+the way, and a row it never drew counts as none: past one of those (or far off), the row goes to the top instead. */
+fn reveal_row(state: &ListState, ix: usize) {
+    const NEAR: usize = 200;
+    let top = state.logical_scroll_top().item_ix;
+    let known = ix <= top || ix - top <= NEAR && (top..=ix).all(|i| state.bounds_for_item(i).is_some());
+    if known {
+        state.scroll_to_reveal_item(ix);
+    } else {
+        state.scroll_to(ListOffset { item_ix: ix, offset_in_item: px(0.) });
+    }
+}
+
 /** Runs `name` if it's one of this module's actions; false otherwise. */
 pub(crate) fn dispatch(ws: &mut Workspace, name: &str, a: &Map<String, Value>, window: &mut Window, cx: &mut Context<Workspace>) -> bool {
     let s = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_string).filter(|x| !x.is_empty());
@@ -241,7 +254,7 @@ pub(crate) fn dispatch(ws: &mut Workspace, name: &str, a: &Map<String, Value>, w
             }
             cx.notify();
         }
-        "ui.blur" => window.blur(cx),
+        "ui.blur" => ws.focus_root(window, cx),
         "ui.open_menu" => {
             let Some(id) = s("id") else { return true };
             let hit = ws.menus.iter().chain(ws.menus_last.iter()).find(|m| m.0 == id).map(|m| (m.2.clone(), m.3.clone()));
@@ -390,7 +403,7 @@ pub(crate) fn dispatch(ws: &mut Workspace, name: &str, a: &Map<String, Value>, w
             let row = a.get("row").and_then(Value::as_u64).map(|r| r as usize);
             if let Some((state, _, _)) = ws.virtual_lists.get(&target) {
                 match (row, to.and_then(Value::as_str), by) {
-                    (Some(r), _, _) => state.scroll_to_reveal_item(r),
+                    (Some(r), _, _) => reveal_row(state, r),
                     (_, Some("bottom"), _) => state.scroll_to_end(),
                     (_, Some("top"), _) => state.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) }),
                     (_, _, Some(d)) => state.scroll_by(px(d)),
@@ -507,4 +520,25 @@ pub(crate) fn inspect(ws: &Workspace, window: &Window, cx: &App) -> Value {
             "hover_events": u.hovers_last.iter().map(|h| h.0.clone()).collect::<Vec<_>>(),
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{reveal_row, ListAlignment, ListOffset, ListState};
+    use gpui_kit::px;
+
+    #[test]
+    fn a_row_past_ones_never_drawn_is_reached_exactly() {
+        let state = ListState::new(10_000, ListAlignment::Top, px(800.));
+        state.scroll_to_reveal_item(6001);
+        assert!(state.logical_scroll_top().item_ix < 10, "GPUI alone counts undrawn rows as no height");
+        reveal_row(&state, 6001);
+        assert_eq!(state.logical_scroll_top().item_ix, 6001);
+        reveal_row(&state, 600);
+        assert_eq!(state.logical_scroll_top().item_ix, 600);
+        // Back at the top, a row below the fold is as far off as ever.
+        state.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) });
+        reveal_row(&state, 601);
+        assert_eq!(state.logical_scroll_top().item_ix, 601);
+    }
 }

@@ -123,7 +123,7 @@ pub(crate) fn dispatch(ws: &mut Workspace, name: &str, a: &Map<String, Value>, w
                 ws.quotes.entry(chat.clone()).or_default().push(text);
                 ws.select_tip = None;
                 TextSelection::clear(window, cx);
-                ws.focus_area_action("composer", Some(chat), window, cx);
+                ws.focus_area_action("composer", Some(chat), None, window, cx);
             }
             true
         }

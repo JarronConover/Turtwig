@@ -586,6 +586,8 @@ pub struct Workspace {
     focus: FocusHandle,
     /** A look due at the `image` pictures held off screen (`trim_image_nodes`). */
     pub(crate) image_trim: Option<Task<()>>,
+    /** The focused node, once a frame has drawn it (`watch_focus`). */
+    focus_drawn: Option<FocusHandle>,
     _tasks: Vec<Task<()>>,
     pub(crate) _subscriptions: Vec<Subscription>,
 }
@@ -921,6 +923,7 @@ impl Workspace {
             diff_geom: Default::default(),
             diff_scroll: HashMap::new(),
             focus: cx.focus_handle(),
+            focus_drawn: None,
             image_trim: None,
             _tasks: [watch, env_push, liveness_loop, designer_listen, usage_loop, system_loop, update_loop].into_iter().chain(clicks).collect(),
             _subscriptions: vec![],
@@ -2952,7 +2955,7 @@ impl Workspace {
             let focused = t.read(cx).is_focused(window);
             t.read(cx).kill();
             if focused {
-                self.focus_area_action("composer", k.strip_prefix("screen:").map(str::to_string), window, cx);
+                self.focus_area_action("composer", k.strip_prefix("screen:").map(str::to_string), None, window, cx);
             }
         }
     }
@@ -4384,10 +4387,59 @@ impl Workspace {
         }
     }
 
-    /** `focus {area, chat?}`: put typing in a chat's composer ("composer", default the selected chat's) or
-    the selected worktree's terminal ("terminal"); "none" takes focus off both. */
-    pub(crate) fn focus_area_action(&mut self, area: &str, chat: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+    /** No field has the keyboard, the window does: shortcuts hang off its root, so they'd be dead with nothing
+    focused at all. */
+    pub(crate) fn focus_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window, cx);
+    }
+
+    /** After each frame: the focused node was on screen and isn't any more, so the window takes the keyboard.
+    One focused ahead of its first frame is left alone. */
+    fn watch_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(f) = window.focused(cx).filter(|f| *f != self.focus) else {
+            self.focus_drawn = None;
+            return;
+        };
+        cx.defer_in(window, move |ws, window, cx| {
+            if window.focused(cx).as_ref() != Some(&f) {
+                return;
+            }
+            if ws.focus.contains_focused(window, cx) {
+                ws.focus_drawn = Some(f);
+            } else if ws.focus_drawn.take().is_some_and(|d| d == f) {
+                ws.focus_root(window, cx);
+            }
+        });
+    }
+
+    /** Gives typing to the active terminal tab at `path`; false while it isn't made yet. */
+    fn focus_terminal(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(t) = self.terminals.get(&Self::term_key(path, &self.term_active(path))).cloned() else { return false };
+        let h = t.read(cx).focus_handle(cx);
+        h.focus(window, cx);
+        true
+    }
+
+    /** `focus {area, chat?, path?}`: put typing in a chat's composer ("composer", default the selected chat's) or
+    the selected worktree's terminal, or the one at `path` ("terminal"); "none" takes focus off both. */
+    pub(crate) fn focus_area_action(&mut self, area: &str, chat: Option<String>, path: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         match area {
+            "terminal" if path.is_some() => {
+                let path = path.unwrap_or_default();
+                if !self.focus_terminal(&path, window, cx) {
+                    // A tab the same action just opened is made when it first draws, in a frame or two.
+                    cx.spawn_in(window, async move |this, cx| {
+                        for _ in 0..20 {
+                            cx.background_executor().timer(Duration::from_millis(25)).await;
+                            if !matches!(this.update_in(cx, |ws, window, cx| ws.focus_terminal(&path, window, cx)), Ok(false)) {
+                                return;
+                            }
+                        }
+                        let _ = this.update(cx, |ws, _| ws.exprs.note(format!("focus: no terminal at {path}")));
+                    })
+                    .detach();
+                }
+            }
             "terminal" => {
                 let Some(path) = self.selected.clone() else { return };
                 self.sync_selection(window, cx);
@@ -4397,7 +4449,7 @@ impl Workspace {
                     h.focus(window, cx);
                 }
             }
-            "none" => self.focus.focus(window, cx),
+            "none" => self.focus_root(window, cx),
             _ => {
                 let Some(id) = chat else { return };
                 self.ensure_composer(&id, window, cx);
@@ -6591,6 +6643,13 @@ impl Render for Workspace {
         // The chat being opened counts as open on the first frame painted with its transcript loaded.
         let opened = self.perf.borrow().opening.as_ref().map(|o| o.0.clone()).filter(|c| self.transcripts.contains_key(c));
         self.perf.borrow_mut().drew(started.elapsed(), opened);
+        self.watch_focus(window, cx);
+        // Terminal keys that run an app action (`terminal.keys`).
+        let queued = crate::terminal::take_actions();
+        if !queued.is_empty() {
+            self.pending_actions.extend(queued);
+            cx.notify();
+        }
         self.ensure_ext_pump(window, cx);
         let (ext_layers, ext_last) = self.ext_layers(window, cx);
         let theme = self.settings.theme.clone();

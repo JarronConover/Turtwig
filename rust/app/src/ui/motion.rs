@@ -420,16 +420,14 @@ mod tests {
             Entry { rel: Point::default(), from: point(20., 0.), start: t0, seen: 1 },
         );
         store.trigger_hitstop(35);
-        assert!(store.in_hitstop());
-        let (eff1, frozen1) = store.effective_now(Instant::now());
-        assert!(frozen1);
-        std::thread::sleep(Duration::from_millis(12));
-        let (eff2, frozen2) = store.effective_now(Instant::now());
-        assert!(frozen2);
+        // Times are given, not slept through, so a busy machine can't run past the window.
+        let began = store.hitstop_started.unwrap();
+        let (eff1, frozen1) = store.effective_now(began);
+        let (eff2, frozen2) = store.effective_now(began + Duration::from_millis(34));
+        assert!(frozen1 && frozen2);
         assert_eq!(eff1, eff2, "clock stays frozen during hitstop");
 
-        std::thread::sleep(Duration::from_millis(35));
-        let (_, frozen3) = store.effective_now(Instant::now());
+        let (_, frozen3) = store.effective_now(began + Duration::from_millis(35));
         assert!(!frozen3);
         assert!(!store.in_hitstop());
         assert!(store.entries["card-1"].start > t0, "entry start shifted forward by frozen duration");

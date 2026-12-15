@@ -217,7 +217,7 @@ pub fn draw_while_occluded() {
     if std::env::var("GPUI_DRAW_OCCLUDED").ok().as_deref() != Some("1") {
         return;
     }
-    /** NSWindowOcclusionStateVisible. */
+    // NSWindowOcclusionStateVisible.
     extern "C-unwind" fn visible(_: &NSObject, _: objc2::runtime::Sel) -> usize {
         1 << 1
     }

@@ -96,7 +96,7 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("dictation.cancel", "stop recording and drop what it heard"),
     ("composer.dictate", "{chat?}: start macOS dictation into a chat's message box (what Edit > Start Dictation does there)"),
     ("composer.recall", "{chat?, by?: -1 | 1}: put an earlier message you sent back in the box (-1 older, 1 newer; past the newest empties it)"),
-    ("focus", "{area: composer | terminal | none, chat?}: put typing in a chat's message box or the selected worktree's terminal"),
+    ("focus", "{area: composer | terminal | none, chat?, path?}: put typing in a chat's message box or a terminal (the active tab at `path`, default the selected worktree's; one just asked for is waited for)"),
     ("chat.attach_clipboard", "{chat?}: attach the files or image on the clipboard to a chat"),
     ("<a script action>", "any name a script registers with ab.action(name, fn) works as an action everywhere"),
     ("inspect.refresh", "write inspect.json now (`abx state` asks first; otherwise it's written every `inspect.interval_ms`)"),
@@ -2007,7 +2007,7 @@ impl Workspace {
                     self.show_chat(&id, window, cx);
                 }
             }
-            "focus" => self.focus_area_action(s("area").as_deref().unwrap_or("composer"), chat(), window, cx),
+            "focus" => self.focus_area_action(s("area").as_deref().unwrap_or("composer"), chat(), s("path"), window, cx),
             "composer.accept_suggestion" => {
                 if let Some(id) = chat() {
                     self.ensure_composer(&id, window, cx);

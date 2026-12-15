@@ -169,6 +169,8 @@ fn scan_expr(s: &str, paths: &mut BTreeSet<Vec<String>>, all: &mut bool) {
     let mut frames = vec![Frame { close: 0, piped: false, inherited: false, binding: false, interp: false, each_after_semi: false }];
     // Functions defined here: a body's `.` is its caller's input, so a call where `.` is the context reads it.
     let mut defs: Vec<&str> = vec![];
+    // Open `if`s: how many frames were open, and whether `.` was already relative there.
+    let mut ifs: Vec<(usize, bool)> = vec![];
     let mut last_word = "";
     let mut in_string = false;
     let mut i = 0;
@@ -194,7 +196,8 @@ fn scan_expr(s: &str, paths: &mut BTreeSet<Vec<String>>, all: &mut bool) {
         if !c.is_ascii_whitespace() && c != b'(' && !word(c) {
             last_word = "";
         }
-        let nested = frames.len() > 1;
+        let depth = frames.len();
+        let nested = depth > 1;
         let top = frames.last_mut().expect("the outer frame stays");
         match c {
             b'"' => {
@@ -250,8 +253,15 @@ fn scan_expr(s: &str, paths: &mut BTreeSet<Vec<String>>, all: &mut bool) {
             let w = &s[i..k];
             match w {
                 "as" | "label" => top.binding = true,
+                "if" => ifs.push((depth, top.piped)),
                 // An if's branches each get the if's input.
-                "then" | "elif" | "else" | "end" => top.piped = false,
+                "then" | "elif" | "else" | "end" => {
+                    ifs.retain(|(d, _)| *d <= depth);
+                    top.piped = ifs.last().is_some_and(|(d, piped)| *d == depth && *piped);
+                    if w == "end" && ifs.last().is_some_and(|(d, _)| *d == depth) {
+                        ifs.pop();
+                    }
+                }
                 "def" => {
                     let name_at = k + b[k..].iter().take_while(|c| c.is_ascii_whitespace()).count();
                     let name_end = name_at + b[name_at..].iter().take_while(|c| word(**c)).count();
@@ -452,8 +462,9 @@ impl Workspace {
             memo.hash(&path_value(ctx, p)).hash(&mut s);
         }
         drop(memo);
-        // Built-ins draw from the workspace, so any update to it is news to them.
-        if !deps.builtins.is_empty() {
+        // Built-ins draw from the workspace, so any update to it is news to them. A terminal is a view of its own,
+        // which draws what its program writes.
+        if deps.builtins.iter().any(|(kind, _)| kind != "terminal") {
             self.updates.hash(&mut s);
         }
         for (kind, props) in &deps.builtins {
@@ -488,6 +499,16 @@ impl Workspace {
                 self.selected.hash(&mut s);
                 for (k, d) in &self.diffs {
                     (k, Rc::as_ptr(&d.files) as *const () as usize, d.loading, &d.error).hash(&mut s);
+                }
+            }
+            // Which view the node shows, and what it would be made from.
+            "terminal" => {
+                let path = props.get("path").and_then(Value::as_str).or(self.selected.as_deref());
+                path.hash(&mut s);
+                if let Some(path) = path {
+                    let id = self.term_active(path);
+                    self.terminals.get(&Self::term_key(path, &id)).map(|t| t.entity_id()).hash(&mut s);
+                    (self.connected, self.worktree(path).is_some(), Value::Array(self.term_tabs(path)).to_string(), id).hash(&mut s);
                 }
             }
             _ => self.selected.hash(&mut s),
@@ -685,12 +706,12 @@ mod tests {
         assert!(!deps_of(&json!({"about": "One icon. Click opens it.", "props": {"text": "{{ .x }}"}}), &Map::new()).everything);
         let all = |t: &str| deps_of(&json!({"props": {"text": t}}), &Map::new()).everything;
         // After a pipe, `.` is what the left side read.
-        for relative in ["{{ .n | if . < 10 then 1 else 2 end }}", "{{ .items | map(select(. != null)) }}", "{{ .n | \"\\(.)\" }}", "{{ .x | .[0] }}", "{{ .a | ., .b }}"] {
+        for relative in ["{{ .n | if . < 10 then 1 else 2 end }}", "{{ .items | map(select(. != null)) }}", "{{ .n | \"\\(.)\" }}", "{{ .x | .[0] }}", "{{ .a | ., .b }}", "{{ .x | if . == \"a\" then 1 elif . == \"b\" then . else . end }}", "{{ .a | if .b then (.c | if . then . else . end) else . end | . }}"] {
             assert!(!all(relative), "{relative}");
         }
         assert!(!all("{{ def mmss: (if . < 0 then 0 else . end | floor) as $s | \"\\($s / 60 | floor)\"; .p | mmss }}"));
         assert!(!all("{{ .props.r.id as $id | if any((.s // [])[]; . == $id) then 1 else 2 end }}"));
-        for whole in ["{{ def f: .; f }}", "{{ def f(g): g; f(.) }}", "{{ \"\\(.)\" }}", "{{ . as $c | . }}", "{{ {a: (.x | .), b: .} }}", "{{ if .a then .b | f else . end }}", "{{ f(.a | .; .) }}", "{{ .x }} and {{ . }}", "{{ (.a | .) , . }}", "{{ .a | \"x\" }} {{ . }}"] {
+        for whole in ["{{ def f: .; f }}", "{{ def f(g): g; f(.) }}", "{{ \"\\(.)\" }}", "{{ . as $c | . }}", "{{ {a: (.x | .), b: .} }}", "{{ if .a then .b | f else . end }}", "{{ if .a then 1 elif . then 2 else 3 end }}", "{{ if (.a | if . then 1 else 2 end) then . else 3 end }}", "{{ f(.a | .; .) }}", "{{ .x }} and {{ . }}", "{{ (.a | .) , . }}", "{{ .a | \"x\" }} {{ . }}"] {
             assert!(all(whole), "{whole}");
         }
     }

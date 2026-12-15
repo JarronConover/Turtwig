@@ -605,7 +605,7 @@ impl Workspace {
                 let resolved = ws.exprs.resolve_action(&action, &c);
                 ws.pending_actions.push(resolved);
                 // Leave the field so it shows the saved value again.
-                window.blur(cx);
+                ws.focus_root(window, cx);
                 cx.notify();
             }
         };
