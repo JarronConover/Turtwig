@@ -190,4 +190,5 @@ elif mode == "signed_out":
     out({"type": "result", "subtype": "success", "is_error": True, "result": "Failed to authenticate. API Error: 401 secret-detail"})
 elif mode == "crash":
     init(["mcp__store__look"])
-    sys.exit(3)
+    login = next(os.read(int(v), 4096).decode() for k, v in os.environ.items() if k.endswith("_FILE_DESCRIPTOR"))
+    sys.exit("x" * 5000 + login + "y" * 3930 + f"\x1b[31mEEXIST: no folder\n{login} {conf['headers']['Authorization']} last words")
