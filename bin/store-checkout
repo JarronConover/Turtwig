@@ -5790,25 +5790,27 @@ def remove_is_final(box, run, undo):
 
 
 def without_removed(box, run, undo):
-    """An order's undo record without what its listings that were removed since had put in: that is out already."""
+    """An order's undo record without what its listings that were removed since had put in, or an update had taken out of
+    them: none of a removed listing comes back, in no version. A file of the buyer's own that one replaced does."""
     s = read_json_file(run.dir / "status.json") or {}
     gone = taken_out(box, run.dir, s)
     if not gone or undo.get("changes") is None:
         return undo
-    final = final_pieces(run.dir) or []
+    earlier = [p for n in (run.load("units.json") or {}).get("owners") or [] for p in final_pieces(box.runs / n) or []]  # what an update replaced
+    pieces, old = (final_pieces(run.dir) or []) + earlier, unit_keys(earlier)
     slugs = {i.get("slug") for i in s.get("items") or [] if listing_key(i) in gone}
-    units = unit_keys([p for p in final if p.get("item") in slugs]) - unit_keys([p for p in final if p.get("item") not in slugs])
+    units = unit_keys([p for p in pieces if p.get("item") in slugs]) - unit_keys([p for p in pieces if p.get("item") not in slugs])
 
     def out(c):
         if c.get("kind", "").startswith("patch"):
             return any(f"patch:{entry_id(e) or json.dumps(e, sort_keys=True)}" in units for e in (c.get("entry"), c.get("after"), c.get("before")) if e)
-        if c.get("kind") != "leaf":
+        if c.get("kind") not in ("leaf", "leaf_remove"):
             return False
-        leaves = ["leaf:" + json.dumps([*c["path"], *p]) for p, _ in flatten_leaves(c["after"])] if isinstance(c["after"], dict) and c["after"] else []
+        leaves = ["leaf:" + json.dumps([*c["path"], *p]) for p, _ in flatten_leaves(c["after"])] if isinstance(c.get("after"), dict) and c["after"] else []
         return all(k in units for k in leaves or ["leaf:" + json.dumps(c["path"])])
     here = box.settings / "scripts"
     return {**undo, "changes": [c for c in undo["changes"] if not out(c)], "scripts": [
-        x for x in undo.get("scripts") or [] if f"script:{x['name']}" not in units or (x["existed"] and not (here / x["name"]).exists())]}
+        x for x in undo.get("scripts") or [] if f"script:{x['name']}" not in units or (x["existed"] and f"script:{x['name']}" not in old and not (here / x["name"]).exists())]}
 
 
 def undo_settings_part(box, run, undo):

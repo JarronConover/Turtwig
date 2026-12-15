@@ -1660,6 +1660,66 @@ class ListingRecordTests(ListingRecordCase):
         self.remove("two")
         self.has()
 
+    def test_undoing_an_update_brings_back_nothing_of_a_listing_removed_since(self):
+        """review 5 S2: One and Two updated together, One removed, then the update undone."""
+        card, both = ({"kind": "settings_merge", "value": {"theme": {k: "#000"}}} for k in ("card", "both"))
+        line = {"kind": "settings_patch", "entries": [{"id": "one-line", "op": "insert"}]}
+        gone = {"kind": "script", "name": "dropped.rs", "source": "fn init() { /* dropped in v2 */ }\n"}
+        new = {"kind": "script", "name": "new.rs", "source": "fn init() { /* new in v2 */ }\n"}
+        v1 = {"one": [self.ONE, gone, card, both, line, self.code(self.c1)], "two": [self.TWO, both, self.code(self.c2)]}
+        v2 = {"one": [{**self.ONE, "source": "fn init() { /* one v2 */ }\n"}, new, {"kind": "settings_merge", "value": {"theme": {"late": 1}}}, self.code(self.c1)],
+              "two": [{**self.TWO, "source": "fn init() { /* two v2 */ }\n"}, self.code(self.c2)]}
+        for slug in ("one", "two"):
+            with self.subTest(removed=slug):
+                (self.settings / "scripts").mkdir()
+                (self.settings / "scripts/new.rs").write_text("// the buyer's own\n")
+                (self.settings / "settings.jsonc").write_text('{"theme": {"mine": 1}}\n')
+                start = self.state()
+                self.items = [self.item(x, v1[x]) for x in ("one", "two")]
+                run = sc.Run(self.box, self.order(), None)
+                self.addCleanup(shutil.rmtree, run.worktree, True)
+                run.save("plan.json", {"summary": "s", "items": [{"slug": i["slug"], "pieces": i["install"]["pieces"], "checks": i["install"]["behaviorChecks"]} for i in self.items]})
+                sc.cmd_run(self.box, run, self.args())
+                before = self.state()
+                update = self.change("update", *(self.item(x, v2[x], basePieces=v1[x]) for x in ("one", "two")))
+                self.assertEqual(self.state()[2]["theme"], {"mine": 1, "late": 1})
+                self.remove(slug)
+                self.undo(update)
+                engine, scripts, settings = self.state()
+                if slug == "one":  # Two is as it was before the update, and so is the buyer's own file
+                    self.assertEqual(scripts, {"two.rs": self.TWO["source"], "new.rs": "// the buyer's own\n"})
+                    self.assertEqual((sorted(engine), settings["theme"], settings.get("patch") or []), (["two"], {"mine": 1, "both": "#000"}, []))
+                else:
+                    self.assertEqual((sorted(engine), scripts, settings), (["one"], {k: v for k, v in before[1].items() if k != "two.rs"}, before[2]))
+                self.undo(run)
+                self.assertEqual(self.state()[:2], start[:2])
+                git(self.repo, "reset", "-q", "--hard", self.base)
+                shutil.rmtree(self.box.runs)
+                shutil.rmtree(self.settings / "scripts")
+
+    def test_undoing_the_order_after_a_partial_remove_gives_the_buyer_theirs(self):
+        """A script and a setting of the buyer's own that One replaced, and what they wrote after One was removed."""
+        for since in ({}, {"one.rs": "// written after the remove\n"}):
+            with self.subTest(since=since):
+                (self.settings / "scripts").mkdir()
+                (self.settings / "scripts/one.rs").write_text("// the buyer's own\n")
+                (self.settings / "settings.jsonc").write_text('{"theme": {"card": "#fff"}}\n')
+                start = self.state()
+                self.items = [self.item("one", [self.ONE, {"kind": "settings_merge", "value": {"theme": {"card": "#000"}}}, self.code(self.c1)]), self.item("two")]
+                run = sc.Run(self.box, self.order(), None)
+                self.addCleanup(shutil.rmtree, run.worktree, True)
+                run.save("plan.json", {"summary": "s", "items": [{"slug": i["slug"], "pieces": i["install"]["pieces"], "checks": i["install"]["behaviorChecks"]} for i in self.items]})
+                sc.cmd_run(self.box, run, self.args())
+                self.remove("one")
+                for name, text in since.items():
+                    (self.settings / "scripts" / name).write_text(text)
+                self.undo(run)
+                self.assertEqual(self.state(), (start[0], {**start[1], **since}, start[2]))
+                self.assertIsNone(json.loads((run.dir / "report.json").read_text()).get("undoKept"))
+                git(self.repo, "reset", "-q", "--hard", self.base)
+                shutil.rmtree(self.box.runs)
+                shutil.rmtree(self.settings / "scripts")
+
     def test_a_setting_or_script_another_listing_has_too_stays(self):
         both = {"kind": "settings_merge", "value": {"theme": {"card": "#000"}}}
         mine = {"kind": "settings_merge", "value": {"theme": {"line": "#111"}}}
