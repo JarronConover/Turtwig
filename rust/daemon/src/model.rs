@@ -49,6 +49,7 @@ pub struct GitInfo {
     pub behind_count: u32,
     pub upstream: Option<String>,
     pub last_commit: Option<f64>,
+    pub root: Option<String>,
 }
 
 /** Git and GitLab facts refreshed in background threads, so building the model never waits. */
@@ -124,9 +125,31 @@ fn git_info(path: &str) -> GitInfo {
         info.uncommitted = lines.count() as u32;
         parse_head(head, &mut info);
     }
-    let log = util::run("git", &["-C", path, "log", "-1", "--format=%ct"], &[], None, git_wait() / 3);
-    info.last_commit = log.stdout.trim().parse().ok();
+    let log = util::run("git", &["-C", path, "log", "-1", "--format=%ct %H"], &[], None, git_wait() / 3);
+    let mut said = log.stdout.split_whitespace();
+    info.last_commit = said.next().and_then(|t| t.parse().ok());
+    info.root = said.next().map(|head| branch_root(path, head));
     info
+}
+
+/** `Worktree::root`. Read once per commit: in a large repo it takes about half a second. */
+fn branch_root(path: &str, head: &str) -> String {
+    static ROOTS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    let roots = ROOTS.get_or_init(Default::default);
+    if let Some(r) = roots.lock().unwrap().get(head) {
+        return r.clone();
+    }
+    // A repo with no remote compares with its own base branch.
+    let base = config::text("default_base", "main");
+    for base in [format!("^origin/{base}"), format!("^{base}")] {
+        let out = util::run("git", &["-C", path, "rev-list", "--no-merges", head, &base], &[], None, git_wait());
+        if out.ok {
+            let root = out.stdout.lines().last().unwrap_or("").to_string();
+            roots.lock().unwrap().insert(head.to_string(), root.clone());
+            return root;
+        }
+    }
+    String::new()
 }
 
 fn forge_wait() -> Duration {
@@ -620,6 +643,20 @@ fn combine(turn: Option<String>, hook: Option<(String, Option<Value>)>) -> Optio
     }
 }
 
+/** The hook sessions of this host's chats that run now. */
+pub fn live_sessions() -> Vec<String> {
+    let alive = util::tmux_sessions();
+    let dir = util::agent_home().join("state").join("registry").join("chats");
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| serde_json::from_str::<Value>(&std::fs::read_to_string(e.path()).ok()?).ok())
+        .filter(|v| v["id"].as_str().is_some_and(|id| alive.contains(&util::chat_session(id))))
+        .filter_map(|v| crate::agents::session_key(&v))
+        .collect()
+}
+
 fn chats(states: &ChatStates) -> Vec<Chat> {
     let dir = util::agent_home().join("state").join("registry").join("chats");
     let here = hosts::here();
@@ -675,6 +712,8 @@ fn chats(states: &ChatStates) -> Vec<Chat> {
         let screen = track_screen(&id, pane.as_deref().filter(|_| state != "stopped" && waiting_on.is_none()).and_then(|p| on_own_screen(p, &agent)));
         let suggestion = if state == "idle" { pane.as_deref().and_then(suggestion) } else { None };
         let activity = track_activity(&id, pane.as_deref().filter(|_| state == "working").and_then(|p| pane_activity(p, &agent)));
+        // An idle chat can still have agents and commands running; `state` stays idle, so messages send as usual.
+        let activity = if state == "idle" { crate::background::status_line(&v, transcript.as_deref()) } else { activity };
         // A name nobody chose follows the agent's own title (auto_title), and the registry learns it.
         let mut name = s("name").unwrap_or_default();
         if config::flag("auto_title", true) && status != "archived" && crate::titles::auto_named(&v) {
@@ -762,6 +801,7 @@ fn worktree(caches: &Arc<Caches>, d: &Value, chats: &[Chat]) -> Option<Worktree>
         target_branch: s("target_branch"),
         behind_count: git.behind_count,
         upstream: git.upstream,
+        root: git.root,
     })
 }
 

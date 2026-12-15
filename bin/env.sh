@@ -5,7 +5,7 @@ AGENT_BOX_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # Host id, branches, git identity and the remote's ssh name, from the app's settings (bin/abxcfg.py).
 eval "$(python3 "$AGENT_BOX_DIR/bin/abxcfg.py" shell 2> /dev/null)"
 if [ -z "${AGENT_HOST:-}" ]; then
-  if [ -n "${CODER_AGENT_URL:-}" ]; then AGENT_HOST=box AGENT_SYNC_TRANSCRIPTS=all; else AGENT_HOST=mac; fi
+  if [ "$(uname)" = Darwin ]; then AGENT_HOST=mac; else AGENT_HOST=box AGENT_SYNC_TRANSCRIPTS=all; fi
   SESSIONS_BRANCH="sessions/$AGENT_HOST" STATE_BRANCH=state
   AGENT_BOX_REPO_URL="${AGENT_BOX_REPO_URL:-}"
 fi

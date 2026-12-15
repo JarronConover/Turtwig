@@ -116,7 +116,7 @@ pub fn repos() -> Map<String, Value> {
 }
 
 pub fn default_repo() -> String {
-    with(|_, v| v.get("default_repo").and_then(Value::as_str).map(str::to_string)).unwrap_or_else(|| "redo".into())
+    with(|_, v| v.get("default_repo").and_then(Value::as_str).map(str::to_string)).unwrap_or_default()
 }
 
 /** The repo key for a checkout folder: a repo's key, one of its `names` or its primary's folder name; else the name. */

@@ -67,7 +67,7 @@ def tmux_sessions():
     return set(out.stdout.split()) if out.returncode == 0 else set()
 
 
-# A chat is waiting on the person when its screen shows a question or a permission prompt.
+# A chat is waiting on the user when its screen shows a question or a permission prompt.
 WAITING = re.compile(r"Enter to select|Esc to cancel|Do you want to proceed|❯ 1\. Yes", re.I)
 
 

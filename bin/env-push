@@ -16,7 +16,7 @@ fi
 [ -n "$targets" ] || { echo "no host to push to" >&2; exit 1; }
 
 # Claude Code keeps memory per folder, named after its path: the same folder
-# under each home, or a `path_aliases` pair (the box's ~/project is the Mac's ~/dev/redo).
+# under each home, or a `path_aliases` pair (say the box's ~/project is the Mac's ~/dev/app).
 slug() { printf '%s' "$1" | sed 's/[^A-Za-z0-9]/-/g'; }
 # map SLUG FROM_HOST TO_HOST FROM_HOME TO_HOME: the folder's slug on the other machine, if it has one.
 map() {
@@ -109,7 +109,7 @@ push_to() {
   local matcher command
   matcher=$(c '.hooks_match.matcher // empty') command=$(c '.hooks_match.command // empty')
   if [ -n "$matcher$command" ] && [ -f "$HOME/.claude/settings.json" ]; then
-    # Safety hooks (the Linear issue guards and the no-squash rule): each push replaces the remote's
+    # Safety hooks: each push replaces the remote's
     # copies of them; its own hooks stay.
     local synced hooks merge
     synced='def synced: ($m != "" and .matcher == $m) or any(.hooks[]?; $c != "" and ((.command // "") | test($c)));'

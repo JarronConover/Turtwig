@@ -25,16 +25,19 @@ import uuid
 from pathlib import Path
 
 BIN_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(BIN_DIR))
+import abxcfg  # noqa: E402
+
 FACTORY_BIN = BIN_DIR / "factory"
 CHAT_BIN = BIN_DIR / "chat"
 INGEST_BIN = BIN_DIR / "factory-ingest"
-LEDGER_DIR = Path.home() / ".local/state/redo/ship-feature"
-ORCH_LOG_DIR = Path.home() / ".local/state/redo/factory-orch"
+LEDGER_DIR = abxcfg.factory_dir() / "ship-feature"
+ORCH_LOG_DIR = abxcfg.factory_dir() / "factory-orch"
 # A pass is killed after PASS_SECS, so a wake that waited longer than that is not behind a healthy pass.
 PASS_SECS = 600
 LOCK_WAIT_SECS = 2 * PASS_SECS
-# Quest ids the person paused, one per line. Their agents don't start; --force runs one pass they asked for.
-PAUSE_FILE = Path.home() / ".local/state/redo/factory-paused"
+# Paused quest ids, one per line. Their agents don't start; --force runs one pass that was asked for.
+PAUSE_FILE = abxcfg.factory_dir() / "factory-paused"
 
 
 def load_json(path, default=None):
@@ -84,6 +87,14 @@ def feature_record_path(fid):
     return LEDGER_DIR / f"{fid}.feature.json"
 
 
+def main_checkout():
+    """The default repo's main checkout, where a chat outlives every worktree."""
+    folder = abxcfg.primary(abxcfg.default_repo())
+    if not folder:
+        sys.exit("no project yet: add its folder in a.box (Add a project…), or pass --dir")
+    return str(folder)
+
+
 def ensure_orch_chat_id(fid, feat=None):
     rec = load_json(feature_record_path(fid), {}) or {}
     cid = (feat or {}).get("orch_chat_id") or rec.get("orch_chat_id")
@@ -99,23 +110,25 @@ def build_wake_prompt(fid, feat, snap, reason, steer=None):
     legs = [l for l in snap.get("legs") or [] if l.get("feature_id") == fid]
     needs = [n for n in snap.get("needs") or [] if n.get("feature_id") == fid]
     state_json = json.dumps({"feature": feat, "legs": legs, "needs": needs}, indent=2)
+    who = abxcfg.user()
     lines = [
         f"You are the resumable feature orchestrator for {fid} ({(feat or {}).get('name') or fid}).",
         f"Wake reason: {reason}",
     ]
     if steer:
-        lines.append(f"Steering instruction from the person's Main Session:\n{steer}")
+        lines.append(f"Steering instruction from {who}'s Main Session:\n{steer}")
     lines += [
         "",
         "Current deterministic factory state (boxd.db):",
         f"```json\n{state_json}\n```",
         "",
         "Rules:",
-        "- Do NOT emit status tables; the person sees live state in the Tactical Quest Rail.",
+        f"- Do NOT emit status tables for {who}, who sees live state in the Tactical Quest Rail.",
         "- Launch any build/fix/review/verify worker independently via `~/agent-box/bin/factory-worker launch` so workers never die when you sleep.",
         "- Update phases, scenarios, and MR details via `~/agent-box/bin/factory upsert-leg ...`.",
-        "- Post genuine human decisions via `~/agent-box/bin/factory need-post ...` (box ingester routes them to the person's idle Main Session automatically).",
-        "- Self-heal any drift, stuck claims, or hot-reloadable tooling bugs autonomously without asking the person (no retry cap); if a compiled Rust a.box change is needed, patch + test on a branch and run `~/agent-box/bin/factory set-reload --pending --note '<summary>'`.",
+        f"- Post genuine human decisions via `~/agent-box/bin/factory need-post ...` (box ingester routes them to {who}'s idle Main Session automatically).",
+        f"- Never set `phase='ready_to_merge'` or `quest.yours=true` while CI is red/running, the MR is draft, a watcher is retrying, or an external outage (e.g. GitLab 5xx) prevents {who} from actually merging/acting right now; keep `phase='ci'` and `quest.yours=false` until {who} can act immediately.",
+        f"- Self-heal any drift, stuck claims, or hot-reloadable tooling bugs autonomously without asking {who} (no retry cap); if a compiled Rust a.box change is needed, patch + test on a branch and run `~/agent-box/bin/factory set-reload --pending --note '<summary>'`.",
         "- End with a single concise receipt line summarizing what you advanced.",
     ]
     return "\n".join(lines)
@@ -237,7 +250,7 @@ def cmd_open(args):
     if found:
         r = subprocess.run([str(CHAT_BIN), "start", cid], capture_output=True, text=True, timeout=60)
     else:
-        work_dir = args.dir or rec.get("worktree") or str(Path.home() / "dev/redo")
+        work_dir = args.dir or rec.get("worktree") or main_checkout()
         has_session = any(Path.home().glob(f".claude/projects/*/{cid}.jsonl"))
         argv = [str(CHAT_BIN), "new", f"Orchestrator · {name}", "--id", cid,
                 "--kind", "primary", "--dir", work_dir, "--scope", f"feature:{args.feature}"]
@@ -310,7 +323,7 @@ def cmd_adopt(args):
     main_chat_id = None
     if args.main_session:
         # Always place Main Session chats in the main checkout so history survives full worktree cleanup.
-        work_dir = args.dir or str(Path.home() / "dev/redo")
+        work_dir = args.dir or main_checkout()
         r = subprocess.run(
             [str(CHAT_BIN), "new", f"Main · {name}", "--kind", "primary",
              "--dir", work_dir, "--scope", f"feature:{args.feature}", "--idempotent-scope",
