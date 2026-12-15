@@ -21,7 +21,7 @@ Off the Mac, the sidebar works without the app: `abx state context.worktrees|sec
 machine's daemon, and the actions it carries out here (worktree.new/label/delete, section.new/assign/rename/
 delete, chat.new/send) run on it directly. The app picks the change up from the daemon when it next connects.
 """
-import json, os, platform, socket, sys, time, uuid
+import json, os, platform, socket, subprocess, sys, time, uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -296,7 +296,9 @@ def main(argv):
     elif cmd == "shot":
         out = Path(rest[0]) if rest else DIR / "snapshot.png"
         number = state().get("window", {}).get("number")
-        if number and os.system(f"/usr/sbin/screencapture -x -o -l{number} '{out}' 2>/dev/null") == 0 and out.exists():
+        # An argument list, never a shell: a test copy writes its own inspect.json, so `number` can be anything.
+        if type(number) is int and ON_MAC and not subprocess.run(
+                ["/usr/sbin/screencapture", "-x", "-o", f"-l{number}", str(out)], stderr=subprocess.DEVNULL).returncode and out.exists():
             print(out)
             return 0
         shot = DIR / "snapshot.png"

@@ -3280,6 +3280,11 @@ def instance_profile(run):
             f"{confined(run, reads, writes, ['/dev/ptmx', '/dev/tty'])}")
 
 
+def in_instance(run, cmd):
+    """`cmd` in the sandbox of a test instance: abx reads files the test copy writes, and tmux obeys a server it started."""
+    return sandboxed(cmd, instance_profile(run)) if SANDBOX_EXEC.exists() else cmd
+
+
 def build_tmp(run):
     """TMPDIR of a sandboxed build: the machine's own holds caches other programs trust (xcrun's finds the tools they run)."""
     d = build_dir(run) / "tmp"
@@ -3542,7 +3547,7 @@ def stop_instance(run):
     stop_instance_only(run)
     stop_test_daemon(run)
     for sock in (run.dir / "tmux").glob("tmux-*/*") if (run.dir / "tmux").is_dir() else []:
-        sh(["tmux", "-S", str(sock), "kill-server"])
+        sh(in_instance(run, ["tmux", "-S", str(sock), "kill-server"]), cwd="/")
 
 
 def stop_instance_only(run):
@@ -5952,9 +5957,14 @@ def one_line_panics(text):
     return re.sub(r"(: panicked at [^\n]*:)\n", r"\1 ", text)
 
 
-def script_errors(settings):
+def abx(run, settings, *args, timeout=30):
+    """abx against a test instance: (exit code, output)."""
+    return sh(in_instance(run, [sys.executable, str(BIN / "abx"), *args]), cwd="/", env=child_env(AGENT_BOX_SETTINGS_DIR=settings), timeout=timeout)
+
+
+def script_errors(run, settings):
     """What went wrong in a running test instance's scripts, asked of it: problems.txt is only written when its window draws."""
-    code, out = sh([sys.executable, str(BIN / "abx"), "state", "scripts.errors"], env=child_env(AGENT_BOX_SETTINGS_DIR=settings), timeout=30)
+    code, out = abx(run, settings, "state", "scripts.errors")
     try:
         return [e for e in json.loads(out) if isinstance(e, str)] if not code else []
     except (ValueError, TypeError):
@@ -5972,7 +5982,7 @@ def instance_problems(run, before, scripts=()):
     time.sleep(float(os.environ.get("STORE_CHECKOUT_SMOKE_SECONDS") or 5))
     f = settings / "problems.txt"
     text = f.read_text() if f.exists() else ""
-    text = one_line_panics(text + "".join(f"\n{e}" for e in script_errors(settings) if e.strip() not in text))
+    text = one_line_panics(text + "".join(f"\n{e}" for e in script_errors(run, settings) if e.strip() not in text))
     stop_instance(run)
     return [l.strip() for l in text.splitlines() if l.strip() and l.strip() != "No problems."] + \
         [f"{n} did not finish building in 90s" for n in pending]
@@ -8744,6 +8754,9 @@ def main():
     p.add_argument("--before", action="store_true")
     p.add_argument("--order", required=True)
     sub.add_parser("sync-pieces").add_argument("--order", required=True)
+    p = sub.add_parser("abx-before")
+    p.add_argument("--order", required=True)
+    p.add_argument("args", nargs=argparse.REMAINDER)
     p = sub.add_parser("connect", help="connect this box to a store: --link ABOX_URL, --code ABCD-EFGH, or a device code")
     p.add_argument("--link", help="an abox://store/connect link (prints {confirm} first; --yes connects)")
     p.add_argument("--yes", action="store_true")
@@ -8758,7 +8771,7 @@ def main():
     if args.cmd == "runner" and args.action in ("start", "restart", "stop", "status", "supervise"):
         return cmd_runner_service(args)
     box = Box(args.repo, args.settings_dir)
-    if args.cmd in ("instance", "sync-pieces"):
+    if args.cmd in ("instance", "sync-pieces", "abx-before"):
         return cmd_instance(box, args)
     if Store(box).remote:  # before anything runs git
         for_someone_elses_box(box)
@@ -8782,9 +8795,18 @@ def cmd_instance(box, args):
     if os.environ.get("STORE_CHECKOUT_BOX", f"{box.repo}\n{box.settings}") != f"{box.repo}\n{box.settings}":
         die("that is not the box of this checkout; run the command exactly as it was given")
     f = box.runs / args.order / "order.json"
-    if not f.exists():
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+", args.order) or not f.exists():
         die(f"no run {args.order} in {box.runs}")
-    run = Run(box, json.loads(f.read_text()))
+    order = json.loads(f.read_text())
+    if short_id(str(order.get("id") or "local")) != args.order:  # an agent can write this file, and it names the folder
+        die(f"{f} is of another order")
+    run = Run(box, order)
+    if args.cmd == "abx-before":
+        if not SANDBOX_EXEC.exists() or not run.before_dir.is_dir():
+            die("there is no before-instance here")
+        code, out = abx(run, run.before_dir, *args.args, timeout=120)
+        print(out)
+        return code
     if args.cmd == "sync-pieces":
         pieces, notes = apply_to_settings_dir(run, run.test_dir, order_title(run.order))
         print(f"applied {len(pieces)} piece(s) to {run.test_dir}" + (f" ({'; '.join(notes)})" if notes else ""))

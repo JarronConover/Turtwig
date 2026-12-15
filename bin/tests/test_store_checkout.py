@@ -1199,6 +1199,18 @@ class MacSandboxTests(BoxCase):
         self.run_.test_dir.mkdir()
         self.assertEqual(self.sh(f"cd '{self.run_.dir}' && echo ok | tee test-settings/a daemon/b tmux/c chats/d script-build/e screenshots/f", profile), "ok")
 
+    def test_abx_reads_and_writes_only_what_its_test_copy_may(self):
+        self.run_.before_dir.mkdir()
+        f = self.run_.before_dir / "problems.txt"
+        with mock.patch.object(sc, "git_common_dir", return_value=self.repo / ".git"):
+            f.write_text("No problems.\n")
+            self.assertEqual(sc.abx(self.run_, self.run_.before_dir, "problems"), (0, "No problems."))
+            f.unlink()
+            f.symlink_to(self.home / ".ssh/id")
+            code, out = sc.abx(self.run_, self.run_.before_dir, "problems")
+        self.assertNotEqual(code, 0)
+        self.assertNotIn("s3cret", out)
+
     def test_a_test_instance_reaches_no_local_port_or_foreign_socket(self):
         profile = self.profiles()["instance"][0]
         port = self.store.server.server_address[1]
@@ -4914,6 +4926,62 @@ class CrateFetchTests(BoxCase):
             self.assertEqual(len(refused), len(lines))
             tunnel.assert_not_called()
             self.assertEqual(ask(port, "CONNECT index.crates.io:443"), b"200")
+
+
+class OutsideTheSandboxTests(BoxCase):
+    """Commands the box runs with your rights on what a test copy or an agent wrote (review 6a's D1, elsewhere)."""
+
+    def setUp(self):
+        super().setUp()
+        self.run_ = sc.Run(self.box, self.order(via="apply"), report=False)
+        self.sandbox = self.tmp / "sandbox-exec"
+        self.sandbox.write_text("")
+
+    def test_a_window_number_is_no_shell_command(self):
+        abx, marker = load_script("abx"), self.tmp / "ran"
+        d = self.tmp / "copy"
+        d.mkdir()
+        sc.write_json(d / "inspect.json", {"window": {"number": f"0; touch '{marker}';"}})
+        with mock.patch.object(abx, "DIR", d), mock.patch.object(abx, "ON_MAC", True), mock.patch.object(abx, "run", return_value=None):
+            self.assertEqual(abx.main(["shot", str(self.tmp / "x.png")]), 1)
+        self.assertFalse(marker.exists())
+
+    def test_abx_and_tmux_run_in_the_sandbox_of_the_test_copy_they_ask(self):
+        cmds = []
+        (self.run_.dir / "tmux/tmux-501").mkdir(parents=True)
+        (self.run_.dir / "tmux/tmux-501/default").write_text("")
+        self.run_.before_dir.mkdir()
+        args = mock.Mock(cmd="abx-before", order=self.run_.short, args=["shot", "/x.png"])
+        with mock.patch.object(sc, "SANDBOX_EXEC", self.sandbox), mock.patch.object(sc, "sh", side_effect=lambda cmd, **k: cmds.append((cmd, k)) or (0, "[]")):
+            sc.stop_instance(self.run_)
+            sc.script_errors(self.run_, self.run_.test_dir)
+            self.assertEqual(sc.cmd_instance(self.box, args), 0)
+            want = [str(self.sandbox), "-p", sc.instance_profile(self.run_)]
+        mine = [(c, k) for c, k in cmds if "tmux" in c or str(sc.BIN / "abx") in c]
+        self.assertEqual([c[3:] for c, _ in mine], [["tmux", "-S", str(self.run_.dir / "tmux/tmux-501/default"), "kill-server"],
+                                                   [sys.executable, str(sc.BIN / "abx"), "state", "scripts.errors"], [sys.executable, str(sc.BIN / "abx"), "shot", "/x.png"]])
+        for c, _ in mine:
+            self.assertEqual(c[:3], want)
+        self.assertEqual(mine[2][1]["env"]["AGENT_BOX_SETTINGS_DIR"], str(self.run_.before_dir))
+
+    def test_the_launcher_hands_abx_to_the_runner(self):
+        for argv, want in ((["abx-before", "--repo", "r", "--settings-dir", "s", "--order", self.run_.short, "do", "{}", "--wait"],
+                            ["--repo", "r", "--settings-dir", "s", "abx-before", "--order", self.run_.short, "do", "{}", "--wait"]),
+                           (["abx-before", "--order", self.run_.short, "settings"], None), (["abx-before", "--order", "../x", "state"], None)):
+            with self.subTest(argv=argv), mock.patch.object(sys, "argv", ["store-checkout-instance", *argv]), \
+                    mock.patch.object(os, "execv", side_effect=SystemExit) as run:
+                self.assertRaises(SystemExit, load_script, "store-checkout-instance")
+                self.assertEqual(run.call_args and run.call_args[0][1][1:], want)
+
+    def test_a_run_folder_names_only_itself(self):
+        other = sc.Run(self.box, self.order(id="aaaaaaaa-3a4b-4c5d-8e9f-0a1b2c3d4e5f"), report=False)
+        sc.write_json(self.run_.dir / "order.json", {**self.run_.order, "id": other.id})  # an agent's edit
+        (self.tmp / "made-up").mkdir()
+        sc.write_json(self.tmp / "made-up/order.json", self.run_.order)
+        for order in (self.run_.short, str(self.tmp / "made-up")):
+            with self.subTest(order=order), mock.patch.object(sc, "apply_to_settings_dir", return_value=([], [])) as applied:
+                self.assertRaises(SystemExit, sc.cmd_instance, self.box, mock.Mock(cmd="sync-pieces", order=order))
+                applied.assert_not_called()
 
 
 if __name__ == "__main__":
