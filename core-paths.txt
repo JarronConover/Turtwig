@@ -26,8 +26,6 @@
 /mac/
 /docs/
 /scripts/store_orders.rs
-/scripts/quest_log.rs
-/scripts/quest_rail.rs
 
 /README.md
 /core-paths.txt
