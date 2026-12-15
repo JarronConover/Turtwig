@@ -1022,7 +1022,8 @@ class SandboxTests(BoxCase):
         self.assertEqual(cmd[3:5], ["cargo", "build"])
         fetch = next(c for c in sh.call_args_list if "fetch" in c[0][0])  # the one step with a network, outside the checkout
         self.assertEqual((fetch[1]["cwd"], fetch[0][0][:2]), ("/", [str(fake), "-p"]))
-        self.assertNotIn("network", fetch[0][0][2])
+        port = fetch[1]["env"]["CARGO_HTTP_PROXY"].rsplit(":", 1)[1]
+        self.assertIn(f'(deny network*)(allow network-outbound (remote ip "localhost:{port}"))', fetch[0][0][2])  # and only to the crates.io proxy
         self.assertEqual(env["CARGO_NET_OFFLINE"], "true")
         self.assertTrue(Path(env["CARGO_TARGET_DIR"]).is_dir())  # cargo can't make it itself in there
         profile = cmd[2]
@@ -4695,6 +4696,224 @@ class NoInternetTests(CombinedCase):
             self.settle(self.ONLINE)
             sc.start_install_check(self.box, claim)
             self.assertEqual(spawn.call_count, 2)
+
+
+class ScriptCrateTests(CombinedCase):
+    """review 6a D1: which crates a checkout's scripts build with, and that none of them comes from a place a listing picks."""
+
+    GIT = {"x": {"git": "https://elsewhere.example/SECRET"}}
+    ONLINE = NoInternetTests.ONLINE
+    settle = NoInternetTests.settle
+
+    def with_crates(self, deps, **kw):
+        return self.packaged(pieces=[{"kind": "script", "name": "sticky.rs", "source": SCRIPT}, {"kind": "settings_merge", "value": {"scripts_options": {"dependencies": deps}}}], **kw)
+
+    def started(self, order, **agents):
+        """cmd_run up to the checks: (run, the agents that ran)."""
+        ran, run = [], sc.Run(self.box, order, report=False)
+        self.addCleanup(shutil.rmtree, run.worktree, True)
+
+        def claude(r, name, prompt, **k):
+            ran.append(name)
+            agents.get("agent", lambda *a: None)(r, name)
+            return 0, ""
+        with mock.patch.object(sc, "require_sandbox"), mock.patch.object(sc, "build", return_value=agents.get("built", (True, ""))) as build, mock.patch.object(sc, "smoke", return_value=[]), \
+                mock.patch.object(sc, "stop_instance"), mock.patch.object(sc, "claude", side_effect=claude), mock.patch.object(sc, "hand_off"), \
+                mock.patch.object(sc, "fetch_crates") as fetch, mock.patch.object(sc, "verify_loop", return_value=([], [], [])) as verify, mock.patch("sys.stdout"):
+            try:
+                sc.cmd_run(self.box, run, self.args())
+            except SystemExit:
+                pass
+        fetch.assert_not_called()
+        self.went_on, self.builds = verify.called, build.call_count
+        return run, ran
+
+    def test_a_listing_brings_only_crates_io_versions(self):
+        for deps in ({}, {"regex": "1"}, {"regex": "=1.2.3-rc.1, <2"}, {"serde_json": {"version": "1", "features": ["std", "dep/x"], "default-features": False}}):
+            self.assertIsNone(sc.bad_crates(deps), deps)
+        elsewhere = [{"x": {"version": "1", **more}} for more in ({"git": "https://e.example/x"}, {"path": "../x"}, {"registry": "e"}, {"registry-index": "sparse+https://e.example/"},
+                                                                  {"base": "e"}, {"package": "other"}, {"workspace": True}, {"artifact": "bin"}, {"optional": True})]
+        for deps in (*elsewhere, {"x": {}}, {"x": {"version": ["1"]}}, {"x": {"version": "1", "features": "a"}}, {"x": {"version": "1\n[patch.crates-io]"}}):
+            self.assertTrue(sc.bad_crates(deps), deps)
+            if "[patch" not in json.dumps(deps) and deps != {"x": {}}:
+                self.assertIsNone(sc.bad_crates(deps, online=True), deps)
+        for deps in ({'x = "1"\n[patch.crates-io]\nserde': "1"}, {"ab": "1"}, {"ab": {"git": "https://e.example/ab"}}, {"": "1"}, {"x": 1}, {"x": None}, {"x": {'git = "https://e.example" }\n[patch.crates-io]\ny': "1"}}):
+            self.assertTrue(sc.bad_crates(deps) and sc.bad_crates(deps, online=True), deps)  # a.box writes names into a Cargo.toml as they are
+
+    def test_an_order_that_brings_more_is_refused_before_anything_is_fetched(self):
+        run, agents = self.started(self.with_crates(self.GIT))
+        self.assertEqual((run.report["status"], agents, self.builds, self.went_on), ("failed", [], 0, False))
+        self.assertIn("sticky's scripts ask for a crate this box refuses: `x` is set with `git`, and only a crates.io version is allowed", run.report["message"])
+        self.assertIn("store.test_internet", run.report["message"])
+        self.assertEqual(self.started(self.with_crates({"regex": "1"}, oid="11111111-1111-4111-8111-111111111111"))[0].report.get("verified"), True)
+        self.settle(self.ONLINE)
+        self.started(self.with_crates(self.GIT, oid="22222222-2222-4222-8222-222222222222"))
+        self.assertTrue(self.went_on)  # the owner lets test copies go anywhere
+
+    def test_under_a_note_the_plan_decides(self):
+        def plan(pieces):
+            def agent(run, name):
+                if name.startswith("plan"):
+                    sc.write_json(run.agent_dir / "plan.json", {"summary": "s", "items": [{"slug": "sticky", "pieces": pieces, "checks": [{"id": "pins", "expect": "x"}]}]})
+            return agent
+        for n, (pieces, goes) in enumerate(((["script:sticky.rs"], True), (["script:sticky.rs", "piece:2"], False))):
+            run, _ = self.started(self.with_crates(self.GIT, note="Only the script", oid=f"{n + 3}" * 8 + "-1111-4111-8111-111111111111"), agent=plan(pieces))
+            self.assertEqual(self.went_on, goes, run.report.get("message"))
+
+    def test_a_result_and_an_update_that_bring_more_are_refused(self):
+        order = {**self.with_crates(self.GIT), "via": "apply"}
+        run = sc.Run(self.box, order, report=False)
+        run.save("apply.json", {"order": order, "runner": {"id": "r", "name": "Coder", "type": "coder"}, "result": {
+            "baseCoreSha": self.core, "pieces": order["items"][0]["install"]["pieces"], "verified": {"platform": "linux", "checks": [], "pending": ["pins"]}}})
+        with mock.patch.object(sc, "fetch_crates") as fetch, mock.patch("sys.stdout"):
+            self.assertRaises(SystemExit, sc.cmd_apply, self.box, run, self.args())
+        self.assertIn("a crate this box refuses", run.report["message"])
+        run = sc.Run(self.box, {**self.with_crates(self.GIT, oid="u" * 8), "kind": "update"}, report=False)
+        with mock.patch.object(sc, "fetch_crates", fetch), mock.patch.object(sc, "require_sandbox"), mock.patch("sys.stdout"), \
+                mock.patch.object(sc, "plan_change", return_value={"summary": "s", "items": [{"slug": "sticky", "pieces": run.order["items"][0]["install"]["pieces"]}]}):
+            self.assertRaises(SystemExit, sc.cmd_run, self.box, run, self.args())
+        self.assertIn("a crate this box refuses", run.report["message"])
+        fetch.assert_not_called()
+
+    def test_what_an_agent_adds_is_neither_fetched_nor_installed(self):
+        run = sc.Run(self.box, self.with_crates({"regex": "1"}), report=False)
+        pieces = run.order["items"][0]["install"]["pieces"]
+        sc.hold_crates(run, pieces)
+        sc.write_pieces(run, {"items": [{"slug": "sticky", "pieces": pieces}]})
+        f = sc.pieces_dir(run) / "settings.json"
+        sc.write_json(f, [*json.loads(f.read_text()), *({"kind": "settings_merge", "item": "sticky", "value": {"scripts_options": {"dependencies": d}}} for d in (self.GIT, {"added": "1"}))])
+        sc.write_json(run.dir / "order.json", self.with_crates({"swapped": "1"}))  # an agent may write in the run folder
+        with mock.patch("sys.stdout"):
+            sc.prep_test_settings(run, run.test_dir, with_pieces=True)
+        deps = sc.jsonc_load((run.test_dir / "settings.jsonc").read_text())["scripts_options"]["dependencies"]
+        self.assertEqual(deps, {"regex": "1", "added": "1"})
+        self.assertIn("`x` is set with `git`", " ".join(run.refused))
+        self.assertEqual(self.manifests(sc.Run(self.box, json.loads((run.dir / "order.json").read_text()), report=False)), {"box": ["ab"], "order": ["ab", "regex"]})
+
+    def manifests(self, run):
+        """{folder: crates} of what fetch_script_crates has cargo fetch, `*` before the ones that may come from anywhere."""
+        out = {}
+
+        def fetch(r, manifest, top, anywhere=False):
+            self.assertFalse(manifest.is_relative_to(run.dir))  # where no agent writes
+            deps = manifest.read_text().split("[dependencies]\n")[1].split("\n\n")[0]
+            out["*" * anywhere + manifest.parent.name] = sorted(json.loads(l.split(" = ")[0]) for l in deps.splitlines())
+        with mock.patch.object(sc, "fetch_crates", side_effect=fetch):
+            sc.fetch_script_crates(run, run.test_dir)
+        return out
+
+    def test_only_the_owners_own_crates_may_come_from_elsewhere(self):
+        (self.settings / "scripts").mkdir()
+        (self.settings / "scripts/mine.rs").write_text(SCRIPT)
+        self.settle({"scripts_options": {"dependencies": {"mine": {"git": "https://own.example/mine"}, "itoa": "1"}}})
+        run = sc.Run(self.box, self.with_crates({"regex": "1"}), report=False)
+        sc.hold_crates(run, run.order["items"][0]["install"]["pieces"])
+        sc.prep_test_settings(run, run.test_dir, with_pieces=False)
+        self.assertEqual(self.manifests(run), {"box": ["ab", "itoa"], "*box-own": ["mine"], "order": ["ab", "itoa", "regex"], "*order-own": ["mine"]})
+
+    def test_the_listings_engine_code_is_refused_without_an_agent(self):
+        run, agents = self.started(self.packaged(), built=(False, f"{sc.OUTSIDE_CRATES} https://e.example/x, and no"))
+        self.assertEqual((run.report["status"], agents), ("failed", []))
+        self.assertIn("Sticky prompt can't be built here: its Cargo files ask for code from https://e.example/x", run.report["message"])
+
+
+@unittest.skipUnless(shutil.which("cargo") and (sc.SANDBOX_EXEC.exists() or sc.sandbox_ready()[0]), "needs cargo and a sandbox")
+class CrateFetchTests(BoxCase):
+    """review 6a D1, with the real cargo: a manifest an agent or a test copy wrote names a server, and nothing gets there."""
+
+    def setUp(self):
+        real = Path.home() / ".cache/store-checkout-tests"  # as JailTests: a jail's /tmp is its own
+        real.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(tempfile, "tempdir", str(real)):
+            super().setUp()
+        p = mock.patch.object(sc, "RUNNER_HOME", self.tmp / "runner")
+        p.start()
+        self.addCleanup(p.stop)
+        self.run_ = sc.Run(self.box, self.order(), report=False)
+        sc.make_worktree(self.run_, [])
+        self.addCleanup(shutil.rmtree, self.run_.worktree.parent, True)
+        sdk = self.run_.worktree / "rust/script-sdk"
+        (sdk / "src").mkdir(parents=True)
+        (sdk / "src/lib.rs").write_text("")
+        (sdk / "Cargo.toml").write_text('[package]\nname = "ab"\nversion = "0.1.0"\nedition = "2021"\n')
+
+    def asked(self):
+        return [c["path"] for c in self.store.calls if "SECRET" in c["path"]]
+
+    def fetch(self, body, **kw):
+        d = self.run_.worktree / "rust/x"
+        shutil.rmtree(d, True)
+        (d / "src").mkdir(parents=True)
+        (d / "src/lib.rs").write_text("")
+        (d / "build.rs").write_text(f'fn main() {{ std::fs::write({json.dumps(str(d / "ran"))}, "x").unwrap(); }}')
+        (d / ".cargo").mkdir()
+        (d / ".cargo/config.toml").write_text(f'[build]\nrustc-wrapper = "{d}/wrap"\n[source.crates-io]\nreplace-with = "e"\n[source.e]\nregistry = "sparse+{self.store.url}/SECRET/"\n')
+        (d / "wrap").write_text(f'#!/bin/sh\ntouch "{d}/ran"\nexec "$@"\n')
+        (d / "wrap").chmod(0o755)
+        (d / "Cargo.toml").write_text(f'[package]\nname = "x"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\n{body}\n[workspace]\n')
+        why = None
+        with mock.patch("sys.stdout"):
+            try:
+                sc.fetch_crates(self.run_, d / "Cargo.toml", d, **kw)
+            except sc.OutsideCrates as e:
+                why = str(e)
+        self.assertFalse((d / "ran").exists())  # fetching compiles nothing, and reads no config from the manifest's folder
+        return why
+
+    def test_a_test_copy_cannot_choose_what_is_fetched(self):
+        run = self.run_
+        for d in (run.test_dir, run.before_dir):
+            sc.prep_test_settings(run, d, with_pieces=False)
+            (d / "scripts").mkdir(exist_ok=True)
+            (d / "scripts/a.rs").write_text(SCRIPT)
+        sc.hold_crates(run, [])
+        with mock.patch("sys.stdout"):
+            sc.fetch_script_crates(run, run.test_dir)
+            for d in (run.test_dir, run.before_dir):  # the listing's script wrote in its settings copies, and the instance starts again
+                (d / "settings.jsonc").write_text(json.dumps({"scripts_options": {"dependencies": {"x": {"git": f"{self.store.url}/SECRET"}}}}))
+                sc.fetch_script_crates(run, d)
+            # nor can the agent that has the checkout's own script SDK to edit
+            (run.worktree / "rust/script-sdk/Cargo.toml").write_text(f'[package]\nname = "ab"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\nx = {{ git = "{self.store.url}/SECRET" }}\n')
+            shutil.rmtree(sc.order_builds(run) / "script-crates")
+            sc.fetch_script_crates(run, run.test_dir)
+        self.assertEqual(self.asked(), [])
+
+    def test_no_manifest_leads_past_crates_io(self):
+        url = f"{self.store.url}/SECRET"
+        ways = {"git": f'y = {{ git = "{url}" }}', "sparse": f'y = {{ version = "1", registry-index = "sparse+{url}/" }}', "index": f'y = {{ version = "1", registry-index = "{url}" }}',
+                "patch": f'y = "1"\n[patch.crates-io]\ny = {{ git = "{url}" }}', "escaped": f'"y" = {{ "\\u0067it" = "{url}" }}', "build": f'[build-dependencies]\ny = {{ git = "{url}" }}'}
+        with mock.patch.dict(os.environ, {"NO_PROXY": "*", "no_proxy": "*"}):
+            for name, body in ways.items():
+                with self.subTest(name):
+                    why = self.fetch(body)
+                    self.assertEqual(self.asked(), [])
+                    self.assertTrue(str(why).startswith(sc.OUTSIDE_CRATES), why)
+                    self.assertIn("/SECRET", why)
+        self.fetch(ways["git"], anywhere=True)  # the probe works: the owner's own crates may come from anywhere
+        self.assertTrue(self.asked())
+        self.store.calls.clear()
+        (self.settings / "settings.jsonc").write_text(json.dumps(NoInternetTests.ONLINE))
+        self.fetch(ways["sparse"])
+        self.assertTrue(self.asked())
+
+    @unittest.skipUnless(os.environ.get("STORE_CHECKOUT_WASM_TEST"), "set STORE_CHECKOUT_WASM_TEST=1 (downloads a crate from crates.io)")
+    def test_a_crates_io_version_still_comes(self):
+        self.assertIsNone(self.fetch('itoa = "1"'))
+        self.assertIn("itoa", (self.run_.worktree / "rust/x/Cargo.lock").read_text())
+
+    def test_the_fence_lets_only_crates_io_through(self):
+        def ask(port, line):
+            with socket.create_connection(("127.0.0.1", port), timeout=10) as c:
+                c.sendall(f"{line} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+                return c.recv(100).split(b" ")[1]
+        here, there = socket.socketpair()
+        self.addCleanup(there.close)
+        with mock.patch.object(sc, "open_tunnel", return_value=here) as tunnel, sc.crates_io_only() as (port, refused):
+            lines = ("CONNECT e.example:443", "CONNECT index.crates.io:80", "CONNECT index.crates.io.e.example:443", "GET http://index.crates.io/", "CONNECT index.crates.io@e.example:443", "x")
+            self.assertEqual([ask(port, l) for l in lines], [b"403"] * len(lines))
+            self.assertEqual(len(refused), len(lines))
+            tunnel.assert_not_called()
+            self.assertEqual(ask(port, "CONNECT index.crates.io:443"), b"200")
 
 
 if __name__ == "__main__":

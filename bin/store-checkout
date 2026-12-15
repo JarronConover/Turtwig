@@ -65,6 +65,7 @@ runner without an a.box build (Linux) type-checks and compiles scripts instead a
 import argparse
 import base64
 import collections
+import contextlib
 import copy
 import difflib
 import fcntl
@@ -74,8 +75,11 @@ import os
 import plistlib
 import re
 import shlex
+import select
 import shutil
 import signal
+import socket
+import socketserver
 import tempfile
 import threading
 import subprocess
@@ -84,6 +88,7 @@ import time
 import types
 import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -892,6 +897,42 @@ def checked_pieces(pieces, refused, where=""):
     return out
 
 
+CRATE_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
+CRATE_VERSION_RE = re.compile(r"[0-9A-Za-z.,<>=~^*+ -]{1,100}")
+CRATE_FEATURE_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_+./?:-]{0,99}")
+
+
+def listing_crates(pieces):
+    """The crates a listing's scripts build with: `scripts_options.dependencies` of its settings pieces."""
+    out = {}
+    for p in pieces or []:
+        opts = p["value"].get("scripts_options") if p.get("kind") == "settings_merge" else None
+        deps = opts.get("dependencies") if isinstance(opts, dict) else None
+        if deps is not None:
+            out = deep_merge(out, deps if isinstance(deps, dict) else {"": deps})
+    return out
+
+
+def bad_crates(deps, online=False):
+    """Why a listing may not bring these crates, or None. Only a crates.io version and its features: anything else (git,
+    path, registry, another crate under this name) leads to a place the listing picks, so it needs `online`. Names are plain
+    either way: a.box writes them into a Cargo.toml unquoted, where a line break would start a section of its own."""
+    for name, spec in deps.items():
+        shown, spec = clean_text(name, 60), {"version": spec} if isinstance(spec, str) else spec
+        if not CRATE_RE.fullmatch(name) or name == "ab" or not isinstance(spec, dict) or not all(CRATE_RE.fullmatch(k) for k in spec):
+            return f"`{shown}` is not a crate it can use"
+        if online:
+            continue
+        more = sorted(set(spec) - {"version", "features", "default-features"})
+        if more:
+            return f"`{shown}` is set with `{more[0]}`, and only a crates.io version is allowed"
+        features = spec.get("features", [])
+        if not isinstance(spec.get("version"), str) or not CRATE_VERSION_RE.fullmatch(spec["version"]) or not isinstance(spec.get("default-features", True), bool) \
+                or not isinstance(features, list) or not all(isinstance(f, str) and CRATE_FEATURE_RE.fullmatch(f) for f in features):
+            return f"`{shown}` has no plain crates.io version"
+    return None
+
+
 def order_kind(order):
     return str(order.get("kind") or "install")
 
@@ -938,6 +979,9 @@ def owner_setting(box, key):
     except (OSError, ValueError, AttributeError):
         return None
     return mine.get(key) if isinstance(mine, dict) else None
+
+
+NET_KEY_NOTE = "the box's owner can allow more with `store.test_internet` in settings.jsonc"
 
 
 def test_internet(box):
@@ -1797,18 +1841,105 @@ def linux_jail(run, cwd, writes=(), net=False, env=None):
             *(a for k, v in jail_env(run, **(env or {})).items() for a in ("--setenv", k, str(v))), "--chdir", str(cwd), "--"]
 
 
-def fetch_crates(run, manifest, top):
+CRATES_IO = ("index.crates.io", "static.crates.io")
+OUTSIDE_CRATES = "error: its Cargo files ask for code from"
+
+
+class OutsideCrates(Exception):
+    """A manifest that wants code from anywhere but crates.io, where the box lets it have none."""
+
+
+def open_tunnel(host):
+    """A connection to port 443 of `host`, by way of this machine's own HTTPS_PROXY when it has one."""
+    via = urllib.parse.urlsplit(os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or "")
+    if not via.hostname:
+        return socket.create_connection((host, 443), timeout=30)
+    sock = socket.create_connection((via.hostname, via.port or 80), timeout=30)
+    login = base64.b64encode(urllib.parse.unquote(via.netloc.rpartition("@")[0]).encode()).decode()
+    sock.sendall(f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n{f'Proxy-Authorization: Basic {login}' + chr(13) + chr(10) if login else ''}\r\n".encode())
+    said = b""
+    while not said.endswith(b"\r\n\r\n"):
+        c = sock.recv(1)
+        if not c or len(said) > 10_000:
+            raise OSError("the proxy hung up")
+        said += c
+    if said.split(b" ")[1:2] != [b"200"]:
+        raise OSError("the proxy refused")
+    return sock
+
+
+@contextlib.contextmanager
+def crates_io_only():
+    """A proxy on this machine that leads to crates.io and nowhere else: (its port, what it turned away). What a
+    Cargo.toml names is asked of it, so an address in one carries nothing out."""
+    refused = []
+
+    class Relay(socketserver.StreamRequestHandler):
+        rbufsize = 0
+
+        def handle(self):
+            ask = self.rfile.readline(4000).decode("latin-1").strip()
+            while self.rfile.readline(8000).strip():
+                pass
+            m = re.fullmatch(r"CONNECT ([A-Za-z0-9.-]+):443 HTTP/1\.[01]", ask)
+            if not m or m[1].lower() not in CRATES_IO:
+                refused.append(ask.split(" ")[1][:200] if " " in ask else "?")
+                return self.wfile.write(b"HTTP/1.1 403 Only crates.io\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            try:
+                far = open_tunnel(m[1].lower())
+            except OSError:
+                return self.wfile.write(b"HTTP/1.1 502 No connection\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            with far:
+                self.wfile.write(b"HTTP/1.1 200 OK\r\n\r\n")
+                ends = {self.connection: far, far: self.connection}
+                try:
+                    while True:
+                        for end in select.select(list(ends), [], [], 300)[0] or [None]:
+                            data = end.recv(65536) if end else b""
+                            if not data:
+                                return
+                            ends[end].sendall(data)
+                except OSError:
+                    return
+
+    class Server(socketserver.ThreadingTCPServer):
+        daemon_threads, block_on_close = True, False
+        request_queue_size = 64
+
+    with Server(("127.0.0.1", 0), Relay) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            yield server.server_address[1], refused
+        finally:
+            server.shutdown()
+
+
+def fetch_crates(run, manifest, top, anywhere=False):
     """Downloads the crates a manifest (in `top`) needs, so compiling can go without a network. The only jailed step that
-    has one, and it runs no checkout code: cargo reads its config from the working directory, which is / here."""
-    fetch = ["fetch", "--quiet", "--manifest-path", str(manifest)]
-    if SANDBOX_EXEC.exists():
-        cmd = cargo(*fetch, *(a for t in (toolchain() or ("", ""))[1:] + ("wasm32-unknown-unknown",) if t for a in ("--target", t)))
-        cmd, env = sandboxed(cmd, fetch_profile(run, manifest.parent)), child_env(TMPDIR=build_tmp(run), CARGO_NET_OFFLINE="false", GIT_CONFIG_GLOBAL="/dev/null")
-    else:
-        cmd, env = [*linux_jail(run, "/", writes=[RUNNER_HOME / "cache/cargo", top], net=True, env={"CARGO_NET_OFFLINE": "false"}), "cargo", *fetch], None
-    code, out = sh(cmd, cwd="/", env=env, timeout=1200)
-    if code:
-        run.log(f"could not fetch every crate {manifest.parent.name}/Cargo.toml names: {out.strip()[-300:]}")
+    has one, and it runs no checkout code: cargo only resolves and unpacks here, and reads its config from the working
+    directory, which is / here. Agents and listings write manifests, so it reaches crates.io and nothing else, whatever
+    they name: cargo is sent through crates_io_only and leaves git to a git that may use no transport. Only where the
+    owner allows test copies the internet, or `anywhere` (crates of the owner's own), can it go elsewhere. Raises
+    OutsideCrates when the manifest wants that."""
+    fetch, fenced = ["fetch", "--quiet", "--manifest-path", str(manifest)], not (anywhere or test_internet(run.box))
+    with crates_io_only() if fenced else contextlib.nullcontext((None, [])) as (port, refused):
+        fence = {"CARGO_HTTP_PROXY": f"http://127.0.0.1:{port}", "NO_PROXY": "", "no_proxy": "", "CARGO_NET_GIT_FETCH_WITH_CLI": "true",
+                 "GIT_ALLOW_PROTOCOL": "none"} if fenced else {}
+        if SANDBOX_EXEC.exists():
+            cmd = cargo(*fetch, *(a for t in (toolchain() or ("", ""))[1:] + ("wasm32-unknown-unknown",) if t for a in ("--target", t)))
+            cmd = sandboxed(cmd, fetch_profile(run, manifest.parent, port))
+            env = child_env(TMPDIR=build_tmp(run), CARGO_NET_OFFLINE="false", GIT_CONFIG_GLOBAL="/dev/null", **fence)
+        else:
+            cmd = [*linux_jail(run, "/", writes=[RUNNER_HOME / "cache/cargo", top], net=True, env={"CARGO_NET_OFFLINE": "false", **fence}), "cargo", *fetch]
+            env = None
+        code, out = sh(cmd, cwd="/", env=env, timeout=1200)
+    if not code:
+        return
+    run.log(f"could not fetch every crate {manifest.parent.name}/Cargo.toml names: {out.strip()[-300:]}")
+    if fenced and (refused or re.search(r"transport '\S+' not allowed", out)):
+        url = re.search(r"'([a-z+]+://[^']+)'", out)
+        where = clean_text(refused[0] if refused else url[1] if url else "a git repo", 120)
+        raise OutsideCrates(f"{OUTSIDE_CRATES} {where}, and a checkout may only bring crates.io versions ({NET_KEY_NOTE})")
 
 
 def order_mirrors(run):
@@ -1927,7 +2058,8 @@ def claude(run, name, prompt, cwd, add_dirs=(), timeout=3600, phase=None):
             if f.read(4) != b"\x7fELF":
                 run.fail("This runner's claude is not the native build, which its sandbox needs (`claude install`); no agent could run")
         if phase == "adapt" and (run.worktree / "rust/Cargo.toml").exists():
-            fetch_crates(run, run.worktree / "rust/Cargo.toml", run.worktree)
+            with contextlib.suppress(OutsideCrates):  # its build says so
+                fetch_crates(run, run.worktree / "rust/Cargo.toml", run.worktree)
         var, secret = claude_login()
         if not secret:
             run.fail("This runner's Claude login is missing or has run out (`claude auth login` there), so no agent could run")
@@ -2552,7 +2684,12 @@ def load_pieces(run):
             f = d / "scripts" / p["name"]
             if f.exists():
                 p = {**p, "source": f.read_text()}
-        out += checked_pieces([p], refused, f"{p.get('item') or 'a piece'}: ")
+        for p in checked_pieces([p], refused, f"{p.get('item') or 'a piece'}: "):
+            why = bad_crates(listing_crates([p]), test_internet(run.box))  # one an agent put in: refuse_crates saw the listing's
+            if why:
+                refused.append(f"{p.get('item') or 'a piece'}: {why}")
+            else:
+                out.append(p)
     for r in refused:
         if r not in run.refused:
             run.refused.append(r)
@@ -2878,7 +3015,10 @@ def build(run):
     if not (order_builds(run) / "run").exists():  # deleted since the run that made it ended
         mark_builds(run)
     state = engine_state(run)
-    ok, err = build_engine(run)
+    try:
+        ok, err = build_engine(run)
+    except OutsideCrates as e:
+        ok, err = False, str(e)
     if ok:
         (run.dir / "built-engine").write_text(f"{state}\n")
     return ok, err
@@ -3164,12 +3304,14 @@ def build_profile(run, target):
             f"{confined(run, checkout_reads(run), [target, build_tmp(run)])}")
 
 
-def fetch_profile(run, top):
-    """sandbox-exec rules for `cargo fetch`: the network, and writes to cargo's downloads, not its bin, config or login."""
+def fetch_profile(run, top, port=None):
+    """sandbox-exec rules for `cargo fetch`: writes to cargo's downloads, not its bin, config or login, and the network: with a
+    `port`, only the proxy there (crates_io_only), no name lookups, and no cargo login to send."""
     home = Path(os.environ.get("CARGO_HOME") or HOME / ".cargo")
     locks = [home / f for f in (".package-cache", ".package-cache-mutate", ".global-cache", ".global-cache-journal", ".global-cache-wal", ".global-cache-shm")]
-    reads = [*checkout_reads(run), *(home / f for f in ("config.toml", "config", "credentials.toml", "credentials"))]
-    return f"(version 1)(allow default){confined(run, reads, [home / 'registry', home / 'git', top, build_tmp(run)], locks)}"
+    reads = [*checkout_reads(run), *(home / f for f in ("config.toml", "config", *(() if port else ("credentials.toml", "credentials"))))]
+    net = f'(deny network*)(allow network-outbound (remote ip "localhost:{port}")){FETCH_RULES}' if port else ""
+    return f"(version 1)(allow default){net}{confined(run, reads, [home / 'registry', home / 'git', top, build_tmp(run)], locks)}"
 
 
 def sandboxed(cmd, profile):
@@ -3291,24 +3433,53 @@ def instance_home(run, before):
     return home
 
 
+def crates_file(run):
+    """The crates this order's listings bring, kept beside the run folders, where neither an agent nor a test copy can write."""
+    return run.box.runs / f"crates-{run.short}.json"
+
+
+def refuse_crates(run, slug, pieces):
+    """Ends the run when a listing's scripts want a crate from anywhere but crates.io and test copies have no internet."""
+    why = bad_crates(listing_crates(pieces), test_internet(run.box))
+    if why:
+        run.fail(f"{slug}'s scripts ask for a crate this box refuses: {why} ({NET_KEY_NOTE}). Nothing in your box changed.")
+
+
+def hold_crates(run, pieces):
+    """Keeps which crates the order brings, from its pieces as the box got them, before any agent or test copy runs."""
+    write_json(crates_file(run), {k: v for k, v in listing_crates(pieces).items() if not bad_crates({k: v}, test_internet(run.box))})
+
+
 def fetch_script_crates(run, settings):
-    """Downloads what the scripts of a test instance build with: it can't write cargo's downloads itself."""
-    try:
-        deps = (jsonc_load((settings / "settings.jsonc").read_text()).get("scripts_options") or {}).get("dependencies") or {}
-    except (OSError, ValueError):
-        deps = {}
+    """Downloads what the scripts of a test instance build with: it can't write cargo's downloads itself. Which crates
+    comes from the box's own settings and hold_crates, never from `settings` or the pieces, which a test copy or an agent can
+    edit. Only the owner's own may come from elsewhere than crates.io, and those are fetched apart from the checkout's `ab`."""
     if not any((settings / "scripts").glob("*.rs")):
         return
+    try:
+        own = (jsonc_load((run.box.settings / "settings.jsonc").read_text()).get("scripts_options") or {}).get("dependencies") or {}
+    except (OSError, ValueError, AttributeError):
+        own = {}
     toml = lambda v: "{" + ", ".join(f"{json.dumps(k)} = {toml(x)}" for k, x in v.items()) + "}" if isinstance(v, dict) else json.dumps(v)  # noqa: E731
-    text = ('[package]\nname = "abx_script_crates"\nversion = "0.1.0"\nedition = "2021"\n\n[lib]\npath = "lib.rs"\n\n[dependencies]\n'
-            + "".join(f"{json.dumps(k)} = {toml(v)}\n" for k, v in {**deps, "ab": {"path": str(run.worktree / "rust/script-sdk")}}.items()) + "\n[workspace]\n")
-    d = run.dir / "script-crates"
-    if (d / "Cargo.toml").exists() and (d / "Cargo.toml").read_text() == text:
-        return
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "lib.rs").write_text("")
-    (d / "Cargo.toml").write_text(text)
-    fetch_crates(run, d / "Cargo.toml", d)
+    if not (order_builds(run) / "run").exists():  # deleted since the run that made it ended
+        mark_builds(run)
+    sdk = {"ab": {"path": str(run.worktree / "rust/script-sdk")}}
+    every = deep_merge(own, read_json_file(crates_file(run)) or {})
+    for name, deps in (("order", every), *([("box", own)] if own != every else [])):  # the box's own: what a before-instance builds with
+        far = {k: v for k, v in deps.items() if bad_crates({k: v})}
+        for at, crates in ((name, {**{k: v for k, v in deps.items() if k not in far}, **sdk}), (f"{name}-own", far)):
+            d = order_builds(run) / "script-crates" / at
+            text = ('[package]\nname = "abx_script_crates"\nversion = "0.1.0"\nedition = "2021"\n\n[lib]\npath = "lib.rs"\n\n[dependencies]\n'
+                    + "".join(f"{json.dumps(k)} = {toml(v)}\n" for k, v in crates.items()) + "\n[workspace]\n")
+            if not crates or ((d / "Cargo.toml").exists() and (d / "Cargo.toml").read_text() == text):
+                continue
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "lib.rs").write_text("")
+            (d / "Cargo.toml").write_text(text)
+            try:
+                fetch_crates(run, d / "Cargo.toml", d, *([True] if crates is far else []))
+            except OutsideCrates as e:
+                run.log(f"a test copy starts without its crates: {e}")
 
 
 def start_instance(run, before=False):
@@ -3446,7 +3617,7 @@ its `conflicts` paths: resolve them, keeping this core's code where the plan say
 
 What to do:
 1. Make every piece work on this core: read the scripts against the core's script SDK
-   ({run.worktree}/rust/script-sdk/src/lib.rs) and inspect.json shape, fix wrong assumptions (above), and port or
+   ({run.worktree}/rust/script-sdk/src/lib.rs, and no crates beyond those the listing has) and inspect.json shape, fix wrong assumptions (above), and port or
    drop fork-only dependencies. Keep the behavior the plan's checks describe.
 2. Bring in failed commits' intent by editing the worktree (stage what you change; do not commit, the runner does).
 3. Make {build_command(run)} pass (the target dir is warm; run it).
@@ -4348,6 +4519,10 @@ def run_change(box, run, args):
         run.report.pop(k, None)
     run.report["baseCommitSha"] = git(box.repo, "rev-parse", run_base(run))[1].strip()
     plan_ = plan_change(run)
+    if kind == "update":
+        for it in plan_["items"]:
+            refuse_crates(run, it.get("slug"), it.get("pieces"))
+    hold_crates(run, [p for it in run.order.get("items") or [] for p in published(it, run.report["baseCommitSha"])[0]] if kind == "update" else [])
     if skipped_of(plan_):
         run.report["skipped"] = skipped_of(plan_)
     saved = run.load("units.json") or {}
@@ -4372,6 +4547,8 @@ def run_change(box, run, args):
             run.fail(f"Could not take out the code {title} put in your box ({why}). Nothing in your box changed.")
     applied, failed = apply_commits(run, plan_) if kind == "update" else ([], [])
     ok, err = build(run) if not failed else (False, "")
+    if err.startswith(OUTSIDE_CRATES):
+        run.fail(f"{order_title(run.order)} can't be built here: {err[7:]}. Nothing in your box changed.")
     conflicts, adaptations, adapted = run.report.get("conflicts") or [], [], False
     if kind == "remove" and not ok:
         last = err.strip().splitlines()[-1][:300] if err.strip() else "see build.log"
@@ -4484,6 +4661,11 @@ def cmd_run(box, run, args):
     changed = revision_mismatch(run.order)
     if changed:
         run.fail("Changed since you added it to your cart: " + "; ".join(changed) + ". Nothing was installed; check out again to get the new version.")
+    core, listings = run.order.get("runnerBase") or box.core_sha(), run.order.get("items") or []
+    for it in listings:
+        if not noted(run.order, it):  # under a note, what the plan keeps decides
+            refuse_crates(run, it.get("slug"), published(it, core)[0])
+    hold_crates(run, [p for it in listings for p in published(it, core)[0]])
     # A listing the box found unproven needs a plan that has a check for it; the old one would come back the same.
     unproven = any(f.get("id") == "proof" for f in (run.order.get("fix") or {}).get("failures") or [])
     reuse_plan = run.load("plan.json") and not args.replan and not unproven
@@ -4492,6 +4674,8 @@ def cmd_run(box, run, args):
     run.report["budget"] = run.budget.report()
     direct = None if (reuse_plan or args.replan or order_kind(run.order) == "install_check") else direct_plan(run)
     plan_ = direct or plan(run, force=args.replan or unproven)
+    for it in plan_["items"]:
+        refuse_crates(run, it.get("slug"), it.get("pieces"))
     max_rounds = args.rounds
     run.set("applying", "Making your branch and applying the pieces", branch=run.branch)
     clean_build_folders(run)
@@ -4528,6 +4712,8 @@ def cmd_run(box, run, args):
     as_applied = load_pieces(run)
     passed_before = prior_pass(run, plan_) if plan_.get("direct") and not args.with_branch else None
     ok, err = build(run) if not failed else (False, "")
+    if err.startswith(OUTSIDE_CRATES):  # the listing's own code: no agent is paid to find another way
+        run.fail(f"{order_title(run.order)} can't be built here: {err[7:]}. Nothing in your box changed.")
     adaptations, adapted = [], False
     same_core = has_scripts and (bool(passed_before) or written_on_core(plan_, run.order, core))
     if has_scripts and not same_core and ok and not failed and plan_.get("direct") and not run.order.get("fix") \
@@ -5526,6 +5712,8 @@ def cmd_apply(box, run, args):
     pieces = checked_pieces(result.get("pieces"), refused)
     if refused:
         run.fail(f"The result from {runner_name} asks for what this box refuses ({'; '.join(refused)[:400]}). Nothing in your box changed.")
+    refuse_crates(run, order_title(run.order), pieces)
+    hold_crates(run, pieces)
     base = str(result.get("baseCoreSha") or "")
     if not base_in_main(box, base):
         run.fail(f"Box moved on; re-run. {runner_name} built this on core {base[:10] or '(none)'}, which your agent-box main does not "
@@ -8590,7 +8778,7 @@ def main():
 
 def cmd_instance(box, args):
     """What a verify agent runs (through store-checkout-instance): never reads store.json, and of the box's settings only
-    whether its owner allows test copies the internet. An agent can't name another box, whose settings it could have written."""
+    whether its owner allows test copies the internet, and which crates its own scripts use. An agent can't name another box, whose settings it could have written."""
     if os.environ.get("STORE_CHECKOUT_BOX", f"{box.repo}\n{box.settings}") != f"{box.repo}\n{box.settings}":
         die("that is not the box of this checkout; run the command exactly as it was given")
     f = box.runs / args.order / "order.json"
