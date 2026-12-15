@@ -168,7 +168,7 @@ def import_chats(chat, items, dry_run):
             "model": None, "host": "mac", "status": "stopped" if is_open else "archived",
             "created_at": chat.now(), "imported_from": "super.engineering", "se_conversation": conv,
         }
-    chat.git_state("pull", "-q", "--rebase", "--autostash", "origin", "state", check=False)
+    chat.pull_state(force=True)
     write, kept = [], []
     for e in entries.values():
         cur = chat.load(e["id"])
