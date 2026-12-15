@@ -2437,6 +2437,15 @@ class JailTests(BoxCase):
         self.assertEqual(self.agent(probe, "plan").split(), ["yes", "no", "no", "no"])
         self.assertEqual(self.agent(probe, "adapt").split(), ["yes", "yes", "yes", "no"])
 
+    def test_every_agent_reads_the_package_files_and_none_writes_them(self):
+        f = sc.package_file(self.run_, "1/1.rs", "// the listing's\n")
+        d = sc.package_dir(self.run_)
+        probe = f"bash -c 'cat {f}; echo x >> {f}; echo x > {d}/new; rm -rf {d}/1; mv {d} {d}-gone'; echo x >> {f}; echo x > {d}/new"
+        for phase in ("plan", "adapt", "verify", "publish"):
+            out = self.agent(probe, phase)
+            self.assertIn("// the listing's", out, phase)
+            self.assertEqual(([p.name for p in d.iterdir()], f.read_text()), (["1"], "// the listing's\n"), phase)
+
     def test_the_login_is_on_a_descriptor_only(self):
         seen = {}
 
@@ -2861,6 +2870,194 @@ class DirectPlanTests(CombinedCase):
         self.assertEqual(self.plan(runnerBase=base, runnerBox={"settingsSummary": facts})["coreSha"], base)
         for taken in ({"scripts": ["sticky.rs"]}, {"settingsPatchIds": ["sticky-prompt"]}, {"scripts": None}):
             self.assertIsNone(self.plan(runnerBase=base, runnerBox={"settingsSummary": {**facts, **taken}}), taken)
+
+
+class PackageFilesTests(CombinedCase):
+    """What an agent pass costs doesn't grow with a listing's scripts: pieces go in files, and the plan names them."""
+
+    BIG = "// Big: the first line\r\nfn init() {}  \n" + "// caf\u00e9 \u2318 filler\n" * 20_000 + "// LAST LINE"
+    MERGE = {"kind": "settings_merge", "value": {"components": {f"C{i}": {"type": "Row", "text": "y" * 1000} for i in range(60)}, "theme": {"dark": True}}}
+    PATCH = {"kind": "settings_patch", "entries": [{"insert": {"id": "bar"}, "after": "transcript"}, {"insert": {"id": "pill"}, "after": "bar"}, {"after": "x", "move": "y"}]}
+    STATE = {"kind": "state_defaults", "value": {"open": True, "width": 256}}
+
+    def setUp(self):
+        super().setUp()
+        self.pieces = [{"kind": "script", "name": "big.rs", "source": self.BIG}, self.MERGE, self.PATCH, self.STATE]
+
+    def big(self, **kw):
+        return self.packaged(**{"pieces": self.pieces, "note": "Only part of it", **kw})
+
+    def planned(self, order, *plans):
+        """plan() with an agent that writes these item lists, one per attempt. Returns (run, plan or None, prompts)."""
+        run, prompts, todo = sc.Run(self.box, order, report=False), [], list(plans)
+        self.addCleanup(shutil.rmtree, run.worktree, True)
+
+        def agent(r, name, prompt, **kw):
+            prompts.append(prompt)
+            (run.agent_dir / "plan.json").write_text(json.dumps({"summary": "It", "items": todo.pop(0)}))
+            return 0, ""
+        with mock.patch.object(sc, "claude", side_effect=agent):
+            try:
+                return run, sc.plan(run), prompts
+            except SystemExit:
+                return run, None, prompts
+
+    def item(self, *pieces, **kw):
+        return [{"slug": "sticky", "pieces": list(pieces), "checks": [{"id": "pins", "expect": "x"}], **kw}]
+
+    def test_a_large_package_is_in_files_and_the_prompt_lists_it(self):
+        run, _, (prompt,) = self.planned(self.big(), self.item("piece:1"))
+        self.assertLess(len(prompt), 30_000)
+        self.assertNotIn("LAST LINE", prompt)
+        self.assertNotIn("y" * 300, prompt)
+        d = sc.package_dir(run) / "1"
+        self.assertEqual((d / "1.rs").read_bytes(), self.BIG.encode())
+        self.assertEqual([json.loads((d / f"{n}.json").read_text()) for n in (2, 3, 4)], self.pieces[1:])
+        self.assertEqual(sorted(p.name for p in d.iterdir()), ["1.rs", "2.json", "3.json", "4.json"])  # the box's names, not big.rs
+        for said in (str(d / "1.rs"), '"script:big.rs": ', '"setting:components.C59": ', '"patch:bar": ', '"state:width": ', '"entries_with_no_id": 1', "Big: the first line"):
+            self.assertIn(said, prompt)
+        listing = prompt[prompt.index("<untrusted_listing_data>\n"):prompt.index("\n</untrusted_listing_data>")]
+        self.assertIn("Big: the first line", listing)  # what the index quotes is marked as the listing's too
+        self.assertIn("`package`", sc.UNTRUSTED_NOTE)
+
+    def test_the_prompt_is_as_long_for_a_package_ten_times_the_size(self):
+        run, _, (one,) = self.planned(self.big(), self.item("piece:1"))
+        shutil.rmtree(run.dir)
+        self.pieces[0] = {**self.pieces[0], "source": self.BIG * 10}
+        self.assertLess(abs(len(self.planned(self.big(), self.item("piece:1"))[2][0]) - len(one)), 50)
+
+    def test_a_small_package_stays_in_the_prompt(self):
+        run, p, (prompt,) = self.planned(self.packaged(note="All of it"), self.item("script:sticky.rs", "patch:sticky-prompt"))
+        self.assertIn(json.dumps(SCRIPT), prompt)
+        self.assertFalse(sc.package_dir(run).exists())
+        self.assertEqual(p["items"][0]["pieces"], self.packaged()["items"][0]["install"]["pieces"])
+
+    def test_a_named_piece_is_the_listings_to_the_byte(self):
+        for names in (["piece:1", "piece:2", "piece:3", "piece:4"],
+                      ["script:big.rs", "setting:components", "setting:theme.dark", "piece:3", "state:open", "state:width"]):
+            run, p, _ = self.planned(self.big(), self.item(*names))
+            self.assertEqual(p["items"][0]["pieces"], self.pieces)
+            self.assertEqual(run.load("plan.json")["items"][0]["pieces"], self.pieces)  # what every later step reads
+            sc.write_pieces(run, p)
+            self.assertEqual((sc.pieces_dir(run) / "scripts/big.rs").read_bytes(), self.BIG.encode())
+            shutil.rmtree(run.dir)
+
+    def test_a_note_that_leaves_a_piece_out(self):
+        checks = [{"id": "pins", "expect": "x", "covers": ["patch:bar"]}, {"id": "pill-shows", "expect": "x", "covers": ["patch:pill"]}]
+        mine = {"kind": "settings_merge", "value": {"components": {"C3": {"type": "Row", "text": "narrowed"}}}}
+        _, p, _ = self.planned(self.big(checks=checks, note="Not the pill"), self.item("patch:bar", "setting:components.C1", mine, "setting:components.C2", "state:width",
+                                                                                       skipped=[{"id": "pill-shows", "reason": "The note leaves the pill out"}]))
+        it, c = p["items"][0], self.MERGE["value"]["components"]
+        self.assertEqual(it["pieces"], [{"kind": "settings_patch", "entries": [self.PATCH["entries"][0]]},
+                                        {"kind": "settings_merge", "value": {"components": {"C1": c["C1"], "C2": c["C2"]}}}, mine,
+                                        {"kind": "state_defaults", "value": {"width": 256}}])
+        self.assertEqual([x["id"] for x in it["skipped"]], ["pill-shows"])
+
+    def test_commits_by_reference(self):
+        listed = [{"kind": "commits", "repoUrl": "https://x.invalid/r.git", "commitShas": ["a" * 40, "b" * 40], "dependsOn": ["c" * 40]}]
+        self.assertEqual(sc.named_pieces(["commit:" + "B" * 12], listed), ([{**listed[0], "commitShas": ["b" * 40]}], []))
+        self.assertEqual(sc.named_pieces(["commit:" + "c" * 40], listed), ([], ["commit:" + "c" * 40]))
+
+    def test_a_wrong_reference_is_refused_with_the_reason(self):
+        run, p, prompts = self.planned(self.big(), self.item("piece:1", "script:other.rs", "piece:9"), self.item("piece:1"))
+        self.assertIn('"script:other.rs", "piece:9" name no piece of sticky', prompts[1])
+        self.assertEqual([x["name"] for x in p["items"][0]["pieces"]], ["big.rs"])
+        shutil.rmtree(run.dir)
+        self.pieces[1] = {"kind": "settings_merge", "value": {"components": {"C60": 1}}}
+        run, p, prompts = self.planned(self.big(), *[self.item("piece:1", "setting:components.C6")] * 2)  # C60 is no C6
+        self.assertEqual((p, len(prompts), run.load("plan.json")), (None, 2, None))
+        self.assertIn('"setting:components.C6" names no piece of sticky. Nothing was installed', run.report["message"])
+        for shape in ("piece:1", {"piece:1": True}):
+            p = {"items": [{"slug": "sticky", "pieces": shape, "checks": []}]}
+            self.assertIn("is not a list", sc.settle_plan(run, p)[0])
+
+    def test_one_listings_reference_never_names_anothers_piece(self):
+        order = self.big()
+        order["items"].append({**copy.deepcopy(order["items"][0]), "slug": "two"})
+        order["items"][1]["install"]["pieces"] = [{"kind": "script", "name": "two.rs", "source": "fn init() {}  "}]
+        run = sc.Run(self.box, order, report=False)
+        p = {"items": [*self.item("script:two.rs"), {**self.item("piece:1")[0], "slug": "two"}]}
+        self.assertEqual(sc.settle_plan(run, p)[0], '"script:two.rs" names no piece of sticky')
+        self.assertEqual(p["items"][1]["pieces"], order["items"][1]["install"]["pieces"])
+
+    def test_references_and_the_index_go_by_the_accepted_variant(self):
+        order = self.big()
+        fitted = {"kind": "script", "name": "big.rs", "source": self.BIG + "fitted"}
+        order["items"][0]["install"]["variants"] = [{"status": "accepted", "coreSha": self.core, "note": "fits this core", "pieces": [fitted]}]
+        run, p, (prompt,) = self.planned(order, self.item("script:big.rs"))
+        self.assertEqual(p["items"][0]["pieces"], [fitted])
+        self.assertIn("fits this core", prompt)
+        self.assertEqual((sc.package_dir(run) / "1/1.rs").read_bytes(), (self.BIG + "fitted").encode())
+
+    def plan_of(self, run):
+        plan_ = {"summary": "It", "steps": [], "items": [{"slug": "sticky", "pieces": self.pieces, "checks": [], "code": []}]}
+        sc.write_pieces(run, plan_)
+        return plan_
+
+    def test_adapt_and_update_prompts_point_at_the_files_the_agent_edits(self):
+        run = sc.Run(self.box, self.big(), report=False)
+        plan_ = self.plan_of(run)
+        for prompt, start in ((sc.adapt_prompt(run, plan_, [], [], "", 1, 1, self.base), "read the part you need):\n"),
+                              (sc.merge_prompt(run, plan_, [], 1, 1), "`parts` are what is in it):\n")):
+            self.assertLess(len(prompt), 30_000)
+            self.assertNotIn("LAST LINE", prompt)
+            told = json.JSONDecoder().raw_decode(prompt[prompt.index(start) + len(start):])[0]  # whole JSON, not a cut piece of it
+            rows = told["items"][0]["pieces"]
+            self.assertEqual([r["kind"] for r in rows], [p["kind"] for p in self.pieces])
+            self.assertEqual([Path(r["path"]).relative_to(sc.pieces_dir(run)).as_posix() for r in rows], ["scripts/big.rs"] + ["settings.json"] * 3)
+            self.assertTrue(all(Path(r["path"]).is_file() for r in rows))
+
+    def test_long_fix_notes_are_in_a_file_not_cut(self):
+        fails = [{"id": f"c{i}", "item": "sticky", "passed": False, "note": f"saw {i} " + "z" * 3000 + " the end"} for i in range(4)]
+        run = sc.Run(self.box, self.big(fix={"round": 1, "maxRounds": 2, "failures": fails, "message": "m"}), report=False)
+        prompt = sc.adapt_prompt(run, self.plan_of(run), [], [], "", 1, 1, self.base)
+        self.assertEqual(json.loads((sc.package_dir(run) / "fix.json").read_text())["failures"], fails)
+        for said in (str(sc.package_dir(run) / "fix.json"), "saw 0", "saw 3"):
+            self.assertIn(said, prompt)
+        self.assertNotIn("z" * 300, prompt)
+        run.order["fix"]["failures"] = [{"id": "c1", "note": "short"}]
+        self.assertIn('"note": "short"', sc.adapt_prompt(run, self.plan_of(run), [], [], "", 1, 1, self.base))
+
+    def test_the_publish_prompt_names_every_piece(self):
+        pub = sc.Publish(self.box, {"branch": "b", "repo": self.repo, "tip": self.base})
+        pkg = {"pieces": [*self.pieces, {"kind": "script", "name": "last.rs", "source": SCRIPT}], "diffStat": "", "dropped": []}
+        prompt = sc.draft_prompt(pub, pub.src, self.base, pkg, [], [], pub.dir / "draft.json", mock.Mock(title=None))
+        self.assertLess(len(prompt), 30_000)
+        for said in ('"script:last.rs"', '"setting:components.C59"', '"patch:pill"', str(sc.package_dir(pub) / "1/1.rs")):
+            self.assertIn(said, prompt)
+        self.assertEqual((sc.package_dir(pub) / "1/1.rs").read_bytes(), self.BIG.encode())
+
+    def test_a_publish_gives_its_agent_the_whole_diff(self):
+        src = {"branch": "b", "repo": self.repo, "tip": self.base}
+        pkg = {"pieces": self.pieces, "diff": "+" * 500_000 + " the end", "diffStat": "", "dropped": [], "engineFiles": [], "sidePaths": [], "commits": [], "remote": None}
+        args = self.args(settings=None, worktree=None, branch="b", dry_run=True, fork_of=None, title=None)
+        with mock.patch.object(sc, "publish_source", return_value=src), mock.patch.object(sc, "publish_base", return_value=self.base), \
+                mock.patch.object(sc, "package_changes", return_value=pkg), mock.patch.object(sc, "fork_point", return_value=(None, None)), \
+                mock.patch.object(sc, "contributors", return_value=[]), mock.patch.object(sc, "claude", return_value=(0, "")) as agent, self.assertRaises(SystemExit):
+            sc.cmd_publish(self.box, sc.Store(self.box), args)  # the agent wrote no listing
+        self.assertEqual((agent.call_args.args[0].dir / "change.diff").read_text(), pkg["diff"])
+
+    def test_an_index_too_long_to_list_says_so(self):
+        row = sc.index_row({"kind": "settings_patch", "entries": [{"id": f"e{i}"} for i in range(250)] + [{"id": "n" * 500}]}, "/x")
+        self.assertEqual((len(row["parts"]), row["more_parts_in_the_file"]), (200, 51))
+
+    def test_a_planted_link_is_not_written_through(self):
+        run = sc.Run(self.box, self.big(), report=False)
+        (self.tmp / "elsewhere").mkdir()
+        sc.package_dir(run).symlink_to(self.tmp / "elsewhere")
+        sc.package_index(run, [self.pieces])
+        self.assertEqual(list((self.tmp / "elsewhere").iterdir()), [])
+        self.assertTrue((sc.package_dir(run) / "1/1.rs").is_file())
+
+    def test_on_a_mac_no_agent_may_write_the_files_and_all_may_read_them(self):
+        run = sc.Run(self.box, self.big(), report=False)
+        with mock.patch.object(sc, "linux", return_value=False):
+            for phase in ("plan", "adapt", "verify", "publish"):
+                s = json.loads(sc.agent_settings(run, phase))
+                self.assertTrue({f"Edit(/{sc.package_dir(run)})", f"Edit(/{sc.package_dir(run)}/**)"} <= set(s["permissions"]["deny"]))
+                self.assertFalse([d for d in s["permissions"]["deny"] if d.startswith("Read(") and str(run.dir) in d])
+                self.assertTrue(s["sandbox"]["enabled"] and not s["sandbox"]["allowUnsandboxedCommands"])
+                self.assertNotIn("enableWeakerNestedSandbox", s["sandbox"])
 
 
 class BoxBuildTests(CombinedCase):
