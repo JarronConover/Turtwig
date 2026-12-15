@@ -372,7 +372,7 @@ mod tests {
         run_in(&d, STEPS);
         assert_eq!(run_in(&d, &[STEPS[0], ("mark", mark)]), Vec::<String>::new());
         assert_eq!(std::fs::read_to_string(d.join("mark")).unwrap(), "true");
-        assert_eq!(read(&d)["steps"], json!(["layers", "agent", "claude_settings", "branch_prefix", "mark"]));
+        assert_eq!(read(&d)["steps"], json!(["layers", "agent", "claude_settings", "branch_prefix", "old_defaults", "mark"]));
         std::fs::remove_dir_all(d).unwrap();
     }
 }
