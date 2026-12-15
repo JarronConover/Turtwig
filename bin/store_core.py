@@ -178,19 +178,24 @@ def said(got):
     return re.sub(r"\s*(Nothing was changed\b.*|To settle it:.*|Details: .*)$", "", text, flags=re.S).replace(str(Path.home()), "~").strip()
 
 
-def change_box(box, run, paths, doing, *cmd, args):
+def change_box(box, run, paths, doing, *cmd, args, undo=None):
     """A bin/core command that changes the box, at a quiet moment. It takes the box's lock itself, so this waits for the lock and
-    lets go of it; something that comes in between is waited for again."""
+    lets go of it; something that comes in between is waited for again. `undo` is recorded just before: until then an order the
+    store took back still stops here (Run.set)."""
     relaunch = ["--no-relaunch"] if args.no_relaunch else []
     undoing = doing[0] == "undoing"
     for left in (4, 3, 2, 1, 0):
         sc.wait_for_box(run, paths, "adopted" if undoing else "adopting", local=undoing).close()
         run.set(*doing, local=undoing)
+        if undo:
+            run.save("undo.json", undo)
         try:
             return core(box, *cmd, *relaunch, run=run)
         except CoreError as e:
             if not left or e.code not in ("busy", "in_the_way", "uncommitted"):
                 raise
+            if undo:
+                drop_undo(run)
 
 
 def status(box):
@@ -470,11 +475,10 @@ def adopt_order(box, run, args):
         run.fail(f"Your box already has a.box core {sha[:12]}. {UNCHANGED}")
     undo = {"mode": "core_move" if move else "core", "phase": "prepared", "previousMainSha": pre, "coreSha": sha, "repoPath": str(box.repo),
             "settingsDir": str(box.settings), "revisions": {SLUG: sha}, "adoptedAt": sc.now()}
-    run.save("undo.json", undo)
     doing = ("adopting", "Moving your box onto a.box core" if move else "Putting the new a.box core in your box")
     try:
         r = change_box(box, run, paths_between(box.repo, pre, ready) if ready else [], doing,
-                       *(["move", "adopt"] if move else ["update", "--to", sha]), args=args)
+                       *(["move", "adopt"] if move else ["update", "--to", sha]), args=args, undo=undo)
     except CoreError as e:
         half = half_moved(box) if move else None
         if half:
@@ -943,9 +947,9 @@ def report_main(box, store):
     shas = (commits_between(box.repo, prev, sha) if prev else [sha])[-200:]
     commits = []
     for c in shas:
-        name, _, rest = sc.git(box.repo, "show", "-s", "--format=%an%x00%ae%x00%B", "--end-of-options", c)[1].partition("\0")
-        email, _, message = rest.partition("\0")
-        commits.append({"sha": c, "message": message.strip()[:10_000], "authorName": sc.clean_text(name, 120), "authorEmail": sc.clean_text(email, 200)})
+        parents, name, email, message = (sc.git(box.repo, "show", "-s", "--format=%P%x00%an%x00%ae%x00%B", "--end-of-options", c)[1].split("\0", 3) + [""] * 4)[:4]
+        # The parents tell the store which change a merge commit brought in; its message is anyone's to write.
+        commits.append({"sha": c, "parents": parents.split()[:20], "message": message.strip()[:10_000], "authorName": sc.clean_text(name, 120), "authorEmail": sc.clean_text(email, 200)})
     at = committed_at(box.repo, sha)
     store.api("report_core_main", {"sha": sha, **({"previousSha": prev} if prev else {}), **({"committedAt": at} if at else {}), "commits": commits}, timeout=60)
     sc.write_json(f, {"sha": sha, "at": sc.now()})
