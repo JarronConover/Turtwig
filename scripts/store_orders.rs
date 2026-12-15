@@ -36,7 +36,7 @@ thread_local! {
 
 const ACTIVE: [&str; 11] = ["queued", "claimed", "planning", "plan_ready", "applying", "adapting", "verifying", "adopting", "undoing", "drafting", "publishing"];
 const QUIET_TICKS: u32 = 12; // a minute of refreshes
-const STORE_PROD: &str = "https://abox-store.redo.builders";
+const STORE_PROD: &str = "https://abox.redo.builders";
 const DEVICE_TITLE: &str = "Connect to the store";
 
 fn env(name: &str) -> String {

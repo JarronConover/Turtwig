@@ -8561,7 +8561,7 @@ def start_install_check(box, c):
 
 # ---------------------------------------------------------------- connecting to the store, and the live link
 
-STORE_PROD = "https://abox-store.redo.builders"
+STORE_PROD = "https://abox.redo.builders"
 STORE_NAME = "ade"
 CONNECT_CODE_RE = re.compile(r"^abxc_[A-Za-z0-9_-]{20,128}$")
 USER_CODE_RE = re.compile(r"^[A-Za-z]{4}-?[A-Za-z]{4}$")
