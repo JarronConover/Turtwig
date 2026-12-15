@@ -2499,6 +2499,21 @@ class FixRoundTests(BoxCase):
         self.assertIn("no bar", prompts[0])
         self.assertIn("your last result as it was", prompts[0])
 
+    def test_a_fix_round_goes_on_from_todays_main(self):
+        """Tonight's N1: the box's own round on a result made before an a.box update compiled the old engine."""
+        self.last_round()
+        run = sc.Run(self.box, self.order(via="runner", fix={"round": 1}), None)
+        was = git(self.repo, "rev-parse", "main")
+        git(run.worktree, "reset", "-q", "--hard", was)  # its last result changed no engine code
+        (self.repo / "rust/app/lib.rs").write_text("// an a.box update\n")
+        git(self.repo, "commit", "-q", "-am", "a.box update")
+        args = mock.Mock(replan=False, budget=[], rounds=1, with_branch=[], force=False)
+        with mock.patch.object(sc, "plan", side_effect=lambda r, force=False: r.load("plan.json")), mock.patch.object(sc, "require_sandbox"), \
+                mock.patch.object(sc, "build", side_effect=SystemExit), self.assertRaises(SystemExit):
+            sc.cmd_run(self.box, run, args)
+        self.assertEqual((run.report["baseCommitSha"], git(run.worktree, "rev-parse", "HEAD")), (git(self.repo, "rev-parse", "main"),) * 2)
+        self.assertFalse(sc.engine_changed(run))
+
     def test_a_fallback_runner_keeps_each_listings_pieces_apart(self):
         bar, clock = ({"kind": "script", "name": f"{n}.rs", "source": f"// {n}, adapted\n"} for n in ("bar", "clock"))
         items = [{"itemType": "feature", "slug": n, "install": {"pieces": [{"kind": "script", "name": f"{n}.rs", "source": "// listing\n"}]}}
@@ -3950,6 +3965,84 @@ class RemoteResultStaysCheckedTests(ApplyTests):
         self.assertEqual([c["id"] for c in verify.call_args[0][2]["items"][0]["checks"]], ["pins"])
         self.assertEqual(sc.read_json_file(sc.passes_file(self.box)), own)
         self.assertNotIn("box/cart_and_checkout:report_install_check", self.store.ops())
+
+
+class OlderBaseTests(BoxCase):
+    """Tonight's N1: a result made on an older main is no reason to compile the engine, least of all the old one."""
+
+    apply_run, args, result = ApplyTests.apply_run, ApplyTests.args, ApplyTests.result
+
+    def setUp(self):
+        super().setUp()
+        self.store.answers.update({"report_checkout": {"order": {}}, "request_fix": {"status": "queued", "fixRound": 1}})
+        self.made_on = git(self.repo, "rev-parse", "main")
+        (self.repo / "rust/app/lib.rs").write_text("// an a.box update\n")
+        git(self.repo, "commit", "-q", "-am", "a.box update")
+        self.core = git(self.repo, "rev-parse", "main")
+        mine = self.repo / "rust/target/release/agent-box"
+        mine.parent.mkdir(parents=True)
+        mine.write_text("the box's build\n")
+
+    def bundle(self, path, text):
+        """A result on the older main whose bundle changes one file."""
+        src = self.tmp / "runner-clone"
+        git(self.tmp, "clone", "-q", str(self.repo), str(src))
+        git(src, "checkout", "-q", "-b", "store/checkout-x", self.made_on)
+        git(src, "config", "user.email", "r@example.invalid")
+        git(src, "config", "user.name", "R")
+        (src / path).write_text(text)
+        git(src, "add", "-A")
+        git(src, "commit", "-q", "-m", "theirs")
+        git(src, "bundle", "create", str(self.tmp / "r.bundle"), "store/checkout-x", f"^{self.made_on}")
+        self.store.files[f"/api/box/bundle/{BUNDLE_ID}"] = (self.tmp / "r.bundle").read_bytes()
+        return self.result(base=self.made_on, bundle=BUNDLE_ID)
+
+    def checked(self, result):
+        """cmd_apply up to the adopt: (run, cargo builds, the binary its checks ran on, what main had then)."""
+        run, seen, real = self.apply_run(result), {}, sc.sh
+
+        def verify(b, r, p, a):
+            seen.update(binary=sc.build_binary(r), engine=(r.worktree / "rust/app/lib.rs").read_text())
+            return [{"item": "sticky", "id": "pins", "passed": True, "note": "ok"}], [], []
+        with mock.patch.object(sc, "jailed", side_effect=lambda r, cmd, cwd="/", target=None: ["JAIL", *cmd]), mock.patch.object(sc, "fetch_crates"), \
+                mock.patch.object(sc, "sh", side_effect=lambda cmd, **k: (0, "") if cmd[0] in ("JAIL", "cp") else real(cmd, **k)) as sh, \
+                mock.patch.object(sc, "verify_loop", side_effect=verify), mock.patch.object(sc, "stop_instance"), mock.patch.object(sc, "cmd_adopt") as adopt:
+            try:
+                sc.cmd_apply(self.box, run, self.args())
+            except SystemExit:
+                pass
+        self.adopted = adopt.called
+        return run, [c for c in sh.call_args_list if "cargo" in c[0][0]], seen
+
+    def test_a_script_only_result_on_an_older_main_compiles_nothing(self):
+        run, cargo, seen = self.checked(self.result(base=self.made_on))
+        self.assertEqual(cargo, [])
+        self.assertEqual((seen["binary"], seen["engine"]), (sc.box_copy(run), "// an a.box update\n"))  # checked on what it goes into
+        self.assertTrue(self.adopted)
+        self.assertEqual(run.report["baseCommitSha"], self.made_on)
+        with mock.patch.object(sc, "smoke") as smoke:  # so the adopt has nothing to check again
+            self.assertIsNone(sc.reverify(run))
+        smoke.assert_not_called()
+
+    def test_its_other_files_come_along_under_their_listings_name(self):
+        run, cargo, seen = self.checked(self.bundle("notes.md", "theirs\n"))
+        self.assertEqual((cargo, seen["engine"]), ([], "// an a.box update\n"))
+        self.assertEqual((run.worktree / "notes.md").read_text(), "theirs\n")
+        tip = git(run.worktree, "rev-parse", "HEAD")
+        self.assertEqual((git(run.worktree, "rev-parse", "HEAD^"), run.report["commitItems"].get(tip)), (self.core, ["sticky"]))
+
+    def test_one_with_engine_code_is_built_as_it_was_made(self):
+        run, cargo, seen = self.checked(self.bundle("rust/app/new.rs", "// theirs\n"))
+        self.assertEqual((len(cargo), seen["engine"]), (1, "// one\n"))
+        self.assertEqual(git(run.worktree, "rev-parse", "HEAD^"), self.made_on)
+
+    def test_files_your_main_changed_too_stop_it_before_any_check(self):
+        (self.repo / "README").write_text("mine\n")
+        git(self.repo, "commit", "-q", "-am", "mine")
+        run, cargo, seen = self.checked(self.bundle("README", "theirs\n"))
+        self.assertEqual((cargo, seen, self.adopted, run.report["status"]), ([], {}, False, "failed"))
+        self.assertIn("conflicts in README", run.report["message"])
+        self.assertEqual(git(run.worktree, "status", "--porcelain"), "")
 
 
 class FullPassTests(CombinedCase):

@@ -3756,6 +3756,35 @@ def follow_rebase(run, before, after):
     run.report["commitItems"] = said
 
 
+def move_onto(run, head, was):
+    """Rebases the checkout's own commits from `was` onto `head`: None, or why they don't apply there (nothing moved then)."""
+    wt = run.worktree
+    before = branch_commits(wt, was)
+    code, out = git(wt, "rebase", "--onto", head, was)  # its own commits only: an order it was built on can be undone by now
+    if code:
+        conflicts = unmerged(wt)
+        git(wt, "rebase", "--abort")
+        return f"conflicts in {', '.join(conflicts[:4])}" if conflicts else (out.strip().splitlines() or ["rebase failed"])[-1][:200]
+    run.report["rebasedOntoEngineSha"] = head
+    follow_rebase(run, before, branch_commits(wt, head))
+    return None
+
+
+def onto_todays_main(run, base):
+    """A checkout on an older main that changes no engine code goes onto today's before anything is built: the box's own
+    build is of today's main, so against the older one the box's updates would look like the checkout's and compile the
+    whole engine, an old one at that. Returns the main it is on now. One with engine code stays, as it compiles anyway."""
+    core = run.box.core_sha()
+    if base == core or run.order.get("runnerBase") or "build_abox" not in capabilities(run.box.repo) or engine_changed(run, base):
+        return base
+    why = move_onto(run, core, base)
+    if why:
+        run.fail(f"Box moved on; re-run. This was built on core {base[:10]} and no longer applies on top of your agent-box main ({why}). "
+                 "Nothing in your box changed; Try again in the store runs it fresh on today's main.")
+    run.log(f"no engine change, so it goes from core {base[:12]} onto today's main {core[:12]} before its checks")
+    return core
+
+
 def record_listings(run, base):
     """What went into the box, per listing (listings.json): what each published, and whose each commit of the branch is.
     The commits stay reachable, so that one listing's code can come out later."""
@@ -4502,14 +4531,15 @@ def cmd_run(box, run, args):
         run.report.pop(k, None)
     if skipped_of(plan_):
         run.report["skipped"] = skipped_of(plan_)
-    prev_base = run.report.get("baseCommitSha")
+    prev_base = run.report.get("rebasedOntoEngineSha") or run.report.get("baseCommitSha")
     seed = fix_seed(run, plan_) if run.order.get("fix") else None
     if seed:
         plan_ = seed["plan"]
         run.fix_from = "branch" if seed["branch"] else "pieces"
     if seed and seed["branch"]:
-        base = reuse_worktree(run, prev_base)
-        run.report["baseCommitSha"] = prev_base
+        base = onto_todays_main(run, reuse_worktree(run, prev_base))
+        run.report["baseCommitSha"] = base
+        run.report.pop("rebasedOntoEngineSha", None)
     else:
         base = make_worktree(run, args.with_branch)
         run.report["baseCommitSha"] = git(box.repo, "rev-parse", run_base(run))[1].strip()
@@ -4606,7 +4636,7 @@ def fix_seed(run, plan_):
     for it in seeded["items"]:
         it["pieces"] = [p for p in it.get("pieces") or [] if p.get("kind") == "commits"] + [
             {k: v for k, v in p.items() if k != "item"} for p in pieces if (p.get("item") if p.get("item") in slugs else slugs[0]) == it["slug"]]
-    base = run.report.get("baseCommitSha")
+    base = run.report.get("rebasedOntoEngineSha") or run.report.get("baseCommitSha")
     branch = bool(base and SHA_RE.match(str(base)) and git(run.box.repo, "rev-parse", "--verify", "-q", run.branch)[0] == 0
                   and git(run.box.repo, "merge-base", "--is-ancestor", base, run.branch)[0] == 0
                   and git(run.box.repo, "merge-base", "--is-ancestor", base, run_base(run))[0] == 0)
@@ -5572,6 +5602,7 @@ def cmd_apply(box, run, args):
                      for c in ran]
     run.report.update(baseCommitSha=base, branch=run.branch, settingsHashAtCheck=settings_hash(box),
                       diffStat=git(run.worktree, "diff", "--stat", f"{base}..HEAD")[1][-3000:])
+    onto_todays_main(run, base)
     for k in ("verified", "before", "after", "undo", "blocked", "notRun"):
         run.report.pop(k, None)
     if pending:
@@ -5828,7 +5859,7 @@ def reverify(run):
     """When the box's main (or settings) moved since the checks ran, rebases the branch onto today's main, rebuilds and
     runs the agent-free check before anything is merged. Returns a note, or None when nothing moved. Raises DisplayOff
     rather than wait for the display; what it had still to check is kept for the next call (`recheckDue`)."""
-    box, wt, rep = run.box, run.worktree, run.report
+    box, rep = run.box, run.report
     was, head = rep.get("rebasedOntoEngineSha") or rep.get("baseCommitSha"), box.core_sha()
     main_moved = bool(was) and head != was
     settings_moved = rep.get("settingsHashAtCheck") not in (None, settings_hash(box))
@@ -5840,16 +5871,10 @@ def reverify(run):
     if main_moved:
         n = git(box.repo, "rev-list", "--count", f"{was}..{head}")[1].strip()
         run.set("adopting", f"Checks passed, but your agent-box main moved {n} commit(s) since; checking again on today's main")
-        before = branch_commits(wt, was)
-        code, out = git(wt, "rebase", "--onto", head, was)  # its own commits only: an order it was built on can be undone by now
-        if code:
-            conflicts = unmerged(wt)
-            git(wt, "rebase", "--abort")
-            where = f"conflicts in {', '.join(conflicts[:4])}" if conflicts else (out.strip().splitlines() or ["rebase failed"])[-1][:200]
+        where = move_onto(run, head, was)
+        if where:
             run.fail(f"Checks passed, but your main moved since and the checkout no longer applies on top of it ({where}). "
                      "Nothing was adopted; Try again in the store runs it fresh on today's main.")
-        rep["rebasedOntoEngineSha"] = head
-        follow_rebase(run, before, branch_commits(wt, head))
         ok, err = build(run)
         if not ok:
             last = err.strip().splitlines()[-1][:300] if err.strip() else "see build.log"
