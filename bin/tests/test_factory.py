@@ -106,7 +106,7 @@ class FactoryIngestTests(unittest.TestCase):
             labels_out = json.dumps([{"plan": [], "watch": {}}])
             existing_legs = {
                 "L-MAC": {"id": "L-MAC", "phase": "verifying", "detail": "Mac snapshot run",
-                          "claim_owner": "pid:77@tj-MacBook-Pro", "claim_kind": "verify", "claim_at": time.time() - 5 * 3600},
+                          "claim_owner": "pid:77@my-mac", "claim_kind": "verify", "claim_at": time.time() - 5 * 3600},
                 "L-BOX": {"id": "L-BOX", "phase": "verifying", "detail": "cursor verifying"},
             }
             calls = []
@@ -172,7 +172,7 @@ class FactoryIngestTests(unittest.TestCase):
                     "id": "L-REMOTE",
                     "feature_id": "F-1",
                     "title": "Remote Leg",
-                    "claim_owner": "pid:12345@tj-MacBook-Pro",
+                    "claim_owner": "pid:12345@my-mac",
                 },
             ]
         }
@@ -339,10 +339,10 @@ class FactoryDetailAndBridgeTests(unittest.TestCase):
     def test_lgtm_linear_blocked_mapping_and_notes(self):
         ingest = load_script("factory-ingest")
         self.assertEqual(
-            ingest.lgtm_url("https://gitlab.com/redo/redoapp/product/redo/-/merge_requests/88635"),
-            "https://lgtm.redo.builders/open?url=https%3A%2F%2Fgitlab.com%2Fredo%2Fredoapp%2Fproduct%2Fredo%2F-%2Fmerge_requests%2F88635",
+            ingest.lgtm_url("https://gitlab.com/redo/redoapp/product/redo/-/merge_requests/101"),
+            "https://lgtm.redo.builders/open?url=https%3A%2F%2Fgitlab.com%2Fredo%2Fredoapp%2Fproduct%2Fredo%2F-%2Fmerge_requests%2F101",
         )
-        self.assertEqual(ingest.linear_ticket_url("AIOPSUP-943@internal-tools"), "https://linear.app/redo/issue/AIOPSUP-943")
+        self.assertEqual(ingest.linear_ticket_url("ABC-3@internal-tools"), "https://linear.app/redo/issue/ABC-3")
         self.assertEqual(ingest.map_ship_stage("blocked (fix, cached): findings: F3 not_fixed"), "needs_you")
         self.assertEqual(ingest.map_ship_stage("ready: for your review"), "for_your_review")
         self.assertEqual(ingest.map_ship_stage("ready: approval requested"), "awaiting_approval")

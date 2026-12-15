@@ -45,6 +45,17 @@ fn env(name: &str) -> String {
 
 fn label(status: &str, kind: &str) -> &'static str {
     match (status, kind) {
+        ("queued" | "claimed", "core" | "move") => "Waiting to start",
+        ("planning" | "plan_ready" | "applying" | "adapting", "core") => "Getting a.box ready",
+        ("verifying", "core") => "Building and checking a.box",
+        ("adopting", "core") => "Updating a.box",
+        ("adopted", "core") => "a.box is updated",
+        ("undoing", "core") => "Going back to the a.box you had",
+        ("planning" | "plan_ready" | "applying" | "adapting", "move") => "Getting your box ready to move",
+        ("verifying", "move") => "Building and checking your box on core",
+        ("adopting", "move") => "Moving your box onto core",
+        ("adopted", "move") => "Your box is on core",
+        ("undoing", "move") => "Putting your box back as it was",
         ("adopting", "update") => "Updating in your box",
         ("adopting", "remove") => "Taking out of your box",
         ("adopted", "update") => "Updated",
@@ -86,7 +97,31 @@ fn label_of(status: &str) -> &'static str {
 
 /** A run's kind for labels: `apply` while the box checks a result another runner made (status.json `ranOn`). */
 fn kind_of(r: &Value) -> &str {
+    if let k @ ("core" | "move") = change_of(r) {
+        return k;
+    }
     if r["ranOn"].is_string() { "apply" } else { r["kind"].as_str().unwrap_or("install") }
+}
+
+/** What an order changes: `core` for an update of a.box itself, else its own kind (`move` puts a box onto a.box core). */
+fn change_of(r: &Value) -> &str {
+    match r["kind"].as_str().unwrap_or("install") {
+        "update" if r["items"][0]["slug"] == "abox-core" => "core",
+        kind => kind,
+    }
+}
+
+/** The pill's line while a run is going. A core update and a move say it all in their label. */
+fn pill(r: &Value) -> String {
+    let (status, kind) = (r["status"].as_str().unwrap_or(""), kind_of(r));
+    match kind {
+        "core" | "move" => match label(status, kind) {
+            "Waiting to start" if kind == "core" => "a.box update: waiting to start".into(),
+            "Waiting to start" => "Move onto core: waiting to start".into(),
+            l => l.into(),
+        },
+        _ => format!("{}: {}", label(status, kind), short_title(r["title"].as_str().unwrap_or("store order"))),
+    }
 }
 
 fn short_title(t: &str) -> String {
@@ -120,6 +155,8 @@ fn store_url() -> Option<String> {
 /** Shown while the order is in your box (`.data.store_orders.undoable`); undo itself refuses one a later order built on. */
 fn add_undo_command(short: &str, title: &str, kind: &str) {
     let name = match kind {
+        "core" => format!("Undo a.box update ({short})"),
+        "move" => "Undo the move onto a.box core".to_string(),
         "update" => format!("Undo store update: {} ({short})", short_title(title)),
         "remove" => format!("Put back in your box: {}", short_title(title)),
         _ => format!("Undo store checkout: {}", short_title(title)),
@@ -153,7 +190,7 @@ fn refresh() {
         let id = r["short"].as_str().unwrap_or("").to_string();
         let status = r["status"].as_str().unwrap_or("").to_string();
         let title = r["title"].as_str().unwrap_or("Store order").to_string();
-        let kind = r["kind"].as_str().unwrap_or("install").to_string();
+        let kind = change_of(r).to_string();
         let before = ST.with(|s| s.borrow_mut().seen.insert(id.clone(), status.clone()));
         if before.as_deref() == Some(status.as_str()) {
             continue;
@@ -170,6 +207,14 @@ fn refresh() {
         let all = if links.is_empty() { String::new() } else { format!("\n{}", links.join("\n")) };
         let unchanged = if message.contains("Nothing in your box changed") { "" } else { " Nothing in your box changed." };
         let note = match (status.as_str(), kind.as_str()) {
+            ("adopted", "core") => Some(("a.box is updated".into(),
+                format!("{message} To go back, use Undo on the order in the store, or \"Undo a.box update\" in the palette.{all}"))),
+            ("adopted", "move") => Some(("Your box is on a.box core".into(),
+                format!("{message} To go back, use Undo on the order in the store, or \"Undo the move onto a.box core\" in the palette.{all}"))),
+            ("failed", "core") => Some(("a.box wasn't updated".into(), format!("{message}{unchanged}{all}"))),
+            ("failed", "move") => Some(("Your box wasn't moved".into(), format!("{message}{unchanged}{all}"))),
+            ("undone", "core") => Some(("You have the a.box you had before".into(), format!("{message}{all}"))),
+            ("undone", "move") => Some(("Your box is back as it was".into(), format!("{message}{all}"))),
             ("adopted", "update") => Some((format!("{title} is updated"),
                 format!("{message} To go back to the version you had, use Undo on the order in the store.{all}"))),
             ("adopted", "remove") => Some((format!("{title} is out of your box"),
@@ -200,7 +245,7 @@ fn refresh() {
         let part = parts.iter().find(|p| p["partOf"] == r["short"] && ACTIVE.contains(&p["status"].as_str().unwrap_or("")));
         json!({
             "order": r["order"], "short": r["short"], "status": status,
-            "label": format!("{}: {}", label(status, kind_of(r)), short_title(r["title"].as_str().unwrap_or("store order"))),
+            "label": pill(r),
             "message": part.map(|p| p["message"].clone()).unwrap_or_else(|| r["message"].clone()),
         })
     });

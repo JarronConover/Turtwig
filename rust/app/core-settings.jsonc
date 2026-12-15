@@ -65,12 +65,14 @@
     "warning": "#f0a43a",
     "danger": "#d8566c",
     "success": "#3fb950",
+    // Icons and text on an accent fill; the confirm button; a misspelling; news in a transcript.
+    "on_accent": "#ffffff", "confirm": "@danger", "on_confirm": "#ffffff", "spelling": "@danger", "notice": "@danger",
     // The second line of the drag preview ("Move to …").
     "drag_preview_note": { "font_size": 11.5, "color": "@accent" },
     // Font files to load (absolute, ~/, or in the settings folder); use them by family name in font_family.
     "fonts": [],
     // Style objects over tooltips (background, color, padding, radius, font_size...) and the button of a
-    // `select` node; `menu`: {min_width, max_height, scrollable} for menus. tooltip_delay_ms: wait before
+    // `select` node; `menu`: {min_width, max_height, scrollable, danger: the color of items that delete} for menus. tooltip_delay_ms: wait before
     // a tooltip shows (unset: the built-in delay).
     "tooltip": {},
     "menu": {},
@@ -365,7 +367,7 @@
                           "tooltip": "Send  ↩   (⇧↩ new line)",
                           "style": { "width": 28, "height": 28, "shrink": 0, "radius": 14, "align": "center", "justify": "center", "background": "@accent", "cursor": "pointer", "opacity": "{{ if .designer.working then 0.4 else 1 end }}", "hover": { "opacity": 0.85 } },
                           "on": { "click": { "do": "composer.send", "chat": "designer" } },
-                          "children": [{ "type": "icon", "props": { "name": "arrow-up", "size": 15, "color": "#ffffff" } }]
+                          "children": [{ "type": "icon", "props": { "name": "arrow-up", "size": 15, "color": "@on_accent" } }]
                         }
                       ]
                     }
@@ -420,7 +422,7 @@
                   "type": "row", "style": { "gap": 6, "align": "center" },
                   "children": [
                     { "type": "text", "props": { "text": "{{ .a.name }}" }, "style": { "font_size": 13, "font_weight": "semibold" } },
-                    { "type": "text", "props": { "text": "{{ [.a.version, (if .a.signed_in == true then \"signed in\" elif .a.signed_in == false then \"not signed in\" else null end)] | map(select(. != null)) | join(\" · \") }}" }, "style": { "font_size": 12, "color": "@text_faint", "shrink": 0 } }
+                    { "type": "text", "props": { "text": "{{ [.a.version, (if .a.signed_in then \"signed in\" else null end)] | map(select(. != null)) | join(\" · \") }}" }, "style": { "font_size": 12, "color": "@text_faint", "shrink": 0 } }
                   ]
                 },
                 { "type": "text", "props": { "text": "{{ .a.command | join(\" \") }}" }, "style": { "font_size": 11.5, "color": "@text_faint", "font_family": "@font_mono", "truncate": true } },
@@ -536,7 +538,7 @@
                 {
                   "id": "confirm-accept",
                   "type": "row",
-                  "style": { "height": 26, "padding": [0, 12], "align": "center", "radius": 13, "background": "@danger", "color": "#ffffff", "font_size": 12.5, "cursor": "pointer", "hover": { "opacity": 0.9 } },
+                  "style": { "height": 26, "padding": [0, 12], "align": "center", "radius": 13, "background": "@confirm", "color": "@on_confirm", "font_size": 12.5, "cursor": "pointer", "hover": { "opacity": 0.9 } },
                   "on": { "click": "confirm.accept" },
                   "children": [{ "type": "text", "props": { "text": "{{ .app.confirm.confirm // \"OK\" }}" } }]
                 }
@@ -734,7 +736,7 @@
     // Misspelled words get the Mac's spelling marks (its dictionary and language settings) once typing pauses
     // for delay_ms; not in code, links, paths or the word still being typed. Longer than max_chars: unchecked.
     // language: a code like "en" or "en_GB" (default: the Mac's first spelling language).
-    "spellcheck": { "enabled": true, "language": null, "delay_ms": 400, "max_chars": 20000, "style": { "underline": true, "wavy": true, "underline_color": "@danger" } },
+    "spellcheck": { "enabled": true, "language": null, "delay_ms": 400, "max_chars": 20000, "style": { "underline": true, "wavy": true, "underline_color": "@spelling" } },
     // Right-click in the message box. `.spelling` is the misspelled word there ({chat, word, from, to, guesses}),
     // `.composer` {chat, selection}.
     "composer_menu": [
@@ -825,7 +827,9 @@
     "step_code": { "font_family": "@font_mono", "font_size": 12, "radius": 6, "background": "@code_bg", "padding": [6, 0], "overflow": "hidden", "color": "@age" },
     "image": { "max_width": 360, "max_height": 240, "radius": 10, "margin": [6, 0, 0, 0] },
     "file": { "margin": [6, 0, 0, 0], "padding": [4, 8], "radius": 6, "background": "@pill", "font_size": 12.5, "color": "@age" },
+    // An error in the transcript; and news in it: a background task finished, the chat switched agents.
     "notice": { "font_size": 12.5, "color": "@danger" },
+    "notice_info": { "font_size": 12.5, "color": "@notice" },
     "empty": { "color": "@text_muted", "width": "full", "padding": [0, 32], "text_align": "center", "line_height": 1.5 }
   },
 
@@ -922,7 +926,7 @@
 
   // inspect.json, activity.log and perf, for agents.
   "inspect": {
-    "interval_ms": 10000, "activity_lines": 400, "activity_chars": 600, "perf_window_secs": 2,
+    "interval_ms": 60000, "activity_lines": 400, "activity_chars": 600, "perf_window_secs": 2,
     "hook_events": 50, "transcript_items": 20, "transcript_chars": 2000, "terminal_lines": 40,
     // Presses go in activity.log too ({"input": ..., "node": id, "count": n}), to see where clicks land.
     "log_input": true,
@@ -973,7 +977,9 @@
     "hosts": {
       "box": {
         "label": "box", "detect": { "env": "CODER_AGENT_URL" }, "agent_box_dir": "~/agent-box",
-        "relay_app_actions": true
+        "relay_app_actions": true,
+        // Keep the key: bin/abxcfg.py takes a box without it for one an older app set up.
+        "claude_settings": {}
       },
       "mac": {
         "label": "Mac", "detect": { "os": "darwin" }, "ssh": null, "agent_box_dir": "~/dev/agent-box",

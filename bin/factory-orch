@@ -33,7 +33,7 @@ ORCH_LOG_DIR = Path.home() / ".local/state/redo/factory-orch"
 # A pass is killed after PASS_SECS, so a wake that waited longer than that is not behind a healthy pass.
 PASS_SECS = 600
 LOCK_WAIT_SECS = 2 * PASS_SECS
-# Quest ids TJ has paused, one per line. Their agents don't start; --force runs one pass he asked for.
+# Quest ids the person paused, one per line. Their agents don't start; --force runs one pass they asked for.
 PAUSE_FILE = Path.home() / ".local/state/redo/factory-paused"
 
 
@@ -104,18 +104,18 @@ def build_wake_prompt(fid, feat, snap, reason, steer=None):
         f"Wake reason: {reason}",
     ]
     if steer:
-        lines.append(f"Steering instruction from TJ's Main Session:\n{steer}")
+        lines.append(f"Steering instruction from the person's Main Session:\n{steer}")
     lines += [
         "",
         "Current deterministic factory state (boxd.db):",
         f"```json\n{state_json}\n```",
         "",
         "Rules:",
-        "- Do NOT emit status tables for TJ; TJ sees live state in the Tactical Quest Rail.",
+        "- Do NOT emit status tables; the person sees live state in the Tactical Quest Rail.",
         "- Launch any build/fix/review/verify worker independently via `~/agent-box/bin/factory-worker launch` so workers never die when you sleep.",
         "- Update phases, scenarios, and MR details via `~/agent-box/bin/factory upsert-leg ...`.",
-        "- Post genuine human decisions via `~/agent-box/bin/factory need-post ...` (box ingester routes them to TJ's idle Main Session automatically).",
-        "- Self-heal any drift, stuck claims, or hot-reloadable tooling bugs autonomously without asking TJ (no retry cap); if a compiled Rust a.box change is needed, patch + test on a branch and run `~/agent-box/bin/factory set-reload --pending --note '<summary>'`.",
+        "- Post genuine human decisions via `~/agent-box/bin/factory need-post ...` (box ingester routes them to the person's idle Main Session automatically).",
+        "- Self-heal any drift, stuck claims, or hot-reloadable tooling bugs autonomously without asking the person (no retry cap); if a compiled Rust a.box change is needed, patch + test on a branch and run `~/agent-box/bin/factory set-reload --pending --note '<summary>'`.",
         "- End with a single concise receipt line summarizing what you advanced.",
     ]
     return "\n".join(lines)

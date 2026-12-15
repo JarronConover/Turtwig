@@ -4,6 +4,7 @@ import importlib.machinery
 import importlib.util
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,6 +16,7 @@ testbox = importlib.util.module_from_spec(importlib.util.spec_from_loader("testb
 loader.exec_module(testbox)
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "testbox is for Linux")
 class TestBox(unittest.TestCase):
     def setUp(self):
         t = tempfile.TemporaryDirectory(prefix="tb-", dir="/tmp")

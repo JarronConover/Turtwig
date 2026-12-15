@@ -19,6 +19,8 @@ from pathlib import Path
 from unittest import mock
 
 BIN_DIR = Path(__file__).resolve().parent.parent
+for k in ("NAME", "EMAIL"):  # a chat's own, which would author every commit made here
+    os.environ.pop(f"GIT_AUTHOR_{k}", None), os.environ.pop(f"GIT_COMMITTER_{k}", None)
 ORDER_ID = "0f6c1d2e-3a4b-4c5d-8e9f-0a1b2c3d4e5f"
 MEDIA_ID = "11111111-2222-4333-8444-555555555555"
 BUNDLE_ID = "22222222-3333-4444-8555-666666666666"
@@ -38,6 +40,10 @@ real_display_off, sc.display_off = sc.display_off, lambda: None  # no test waits
 real_login_out, sc.login_out = getattr(sc, "login_out", None), lambda box: None  # nor goes by the Claude login it runs with
 # nor asks which agent this machine's a.box is connected to, and none of them starts one for real
 real_connected_agent, sc.connected_agent = sc.connected_agent, lambda box: {"kind": "claude", "name": "Claude Code", "command": ["/bin/true"]}
+
+
+for k in [k for k in os.environ if k.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_"))]:
+    del os.environ[k]  # a commit made here is by the test's own config, not by who runs the tests
 
 
 def git(repo, *args):
@@ -210,7 +216,7 @@ class NextWorkTests(BoxCase):
         self.claim_answers()
         self.store.answers["next_apply"] = {"order": self.order(), "result": {"baseCoreSha": self.base, "pieces": [],
                                             "verified": {"platform": "linux", "checks": [], "pending": ["pins"]}},
-                                            "runner": {"name": "Coder: tj-agents", "type": "coder"}}
+                                            "runner": {"name": "Coder: my-box", "type": "coder"}}
         with mock.patch.object(sc, "spawn_run", return_value=7) as spawn:
             r = sc.next_work(self.box, sc.Store(self.box), facts=False)
         self.assertEqual(r["started"], "apply")
@@ -330,7 +336,7 @@ class ResultTests(BoxCase):
 
 
 class ApplyTests(BoxCase):
-    def apply_run(self, result, runner_name="Coder: tj-agents"):
+    def apply_run(self, result, runner_name="Coder: my-box"):
         order = self.order(via="apply")
         run = sc.Run(self.box, order, sc.Store(self.box))
         run.save("apply.json", {"order": order, "result": result,
@@ -390,11 +396,11 @@ class ApplyTests(BoxCase):
         self.assertFalse((self.settings / "scripts/sticky.rs").exists())
 
     def test_a_fix_names_the_runner_it_went_to(self):
-        for order, to in (({"runnerName": "My box"}, "My box"), (None, "Coder: tj-agents")):
+        for order, to in (({"runnerName": "My box"}, "My box"), (None, "Coder: my-box")):
             with self.subTest(to):
                 self.store.answers.update({"report_checkout": {"order": {}}, "request_fix": {"status": "queued", "fixRound": 1, "order": order}})
                 run = self.apply_run(self.result())
-                run.report["ranOn"] = "Coder: tj-agents"
+                run.report["ranOn"] = "Coder: my-box"
                 with mock.patch.object(sc, "stop_instance"), self.assertRaises(SystemExit):
                     sc.send_fix(run, [{"id": "pins", "passed": False}], "1 check(s) failed on your box")
                 self.assertIn(f"Sent back to {to} to fix", run.report["message"])
@@ -414,7 +420,7 @@ class ApplyTests(BoxCase):
         self.assertEqual(seen["plan"]["items"][0]["checks"][0]["expect"], "The bar pins the prompt")
         self.assertTrue(run.report["verified"] and run.report["checkedOnBox"])
         self.assertEqual([c["id"] for c in run.report["checks"]], ["pins"])  # what the box ran, not the runner's word
-        self.assertEqual(run.report["ranOn"], "Coder: tj-agents")
+        self.assertEqual(run.report["ranOn"], "Coder: my-box")
         self.assertEqual(json.loads((sc.pieces_dir(run) / "settings.json").read_text())[0]["name"], "sticky.rs")
 
     def test_bundle_is_fetched_and_checked(self):
@@ -982,7 +988,7 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(sc.result_checks([{"id": "../x", "passed": True}, {"id": "ok", "passed": True}]), [{"id": "ok", "passed": True}])
 
     def test_the_store_contract_lists_the_same_rules(self):
-        f = Path(os.environ.get("ABOX_STORE_CONTRACT") or Path.home() / "dev/redotech-internal-tools-worktrees/abox-store-runners/packages/abox-store-contract/src/index.ts")
+        f = Path(os.environ.get("ABOX_STORE_CONTRACT") or "/nonexistent")  # a copy of the store's index.ts
         text = f.read_text() if f.exists() else ""
         if "REFUSED_SETTINGS_KEYS" not in text:
             self.skipTest("the store contract does not export the shared rules yet (runner-contract.md Review 2 changes)")
@@ -2819,12 +2825,12 @@ class CheckElsewhereTests(BoxCase):
 
 class ConnectTests(BoxCase):
     def test_connect_keeps_the_runner_token_and_says_hello(self):
-        self.store.answers["hello"] = {"runner": {"id": "r1", "name": "TJ's Mac", "type": "abox_local"}, "pollSeconds": 30}
+        self.store.answers["hello"] = {"runner": {"id": "r1", "name": "My Mac", "type": "abox_local"}, "pollSeconds": 30}
         sc.finish_connect(self.box, self.store.url, {"token": "abx_new", "runnerToken": "abr_new",
-                                                     "runner": {"id": "r1", "name": "TJ's Mac", "type": "abox_local"},
-                                                     "box": {"id": "b1", "label": "TJ's Mac"}, "account": {"email": "a@b.c"}})
+                                                     "runner": {"id": "r1", "name": "My Mac", "type": "abox_local"},
+                                                     "box": {"id": "b1", "label": "My Mac"}, "account": {"email": "a@b.c"}})
         data = json.loads((self.settings / "store.json").read_text())
-        self.assertEqual((data["token"], data["runnerToken"], data["runner"]["name"]), ("abx_new", "abr_new", "TJ's Mac"))
+        self.assertEqual((data["token"], data["runnerToken"], data["runner"]["name"]), ("abx_new", "abr_new", "My Mac"))
         self.assertEqual(oct((self.settings / "store.json").stat().st_mode & 0o777), "0o600")
         hello = self.store.calls[-1]
         self.assertEqual((hello["path"], hello["auth"]), ("/api/runner/hello", "Bearer abr_new"))
@@ -2875,10 +2881,10 @@ class RemoteRunnerTests(BoxCase):
             p.start()
             self.addCleanup(p.stop)
         self.store.answers.update({
-            "hello": {"runner": {"id": "r2", "name": "Coder: tj-agents", "type": "coder"}, "pollSeconds": 15},
+            "hello": {"runner": {"id": "r2", "name": "Coder: my-box", "type": "coder"}, "pollSeconds": 15},
             "claim": {"order": self.order(), "kind": "checkout", "core": {"repoUrl": str(self.core), "sha": self.box_core},
                       "box": {"id": "b1", "coreSha": self.box_core, "capabilities": ["x"],
-                              "settingsSummary": {"boxName": "TJ's Mac", "scripts": ["quest_rail.rs"], "settingsPatchIds": []}}},
+                              "settingsSummary": {"boxName": "My Mac", "scripts": ["quest_rail.rs"], "settingsPatchIds": []}}},
             "progress": {"ok": True, "cancel": False},
         })
 
@@ -2890,16 +2896,16 @@ class RemoteRunnerTests(BoxCase):
         saved = json.loads((self.box.runs / ORDER_ID[:8] / "order.json").read_text())
         self.assertEqual(saved["runnerBase"], self.box_core)
         self.assertEqual(saved["runnerCoreRepo"], str(self.core))
-        self.assertEqual(saved["runnerBox"]["settingsSummary"]["boxName"], "TJ's Mac")
+        self.assertEqual(saved["runnerBox"]["settingsSummary"]["boxName"], "My Mac")
 
     def test_only_the_published_main_is_ever_core(self):
-        git(self.core, "checkout", "-q", "-b", "tj/not-main")
+        git(self.core, "checkout", "-q", "-b", "me/not-main")
         git(self.core, "commit", "-q", "--allow-empty", "-m", "on a branch")
         branch, main = git(self.core, "rev-parse", "HEAD"), self.box_core
         other = self.tmp / "other"  # a repo the store names as core, whose main has the commit
-        git(self.tmp, "clone", "-q", "-b", "tj/not-main", str(self.core), str(other))
+        git(self.tmp, "clone", "-q", "-b", "me/not-main", str(self.core), str(other))
         git(other, "branch", "-f", "main")
-        git(self.repo, "fetch", "-q", str(self.core), "tj/not-main")  # even when the clone has it
+        git(self.repo, "fetch", "-q", str(self.core), "me/not-main")  # even when the clone has it
         for sha, published, ok in ((main, "true", True), (branch, "true", False), (main, "", False)):
             with self.subTest(sha=sha, published=published):
                 git(self.repo, "config", "store.published", published)
@@ -3252,12 +3258,12 @@ class RunnerInstallTests(unittest.TestCase):
         self.published = git(self.src, "rev-parse", "HEAD")
         git(self.src, *commit, "two, on main but not pushed")
         self.unpushed = [git(self.src, "rev-parse", "HEAD")]
-        git(self.src, "checkout", "-q", "-b", "tj/secret-plan")
+        git(self.src, "checkout", "-q", "-b", "me/secret-plan")
         git(self.src, *commit, "three")
         self.unpushed.append(git(self.src, "rev-parse", "HEAD"))
         self.store = FakeStore()
         self.addCleanup(self.store.close)
-        self.store.answers["hello"] = {"runner": {"id": "r2", "name": "Coder: tj-agents", "type": "coder"}, "pollSeconds": 15}
+        self.store.answers["hello"] = {"runner": {"id": "r2", "name": "Coder: my-box", "type": "coder"}, "pollSeconds": 15}
         home = self.tmp / "runner"
         for name, value in (("RUNNER_HOME", home), ("RUNNER_BIN", home / "bin"), ("DEFAULT_SETTINGS", self.tmp / "none")):
             p = mock.patch.object(sc, name, value)
@@ -3282,7 +3288,7 @@ class RunnerInstallTests(unittest.TestCase):
         self.assertEqual(json.loads(store_json.read_text()), {"url": self.store.url, "runnerToken": "abr_" + "x" * 30})
         self.assertEqual(store_json.stat().st_mode & 0o777, 0o600)
         cfg = json.loads((self.home / "runner.json").read_text())
-        self.assertEqual(cfg["runner"]["name"], "Coder: tj-agents")
+        self.assertEqual(cfg["runner"]["name"], "Coder: my-box")
         self.assertNotIn("abr_", json.dumps(cfg))
         self.assertEqual(git(self.home / "agent-box", "config", "remote.origin.url"), sc.CORE_REPO_URL)
         hellos = [c for c in self.store.calls if c["path"] == "/api/runner/hello"]
@@ -3792,7 +3798,7 @@ class DefaultViewOrderTests(NoEngineCase):
     def tiles_by_core(self):
         """Tiles are core's default here, not a setting of the box's, so a listing's `state_defaults` can change it."""
         (self.settings / "settings.jsonc").write_text("{}")
-        (self.repo / "rust/app/default-settings.jsonc").write_text(json.dumps({"state": {"tile_mode": True}}))
+        (self.repo / "rust/app/core-settings.jsonc").write_text(json.dumps({"state": {"tile_mode": True}}))
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-qm", "core's defaults")
 
@@ -5412,7 +5418,7 @@ class NoParentRepoTests(BoxCase):
         self.assertEqual(src.count('["git"'), 1)
 
     def test_publishing_from_a_folder_inside_a_checkout_still_finds_it(self):
-        (self.repo / "rust/app/default-settings.jsonc").write_text("{}\n")
+        (self.repo / "rust/app/core-settings.jsonc").write_text("{}\n")
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "settings")
         src = sc.publish_source(self.box, mock.Mock(branch=None, worktree=str(self.repo / "rust/app")))
@@ -5676,7 +5682,7 @@ class NoInternetTests(CombinedCase):
         run = sc.Run(self.box, order, report=False)
         sc.make_worktree(run, [])
         self.addCleanup(shutil.rmtree, run.worktree, True)
-        (run.worktree / "rust/app/default-settings.jsonc").write_text(json.dumps(self.ONLINE))  # its engine code's defaults
+        (run.worktree / "rust/app/core-settings.jsonc").write_text(json.dumps(self.ONLINE))  # its engine code's defaults
         sc.write_pieces(run, {"items": [{"slug": "sticky", "pieces": order["items"][0]["install"]["pieces"]}]})
         edited = json.loads((sc.pieces_dir(run) / "settings.json").read_text())  # and a piece an agent slips in
         sc.write_json(sc.pieces_dir(run) / "settings.json", [*edited, {"kind": "settings_merge", "item": "sticky", "value": self.ONLINE}])
@@ -5801,7 +5807,7 @@ class NoInternetTests(CombinedCase):
         self.assertIn(sc.NO_INTERNET, run.report["message"])
 
     def test_a_publish_with_a_blocked_check_publishes_nothing(self):
-        src = {"repo": self.repo, "dir": str(self.repo), "branch": "tj/weather", "tip": self.core}
+        src = {"repo": self.repo, "dir": str(self.repo), "branch": "me/weather", "tip": self.core}
         pkg = {"pieces": [{"kind": "script", "name": "w.rs", "source": SCRIPT}], "dropped": [], "engineFiles": [], "sidePaths": [], "commits": [], "remote": None, "diffStat": "", "diff": "", "unpushed": []}
         draft = {"title": "Weather", "behaviorChecks": [{"id": "weather", "title": "Shows the weather", "expect": "x"}], "kind": "rust_script"}
         rep = {"status": "failed", "blocked": [{"id": "weather"}], "checks": [], "runDir": "/x",
@@ -5812,7 +5818,7 @@ class NoInternetTests(CombinedCase):
                 mock.patch.object(sc, "draft_prompt", return_value=""), mock.patch.object(sc, "claude"), mock.patch.object(sc, "clean_draft", return_value=draft), \
                 mock.patch.object(sc, "publish_check", return_value=rep), mock.patch("sys.stdout"), self.assertRaises(SystemExit):
             sc.cmd_publish(self.box, sc.Store(self.box), args)
-        said = sc.read_json_file(self.box.runs / "publish-tj-weather/status.json")
+        said = sc.read_json_file(self.box.runs / "publish-me-weather/status.json")
         self.assertEqual(said["status"], "failed")
         self.assertEqual(said["message"], f"Blocked: Shows the weather {sc.NO_INTERNET}. No check failed. Nothing was published.")
         self.assertNotIn("box/cart_and_checkout:publish_listing", self.store.ops())

@@ -338,7 +338,7 @@ def main(argv):
     elif cmd == "settings":
         print(DIR / "settings.jsonc")
     elif cmd == "defaults":
-        core = Path(os.environ.get("AGENT_BOX_DEFAULTS", Path.home() / "dev/agent-box/rust/app/default-settings.jsonc"))
+        core = Path(os.environ.get("AGENT_BOX_DEFAULTS", Path.home() / "dev/agent-box/rust/app/core-settings.jsonc"))
         print(core)
         for name in abxcfg.box_layers(DIR):
             if len(core.parents) > 2:

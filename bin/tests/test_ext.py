@@ -199,6 +199,26 @@ class Ext(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("missing: no crate", r.stderr)
 
+    def test_end_daemon_ends_only_this_boxs(self):
+        # It was `pkill -f '[a]gent-boxd run'`: an update of a test copy ended the daemon of the a.box in use.
+        code = "import socket, sys, time; s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(); print(1, flush=True); time.sleep(60)"
+        def daemon(home):
+            home.mkdir(parents=True)
+            p = subprocess.Popen([sys.executable, "-c", code, "boxd.sock", "agent-boxd run"], cwd=home, stdout=subprocess.PIPE)
+            self.addCleanup(lambda: (p.kill(), p.wait(), p.stdout.close()))
+            p.stdout.readline()
+            return p
+        self.ok("end-daemon")  # none runs
+        mine, other = daemon(self.home), daemon(self.root / "other")
+        self.ok("end-daemon")
+        self.assertIsNotNone(mine.wait(10))
+        self.assertIsNone(other.poll())
+        self.ok("end-daemon")  # its socket is still there, nobody on it
+
+    def test_nothing_ends_a_daemon_by_name(self):
+        for f in (BIN / "store-checkout", BIN / "ext", BIN.parent / "rust/app/src/workspace.rs"):
+            self.assertNotRegex(f.read_text(), r"pkill[^\n]*gent-boxd", f.name)
+
     def renewed(self, hello):
         """Whether `renew-daemon` ends a daemon that answers `hello` so."""
         self.home.mkdir(exist_ok=True)

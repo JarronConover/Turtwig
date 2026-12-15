@@ -1,8 +1,14 @@
 """bin/core on a box that is on core: status, update, undo, split, defaults."""
 import json
+import shutil
+import signal
+import subprocess
+import sys
+import time
 import unittest
+from unittest import mock
 
-from core_fixture import WORKSPACE, CoreCase, jsonc, IN_CORE
+from core_fixture import BIN, WORKSPACE, CoreCase, jsonc, IN_CORE
 
 
 class Status(CoreCase):
@@ -24,6 +30,9 @@ class Status(CoreCase):
         (self.settings / "inspect.json").write_text(json.dumps({"build": {"sha": self.core}, "capabilities": ["ui:focus"]}))
         s = self.run_core(box, "status")
         self.assertEqual((s["layers"], s["running"]), (["abox-classic"], {"sha": self.core, "capabilities": ["ui:focus"]}))
+        package = box / "packages/abox-classic/package.json"
+        package.write_text(json.dumps({**json.loads(package.read_text()), "extensions": ["map"]}))
+        self.assertEqual(self.run_core(box, "status")["extensions"], ["map", "terminal"], "and what its layers bring")
 
     def test_a_checkout_without_a_core_remote_says_how_to_add_one(self):
         fork = self.clone(self.old_url, "fork")
@@ -39,6 +48,14 @@ class Update(CoreCase):
 
     def main(self):
         return self.git(self.box, "rev-parse", "main")
+
+    def test_edits_to_the_old_defaults_file_are_never_merged_away(self):
+        """Core's defaults moved to a new name: git would drop the edit with the old file, or put it in another one."""
+        self.git(self.box, "reset", "-q", "--hard", self.start)
+        mine = self.commit(self.box, "My accent", {"rust/app/default-settings.jsonc": (self.box / "rust/app/default-settings.jsonc").read_text() + "// mine\n"})
+        r = self.run_core(self.box, "update", ok=1)
+        self.assertEqual((r["status"], [c["title"] for c in r["conflicts"]], self.main()), ("conflict", ["My accent"], mine))
+        self.assertIn("bin/core move plan", r["message"])
 
     def test_a_box_without_commits_of_its_own_is_core(self):
         new = self.next_core("Faster", {"rust/app/src/fast.rs": "pub fn fast() {}\n"})
@@ -172,6 +189,64 @@ class Update(CoreCase):
         self.assertEqual(json.loads((run / "undo.json").read_text())["mergeCommitSha"], self.main(), "and its Undo finds it")
 
 
+class Updater(CoreCase):
+    """UPDATE_SCRIPT, what a.box runs every minute, on a box whose origin is core."""
+
+    def test_core_comes_from_the_store_on_a_connected_box(self):
+        script = (BIN.parent / "rust/app/src/workspace.rs").read_text().split('const UPDATE_SCRIPT: &str = r#"', 1)[1].split('"#;', 1)[0]
+        box = self.clone(self.core_url, "box")
+        new = self.next_core("Words", {"README.md": "# a.box\n\nA better box.\n"})
+
+        def minute(store, origin=self.core_url):
+            self.git(box, "remote", "set-url", "origin", str(origin))
+            r = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True, env={**self.env, "AGENT_BOX_SOURCE": str(box), "ABOX_STORE_UPDATES": store})
+            return r.stdout.strip(), self.git(box, "rev-parse", "main")
+        self.assertEqual(minute("1"), ("", self.core), "the store's order brings it")
+        self.assertEqual(minute(""), ("updated", new), "not connected: by itself")
+        fork = self.tmp / "theirs/a.box.git"
+        self.git(self.tmp, "clone", "-q", "--bare", str(self.src), str(fork))
+        self.git(box, "reset", "-q", "--hard", self.core)
+        self.assertEqual(minute("1", fork), ("updated", new), "the store doesn't know other origins")
+
+
+class OwnApp(CoreCase):
+    def test_another_checkouts_app_is_not_replaced(self):
+        """`bin/core update` in the core someone cloned only to move their fork."""
+        sys.path.insert(0, str(BIN))
+        import corelib
+
+        fork, core = self.clone(self.old_url, "fork"), self.clone(self.core_url, "abox-core")
+        (self.settings / "settings.jsonc").write_text(json.dumps({"app": {"source_dir": str(fork)}}))
+        with mock.patch.object(corelib.sys, "platform", "darwin"):
+            with self.assertRaises(corelib.Refused) as e:
+                corelib.need_own_app(corelib.Box(core, self.settings))
+            self.assertIn(f"{fork}/bin/core", str(e.exception))
+            corelib.need_own_app(corelib.Box(fork, self.settings))
+            (self.settings / "settings.jsonc").write_text(json.dumps({"app": {"source_dir": str(self.tmp / "gone")}}))
+            corelib.need_own_app(corelib.Box(core, self.settings))
+
+
+class StopDaemon(CoreCase):
+    @unittest.skipUnless(sys.platform == "linux", "reads /proc")
+    def test_only_the_boxs_own(self):
+        sys.path.insert(0, str(BIN))
+        import corelib
+
+        def daemon(repo):
+            exe = repo / "rust/target/release/agent-boxd"
+            exe.parent.mkdir(parents=True)
+            shutil.copy2("/bin/sh", exe)
+            (exe.parent / "run").write_text("read x\n")
+            p = subprocess.Popen([str(exe), "run"], cwd=exe.parent, stdin=subprocess.PIPE)
+            self.addCleanup(lambda: (p.kill(), p.wait(), p.stdin.close()))
+            return p
+        mine, other = daemon(self.tmp / "mine"), daemon(self.tmp / "other")
+        time.sleep(0.3)
+        corelib.stop_daemon(self.tmp / "mine")
+        self.assertEqual(mine.wait(10), -signal.SIGTERM)
+        self.assertIsNone(other.poll())
+
+
 class Split(CoreCase):
     def test_sorts_by_the_manifest_and_names_mixed_commits(self):
         box = self.clone(self.core_url, "box")
@@ -189,8 +264,7 @@ class Split(CoreCase):
         self.assertEqual(sorted(s["mixedCommits"][0]["parts"]), ["core", "extension:terminal", "other", "package:abox-classic", "settings"])
 
     def test_every_file_of_this_repo_has_a_place(self):
-        import sys
-        from core_fixture import BIN, git
+        from core_fixture import git
         files = [p for p in git(BIN.parent, "ls-files").splitlines()]
         sys.path.insert(0, str(BIN))
         import corelib

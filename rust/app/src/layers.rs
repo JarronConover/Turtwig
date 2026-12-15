@@ -52,7 +52,7 @@ pub struct Script {
 /** The folder layers are read from, live, while the app runs beside a checkout: the one whose default settings
 it reads, else its source checkout. */
 pub fn folder() -> Option<PathBuf> {
-    let beside = settings::live_defaults_path().filter(|p| p.ends_with("rust/app/default-settings.jsonc")).and_then(|p| p.ancestors().nth(4).map(Path::to_path_buf));
+    let beside = settings::live_defaults_path().filter(|p| p.ends_with("rust/app/core-settings.jsonc")).and_then(|p| p.ancestors().nth(4).map(Path::to_path_buf));
     beside.into_iter().chain([settings::source_dir()]).map(|root| root.join("packages")).find(|p| p.is_dir())
 }
 

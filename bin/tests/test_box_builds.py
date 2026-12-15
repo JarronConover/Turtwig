@@ -66,12 +66,6 @@ class BoxBuilds(unittest.TestCase):
         self.git("init", "-q", "-b", "main")
         self.commit("one")
 
-    def no_pkill(self, script):
-        """What ends the running daemon goes by its name, so it would end this machine's own: taken out of what runs here."""
-        out = script.replace("pkill ", "true ")
-        self.assertNotIn("pkill", out)
-        return out
-
     def tool(self, name, text):
         (self.tools / name).write_text(text)
         (self.tools / name).chmod(0o755)
@@ -98,11 +92,7 @@ class BoxBuilds(unittest.TestCase):
 
     def box(self):
         box = corelib.Box(self.repo, self.settings)
-        real = sc.sh
-
-        def sh(cmd, *a, **k):
-            return (0, "") if cmd[0] == "pkill" else real(cmd, *a, **k)  # as in no_pkill
-        for p in (mock.patch.dict(os.environ, self.env, clear=True), mock.patch.object(sc, "HOME", self.home), mock.patch.object(sc, "sh", side_effect=sh)):
+        for p in (mock.patch.dict(os.environ, self.env, clear=True), mock.patch.object(sc, "HOME", self.home)):
             p.start()
             self.addCleanup(p.stop)
         return box
@@ -140,7 +130,8 @@ class BoxBuilds(unittest.TestCase):
 
     def test_the_apps_own_update(self):
         source = (BIN.parent / "rust/app/src/workspace.rs").read_text()
-        script = self.no_pkill(re.search(r'const UPDATE_SCRIPT: &str = r#"(.*?)"#;', source, re.S)[1])
+        script = re.search(r'const UPDATE_SCRIPT: &str = r#"(.*?)"#;', source, re.S)[1]
+        self.assertNotIn("pkill", script)  # it would end this machine's own daemon from here
         self.git("clone", "-q", "--bare", str(self.repo), str(self.tmp / "origin.git"))
         self.git("remote", "add", "origin", str(self.tmp / "origin.git"))
         other = self.tmp / "other"

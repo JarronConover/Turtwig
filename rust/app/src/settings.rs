@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use crate::layers;
 
 /** Core's defaults: what every a.box has before any layer (see `layers`). */
-pub const DEFAULTS: &str = include_str!("../default-settings.jsonc");
+pub const DEFAULTS: &str = include_str!("../core-settings.jsonc");
 
 /** No section is needed for the rest to load: one that is missing or half there never takes the file down. */
 #[derive(Debug, Clone, Deserialize)]
@@ -148,12 +148,14 @@ pub fn source_dir() -> PathBuf {
 }
 
 /** A defaults file read live instead of the built-in copy: `AGENT_BOX_DEFAULTS`, or the source checkout's
-`default-settings.jsonc` when it exists. Editing it reloads the app like any settings change. */
+`core-settings.jsonc` when it exists. Editing it reloads the app like any settings change.
+Builds from before layers read `rust/app/default-settings.jsonc`, which was all of a.box. No file may have that
+name again: such a build would take it for everything there is, while it waits to be restarted on a newer one. */
 pub fn live_defaults_path() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("AGENT_BOX_DEFAULTS") {
         return Some(PathBuf::from(p));
     }
-    let p = source_dir().join("rust/app/default-settings.jsonc");
+    let p = source_dir().join("rust/app/core-settings.jsonc");
     p.exists().then_some(p)
 }
 
@@ -571,17 +573,17 @@ mod tests {
     something got lost: `cargo test -- --ignored classic_is_the_old_a_box` says what. */
     #[test]
     fn core_and_classic_are_together_what_they_were() {
-        const PINNED: u64 = 0xbbe1e2a1bf7c713f;
+        const PINNED: u64 = 0xe1c0171e4d76f01f;
         let now = canonical(&classic()).bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
         assert_eq!(now, PINNED, "core + abox-classic changed. Meant to change a default? Set PINNED to {now:#x}. Only moved one? Something was lost.");
     }
 
-    /** The one file the defaults were before layers (commit 6336fd9), read from git, against core + abox-classic.
+    /** The one file the defaults were before layers (commit fdfd743), read from git, against core + abox-classic.
     Deliberate changes since are listed here. Run it with `cargo test -- --ignored classic_is_the_old_a_box`. */
     #[test]
     #[ignore]
     fn classic_is_the_old_a_box() {
-        let out = std::process::Command::new("git").args(["show", "6336fd9:rust/app/default-settings.jsonc"]).current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")).output().unwrap();
+        let out = std::process::Command::new("git").args(["show", "fdfd743:rust/app/default-settings.jsonc"]).current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         let old: serde_json::Value = serde_json_lenient::from_str(&String::from_utf8(out.stdout).unwrap()).unwrap();
         fn differ(a: &serde_json::Value, b: &serde_json::Value, at: &str, out: &mut Vec<String>) {
@@ -605,7 +607,11 @@ mod tests {
         differ(&old, &classic(), "", &mut changes);
         // The connected agent (bin/agent) in place of `designer.claude`: its picker, the header's button, palette entries.
         let meant = [".components.AgentPicker", ".components.DesignerPanel.children[0].children[0].children", ".components.DesignerPanel.children[0].children[1].children",
-            ".commands", ".designer.claude", ".designer.command", ".store.agent_command"];
+            ".commands", ".designer.claude", ".designer.command", ".store.agent_command",
+            // Core had these before that commit did.
+            ".theme.light", ".input.mods_hold_ms", ".daemon.logs.bridge", ".daemon.host_exec_ack_ms", ".daemon.host_exec_strike_secs",
+            // What was one person's: first_start.rs gives a box in use before the old values.
+            ".daemon.hosts.box.claude_settings", ".quest_journal.branch_prefix"];
         changes.retain(|c| !meant.contains(&c.split(": ").next().unwrap()));
         assert_eq!(changes, Vec::<String>::new());
     }

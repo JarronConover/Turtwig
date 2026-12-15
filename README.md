@@ -19,7 +19,7 @@ What it believes:
 On a Mac, with access to this project on GitLab:
 
 ```bash
-git clone git@gitlab.com:redo/redoapp/internal/ade/core.git ~/dev/agent-box && ~/dev/agent-box/bin/install
+git clone https://gitlab.com/redo/redoapp/internal/ade/core.git ~/dev/agent-box && ~/dev/agent-box/bin/install
 ```
 
 It needs Apple's command line tools, Rust with its wasm target, and cmake. What is missing it lists, each with the command
@@ -30,19 +30,19 @@ If there is an a.box on the Mac already, nothing is touched until you say so.
 
 ## You have a fork of a.box
 
-Keep your changes, and get core's updates from then on. Clone core next to your fork and let it look:
+Keep your changes, and get core's updates from then on. This line gets core into a folder of its own and looks at your a.box
+from there. Run it as often as you like:
 
 ```bash
-git clone git@gitlab.com:redo/redoapp/internal/ade/core.git ~/dev/abox-core
-~/dev/abox-core/bin/core move plan --from ~/dev/agent-box
+[ -d ~/dev/abox-core ] || git clone -q https://gitlab.com/redo/redoapp/internal/ade/core.git ~/dev/abox-core && git -C ~/dev/abox-core pull -q && ~/dev/abox-core/bin/core move plan
 ```
 
-`plan` only reads. It says where each of your changes goes: to core, an extension, your settings, or yours to keep, and what
-has no place. Then, each step telling you the next:
+`plan` only reads. It says which a.box it looked at (another one: `--from DIR`) and where each of your changes goes: to core,
+an extension, your settings, or yours to keep, and what has no place. Then, each step telling you the next:
 
 | | |
 | --- | --- |
-| `core move apply --from ~/dev/agent-box` | a new checkout on core with your changes on it, built and tried; your a.box stays as it is |
+| `core move apply` | a new checkout on core with your changes on it, built and tried; your a.box stays as it is |
 | `core move try` | opens that in a window of its own, to look around |
 | `core move adopt` | switches your a.box over, in the folder it's in now |
 | `core move undo` | puts everything back as it was, also after adopt |
@@ -52,8 +52,9 @@ their history are never touched.
 
 ## Updates
 
-a.box updates itself: it fetches core's `main` every minute, builds, and restarts once you've left it alone for
-a while. Commits of your own stay on top. If one clashes with core, nothing changes and you get a note.
+a.box updates itself: it fetches core's `main` every minute, builds, and restarts once you've left it alone for a while. Connected
+to the store, it takes core from there instead, once it's been checked. Commits of your own stay on top. If one clashes with
+core, nothing changes and you get a note.
 
 ```bash
 bin/core status     # which core you're on, how far behind, what is yours

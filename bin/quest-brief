@@ -5,7 +5,7 @@
   reward         only a value someone wrote down: the design's Reward or Impact line, an estimate in its
                  Problem, or the sizing on the ticket
   titles         the short part names the dispatcher keeps
-  paused         true while TJ lists the quest in ~/.local/state/redo/factory-paused
+  paused         true while the person lists the quest in ~/.local/state/redo/factory-paused
   subtitle       what the work is, for the list: ~/.local/state/redo/quest-subtitles.json, else the
                  quest's own `subtitle`, else the first sentence of its summary
   progress       how far along it is (see `progress`)
@@ -119,7 +119,7 @@ def canceled(leg):
 
 
 def stage(leg):
-    """A part waiting on TJ or broken is as far along as the last stage it worked through."""
+    """A part waiting on the person or broken is as far along as the last stage it worked through."""
     worked = [leg["phase"]] + [h["phase"] for h in reversed(leg.get("history") or [])]
     s = next((STAGES[p] for p in worked if p in STAGES), STAGES["building"])
     return s if STAGES.get(leg["phase"]) == 1.0 else min(s, STAGES["deploying"])
