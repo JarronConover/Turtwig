@@ -133,6 +133,8 @@ class CoreCase(base.BoxCase):
     commit of its own on top."""
 
     def setUp(self):
+        for k in [k for k in os.environ if k.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_"))]:
+            self.addCleanup(os.environ.__setitem__, k, os.environ.pop(k))  # bin/chat sets them when a test imports it
         super().setUp()
         self.bin = self.tmp / "fake-bin"
         (self.repo / "rust/app/core-settings.jsonc").write_text('{ "state": { "sidebar_open": true } }\n')
