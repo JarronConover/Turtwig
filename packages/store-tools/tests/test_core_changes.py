@@ -538,7 +538,7 @@ class PollTests(JobCase):
         self.box.runs.mkdir(parents=True, exist_ok=True)
         sc.write_json(self.box.runs / "spawned.json", {"pid": p.pid, "order": "core-job-x", "kind": "core_check", "jobId": JOB, "gives_way": "core-job"})
         with mock.patch.object(sc, "sh", side_effect=lambda cmd, **k: (0, "python3 store-checkout core-job x") if cmd[0] == "ps" else real_sh(cmd, **k)):
-            self.assertEqual(sc.yield_install_check(self.box, sc.Store(self.box)), "core-job-x")
+            self.assertEqual(sc.give_way(self.box, sc.Store(self.box)), "core-job-x")
         self.assertIsNotNone(p.wait(10))
         self.assertEqual(self.body("release_core_job"), [{"jobId": JOB}])
 
@@ -661,6 +661,40 @@ class SentTemplatesTests(JobCase):
     def ran(self, templates):
         with mock.patch.object(sc, "connected_agent", return_value=None):
             return sc.store_templates.run_all(self.box, core_changes.sent(templates), self.core0, self.tmp / "no-build")
+
+
+class RealCoreTests(core_base.RealCoreTests):
+    """A change sent with this checkout's own bin/core."""
+
+    def setUp(self):
+        super().setUp()
+        store_layers.turn_on(self.settings, "store-tools")
+
+    def test_a_contribution_takes_only_core(self):
+        git(self.repo, "checkout", "-q", "-b", "idea", "core/main")
+        for n, text in (("rust/app/diff.rs", "// fast\n"), ("rust/ext/mine/lib.rs", "// private\n"), ("packages/mine/settings.jsonc", "{}\n"), ("mine.txt", "x\n")):
+            (self.repo / n).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / n).write_text(text)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "Faster diffs, and more")
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", ["store-checkout", "--repo", str(self.repo), "--settings-dir", str(self.settings), "contribute", "--branch", "idea", "--dry-run"]), \
+                contextlib.redirect_stdout(out):
+            self.assertIn(sc.main(), (0, None))
+        sent = json.loads(out.getvalue())["contribution"]
+        self.assertEqual(sent["paths"], ["rust/app/diff.rs"])
+        self.assertNotIn("private", out.getvalue())
+        (self.repo / "rust/app/a\u202esr.b").write_text("x\n")  # shows as ab.rs
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "More")
+        with mock.patch.object(sys, "argv", ["store-checkout", "--repo", str(self.repo), "--settings-dir", str(self.settings), "contribute", "--branch", "idea", "--dry-run"]), \
+                contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+            sc.main()
+        self.assertIn("a file name in it can't be shown", err.getvalue())
+
+
+for name in [n for n in dir(RealCoreTests) if n.startswith("test") and n not in vars(RealCoreTests)]:
+    setattr(RealCoreTests, name, None)  # core's own tests run there
 
 
 if __name__ == "__main__":

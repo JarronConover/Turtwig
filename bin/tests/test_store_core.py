@@ -1,7 +1,6 @@
 """What store-checkout does about a.box core (bin/store_core.py): its facts, core update and move orders, and the
 connected agent. The store, bin/core and bin/agent are stand-ins; git is real, against local bare repos."""
 import contextlib
-import io
 import json
 import os
 import shutil
@@ -228,8 +227,6 @@ class FactTests(CoreCase):
         sha = self.core_commit("rust/ext/web/src/lib.rs", 'impl AppExt for Web {\n    fn capabilities(&self) -> Vec<(&\'static str, &\'static str)> {\n'
                                '        vec![("feature:web", "pages")]\n    }\n}\n')
         self.assertEqual(core.source_capabilities(self.up, sha), ["ext:app", "feature:web", "theme:light"])
-        self.assertEqual(core.provides(self.up, sha, ["rust/ext/web/src/lib.rs", "README"]), ["feature:web"])
-        self.assertEqual(core.provides(self.up, sha, ["README"]), [])
 
 
 class OrderCase(CoreCase):
@@ -808,7 +805,7 @@ class TestCopyTests(base.BoxCase):
 
 @unittest.skipUnless((base.BIN_DIR / "corelib.py").exists(), "this checkout has no bin/core")
 class RealCoreTests(OrderCase):
-    """The same orders and contributions with this checkout's own bin/core. Only building, opening and restarting are made up."""
+    """The same orders with this checkout's own bin/core. Only building, opening and restarting are made up."""
 
     def setUp(self):
         super().setUp()
@@ -827,7 +824,7 @@ class RealCoreTests(OrderCase):
     def test_it_is_on_core(self):
         f = sc.box_facts(self.box)
         self.assertEqual((f["core"]["sha"], f["core"]["restartPending"]), (self.core0, False))
-        self.assertTrue({"runner:core-update", "runner:core-check", "runner:core-mr"} <= set(f["capabilities"]))
+        self.assertIn("runner:core-update", f["capabilities"])
         self.assertNotIn("runner:core-move", f["capabilities"])
 
     def test_an_update_goes_in_and_comes_out(self):
@@ -936,27 +933,6 @@ class RealCoreTests(OrderCase):
         self.assertEqual(now["status"], "failed")
         self.assertIn("Nothing in your box changed", now["message"])
 
-    def test_a_contribution_takes_only_core(self):
-        git(self.repo, "checkout", "-q", "-b", "idea", "core/main")
-        for n, text in (("rust/app/diff.rs", "// fast\n"), ("rust/ext/mine/lib.rs", "// private\n"), ("packages/mine/settings.jsonc", "{}\n"), ("mine.txt", "x\n")):
-            (self.repo / n).parent.mkdir(parents=True, exist_ok=True)
-            (self.repo / n).write_text(text)
-        git(self.repo, "add", "-A")
-        git(self.repo, "commit", "-q", "-m", "Faster diffs, and more")
-        out = io.StringIO()
-        with mock.patch.object(sys, "argv", ["store-checkout", "--repo", str(self.repo), "--settings-dir", str(self.settings), "contribute", "--branch", "idea", "--dry-run"]), \
-                contextlib.redirect_stdout(out):
-            self.assertIn(sc.main(), (0, None))
-        sent = json.loads(out.getvalue())["contribution"]
-        self.assertEqual(sent["paths"], ["rust/app/diff.rs"])
-        self.assertNotIn("private", out.getvalue())
-        (self.repo / "rust/app/a\u202esr.b").write_text("x\n")  # shows as ab.rs
-        git(self.repo, "add", "-A")
-        git(self.repo, "commit", "-q", "-m", "More")
-        with mock.patch.object(sys, "argv", ["store-checkout", "--repo", str(self.repo), "--settings-dir", str(self.settings), "contribute", "--branch", "idea", "--dry-run"]), \
-                contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
-            sc.main()
-        self.assertIn("a file name in it can't be shown", err.getvalue())
 
 
 if __name__ == "__main__":

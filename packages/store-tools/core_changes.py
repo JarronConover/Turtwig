@@ -19,9 +19,10 @@ from pathlib import Path
 
 import store_templates
 from store_core import (
-    FULL_SHA_RE, PROJECT, UUID_RE, checked_include, commit_files, committed_at, core, core_main, core_remote, CoreError, fetch_core, full_sha,
+    FULL_SHA_RE, PROJECT, checked_include, commit_files, committed_at, core, core_main, core_remote, CoreError, fetch_core, full_sha,
     is_ancestor, last_line, names_list, on_core_main, paths_between, said, sc, scrub, source_capabilities, under)
 
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 MR_URL_RE = re.compile(rf"https://gitlab\.com/{re.escape(PROJECT)}/-/merge_requests/[1-9][0-9]{{0,8}}")
 UNREADABLE_RE = re.compile(r"[\x00-\x1f\x7f‎‏‪-‮⁦-⁩]")  # control characters, and those that turn text around
 CONTRIBUTION_TRAILER = "Core-Contribution"
@@ -882,3 +883,9 @@ def sent(raw):
                "It has nothing to put in a box" if not pieces else None)
         out.append(store_templates.row(kind, slug, t.get("title"), rev, pieces, sc.plan_checks(inst.get("behaviorChecks")), why))
     return out
+
+
+def provides(repo, tip, files):
+    """`install.provides`: the capabilities of the extensions (rust/ext/<name>) a listing brings."""
+    names = sorted({m.group(1) for m in (re.match(r"rust/ext/([a-z][a-z0-9_-]*)/", f) for f in files) if m})
+    return [c for c in source_capabilities(repo, tip, only=names) if len(c) <= 160][:60] if names else []

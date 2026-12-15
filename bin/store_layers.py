@@ -1,13 +1,18 @@
 """What a box's layers add to store-checkout. A layer that brings tools for the store says so in its package.json:
 
-    "store": {"code": "store_tools.py", "commands": ["name", ...]}
+    "store": {"code": "store_tools.py", "commands": ["name", ...], "alone": ["name", ...]}
 
-Its code runs only on a box that has the layer. Core knows nothing of it but these functions, all of them optional:
+Its code runs only on a box that has the layer, or for a command in `alone`, which doesn't need this machine's box.
+Core knows nothing of it but these functions, all of them optional:
 
     add_commands(sub)              its subcommands, on argparse's subparsers
     run(box, store, args)          runs one of them; the exit code
+    run_alone(args)                the same for one in `alone`, before anything reads the box; None: go on to run()
     capabilities(box, core)        what more this box can do for its store (`core`: facts.core, None when it isn't on core)
     idle(box, store)               work for a box that has no order: {"started": ...}, or None
+    waiting(box)                   why no order may start now (the layer's own run comes first), or None
+    no_checks(box)                 why this box can check no listing now, or None: the store may hand it one
+    start_check(box, claim)        starts the check of a listing the store handed out; the same answer as idle
     gave_way(box, store, job)      a job of its own was stopped for a person's order. Such a job has its command as
                                    `gives_way` in store-checkouts/spawned.json"""
 import importlib.util
@@ -35,10 +40,10 @@ def offered():
     return out
 
 
-def tools(settings):
-    """The code of the layers this box has, in their order. One that doesn't load never keeps an order from going in."""
-    out, have = [], offered()
-    for name in abxcfg.box_layers(settings):
+def tools(settings, command=None):
+    """The code of the layers this box has, in their order, and of the one `command` runs alone from. One that doesn't load never keeps an order from going in."""
+    out, have, on = [], offered(), abxcfg.box_layers(settings)
+    for name in [*on, *(n for n, t in have.items() if n not in on and command in (t.get("alone") or []))]:
         if name not in have:
             continue
         if name not in loaded:
@@ -67,7 +72,7 @@ def needed_for(settings, command):
     """The one sentence for a command of a layer this box doesn't have; None for any other."""
     have = abxcfg.box_layers(settings)
     for name, t in offered().items():
-        if name not in have and command in (t.get("commands") or []):
+        if name not in have and command in (t.get("commands") or []) and command not in (t.get("alone") or []):
             return f"`{command}` is part of the layer {name}, which is off on this box; `bin/store-checkout turn-on {name}` turns it on."
     return None
 

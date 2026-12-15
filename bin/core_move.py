@@ -309,10 +309,10 @@ def sort_out(a, s):
     """items ({what, to, note, paths}), cant ({what, why, blocks}) and notes, from what the analysis found."""
     items, cant, notes = a["items"], a["cant"], a["notes"]
     goes = {"core": "core", "extension": "extension", "package": "template", "script": "template", "order": "kept"}
-    note = {"core": "Stays as a commit on your main until it's in core. Worth sending to core.",
-            "extension": "Stays as a commit on your main. Can be published as an extension.",
+    note = {"core": "Stays as a commit on your main until it's in core.",
+            "extension": "Stays as a commit on your main.",
             "package": "Stays as a commit on your main until it's in core, where that package is kept.",
-            "script": "a.box doesn't run scripts from its checkout: copy it into your settings' scripts folder to use it, or publish it as a template.",
+            "script": "a.box doesn't run scripts from its checkout: copy it into your settings' scripts folder to use it.",
             "order": "From a store order. Stays on top of your main with its own Undo.",
             "yours": "Stays as a commit on your main."}
     moves = {p: to for c in (a["main"], a["wip"]) if c for p, to in c.moves.items()}
@@ -357,7 +357,7 @@ def sort_out(a, s):
         own = [plural(len([k for k in mine if k not in ('patch', '$schema')]), "section")] + ([plural(len(mine["patch"]), "layout patch", "layout patches")] if mine.get("patch") else []) \
             + ([plural(len(scripts), "script")] if scripts else [])
         if mine or scripts:
-            items.append({"what": f"Your settings folder: {', '.join(own)}", "to": "kept", "paths": [], "note": "Stays as it is. Any of it can be published as a template later."})
+            items.append({"what": f"Your settings folder: {', '.join(own)}", "to": "kept", "paths": [], "note": "Stays as it is."})
     for p in a.get("stale") or []:
         cant.append({"what": f"A layout patch in your settings ({p})", "why": "core no longer has that node", "blocks": False})
     for c in a["conflicts"]:

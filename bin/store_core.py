@@ -15,7 +15,6 @@ from pathlib import Path
 SLUG = "abox-core"
 PROJECT = "redo/redoapp/internal/ade/core"
 FULL_SHA_RE = re.compile(r"[0-9a-f]{40}")
-UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 CAPABILITY_RE = re.compile(r"[^\s\x00-\x1f]{1,200}")
 
 
@@ -605,9 +604,3 @@ def checked_include(paths):
         if p.startswith(":") or not p.strip("/"):
             raise sc.Refused(f"{sc.clean_text(p, 80)!r} is not a usable repo path")
     return paths
-
-
-def provides(repo, tip, files):
-    """`install.provides`: the capabilities of the extensions (rust/ext/<name>) a listing brings."""
-    names = sorted({m.group(1) for m in (re.match(r"rust/ext/([a-z][a-z0-9_-]*)/", f) for f in files) if m})
-    return [c for c in source_capabilities(repo, tip, only=names) if len(c) <= 160][:60] if names else []

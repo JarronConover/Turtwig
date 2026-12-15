@@ -7,9 +7,7 @@ then a result another runner made, `next_apply`: its pending checks run here bef
 that runner as a fix) and then this box's own runner's (`claim` on the runner protocol). Publishes every run's
 progress as `.data.store_orders`, posts an inbox note when an order is in your box or failed, offers Undo in the
 palette, and restarts the app on an adopted build once you have been away from the window a minute.
-Palette "Publish this to the store" (the selected worktree) and "Publish my settings changes to the store" run
-`bin/store-checkout publish`: it packages the change, checks it on core and sends the store a draft; the pill shows its
-progress and the inbox note links the draft to confirm.
+A run that isn't an order's goes into `.data.store_orders.others`, for a script of the layer it is from.
 */
 
 use std::cell::RefCell;
@@ -34,7 +32,7 @@ thread_local! {
     static ST: RefCell<St> = RefCell::new(St::default());
 }
 
-const ACTIVE: [&str; 11] = ["queued", "claimed", "planning", "plan_ready", "applying", "adapting", "verifying", "adopting", "undoing", "drafting", "publishing"];
+const ACTIVE: [&str; 9] = ["queued", "claimed", "planning", "plan_ready", "applying", "adapting", "verifying", "adopting", "undoing"];
 const QUIET_TICKS: u32 = 12; // a minute of refreshes
 const STORE_PROD: &str = "https://abox.redo.builders";
 const DEVICE_TITLE: &str = "Connect to the store";
@@ -61,15 +59,7 @@ fn label(status: &str, kind: &str) -> &'static str {
         ("adopted", "update") => "Updated",
         ("adopted", "remove") => "Out of your box",
         ("undoing", "remove") => "Putting back in your box",
-        ("queued", "publish") => "Waiting to publish",
-        ("drafting", "publish") => "Writing the listing",
-        ("verifying", "publish") => "Checking on core",
-        ("publishing", _) => "Publishing",
-        ("claimed" | "planning" | "plan_ready" | "applying" | "adapting" | "verifying", "install_check") => "Checking on core",
         ("verifying", "apply") => "Checking on your box",
-        ("published", _) => "In the store",
-        ("ready", "publish") => "Ready to confirm",
-        ("failed", "publish") => "Publish failed",
         _ => label_of(status),
     }
 }
@@ -183,8 +173,9 @@ fn refresh() {
         .filter_map(|t| ab::serde_json::from_str::<Value>(&t).ok())
         .collect();
     runs.sort_by(|a, b| b["at"].as_str().unwrap_or("").cmp(a["at"].as_str().unwrap_or("")));
-    // A publish's install check is its own run; the publish speaks for it (no notes, no pill of its own).
-    let (parts, runs): (Vec<Value>, Vec<Value>) = runs.into_iter().partition(|r| r["partOf"].is_string());
+    let (others, runs): (Vec<Value>, Vec<Value>) = runs.into_iter().partition(|r| {
+        r["partOf"].is_string() || !matches!(r["kind"].as_str().unwrap_or("install"), "install" | "update" | "remove" | "move")
+    });
     let primed = ST.with(|s| s.borrow().primed);
     for r in &runs {
         let id = r["short"].as_str().unwrap_or("").to_string();
@@ -223,14 +214,9 @@ fn refresh() {
                 format!("{message} To undo it, use Undo on the order in the store, or \"Undo store checkout\" in the palette.{all}"))),
             ("failed", "update") => Some((format!("Update failed: {title}"), format!("{message}{unchanged}{all}"))),
             ("failed", "remove") => Some((format!("Remove failed: {title}"), format!("{message}{unchanged}{all}"))),
-            ("verified", "install_check") => Some((format!("Works on core: {title}"), format!("{message}{all}"))),
-            ("failed", "install_check") => Some((format!("Install check failed: {title}"), format!("{message} The listing keeps its last result.{all}"))),
-            ("failed", k) if k != "publish" => Some((format!("Checkout failed: {title}"), format!("{message}{unchanged}{all}"))),
+            ("failed", _) => Some((format!("Checkout failed: {title}"), format!("{message}{unchanged}{all}"))),
             ("undone", _) => Some((format!("Undone: {title}"), format!("{message}{all}"))),
             ("fix_requested", _) => Some((format!("Sent back to fix: {title}"), format!("{message}{all}"))),
-            ("published", _) => Some((format!("{title} is in the store"), format!("{message}{all}"))),
-            ("ready", "publish") => Some((format!("Confirm {title} in the store"), format!("{message}{all}"))),
-            ("failed", "publish") => Some((format!("Publish failed: {title}"), format!("{message}{all}"))),
             _ => None,
         };
         if let Some((head, text)) = note {
@@ -240,19 +226,12 @@ fn refresh() {
     }
     ST.with(|s| s.borrow_mut().primed = true);
     let active = runs.iter().find(|r| ACTIVE.contains(&r["status"].as_str().unwrap_or(""))).map(|r| {
-        let status = r["status"].as_str().unwrap_or("");
-        // While a publish checks on core, its tooltip follows the check's own steps.
-        let part = parts.iter().find(|p| p["partOf"] == r["short"] && ACTIVE.contains(&p["status"].as_str().unwrap_or("")));
-        json!({
-            "order": r["order"], "short": r["short"], "status": status,
-            "label": pill(r),
-            "message": part.map(|p| p["message"].clone()).unwrap_or_else(|| r["message"].clone()),
-        })
+        json!({ "order": r["order"], "short": r["short"], "status": r["status"], "label": pill(r), "message": r["message"] })
     });
     let settings = ST.with(|s| s.borrow().settings.clone());
     let connected = ab::fs::exists(&format!("{settings}/store.json"));
     let link = if connected { keep_link(&dir) } else { Value::Null };
-    let next = json!({ "runs": runs, "active": active, "booted": true, "undoable": undoable(&runs),
+    let next = json!({ "runs": runs, "others": others, "active": active, "booted": true, "undoable": undoable(&runs),
                        "connected": connected, "link": link,
                        "restart_pending": ab::fs::exists(&format!("{dir}/restart-pending.json")) });
     if ab::context()["data"]["store_orders"] != next {
@@ -416,42 +395,6 @@ fn poll() {
     });
 }
 
-/** Publishes a worktree (the selected one unless given), or what you tried in your settings dir: the runner packages
-it, checks it on core and sends the store a draft to confirm. */
-fn publish(worktree: Option<String>, settings: bool) {
-    let dir = ST.with(|s| s.borrow().runs_dir.clone());
-    if settings {
-        let cmd = format!("mkdir -p '{dir}' && nohup {} >> '{dir}/publish.log' 2>&1 &", runner("publish --settings"));
-        ab::shell(&cmd, json!({ "timeout": 10 }), |_, err| match err {
-            Some(e) => ab::notify(format!("Could not start the publish: {e}")),
-            None => {
-                ab::notify("Publishing your settings changes to the store");
-                refresh();
-            }
-        });
-        return;
-    }
-    let ctx = ab::context();
-    let Some(path) = worktree.or_else(|| ctx["selected"]["worktree"]["path"].as_str().map(str::to_string)).filter(|p| !p.is_empty()) else {
-        ab::notify("Select the worktree to publish first");
-        return;
-    };
-    if !ab::fs::exists(&path) {
-        ab::notify(format!("{path} is not on this Mac; publish from the box that has it"));
-        return;
-    }
-    let quoted = path.replace('\'', "'\\''");
-    let cmd = format!("mkdir -p '{dir}' && nohup {} >> '{dir}/publish.log' 2>&1 &", runner(&format!("publish --worktree '{quoted}'")));
-    let name = path.rsplit('/').next().unwrap_or("worktree").to_string();
-    ab::shell(&cmd, json!({ "timeout": 10 }), move |_, err| match err {
-        Some(e) => ab::notify(format!("Could not start the publish: {e}")),
-        None => {
-            ab::notify(format!("Publishing {name} to the store"));
-            refresh();
-        }
-    });
-}
-
 fn init() {
     ab::on("start", |_, _| {
         let home = env("HOME");
@@ -485,9 +428,6 @@ fn init() {
             "text": "New checkouts stop arriving here. Anything already in your box stays, with its Undo.",
             "confirm": "Disconnect", "then": { "do": "store.disconnect" }
         }), json!({ "if": ".data.store_orders.connected == true" }));
-        let connected = json!({ "if": ".data.store_orders.connected == true" });
-        ab::command("Publish this to the store", json!({ "do": "store.publish" }), connected.clone());
-        ab::command("Publish my settings changes to the store", json!({ "do": "store.publish", "settings": true }), connected);
         refresh();
         poll();
         ab::every(5_000, refresh);
@@ -543,7 +483,6 @@ fn init() {
         });
     });
     ab::action("store.poll", |_, _| poll());
-    ab::action("store.publish", |args, _| publish(args["worktree"].as_str().map(str::to_string), args["settings"].as_bool() == Some(true)));
     ab::action("store.undo", |args, _| {
         let Some(order) = args["order"].as_str().map(str::to_string) else { return };
         let log = format!("{}/{order}/runner.log", ST.with(|s| s.borrow().runs_dir.clone()));
