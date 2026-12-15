@@ -358,6 +358,7 @@ fn init() {
     ab::on_lite("window.resized", |_| {
         let narrow = window_size().0 < NARROW;
         if st(|s| s.here.is_some() && s.narrow != narrow) {
+            st(|s| s.etag = Value::Null); // not the same page at another size
             again();
         }
     });
