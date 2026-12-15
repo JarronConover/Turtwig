@@ -552,7 +552,11 @@ pub struct Workspace {
     pub(crate) window_size: (f32, f32),
     /** Each composer's text as of the last change, for `.composers`. */
     pub(crate) composer_texts: HashMap<String, String>,
-    drafts_dirty: bool,
+    /** When a message box was last typed in: an app update waits for typing to pause before restarting. */
+    last_typed: Option<std::time::Instant>,
+    /** What a pulled update rebuilt when the new app build waits for a restart (`app.update_restart`). */
+    update_ready: Option<String>,
+    restart_task: Option<Task<()>>,
     /** Dictation into a chat's message box: recording, or turning the recording into text. */
     dictation: Option<Dictation>,
     /** Where `composer.recall` is in each chat's sent messages (0: the newest). */
@@ -655,20 +659,19 @@ impl Workspace {
                 ws.pending_events.push(("app.updated".into(), extra));
                 cx.notify();
                 if app {
-                    ws.save_drafts(cx);
+                    ws.update_ready = Some(text.clone());
+                    ws.ctx_rev += 1;
+                    ws.wait_to_restart(cx);
                 }
-                ws.settings.get("app.restart_command").and_then(Value::as_str).unwrap_or(RESTART_COMMAND).to_string()
             });
-            let Ok(restart) = restart else { break };
-            if app {
-                let _ = std::process::Command::new("/bin/sh").arg("-c").arg(restart).spawn();
-                let _ = this.update(cx, |_, cx| cx.quit());
+            if restart.is_err() {
                 break;
             }
         });
         let liveness_loop = cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_secs(1)).await;
             let keep = this.update(cx, |ws, cx| {
+                ws.save_drafts(cx);
                 if crate::optimistic::prune_expired(&mut ws.pending_mutations) > 0 {
                     ws.merge_models();
                     ws.ctx_rev += 1;
@@ -903,7 +906,9 @@ impl Workspace {
             fs_watchers: HashMap::new(),
             window_size: (0., 0.),
             composer_texts: HashMap::new(),
-            drafts_dirty: false,
+            last_typed: None,
+            update_ready: None,
+            restart_task: None,
             dictation: None,
             recall: HashMap::new(),
             palette_view: None,
@@ -1046,6 +1051,10 @@ impl Workspace {
             }
         });
         self._subscriptions.extend([activation, bounds, appearance]);
+        self._subscriptions.push(cx.on_app_quit(|ws, cx| {
+            ws.flush_for_quit(cx);
+            async {}
+        }));
         let view = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_, cx| {
             let what = view.upgrade().map(|v| v.read(cx).settings.text_at("window.on_close", "close")).unwrap_or_else(|| "close".into());
@@ -1121,6 +1130,13 @@ impl Workspace {
             );
         }
         let held = self.scripts.as_mut().map(|s| s.take_held()).unwrap_or_default();
+        let has_custom_store = scripts_map.contains_key("store_orders.rs") || crate::script::scripts_dir().join("store_orders.rs").exists();
+        if !has_custom_store && self.settings.get("store.orders").and_then(Value::as_bool) != Some(false) {
+            scripts_map.insert("store_orders.rs".into(), Value::String(include_str!("../../../scripts/store_orders.rs").into()));
+        }
+        if self.settings.get("quest_journal.enabled").and_then(Value::as_bool) == Some(true) && !crate::script::scripts_dir().join("quest_log.rs").exists() {
+            scripts_map.entry("quest_log.rs").or_insert_with(|| Value::String(include_str!("../../../scripts/quest_log.rs").into()));
+        }
         self.scripts = crate::script::Scripts::load(&scripts_map, self.script_options(), self.script_generation);
         if let Some(s) = self.scripts.as_mut() {
             held.into_iter().for_each(|m| s.hold(m));
@@ -2046,6 +2062,18 @@ impl Workspace {
             crate::macos::set_badge(label.as_deref());
             self.badge = label;
         }
+    }
+
+    /** A URL the system opened in a.box: the `url` event (`.url {url, host, path, query}`) for scripts and settings handlers. */
+    pub(crate) fn open_system_url(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let payload = url_parts(url);
+        if payload["host"] == "store" && self.scripts.is_some() && self.settings.get("store.orders").and_then(Value::as_bool) == Some(false) {
+            let t = self.tr("store_off", "Store orders are off in settings (store.orders), so this box can't connect", &[]);
+            self.toast(t, window, cx);
+        }
+        self.fire_event_as("url", vec![("url".into(), crate::ui::expr::to_val(&payload))], Some(payload), window, cx);
+        self.flush(window, cx);
+        cx.notify();
     }
 
     pub(crate) fn fire_event(&mut self, event: &str, extra: Vec<(String, Val)>, window: &mut Window, cx: &mut Context<Self>) {
@@ -3333,6 +3361,7 @@ impl Workspace {
                 "host_errors": host_errors,
                 "local_host": self.local_host(),
                 "default_host": self.default_host(),
+                "update_ready": self.update_ready,
                 "script_actions": self.scripts.as_ref().map(|s| s.actions.clone()).unwrap_or_default(),
                 "palette": self.palette_view.as_ref().map(|p| self.palette_json(p)),
                 "image_view": self.image_view.as_ref().map(|(k, _)| k.clone()),
@@ -3341,7 +3370,7 @@ impl Workspace {
                     "text": std::fs::read_to_string(settings::path()).unwrap_or_default(),
                     "error": self.settings_error,
                 })),
-                "dialog": self.dialog.as_ref().map(|d| json!({"title": d.title, "fields": d.labels, "view": d.view,
+                "dialog": self.dialog.as_ref().map(|d| json!({"title": d.title, "fields": d.labels, "view": d.view, "button": d.button,
                     "values": d.view.then(|| (0..d.labels.len()).map(|i| self.state.get(&format!("dialog_field:{i}")).map(crate::ui::render::value_text).unwrap_or_default()).collect::<Vec<_>>())})),
                 "palette_open": self.palette_open,
                 "focus_area": self.focus_now,
@@ -3822,6 +3851,7 @@ impl Workspace {
                     }
                 }
                 InputEvent::Change => {
+                    ws.last_typed = Some(std::time::Instant::now());
                     if let Some(c) = ws.composers.get(&id).cloned() {
                         let text = c.read(cx).value().to_string();
                         let old = ws.composer_texts.get(&id).cloned().unwrap_or_default();
@@ -3846,7 +3876,8 @@ impl Workspace {
                             }
                         }
                     }
-                    ws.update_completion(&id, cx)
+                    ws.update_completion(&id, cx);
+                    ws.save_drafts(cx);
                 }
                 _ => {}
             }
@@ -5062,12 +5093,9 @@ impl Workspace {
     }
 
     /** Queued messages survive a restart: kept in `queued.json` in the settings folder. */
-    /** Unsent text in each message box survives a restart: `drafts.json` in the settings folder. */
+    /** Unsent text in each message box survives a restart: `drafts.json` in the settings folder, written on
+    every edit and checked once a second (for text set without an edit), so a draft is on disk within a second. */
     fn save_drafts(&mut self, cx: &mut Context<Self>) {
-        if !self.drafts_dirty {
-            return;
-        }
-        self.drafts_dirty = false;
         let mut drafts: std::collections::BTreeMap<String, String> = self.drafts_loaded.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         for (id, c) in &self.composers {
             let v = c.read(cx).value().to_string();
@@ -5082,6 +5110,59 @@ impl Workspace {
             self.drafts_saved = text.clone();
             crate::persist::write_async(settings::dir().join("drafts.json"), text);
         }
+    }
+
+    /** Before quitting: drafts and everything else still queued go to disk on this thread. */
+    fn flush_for_quit(&mut self, cx: &mut Context<Self>) {
+        self.save_drafts(cx);
+        crate::persist::flush_pending();
+    }
+
+    /** Why a pulled app update can't restart yet (`app.update_restart`: "idle", the default, waits until
+    no message box holds unsent text and typing has paused `app.update_idle_secs`; "manual" waits for
+    `app.restart`; "now" restarts at once), or None when it can. */
+    fn restart_blocker(&self, cx: &Context<Self>) -> Option<&'static str> {
+        match self.settings.get("app.update_restart").and_then(Value::as_str).unwrap_or("idle") {
+            "now" => None,
+            "manual" => Some("manual"),
+            _ => {
+                if self.composers.values().any(|c| !c.read(cx).value().trim().is_empty()) {
+                    Some("unsent text")
+                } else if self.last_typed.is_some_and(|t| t.elapsed().as_secs_f64() < self.settings.num("app.update_idle_secs", 120.)) {
+                    Some("typing")
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /** A new app build is ready: restart into it once nothing would be lost, checking every few seconds. */
+    fn wait_to_restart(&mut self, cx: &mut Context<Self>) {
+        if self.restart_task.is_some() {
+            return;
+        }
+        self.restart_task = Some(cx.spawn(async move |this, cx| loop {
+            let done = this.update(cx, |ws, cx| {
+                if ws.restart_blocker(cx).is_some() {
+                    return false;
+                }
+                ws.restart_into_update(cx);
+                true
+            });
+            if !matches!(done, Ok(false)) {
+                break;
+            }
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+        }));
+    }
+
+    /** Saves everything, starts the new build (`app.restart_command`) and quits. */
+    pub(crate) fn restart_into_update(&mut self, cx: &mut Context<Self>) {
+        self.flush_for_quit(cx);
+        let restart = self.settings.get("app.restart_command").and_then(Value::as_str).unwrap_or(RESTART_COMMAND).to_string();
+        let _ = std::process::Command::new("/bin/sh").arg("-c").arg(restart).spawn();
+        cx.quit();
     }
 
     fn save_queue(&mut self) {
@@ -5400,7 +5481,20 @@ impl Workspace {
         cx: &mut Context<Self>,
         done: impl Fn(&mut Workspace, Vec<String>, &mut Context<Workspace>) + 'static,
     ) {
-        self.open_fields(title, fields, false, window, cx, done);
+        self.open_fields(title, fields, false, None, window, cx, done);
+    }
+
+    /** `fields_dialog` whose submit button says `button` instead of "Save". */
+    pub(crate) fn fields_dialog_button(
+        &mut self,
+        title: &str,
+        fields: Vec<(String, String)>,
+        button: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        done: impl Fn(&mut Workspace, Vec<String>, &mut Context<Workspace>) + 'static,
+    ) {
+        self.open_fields(title, fields, false, button, window, cx, done);
     }
 
     fn open_fields(
@@ -5408,6 +5502,7 @@ impl Workspace {
         title: &str,
         fields: Vec<(String, String)>,
         need_first: bool,
+        button_label: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
         done: impl Fn(&mut Workspace, Vec<String>, &mut Context<Workspace>) + 'static,
@@ -5421,7 +5516,7 @@ impl Workspace {
                 self.state.insert(format!("dialog_field:{i}"), Value::String(v.clone()));
             }
             let done: std::rc::Rc<dyn Fn(&mut Workspace, Vec<String>, &mut Context<Workspace>)> = std::rc::Rc::new(done);
-            self.dialog = Some(OpenDialog { title: title.to_string(), labels, inputs: vec![], need_first, done, view: true });
+            self.dialog = Some(OpenDialog { title: title.to_string(), labels, inputs: vec![], need_first, done, view: true, button: button_label });
             self.ctx_rev += 1;
             return;
         }
@@ -5454,7 +5549,7 @@ impl Workspace {
             }));
         }
         let focus = inputs.first().map(|i| i.1.clone());
-        let save: SharedString = self.tr("dialog_save", "Save", &[]).into();
+        let save: SharedString = button_label.clone().unwrap_or_else(|| self.tr("dialog_save", "Save", &[])).into();
         let shown = inputs.clone();
         let button = submit.clone();
         let single = inputs.len() == 1;
@@ -5472,7 +5567,7 @@ impl Workspace {
             )
         });
         let done: std::rc::Rc<dyn Fn(&mut Workspace, Vec<String>, &mut Context<Workspace>)> = done;
-        self.dialog = Some(OpenDialog { title: title_text, labels, inputs, need_first, done, view: false });
+        self.dialog = Some(OpenDialog { title: title_text, labels, inputs, need_first, done, view: false, button: button_label });
         if let Some(f) = focus {
             use gpui_kit::component::input::RopeExt as _;
             f.update(cx, |s, cx| {
@@ -5492,7 +5587,7 @@ impl Workspace {
         done: impl Fn(&mut Workspace, String, &mut Context<Workspace>) + 'static,
     ) {
         let label = self.tr("dialog_name", "Name", &[]);
-        self.open_fields(title, vec![(label, value.to_string())], true, window, cx, move |ws, mut vals, cx| done(ws, vals.remove(0), cx));
+        self.open_fields(title, vec![(label, value.to_string())], true, None, window, cx, move |ws, mut vals, cx| done(ws, vals.remove(0), cx));
     }
 
     /** `dialog.submit {values?}`: fill the open dialog's fields (in order) and save it. */
@@ -5606,6 +5701,7 @@ impl Workspace {
             };
             json!({
                 "title": d.title,
+                "button": d.button,
                 "fields": d.labels.iter().enumerate().map(|(i, l)| json!({"label": l, "value": value(i)})).collect::<Vec<_>>(),
             })
         }).unwrap_or(Value::Null)
@@ -6597,10 +6693,8 @@ impl Render for Workspace {
         for (k, v) in texts {
             if self.composer_texts.get(&k) != Some(&v) {
                 self.composer_texts.insert(k, v);
-                self.drafts_dirty = true;
             }
         }
-        self.save_drafts(cx);
         let t = std::time::Instant::now();
         let ctx = self.context();
         self.perf.borrow_mut().spans.insert("context", t.elapsed().as_secs_f32() * 1000.);
@@ -7032,6 +7126,8 @@ pub(crate) struct OpenDialog {
     done: std::rc::Rc<dyn Fn(&mut Workspace, Vec<String>, &mut Context<Workspace>)>,
     /** Drawn by `views.dialog` from settings (its fields are state `dialog_field:N`). */
     pub(crate) view: bool,
+    /** The submit button's label, when not "Save". */
+    pub(crate) button: Option<String>,
 }
 
 pub(crate) struct TranscriptList {
@@ -7344,9 +7440,16 @@ git fetch -q origin main 2>/dev/null || exit 0
 [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] && exit 0
 [ "$(git branch --show-current)" = main ] || exit 0
 [ -z "$(git status --porcelain --untracked-files=no)" ] || exit 0
-git merge-base --is-ancestor HEAD origin/main || exit 0
-changed=$(git diff --name-only HEAD origin/main)
-git merge -q --ff-only origin/main || exit 0
+old=$(git rev-parse HEAD)
+if git merge-base --is-ancestor HEAD origin/main; then
+  git merge -q --ff-only origin/main || exit 0
+else
+  # Store adoptions sit on top of origin/main as a patch stack: store-checkout replays them on the new origin/main
+  # (and checks the result) or leaves main alone; any other local commit keeps main yours to update.
+  git merge-base --is-ancestor origin/main HEAD && exit 0
+  [ -x bin/store-checkout ] && bin/store-checkout --repo "$PWD" restack >/dev/null 2>&1 || exit 0
+fi
+changed=$(git diff --name-only "$old" HEAD)
 what=""
 if printf '%s\n' "$changed" | grep -q '^rust/daemon/\|^rust/protocol/'; then
   (cd rust && cargo build --release -q -p agent-boxd) >/dev/null 2>&1 && pkill -f '[a]gent-boxd run' && what="$what daemon"
@@ -7521,5 +7624,51 @@ mod linearizability_tests {
         fresh.model_rev = 11;
         fresh.factory = Some(agent_box_protocol::FactorySnapshot { rev: 6, ..Default::default() });
         assert!(!is_stale_snapshot(&mrev, &frev, "box", &fresh));
+    }
+}
+
+/** `scheme://host/path?query` as `{url, scheme, host, path, query: {name: value}}` (values percent-decoded). */
+pub(crate) fn url_parts(url: &str) -> Value {
+    let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
+    let (before, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let before = before.split('#').next().unwrap_or("");
+    let (host, path) = before.find('/').map(|i| (&before[..i], &before[i..])).unwrap_or((before, ""));
+    let decode = |s: &str| {
+        let b = s.replace('+', " ").into_bytes();
+        let mut out = Vec::with_capacity(b.len());
+        let mut i = 0;
+        while i < b.len() {
+            let hex = |c: u8| (c as char).to_digit(16);
+            match (b[i], b.get(i + 1).copied().and_then(hex), b.get(i + 2).copied().and_then(hex)) {
+                (b'%', Some(h), Some(l)) => {
+                    out.push((h * 16 + l) as u8);
+                    i += 3;
+                }
+                (c, _, _) => {
+                    out.push(c);
+                    i += 1;
+                }
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    };
+    let query: serde_json::Map<String, Value> = query.split('#').next().unwrap_or("").split('&').filter(|kv| !kv.is_empty())
+        .map(|kv| kv.split_once('=').unwrap_or((kv, "")))
+        .map(|(k, v)| (decode(k), Value::String(decode(v))))
+        .collect();
+    json!({"url": url, "scheme": scheme.to_ascii_lowercase(), "host": host.to_ascii_lowercase(), "path": path, "query": query})
+}
+
+#[cfg(test)]
+mod url_tests {
+    #[test]
+    fn store_connect_link_parts() {
+        let v = super::url_parts("abox://Store/connect?v=1&store=https%3A%2F%2Fabox-store.redo.builders&code=abxc_a-b_c#x");
+        assert_eq!(v["scheme"], "abox");
+        assert_eq!(v["host"], "store");
+        assert_eq!(v["path"], "/connect");
+        assert_eq!(v["query"]["store"], "https://abox-store.redo.builders");
+        assert_eq!(v["query"]["code"], "abxc_a-b_c");
+        assert_eq!(super::url_parts("abox://store")["path"], "");
     }
 }

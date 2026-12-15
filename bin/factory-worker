@@ -16,12 +16,20 @@ import shlex
 import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 BIN_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(BIN_DIR))
+import macstate  # noqa: E402
+
+WORKER_TIMEOUT_SECS = 6 * 60 * 60
+CLAIM_TTL_SECS = 7200
+CLAIM_RENEW_SECS = 600
 FACTORY_BIN = BIN_DIR / "factory"
 ORCH_BIN = BIN_DIR / "factory-orch"
+PAUSE_FILE = Path.home() / ".local/state/redo/factory-paused"
 LOG_DIR = Path.home() / ".local/state/redo/factory-workers"
 
 
@@ -29,12 +37,43 @@ def factory_cmd(*args):
     return subprocess.run([str(FACTORY_BIN), *args], capture_output=True, text=True, timeout=30)
 
 
+def failed_on_offline_mac(spec):
+    """The Mac is offline and the run failed on it: a bridge timeout in its log, or it ran in a Mac path."""
+    if not macstate.offline():
+        return False
+    if (spec.get("cwd") or "").startswith(("/Users/", "/private/")):
+        return True
+    try:
+        with open(spec["log_path"], "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 65536))
+            tail = f.read().decode("utf-8", "replace")
+    except (OSError, KeyError):
+        return False
+    return bool(macstate.BRIDGE_DOWN_RE.search(tail))
+
+
 def host_tag():
     return os.environ.get("AGENT_HOST") or socket.gethostname().split(".")[0]
 
 
+def launch_block(feature):
+    """Why this quest can't start a worker now, or None. Two workers on one leg are stopped by the claim in `_run`."""
+    try:
+        if feature in PAUSE_FILE.read_text().split():
+            return "TJ paused this quest. Don't launch or retry; end your pass."
+    except OSError:
+        pass
+    return None
+
+
 def cmd_launch(args):
     """Spawn `_run` fully detached (`start_new_session=True`) and return immediately."""
+    if not args.force:
+        why = launch_block(args.feature)
+        if why:
+            print(json.dumps({"ok": False, "leg": args.leg, "error": why}))
+            return 1
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     ts = time.strftime("%Y%m%d-%H%M%S")
     log_path = LOG_DIR / f"{args.leg}-{args.kind}-{ts}.log"
@@ -72,6 +111,15 @@ def cmd_launch(args):
     return 0
 
 
+def renew_claim(stop, leg, owner, kind):
+    """Renews this worker's claim until `stop` is set. The daemon lets the same owner claim again."""
+    while not stop.wait(CLAIM_RENEW_SECS):
+        try:
+            factory_cmd("claim", leg, owner, kind, "--ttl", str(CLAIM_TTL_SECS))
+        except (OSError, subprocess.SubprocessError) as e:
+            print(f"factory-worker: couldn't renew the claim on {leg}: {e}", flush=True)
+
+
 def cmd_run(args):
     spec_path = Path(args.spec)
     spec = json.loads(spec_path.read_text())
@@ -83,13 +131,19 @@ def cmd_run(args):
     owner = f"pid:{os.getpid()}@{host_tag()}"
 
     # 1. Atomic per-leg claim (replaces feature-level locks).
-    r = factory_cmd("claim", leg, owner, kind, "--ttl", "7200")
+    r = factory_cmd("claim", leg, owner, kind, "--ttl", str(CLAIM_TTL_SECS))
     if r.returncode == 3:
         print(f"factory-worker: leg {leg} already claimed ({r.stdout.strip()}); skipping", flush=True)
         return 3
     if r.returncode != 0:
         print(f"factory-worker: failed to claim {leg}: {r.stderr.strip() or r.stdout.strip()}", flush=True)
         return r.returncode
+
+    # The claim expires on its own, so keep it alive while this worker runs. Without this a run longer than the
+    # TTL looks unclaimed, and whoever checks the leg next starts a second worker in the same worktree.
+    stop_renewing = threading.Event()
+    renewer = threading.Thread(target=renew_claim, args=(stop_renewing, leg, owner, kind), daemon=True)
+    renewer.start()
 
     exit_code = 1
     try:
@@ -122,7 +176,8 @@ def cmd_run(args):
                 argv = [sys.executable, str(bridge_path), "run", "--agent", agent_name]
                 if spec.get("model"):
                     argv += ["--model", spec["model"]]
-                argv += ["--cwd", cwd, prompt]
+                # The bridge stops a run at 10 minutes by default; a worker's build or fix takes far longer.
+                argv += ["--timeout", str(WORKER_TIMEOUT_SECS), "--cwd", cwd, prompt]
                 print(f"factory-worker: launching headless {kind} ({agent_name}) worker in {cwd}", flush=True)
                 proc = subprocess.run(argv, cwd=cwd)
                 exit_code = proc.returncode
@@ -136,13 +191,19 @@ def cmd_run(args):
                 proc = subprocess.run(argv, cwd=cwd)
                 exit_code = proc.returncode
 
-        if exit_code != 0:
+        if exit_code != 0 and failed_on_offline_mac(spec):
+            # The Mac is unreachable and this run needed it: it waits for the Mac, not a failure or a retry.
+            factory_cmd("upsert-leg", leg, feature, title, "--phase", phase,
+                        "--detail", f"{macstate.WAITING} ({kind} needs it)")
+        elif exit_code != 0:
             factory_cmd(
                 "upsert-leg", leg, feature, title,
                 "--phase", "drift",
                 "--detail", f"Worker {kind} exited {exit_code} (see {spec['log_path']})",
             )
     finally:
+        stop_renewing.set()
+        renewer.join()  # a renewal in flight must not land after the release
         factory_cmd("release", leg, "--owner", owner)
         if spec.get("wake_orch") and ORCH_BIN.exists():
             subprocess.Popen(
@@ -161,6 +222,7 @@ def main():
     sub = ap.add_subparsers(dest="sub", required=True)
 
     la = sub.add_parser("launch")
+    la.add_argument("--force", action="store_true", help="launch even if the quest is paused")
     la.add_argument("--feature", required=True)
     la.add_argument("--leg", required=True)
     la.add_argument("--title")

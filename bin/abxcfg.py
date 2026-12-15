@@ -11,6 +11,7 @@ else "box" when CODER_AGENT_URL is set, else "mac".
   abxcfg.py agent-env              sh code bin/agent-env evals before it runs an agent
   abxcfg.py get KEY [HOST]         a value as JSON: host.KEY (this or HOST's), repos, or an option
   abxcfg.py resolved               every resolved value, as JSON (the daemon's config_get)
+  abxcfg.py ignore-store DIR       keep the a.box store's files out of the state repo at DIR (in its info/exclude)
   abxcfg.py aliases FROM TO FROM_HOME TO_HOME   path pairs to rewrite FROM's paths for TO, longest first
 """
 
@@ -22,6 +23,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 HOME = Path.home()
@@ -29,7 +31,8 @@ AGENT_HOME = HOME / ".agent-box"
 
 
 def agent_home():
-    return Path.home() / ".agent-box"
+    """The daemon's home, as agent-boxd finds it: AGENT_BOX_HOME (a test instance's own), else ~/.agent-box."""
+    return Path(os.environ["AGENT_BOX_HOME"]) if os.environ.get("AGENT_BOX_HOME") else Path.home() / ".agent-box"
 
 
 AGENT_BOX_DIR = Path(__file__).resolve().parent.parent
@@ -82,6 +85,12 @@ BOX_BOOT = {
         # The Quest Rail's deterministic sync: restarted on exit (bin/keepalive) and recreated by `chat supervise`.
         {"name": "agent-box-factory", "restart": True,
          "cmd": "{agent_box_dir}/bin/factory-ingest --loop --webhook-port 8795 2>&1 | tee -a {agent_home}/log/factory-ingest.log"},
+        # Mac reachability (bin/macstate.py): Mac-hosted work waits while the laptop is closed, resumes when it's back.
+        {"name": "agent-box-mac-watch", "restart": True,
+         "cmd": "{agent_box_dir}/bin/mac-watch --loop 2>&1 | tee -a {agent_home}/log/mac-watch.log"},
+        # A store checkout runner installed here (`store-checkout runner install`); ends at once when there is none,
+        # so it is not "restart": it loops by itself when there is one.
+        {"name": "abox-runner", "cmd": "{agent_box_dir}/bin/store-checkout runner supervise"},
     ],
 }
 
@@ -141,6 +150,7 @@ LOGS = {
     "supervisor": "~/.agent-box/log/supervisor.log", "boxd-build": "~/.agent-box/log/boxd-build.log",
     "dashboard": "~/.agent-box/log/dashboard.log", "ttyd": "~/.agent-box/log/ttyd.log",
     "phone": "~/.agent-box/log/phone.log", "ts": "~/.agent-box/log/ts.log",
+    "mac-watch": "~/.agent-box/log/mac-watch.log",
 }
 
 ENV_PUSH = {
@@ -426,6 +436,53 @@ NO_BACKUP = ("no backup repo: set daemon.state_repo_url in settings to a private
              "and move them between machines")
 
 
+def ignore_store_files(state, settings="settings", shared=False):
+    """Keeps what the a.box store writes beside the settings out of their git repo, which is committed whole and pushed:
+    tokens (store.json), run folders with copies of the settings, backups and old caches. In this clone's info/exclude,
+    which is never a change to commit; with `shared`, in .gitignore too, for the machines that pull it. Rules do nothing
+    for a file git already tracks, so a tracked store.json is taken out of the repo (it stays on disk)."""
+    state = Path(state)
+    if not (state / ".git").exists():
+        return
+    rules = ["store-cache/", "store-checkouts/", "store-backups/", f"{settings}/store.json", f"{settings}/.store.json.*"]
+    r = subprocess.run(["git", "-C", str(state), "rev-parse", "--git-path", "info/exclude"], capture_output=True, text=True)
+    files = [state / r.stdout.strip()] if r.returncode == 0 and r.stdout.strip() else []
+    for f in files + ([state / ".gitignore"] if shared else []):
+        text = f.read_text() if f.exists() else ""
+        missing = [x for x in rules if x not in text.splitlines()]
+        if missing:
+            f.parent.mkdir(parents=True, exist_ok=True)
+            with open(f, "a") as out:
+                out.write(("" if not text or text.endswith("\n") else "\n") + "\n".join(["# The a.box store's tokens, run folders and caches.", *missing]) + "\n")
+    untrack(state, f"{settings}/store.json")
+
+
+def untrack(repo, path):
+    """Takes a file out of a git repo in a commit of its own and leaves it on disk. It is committed, not just staged: a pull
+    that stashes a staged removal puts the old file back, or drops this machine's copy when another one removed it too."""
+    def git(*a, **env):
+        return subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, env={**os.environ, **env})
+    if not git("ls-files", "--", path).stdout.strip() and not git("ls-tree", "HEAD", "--", path).stdout.strip():
+        return
+    gitdir = Path(git("rev-parse", "--absolute-git-dir").stdout.strip())
+    if any((gitdir / n).exists() for n in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply")):
+        return  # a commit now would end it with only this machine's files: the next run takes the file out
+    git("rm", "-q", "--cached", "--ignore-unmatch", "--", path)
+    if not git("ls-tree", "HEAD", "--", path).stdout.strip():
+        return  # it was only staged
+    name, email = git_author()
+    with tempfile.TemporaryDirectory() as d:  # an index of its own, so nothing else that is staged goes along
+        env = {"GIT_INDEX_FILE": f"{d}/index", "GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email, "GIT_COMMITTER_NAME": name, "GIT_COMMITTER_EMAIL": email}
+        git("read-tree", "HEAD", **env)
+        git("rm", "-q", "--cached", "--", path, **env)
+        r = git("commit", "-q", "--no-verify", "-m", f"Stop tracking {path}", **env)
+    if r.returncode:
+        print(f"abxcfg: could not take {path} out of {repo}: {r.stderr.strip()[-300:]}", file=sys.stderr)
+    else:
+        print(f"abxcfg: {path} was tracked in {repo} and no longer is. Its tokens are still in the history: connect to the store again "
+              "to get new ones", file=sys.stderr)
+
+
 def git_author():
     """(name, email) for the state commits: option git_author {name, email}, else agent-box (<host>) and
     git's user.email."""
@@ -570,6 +627,8 @@ def main(argv):
         print(json.dumps(get(argv[1], argv[2] if len(argv) > 2 else None)))
     elif cmd == "resolved":
         print(json.dumps(resolved()))
+    elif cmd == "ignore-store" and len(argv) == 2:
+        ignore_store_files(argv[1])
     elif cmd == "aliases" and len(argv) == 5:
         for a, b in alias_pairs(*argv[1:5]):
             print(f"{a}\t{b}")

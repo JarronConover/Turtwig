@@ -79,12 +79,14 @@ fn open_main(cx: &mut App) {
         app_owns_titlebar_drag: window_setting("native_titlebar").and_then(|v| v.as_bool()) != Some(true),
         ..Default::default()
     };
-    gpui_kit::open_window(options, cx, |window, cx| {
+    let (handle, shell) = gpui_kit::open_window(options, cx, |window, cx| {
         let ws = cx.new(|cx| workspace::Workspace::new(window, cx));
         let anim = cx.new(|_| ui::anim::AnimLayer::default());
         cx.new(|_| Shell { ws, anim })
     })
     .expect("open the main window");
+    let ws = shell.read(cx).ws.downgrade();
+    MAIN.with(|m| *m.borrow_mut() = Some((handle, ws)));
     if background() {
         #[cfg(target_os = "macos")]
         macos::background_windows();
@@ -181,7 +183,12 @@ fn main() {
             open_main(cx);
         }
     });
-    app.run(|cx: &mut App| {
+    // `abox://` links (bundle.sh registers the scheme) arrive here, also the one that launched the app.
+    let (url_tx, url_rx) = flume::unbounded::<Vec<String>>();
+    app.on_open_urls(move |urls| {
+        let _ = url_tx.send(urls);
+    });
+    app.run(move |cx: &mut App| {
         #[cfg(target_os = "macos")]
         macos::draw_while_occluded();
         if background() {
@@ -197,5 +204,28 @@ fn main() {
         cx.on_action(|_: &workspace::Quit, cx| cx.quit());
         workspace::set_menu_bar(&settings, cx);
         open_main(cx);
+        cx.spawn(async move |cx| {
+            while let Ok(urls) = url_rx.recv_async().await {
+                let _ = cx.update(|cx| urls.iter().for_each(|u| open_system_url(u, cx)));
+            }
+        })
+        .detach();
     });
+}
+
+thread_local! {
+    /** The main window and its workspace (its root view is gpui-kit's Root, so it can't be found by type). */
+    static MAIN: std::cell::RefCell<Option<(AnyWindowHandle, WeakEntity<workspace::Workspace>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/** Hands a URL the system opened in a.box to the main window's workspace (opening the window first if it was closed). */
+fn open_system_url(url: &str, cx: &mut App) {
+    let deliver = |cx: &mut App| {
+        let Some((handle, ws)) = MAIN.with(|m| m.borrow().clone()) else { return false };
+        handle.update(cx, |_, window, cx| ws.update(cx, |ws, cx| ws.open_system_url(url, window, cx)).is_ok()).unwrap_or(false)
+    };
+    if !deliver(cx) {
+        open_main(cx);
+        deliver(cx);
+    }
 }

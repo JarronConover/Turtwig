@@ -1,0 +1,1086 @@
+/* The quest journal: all in-progress work as quests, published as `.data.questlog` for the Journal*
+components. Features, sections, loose worktrees and loose chats, from durable state with no model calls.
+Loaded only while `quest_journal.enabled` is on. */
+
+const SHIPPED: [&str; 2] = ["done", "deployed"];
+const YOURS: [&str; 3] = ["needs_you", "for_your_review", "ready_to_merge"];
+
+fn s<'a>(v: &'a Value, k: &str) -> &'a str {
+    v[k].as_str().unwrap_or("")
+}
+
+fn cap(t: &str) -> String {
+    let mut c = t.chars();
+    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+}
+
+fn ids(v: &Value) -> Vec<String> {
+    v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
+}
+
+fn objective(l: &Value, has_need: bool) -> Value {
+    let phase = s(l, "phase");
+    let state = if SHIPPED.contains(&phase) {
+        "done"
+    } else if has_need || YOURS.contains(&phase) {
+        "yours"
+    } else if phase == "queued" {
+        "todo"
+    } else {
+        "active"
+    };
+    json!({ "id": s(l, "id"), "title": cap(s(l, "title")), "state": state, "line": sub_line(l),
+            "path": s(l, "worktree_path"), "repo": s(l, "repo"), "sub": "leg" })
+}
+
+/** Days since 1970 as (year, month, day), and back. */
+fn civil(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + (m <= 2) as i64, m, doy - (153 * mp + 2) / 5 + 1)
+}
+
+fn days_of(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - (m <= 2) as i64;
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+
+/** Seconds since 1970 on a Mountain time clock: daylight time from March's second Sunday to November's first. */
+fn mountain(ts: f64) -> f64 {
+    let (y, _, _) = civil(((ts - 7.0 * 3600.0) / 86400.0).floor() as i64);
+    let sunday = |m: i64, nth: i64| {
+        let first = days_of(y, m, 1);
+        first + (7 - (first + 4).rem_euclid(7)) % 7 + 7 * (nth - 1)
+    };
+    let start = (sunday(3, 2) * 86400 + 9 * 3600) as f64;
+    let end = (sunday(11, 1) * 86400 + 8 * 3600) as f64;
+    ts - if ts >= start && ts < end { 6.0 } else { 7.0 } * 3600.0
+}
+
+/** "Dec 14" in Mountain time, from epoch seconds. */
+fn short_date(ts: f64) -> String {
+    if ts <= 0.0 {
+        return String::new();
+    }
+    let (_, m, d) = civil((mountain(ts) / 86400.0).floor() as i64);
+    let names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    format!("{} {d}", names[(m - 1) as usize])
+}
+
+fn rank(o: &Value) -> u8 {
+    match s(o, "state") {
+        "yours" => 0,
+        "broken" => 1,
+        "active" => 2,
+        "todo" => 3,
+        _ => 4,
+    }
+}
+
+
+/** A name a person would say: no ticket ids, "r2:"-style prefixes, hyphens or underscores; first letter capitalized. */
+fn humanize(t: &str) -> String {
+    let mut t = t.trim().to_string();
+    if let Some((head, rest)) = t.split_once(':') {
+        let h = head.trim();
+        if !rest.trim().is_empty() && h.len() <= 12 && !h.contains(' ') && h.chars().any(|c| c.is_ascii_digit()) {
+            t = rest.trim().to_string();
+        }
+    }
+    let words: Vec<String> = t
+        .replace(['_', '/'], " ")
+        .split_whitespace()
+        .filter(|w| {
+            let b = w.trim_matches(|c: char| !c.is_alphanumeric() && c != '-');
+            !b.split_once('-').is_some_and(|(a, n)| a.len() >= 2 && a.chars().all(|c| c.is_ascii_uppercase()) && !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+        })
+        .map(|w| if w.chars().any(|c| c.is_lowercase()) && !w.chars().skip(1).any(|c| c.is_uppercase()) { w.replace('-', " ") } else { w.to_string() })
+        .collect();
+    cap(words.join(" ").trim())
+}
+
+/** Mountain time pieces for epoch seconds: (day number, "4:49 PM"). */
+fn local_time(ts: f64) -> (i64, String) {
+    let local = mountain(ts);
+    let day = (local / 86400.0).floor() as i64;
+    let secs = (local - day as f64 * 86400.0) as i64;
+    let (h, m) = (secs / 3600, (secs % 3600) / 60);
+    let h12 = if h % 12 == 0 { 12 } else { h % 12 };
+    (day, format!("{h12}:{m:02} {}", if h < 12 { "AM" } else { "PM" }))
+}
+
+fn day_label(ts: f64, now: f64) -> String {
+    let (d, _) = local_time(ts);
+    let (today, _) = local_time(now);
+    match today - d {
+        0 => "Today".to_string(),
+        1 => "Yesterday".to_string(),
+        _ => short_date(ts),
+    }
+}
+
+/** What a sub-quest is doing, from its phase alone (the factory's detail text is for agents). */
+fn sub_line(l: &Value) -> String {
+    let d = s(l, "detail").to_lowercase();
+    match s(l, "phase") {
+        "queued" if d.contains("cancel") => "Canceled.",
+        "queued" => "Not started yet.",
+        "building" => "Being built.",
+        "fixing" => "Being fixed.",
+        "verifying" => "Being tested.",
+        "in_review" => "Being reviewed.",
+        "ci" => "One last check before it ships.",
+        "for_your_review" => "Ready for you to review.",
+        "awaiting_approval" => "Built and tested. Waiting for a reviewer to approve it.",
+        "needs_you" => "Waiting for you to decide something.",
+        "ready_to_merge" => "Ready to ship.",
+        "deploying" => "Done. Going live soon.",
+        "deployed" => "Live.",
+        "done" => "Finished.",
+        "drift" => "Something broke. We're looking into it.",
+        _ => "Being built.",
+    }
+    .to_string()
+}
+
+/** The same, as a sentence that names the sub-quest. */
+fn named_line(l: &Value, n: &str) -> String {
+    let p = format!("The “{n}” part");
+    match s(l, "phase") {
+        "queued" => format!("{p} hasn't started yet."),
+        "fixing" => format!("{p} is being fixed."),
+        "verifying" => format!("{p} is being tested."),
+        "in_review" => format!("{p} is being reviewed."),
+        "ci" => format!("{p} is getting one last check."),
+        "for_your_review" => format!("{p} is ready for you to review."),
+        "awaiting_approval" => format!("{p} is built and tested. It needs a reviewer to approve it."),
+        "needs_you" => format!("{p} needs a decision from you."),
+        "ready_to_merge" => format!("{p} is ready for you to ship."),
+        "deploying" => format!("{p} is done and going live soon."),
+        "deployed" => format!("{p} is live."),
+        "done" => format!("{p} is finished."),
+        "drift" => format!("{p} hit a problem. We're looking into it."),
+        _ => format!("{p} is being built."),
+    }
+}
+
+fn canceled(l: &Value) -> bool {
+    s(l, "phase") == "queued" && s(l, "detail").to_lowercase().contains("cancel")
+}
+
+/** How long something may be broken before it counts as nobody's: retries usually start well within it. */
+const BROKEN_AFTER_SECS: f64 = 1800.0;
+
+/** A sub-quest that broke and that nobody picked up. */
+fn abandoned(l: &Value, now: f64) -> bool {
+    s(l, "phase") == "drift" && s(l, "claim_owner").is_empty() && now - l["phase_since"].as_f64().unwrap_or(now) > BROKEN_AFTER_SECS
+}
+
+/** A quest's progress bar: how full, one state that sets its color, and the words beside it. The fill comes
+from bin/quest-brief, which keeps it from slipping back; a quest split off another averages its own parts. */
+fn bar(card: &Value, legs: &[&Value], objs: &[Value], paused: bool, completed: bool, yours: bool, broken: bool) -> Value {
+    let parts: Vec<&&Value> = legs.iter().filter(|l| !canceled(l)).collect();
+    let total = parts.len();
+    let done = parts.iter().filter(|l| SHIPPED.contains(&s(l, "phase"))).count();
+    let p = &card["progress"];
+    let own: Vec<f64> = parts.iter().filter_map(|l| p["parts"][s(l, "id")].as_f64()).collect();
+    let whole = p["parts"].as_object().is_some_and(|m| m.len() == total);
+    let fill = match p["value"].as_f64() {
+        _ if completed => 1.0,
+        Some(v) if whole => v.min(0.97),
+        _ if total > 0 && own.len() == total => (own.iter().sum::<f64>() / total as f64).min(0.97),
+        _ => (done as f64 / total.max(1) as f64).min(0.97),
+    };
+    let has = |state: &str| objs.iter().any(|o| s(o, "state") == state);
+    let (state, label) = if paused {
+        ("paused", "Paused")
+    } else if completed {
+        ("done", "Done and live")
+    } else if yours || has("yours") {
+        ("yours", "Needs you")
+    } else if broken {
+        ("broken", "Broken")
+    } else if has("active") {
+        ("active", "Being worked on")
+    } else if done > 0 || (total == 0 && !objs.is_empty()) {
+        ("todo", "Nothing running")
+    } else {
+        ("todo", "Not started")
+    };
+    let mut count = if total > 1 { format!("{done} of {total} done") } else { String::new() };
+    let added = p["added"].as_u64().unwrap_or(0);
+    if added > 0 && whole && !count.is_empty() && !completed {
+        count.push_str(&format!(", {added} just added"));
+    }
+    json!({ "state": state, "label": label, "count": count, "width": format!("{}%", (fill * 100.0).round()) })
+}
+
+/** A done or next item as its title and description. Older journals hold plain sentences, which get no title. */
+fn item(v: &Value) -> Option<Value> {
+    let (title, text) = match v {
+        Value::String(one) => ("", one.trim()),
+        v => (s(v, "title").trim(), s(v, "text").trim()),
+    };
+    match (title, text) {
+        ("", "") => None,
+        (only, "") => Some(json!({ "title": "", "text": only })),
+        _ => Some(json!({ "title": title, "text": text })),
+    }
+}
+
+fn untitled(text: String) -> Value {
+    json!({ "title": "", "text": text })
+}
+
+/** A sub-quest of a quest TJ paused: nothing moves, so only what waits for him still stands out. */
+fn pause(o: &mut Value, l: &Value, has_need: bool) {
+    let phase = s(l, "phase");
+    let line = match phase {
+        _ if SHIPPED.contains(&phase) => return,
+        _ if has_need => "Paused. It has a question for you.",
+        "queued" => return,
+        _ if YOURS.contains(&phase) => return,
+        "drift" => "Something broke. Paused for now.",
+        _ => "Paused for now.",
+    };
+    o["line"] = json!(line);
+    if !has_need {
+        o["state"] = json!("todo");
+    }
+}
+
+/** What still waits for TJ on a paused quest, a line per sub-quest. */
+fn paused_asks(legs: &[&Value], need_legs: &[String], names: &dyn Fn(&Value) -> String) -> Vec<String> {
+    legs.iter()
+        .filter(|l| !SHIPPED.contains(&s(l, "phase")))
+        .filter_map(|l| match need_legs.iter().filter(|n| *n == s(l, "id")).count() {
+            0 => YOURS.contains(&s(l, "phase")).then(|| named_line(l, &names(l))),
+            1 => Some(format!("You have a question to answer about “{}”.", names(l))),
+            n => Some(format!("You have {n} questions to answer about “{}”.", names(l))),
+        })
+        .collect()
+}
+
+/** A feature's journal: the orchestrator's plain text in `meta.quest` when it is newer than every phase
+change, else sentences built from phases. `log` merges its plain entries with a short line per newer receipt. */
+struct Journal {
+    status: String,
+    yours: bool,
+    next: Vec<Value>,
+    done: Vec<Value>,
+    log: Vec<(f64, String)>,
+}
+
+fn journal(f: Option<&Value>, q: &Value, legs: &[&Value], objs: &[Value], names: &dyn Fn(&Value) -> String, total: usize, paused: Option<Vec<String>>) -> Journal {
+    let at = q["at"].as_f64();
+    let fresh = legs.iter().all(|l| at.map_or(true, |a| l["phase_since"].as_f64().unwrap_or(0.0) <= a + 5.0));
+    let text = |k: &str| q[k].as_str().map(str::trim).filter(|x| !x.is_empty()).map(str::to_string);
+    let list = |k: &str| -> Option<Vec<Value>> {
+        let given = match &q[k] {
+            Value::String(one) => vec![json!(one)],
+            v => v.as_array()?.clone(),
+        };
+        let v: Vec<Value> = given.iter().filter_map(item).collect();
+        (!v.is_empty()).then_some(v)
+    };
+    let yours_leg = |l: &&&Value| YOURS.contains(&s(l, "phase"));
+    let rank = |l: &&Value| match s(l, "phase") {
+        "needs_you" => 0,
+        "for_your_review" => 1,
+        "ready_to_merge" => 2,
+        "drift" => 3,
+        "queued" => 6,
+        "deployed" | "done" => 7,
+        "awaiting_approval" | "deploying" => 5,
+        _ => 4,
+    };
+    let mut by: Vec<&Value> = legs.iter().filter(|l| !canceled(l)).copied().collect();
+    by.sort_by_key(|l| rank(l));
+    let (status, yours) = match (fresh, text("status")) {
+        _ if paused.is_some() => {
+            let running = objs.iter().any(|o| s(o, "state") == "active");
+            (if running { "Paused for now." } else { "Paused for now. Nothing is running." }.to_string(), false)
+        }
+        (true, Some(t)) => {
+            let y = q["yours"].as_bool().unwrap_or(t.starts_with("You ") || t.starts_with("Waiting for you"));
+            (t, y)
+        }
+        _ => match by.first() {
+            Some(l) if SHIPPED.contains(&s(l, "phase")) => ("Everything in this quest is live.".to_string(), false),
+            Some(l) => (named_line(l, &names(l)), legs.iter().any(|l| yours_leg(&l))),
+            None if total == 0 => ("Still being planned.".to_string(), false),
+            None => {
+                let o = objs.iter().find(|o| s(o, "state") == "yours").or(objs.iter().find(|o| s(o, "state") == "active")).or(objs.first());
+                match o.map(|o| (s(o, "state"), s(o, "title"))) {
+                    Some(("yours", t)) => (format!("{t} is waiting for your answer."), true),
+                    Some(("active", t)) => (format!("We're working on “{t}”."), false),
+                    _ => ("Nothing is running right now.".to_string(), false),
+                }
+            }
+        },
+    };
+    let next = match (fresh, list("next")) {
+        (true, Some(v)) => v,
+        _ if paused.is_some() => paused.filter(|v| !v.is_empty()).unwrap_or_else(|| vec!["It picks up where it left off when you unpause it.".to_string()]).into_iter().map(untitled).collect(),
+        _ => {
+            let mut v: Vec<String> = by.iter().filter(|l| !SHIPPED.contains(&s(l, "phase")) && s(l, "phase") != "queued").take(3).map(|l| named_line(l, &names(l))).collect();
+            if let Some(l) = by.iter().find(|l| s(l, "phase") == "queued" && !s(l, "detail").to_lowercase().contains("cancel")) {
+                if v.len() < 3 {
+                    v.push(format!("The “{}” part is next in line.", names(l)));
+                }
+            }
+            v.retain(|x| *x != status);
+            v.into_iter().map(untitled).collect()
+        }
+    };
+    let done = list("done").unwrap_or_else(|| {
+        let mut rows: Vec<(f64, String)> = legs
+            .iter()
+            .filter_map(|l| {
+                let ts = l["phase_since"].as_f64().unwrap_or(0.0);
+                let n = names(l);
+                let on = if ts > 0.0 { format!(" on {}", short_date(ts)) } else { String::new() };
+                let line = match s(l, "phase") {
+                    "deployed" => format!("The “{n}” part went live{on}."),
+                    "done" => format!("The “{n}” part is finished."),
+                    "deploying" => format!("The “{n}” part was finished{on}. It goes live soon."),
+                    "for_your_review" | "ready_to_merge" | "awaiting_approval" => format!("The “{n}” part was built and tested."),
+                    _ => return None,
+                };
+                Some((ts, line))
+            })
+            .collect();
+        rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let n = rows.len();
+        let mut out: Vec<String> = rows.into_iter().take(5).map(|r| r.1).collect();
+        if n > 5 {
+            out.push(format!("And {} more finished pieces.", n - 5));
+        }
+        out.into_iter().map(untitled).collect()
+    });
+    let mut log: Vec<(f64, String)> = q["log"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|e| Some((e["at"].as_f64()?, e["text"].as_str()?.trim().to_string()))).filter(|e| !e.1.is_empty()).collect())
+        .unwrap_or_default();
+    let newest = log.iter().map(|e| e.0).fold(q["at"].as_f64().unwrap_or(0.0), f64::max);
+    if let Some(f) = f {
+        let last_at = f["orch_last_at"].as_f64().unwrap_or(0.0);
+        let mut day = (last_at / 86400.0).floor();
+        let mut prev: Option<i64> = None;
+        for e in f["orch_log"].as_array().into_iter().flatten().rev().filter_map(Value::as_str) {
+            let Some((hm, rest)) = e.split_once(' ') else { continue };
+            let Some((h, m)) = hm.split_once(':').and_then(|(h, m)| Some((h.parse::<i64>().ok()?, m.parse::<i64>().ok()?))) else { continue };
+            let mins = h * 60 + m;
+            if prev.is_some_and(|p| mins > p) {
+                day -= 1.0;
+            }
+            prev = Some(mins);
+            let ts = day * 86400.0 + (mins * 60) as f64;
+            if ts <= newest + 60.0 || rest.contains("adopted onto") {
+                continue;
+            }
+            let toks: Vec<&str> = rest.split(|c: char| !c.is_alphanumeric() && c != '-').collect();
+            let who = legs.iter().find(|l| {
+                let id = s(l, "id");
+                let num = id.rsplit('-').next().unwrap_or(id);
+                toks.contains(&id) || (num.chars().all(|c| c.is_ascii_digit()) && rest.split(|c: char| !c.is_ascii_digit()).any(|t| t == num))
+            });
+            if let Some(l) = who {
+                log.push((ts, format!("We kept working on the “{}” part.", names(l))));
+            }
+        }
+    }
+    log.sort_by(|a, b| b.0.total_cmp(&a.0));
+    log.dedup_by(|a, b| a.1 == b.1 && a.1.starts_with("We kept working") && local_time(a.0).0 == local_time(b.0).0);
+    Journal { status, yours, next, done, log }
+}
+
+struct Ctx<'a> {
+    dirs: &'a Dirs,
+    main_chats: &'a Value,
+    need_legs: &'a [String],
+    tracked: &'a [String],
+    kinds: &'a Value,
+    cards: &'a Value,
+    now: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn quest(id: &str, name: &str, main_id: &str, legs: &[&Value], c: &Ctx, branched_from: Option<&str>, extra: &[Value], over: Value, f: Option<&Value>) -> Value {
+    let card = &c.cards[main_id];
+    let paused = card["paused"].as_bool() == Some(true);
+    let fq = f.map(|f| f["quest"].clone()).unwrap_or(Value::Null);
+    let names = |l: &Value| -> String {
+        let lid = s(l, "id");
+        fq["names"][lid].as_str().or(card["titles"][lid].as_str()).map(humanize).unwrap_or_else(|| humanize(s(l, "title")))
+    };
+    let written_at = fq["at"].as_f64();
+    let mut objs: Vec<Value> = legs
+        .iter()
+        .map(|l| {
+            let mut o = objective(l, c.need_legs.iter().any(|n| n == s(l, "id")));
+            o["title"] = json!(names(l));
+            let fresh = written_at.map_or(true, |a| l["phase_since"].as_f64().unwrap_or(0.0) <= a + 5.0);
+            if let Some(t) = fq["subs"][s(l, "id")].as_str().filter(|t| fresh && !t.trim().is_empty()) {
+                o["line"] = json!(t);
+            }
+            if !paused && abandoned(l, c.now) && s(&o, "state") == "active" {
+                o["state"] = json!("broken");
+                o["line"] = json!("Something broke, and nobody is on it yet.");
+            }
+            if paused {
+                pause(&mut o, l, c.need_legs.iter().any(|n| n == s(l, "id")));
+            }
+            o
+        })
+        .collect();
+    objs.extend(extra.iter().cloned());
+    for o in objs.iter_mut() {
+        let chat = c.dirs.get(s(o, "path")).and_then(|v| v.first()).map(|x| s(x, "id").to_string());
+        if let (Some(m), Some(ch)) = (o.as_object_mut(), chat) {
+            m.entry("chat").or_insert(json!(ch));
+        }
+    }
+    objs.sort_by_key(rank);
+    let total = objs.len();
+    let done = objs.iter().filter(|o| s(o, "state") == "done").count();
+    let dropped = legs.iter().filter(|l| canceled(l)).count();
+    let completed = done > 0 && done + dropped == total;
+    let asks = (paused && !completed).then(|| paused_asks(legs, c.need_legs, &names));
+    let j = journal(f, &fq, legs, &objs, &names, total, asks);
+    let broken = objs.iter().any(|o| s(o, "state") == "broken");
+    let bar = bar(card, legs, &objs, paused, completed, j.yours, broken);
+    let on_it = |t: &str| if broken { t.replace("We're looking into it.", "Nobody is on it yet.") } else { t.to_string() };
+    let mut next_items: Vec<Value> = j.next.iter().map(|x| json!({ "title": s(x, "title"), "text": on_it(s(x, "text")) })).collect();
+    if next_items.is_empty() {
+        next_items.push(untitled(if completed { "Nothing left. Every piece is finished." } else if total == 0 { "Still being planned." } else if j.yours { j.status.as_str() } else { "Pick up a sub-quest below." }.to_string()));
+    }
+    let texts = |v: &[Value]| -> Vec<String> { v.iter().map(|x| s(x, "text").to_string()).collect() };
+    let mut days: Vec<Value> = vec![];
+    for e in &j.log {
+        let d = day_label(e.0, c.now);
+        if days.last().map(|x| s(x, "day") != d).unwrap_or(true) {
+            days.push(json!({ "day": d, "items": [] }));
+        }
+        if let Some(items) = days.last_mut().and_then(|x| x["items"].as_array_mut()) {
+            items.push(json!({ "time": local_time(e.0).1, "text": e.1 }));
+        }
+    }
+    let what = branched_from.map(|p| format!("Branched from {p}."));
+    let summary = [fq["summary"].as_str().unwrap_or(""), s(card, "summary"), s(card, "what")].into_iter().find(|x| !x.is_empty()).unwrap_or("").to_string();
+    let reward = s(&card["reward"], "value");
+    let kind = c.kinds[id].as_str().or(over["kind"].as_str()).unwrap_or(if branched_from.is_some() { "side" } else { "main" }).to_string();
+    let mut q = json!({
+        "id": id,
+        "main_id": main_id,
+        "virtual": branched_from.is_some(),
+        "leg_id": id.strip_prefix("branch:").unwrap_or(""),
+        "raw_name": name,
+        "name": fq["title"].as_str().filter(|t| !t.is_empty()).map(str::to_string).unwrap_or_else(|| humanize(name)),
+        "is_main": kind == "main",
+        "tracked": c.tracked.iter().any(|t| t == id),
+        "completed": completed,
+        "total": total,
+        "what": what.unwrap_or(summary),
+        "status": on_it(&j.status),
+        "status_you": j.yours,
+        "bar": bar,
+        "subtitle": Some(s(card, "subtitle")).filter(|x| !x.is_empty() && branched_from.is_none()),
+        "has_done": !j.done.is_empty(),
+        "done_list": texts(&j.done),
+        "next_list": texts(&next_items),
+        "done_items": j.done,
+        "next_items": next_items,
+        "has_log": !j.log.is_empty(),
+        "log_days": days,
+        "has_reward": !reward.is_empty(),
+        "reward": reward,
+        "objectives": objs,
+        "source": "feature",
+        "main_chat": "",
+        "main_dir": "",
+        "repo": "",
+    });
+    if let (Some(m), Some(o)) = (q.as_object_mut(), over.as_object()) {
+        m.extend(o.iter().filter(|(k, _)| *k != "kind").map(|(k, v)| (k.clone(), v.clone())));
+    }
+    q
+}
+
+fn tab_of(q: &Value) -> &'static str {
+    if q["completed"].as_bool() == Some(true) {
+        "completed"
+    } else if q["tracked"].as_bool() == Some(true) {
+        "tracking"
+    } else {
+        "untracked"
+    }
+}
+
+type Dirs = std::collections::HashMap<String, Vec<Value>>;
+
+fn host_of(path: &str) -> &'static str {
+    if path.starts_with("/Users/") { "mac" } else { "box" }
+}
+
+fn slug(t: &str) -> String {
+    let mut out = String::new();
+    for ch in t.to_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+        } else if !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+    }
+    out.trim_end_matches('-').chars().take(40).collect()
+}
+
+/** Chats that are work (not archived, not an orchestrator), by folder, newest first. */
+fn chat_dirs(ctx: &Value) -> Dirs {
+    let orch: Vec<&str> = ctx["factory"]["features"].as_array().map(|a| a.iter().map(|f| s(f, "orch_chat_id")).collect()).unwrap_or_default();
+    let mut m: Dirs = Default::default();
+    for c in ctx["chats"].as_array().into_iter().flatten() {
+        if s(c, "status") == "archived" || s(c, "kind") == "orchestrator" || orch.contains(&s(c, "id")) {
+            continue;
+        }
+        m.entry(s(c, "dir").to_string()).or_default().push(c.clone());
+    }
+    for v in m.values_mut() {
+        v.sort_by(|a, b| b["last_activity"].as_f64().unwrap_or(0.0).total_cmp(&a["last_activity"].as_f64().unwrap_or(0.0)));
+    }
+    m
+}
+
+fn chat_state(c: &Value) -> (&'static str, &'static str) {
+    let running = s(c, "status") == "running";
+    let asks = c["asks"].as_array().is_some_and(|a| !a.is_empty());
+    if running && (!c["waiting_on"].is_null() || asks) {
+        ("yours", "Your call")
+    } else if running && c["alive"].as_bool() == Some(true) && !matches!(s(c, "state"), "" | "idle") {
+        ("active", "Working")
+    } else if running {
+        ("todo", "Idle")
+    } else {
+        ("todo", "Stopped")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+/** A worktree or chat as a sub-quest, in the words of its chat's state. */
+fn sub(id: &str, title: &str, state: &str, label: &str, ts: f64, path: &str, chat: &str, repo: &str, kind: &str) -> Value {
+    let ago = short_date(ts);
+    let line = match label {
+        "Your call" => "Waiting for your answer.".to_string(),
+        "Working" => "We're on it.".to_string(),
+        "Idle" => format!("Quiet since {ago}."),
+        "Stopped" => format!("Stopped on {ago}. Click to pick it back up."),
+        _ => "No chat yet. Click to start one.".to_string(),
+    };
+    json!({ "id": id, "title": humanize(title), "state": state, "line": line, "path": path, "chat": chat, "repo": repo, "sub": kind })
+}
+
+/** A worktree as a sub-quest: titled by its branch, in the state of its liveliest chat. */
+fn wt_sub(w: &Value, dirs: &Dirs, strip: &str) -> Value {
+    let path = s(w, "path");
+    let chats = dirs.get(path).cloned().unwrap_or_default();
+    let best = chats.iter().map(chat_state).min_by_key(|(st, _)| match *st { "yours" => 0, "active" => 1, _ => 2 });
+    let (state, label) = match best {
+        Some(("todo", "Stopped")) | None if chats.iter().all(|c| s(c, "status") != "running") => ("todo", if chats.is_empty() { "No chat yet" } else { "Stopped" }),
+        Some(b) => b,
+        None => ("todo", "No chat yet"),
+    };
+    let branch = s(w, "branch");
+    let tail = branch.strip_prefix("tj/").unwrap_or(branch);
+    let tail = tail.strip_prefix(strip).and_then(|x| x.strip_prefix(['/', '-'])).unwrap_or(tail);
+    let title = tail.replace(['-', '_', '/'], " ");
+    let chat = chats.first().map(|c| s(c, "id")).unwrap_or("");
+    sub(s(w, "id"), &title, state, label, w["age"].as_f64().unwrap_or(0.0), path, chat, s(w, "repo"), "worktree")
+}
+
+fn chat_sub(c: &Value) -> Value {
+    let (state, label) = chat_state(c);
+    sub(&format!("chat:{}", s(c, "id")), s(c, "name"), state, label, c["last_activity"].as_f64().unwrap_or(0.0), s(c, "dir"), s(c, "id"), s(c, "repo"), "chat")
+}
+
+/** A section's main chat: the one New quest named for it, else the newest in its worktrees. */
+fn section_chat(name: &str, subs: &[Value], dirs: &Dirs) -> String {
+    let main = format!("Main · {name}");
+    let mut chats: Vec<&Value> = subs.iter().filter_map(|o| dirs.get(s(o, "path"))).flatten().collect();
+    chats.sort_by(|a, b| b["last_activity"].as_f64().unwrap_or(0.0).total_cmp(&a["last_activity"].as_f64().unwrap_or(0.0)));
+    chats.iter().find(|c| s(c, "name") == main).or(chats.first()).map(|c| s(c, "id").to_string()).unwrap_or_default()
+}
+
+/** One quest from sub-quests, with any branched-off sub-quest split into its own quest. */
+fn push_group(out: &mut Vec<Value>, id: &str, name: &str, legs: &[&Value], subs: Vec<Value>, over: Value, c: &Ctx, branches: &Value) {
+    let (branched, own): (Vec<Value>, Vec<Value>) = subs.into_iter().partition(|o| branches[s(o, "id")].as_str() == Some(id));
+    out.push(quest(id, name, id, legs, c, None, &own, over.clone(), None));
+    for o in branched {
+        let qid = format!("branch:{}", s(&o, "id"));
+        let mut ov = over.clone();
+        ov["kind"] = json!("side");
+        ov.as_object_mut().map(|m| m.remove("name"));
+        ov["main_chat"] = json!(s(&o, "chat"));
+        ov["main_dir"] = json!(s(&o, "path"));
+        out.push(quest(&qid, s(&o, "title"), id, &[], c, Some(name), &[o.clone()], ov, None));
+    }
+}
+
+/** Sections that are not features, loose worktrees and loose chats, as quests; plus each feature's extra worktrees. */
+fn work_quests(ctx: &Value, c: &Ctx, branches: &Value, quests: &mut Vec<Value>, feature_extra: &mut std::collections::HashMap<String, Vec<Value>>) {
+    let features = ctx["factory"]["features"].as_array().cloned().unwrap_or_default();
+    let legs = ctx["factory"]["legs"].as_array().cloned().unwrap_or_default();
+    let claimed: Vec<&str> = legs.iter().map(|l| s(l, "worktree_path")).filter(|p| !p.is_empty()).collect();
+    let orch = |w: &Value| s(w, "branch").ends_with("-orchestrator");
+    let members = &ctx["state"]["quest_member_of"];
+    let mut in_sections: Vec<String> = vec![];
+    let mut groups: Vec<(String, String, Vec<Value>)> = vec![];
+    for sec in ctx["sections"].as_array().into_iter().flatten() {
+        let name = s(sec, "name");
+        let items: Vec<&Value> = sec["items"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
+        in_sections.extend(items.iter().map(|w| s(w, "path").to_string()));
+        let subs: Vec<Value> = items.iter().filter(|w| !orch(w) && !claimed.contains(&s(w, "path"))).map(|w| wt_sub(w, c.dirs, &slug(name))).collect();
+        let feat = features.iter().find(|f| s(f, "section_id") == s(sec, "id") || s(f, "name").eq_ignore_ascii_case(name));
+        match feat {
+            Some(f) => feature_extra.entry(s(f, "id").to_string()).or_default().extend(subs),
+            None => match groups.iter_mut().find(|g| g.1.eq_ignore_ascii_case(name)) {
+                Some(g) => g.2.extend(subs),
+                None => groups.push((format!("section:{}", s(sec, "id")), name.to_string(), subs)),
+            },
+        }
+    }
+    let wts: Vec<Value> = ctx["worktrees"].as_array().cloned().unwrap_or_default();
+    let worktree_paths: Vec<&str> = wts.iter().filter(|w| w["is_primary"].as_bool() != Some(true)).map(|w| s(w, "path")).collect();
+    let mut loose_chats: Vec<Value> = vec![];
+    for chats in c.dirs.values() {
+        for ch in chats {
+            let scope = s(ch, "scope");
+            let scoped = scope.starts_with("feature:") || scope.starts_with("leg:");
+            let dir = s(ch, "dir");
+            if s(ch, "status") != "running" || scoped || !ch["feature"].is_null() || worktree_paths.contains(&dir) || claimed.contains(&dir) {
+                continue;
+            }
+            match members[format!("chat:{}", s(ch, "id"))].as_str().and_then(|n| groups.iter_mut().find(|g| g.1 == n)) {
+                Some(g) => g.2.push(chat_sub(ch)),
+                None => loose_chats.push(ch.clone()),
+            }
+        }
+    }
+    for (id, name, subs) in groups {
+        let main = c.main_chats[&id].as_str().map(str::to_string).unwrap_or_else(|| section_chat(&name, &subs, c.dirs));
+        let dir = subs.first().map(|o| s(o, "path").to_string()).unwrap_or_default();
+        let over = json!({ "source": "section", "kind": "main", "main_chat": main, "main_dir": dir, "name": name });
+        push_group(quests, &id, &name, &[], subs, over, c, branches);
+    }
+    for w in &wts {
+        let path = s(w, "path");
+        if w["is_primary"].as_bool() == Some(true) || orch(w) || in_sections.iter().any(|p| p == path) || claimed.contains(&path) {
+            continue;
+        }
+        let chats = c.dirs.get(path).cloned().unwrap_or_default();
+        let subs: Vec<Value> = chats.iter().map(|ch| chat_sub(ch)).collect();
+        let name = chats.first().map(|ch| s(ch, "name").to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| s(w, "branch").replace("tj/", ""));
+        let mut over = json!({ "source": "worktree", "kind": "side", "main_chat": chats.first().map(|ch| s(ch, "id")).unwrap_or(""), "main_dir": path, "repo": s(w, "repo"),
+                           "what": format!("A worktree in {}.", s(w, "repo")) });
+        if chats.is_empty() {
+            over["status"] = json!("No chat yet.");
+            over["next_list"] = json!(["Open its chat to get going."]);
+            over["next_items"] = json!([untitled("Open its chat to get going.".to_string())]);
+        }
+        push_group(quests, s(w, "id"), &name, &[], subs, over, c, branches);
+    }
+    loose_chats.sort_by(|a, b| b["last_activity"].as_f64().unwrap_or(0.0).total_cmp(&a["last_activity"].as_f64().unwrap_or(0.0)));
+    for ch in loose_chats {
+        let meta = s(&ch, "scope") == "*";
+        let where_ = if s(&ch, "repo").is_empty() { s(&ch, "dir").rsplit('/').next().unwrap_or("").to_string() } else { s(&ch, "repo").to_string() };
+        let name = if meta {
+            "Meta Main".to_string()
+        } else if s(&ch, "name").trim().is_empty() {
+            format!("Untitled chat in {where_}")
+        } else {
+            s(&ch, "name").to_string()
+        };
+        let over = json!({ "source": "chat", "kind": if meta { "main" } else { "side" }, "main_chat": s(&ch, "id"), "main_dir": s(&ch, "dir"), "repo": s(&ch, "repo"),
+                           "what": if meta { "One chat for every quest.".to_string() } else { format!("A chat in {where_}.") } });
+        quests.push(quest(&format!("chat:{}", s(&ch, "id")), &name, "", &[], c, None, &[chat_sub(&ch)], over, None));
+    }
+}
+
+
+thread_local! {
+    static SRC: std::cell::RefCell<std::collections::HashMap<String, Value>> = Default::default();
+    static SUB_STARTED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/** What the open and add actions need to know about a quest. */
+fn source_of(q: &Value, ctx: &Value) -> Value {
+    let first = q["objectives"].as_array().and_then(|a| a.iter().find(|o| !s(o, "path").is_empty())).cloned().unwrap_or(Value::Null);
+    let pick = |opts: &[&str]| opts.iter().find(|x| !x.is_empty()).unwrap_or(&"").to_string();
+    let path = pick(&[s(q, "main_dir"), s(&first, "path")]);
+    let host = if path.is_empty() { default_host(ctx) } else { host_of(&path).to_string() };
+    json!({ "source": q["source"], "is_main": q["is_main"], "name": if matches!(s(q, "source"), "worktree" | "chat") { &q["name"] } else { &q["raw_name"] }, "main_chat": q["main_chat"], "main_dir": path,
+            "repo": pick(&[s(q, "repo"), s(&first, "repo"), &default_repo(ctx)]), "host": host })
+}
+
+fn default_repo(ctx: &Value) -> String {
+    ctx["settings"]["worktree"]["default_repo"].as_str().unwrap_or("redo").to_string()
+}
+
+fn default_host(ctx: &Value) -> String {
+    ctx["settings"]["worktree"]["default_host"].as_str().or(ctx["app"]["default_host"].as_str()).unwrap_or("box").to_string()
+}
+
+/** A new worktree for a sub-quest, moved into the quest's section, with a chat started in it. */
+fn start_sub(section: &str, quest: &str, name: &str, repo: &str, host: &str) {
+    let leaf = format!("{}-{}", slug(quest), slug(name)).trim_matches('-').chars().take(48).collect::<String>();
+    ab::run(json!({ "do": "worktree.new", "repo": repo, "host": host, "branch": format!("tj/{leaf}"), "name": leaf, "select": false,
+        "then": [
+            { "do": "section.assign", "path": "{{ .path }}", "section": section },
+            { "do": "chat.new", "dir": "{{ .path }}", "name": name },
+        ] }));
+}
+
+/** A sub-quest asked for on a quest that had no section yet starts once that section shows up. A loose
+worktree or chat is a new quest from then on, so what TJ set on the old one moves to it. */
+fn run_pending_sub(ctx: &Value) {
+    let p = &ctx["state"]["quest_pending_sub"];
+    let (name, from) = (s(p, "quest"), s(p, "from"));
+    if name.is_empty() {
+        return;
+    }
+    let Some(sec) = ctx["sections"].as_array().and_then(|a| a.iter().find(|x| s(x, "name").eq_ignore_ascii_case(name))) else { return };
+    let key = format!("{name}/{}", s(p, "sub"));
+    if SUB_STARTED.with(|v| v.borrow().contains(&key)) {
+        return;
+    }
+    SUB_STARTED.with(|v| v.borrow_mut().push(key));
+    if !from.is_empty() {
+        let to = format!("section:{}", s(sec, "id"));
+        for key in ["quest_tracked", "quest_order"] {
+            let v = ids(&ctx["state"][key]);
+            if v.iter().any(|x| x == from) {
+                ab::set(key, v.iter().map(|x| if x == from { to.clone() } else { x.clone() }).collect::<Vec<_>>());
+            }
+        }
+        for (key, value) in [("quest_kind", ctx["state"]["quest_kind"][from].clone()), ("quest_main", p["main_chat"].clone())] {
+            if value.as_str().is_some_and(|x| !x.is_empty()) {
+                let mut m = ctx["state"][key].as_object().cloned().unwrap_or_default();
+                m.insert(to.clone(), value);
+                ab::set(key, Value::Object(m));
+            }
+        }
+        if s(&ctx["state"], "questlog_open") == from {
+            ab::set("questlog_open", to);
+        }
+    }
+    start_sub(s(sec, "id"), name, s(p, "sub"), s(p, "repo"), s(p, "host"));
+    ab::set("quest_pending_sub", Value::Null);
+}
+
+fn feature_section(fid: &str, ctx: &Value) -> Option<String> {
+    let f = ctx["factory"]["features"].as_array()?.iter().find(|f| s(f, "id") == fid)?.clone();
+    ctx["sections"].as_array()?.iter()
+        .find(|x| s(x, "id") == s(&f, "section_id") || s(x, "name").eq_ignore_ascii_case(s(&f, "name")))
+        .map(|x| s(x, "id").to_string())
+}
+
+fn publish(ctx: &Value) {
+    let state = &ctx["state"];
+    let tracked = ids(&state["quest_tracked"]);
+    let open = s(state, "questlog_open").to_string();
+    let branches = state["quest_branches"].clone();
+    let features = ctx["factory"]["features"].as_array().cloned().unwrap_or_default();
+    let legs = ctx["factory"]["legs"].as_array().cloned().unwrap_or_default();
+    let need_legs: Vec<String> = ctx["factory"]["needs"]
+        .as_array()
+        .map(|a| a.iter().filter(|n| n["resolved_at"].is_null()).map(|n| s(n, "leg_id").to_string()).collect())
+        .unwrap_or_default();
+    let order = ids(&ctx["factory"]["feature_order"]);
+    let dirs = chat_dirs(ctx);
+    let cards: ab::serde_json::Map<String, Value> = features.iter().map(|f| (s(f, "id").to_string(), f["quest_card"].clone())).collect();
+    let c = Ctx {
+        dirs: &dirs,
+        main_chats: &state["quest_main"],
+        need_legs: &need_legs,
+        tracked: &tracked,
+        kinds: &state["quest_kind"],
+        cards: &Value::Object(cards),
+        now: ctx["now"].as_f64().unwrap_or(0.0),
+    };
+    let mut feature_extra: std::collections::HashMap<String, Vec<Value>> = Default::default();
+    let mut others: Vec<Value> = vec![];
+    work_quests(ctx, &c, &branches, &mut others, &mut feature_extra);
+
+    let mut sorted = features.clone();
+    sorted.sort_by_key(|f| order.iter().position(|o| o == s(f, "id")).unwrap_or(usize::MAX));
+    let mut quests: Vec<Value> = Vec::new();
+    for f in &sorted {
+        let fid = s(f, "id");
+        let is_branched = |l: &Value| branches[s(l, "id")].as_str() == Some(fid);
+        let own: Vec<&Value> = legs.iter().filter(|l| s(l, "feature_id") == fid && !is_branched(l)).collect();
+        let extra = feature_extra.remove(fid).unwrap_or_default();
+        let (bx, ex): (Vec<Value>, Vec<Value>) = extra.into_iter().partition(|o| branches[s(o, "id")].as_str() == Some(fid));
+        quests.push(quest(fid, s(f, "name"), fid, &own, &c, None, &ex, json!({}), Some(f)));
+        for l in legs.iter().filter(|l| s(l, "feature_id") == fid && is_branched(l)) {
+            let qid = format!("branch:{}", s(l, "id"));
+            quests.push(quest(&qid, &cap(s(l, "title")), fid, &[l], &c, Some(s(f, "name")), &[], json!({}), None));
+        }
+        for o in bx {
+            let qid = format!("branch:{}", s(&o, "id"));
+            let ov = json!({ "kind": "side", "source": "worktree", "main_chat": s(&o, "chat"), "main_dir": s(&o, "path") });
+            quests.push(quest(&qid, s(&o, "title"), fid, &[], &c, Some(s(f, "name")), &[o.clone()], ov, None));
+        }
+    }
+    quests.extend(others);
+    let pending = ids(&state["quest_pending_track"]);
+    if !pending.is_empty() {
+        let mut t = tracked.clone();
+        let mut left = pending.clone();
+        for q in quests.iter_mut() {
+            if let Some(i) = left.iter().position(|n| n.eq_ignore_ascii_case(s(q, "raw_name"))) {
+                left.remove(i);
+                t.push(s(q, "id").to_string());
+                q["tracked"] = json!(true);
+            }
+        }
+        if left.len() != pending.len() {
+            ab::set("quest_tracked", t);
+            ab::set("quest_pending_track", left);
+        }
+    }
+    run_pending_sub(ctx);
+    SRC.with(|m| {
+        *m.borrow_mut() = quests.iter().map(|q| (s(q, "id").to_string(), source_of(q, ctx))).collect();
+    });
+    let local = ids(&state["quest_order"]);
+    if !local.is_empty() {
+        quests.sort_by_key(|q| local.iter().position(|o| o == s(q, "id")).unwrap_or(usize::MAX));
+    }
+    ORDER.with(|o| *o.borrow_mut() = quests.iter().map(|q| (s(q, "id").to_string(), format!("{}/{}", tab_of(q), q["is_main"]))).collect());
+
+    let tab = match s(state, "questlog_tab") {
+        t @ ("tracking" | "untracked" | "completed") => t,
+        _ if quests.iter().any(|q| tab_of(q) == "tracking") => "tracking",
+        _ => "untracked",
+    };
+    let (mains, sides): (Vec<&Value>, Vec<&Value>) = quests.iter().filter(|q| tab_of(q) == tab).partition(|q| q["is_main"].as_bool() == Some(true));
+    let current = quests.iter().find(|q| !open.is_empty() && s(q, "id") == open);
+    ab::data(
+        "questlog",
+        json!({
+            "has_data": !quests.is_empty(),
+            "tab": tab,
+            "mains": mains,
+            "sides": sides,
+            "empty": mains.is_empty() && sides.is_empty(),
+            "empty_text": match tab {
+                "tracking" => "Nothing tracked. Right-click a quest and choose Track.",
+                "completed" => "No completed quests yet.",
+                _ => "Every open quest is tracked.",
+            },
+            "quest": current,
+            "is_open": current.is_some(),
+        }),
+    );
+}
+
+thread_local! {
+    /** Every quest's id in order, each with the list it shows in (its tab, and main story or sidequests). */
+    static ORDER: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn toggle_in(key: &str, id: &str, ctx: &Value) {
+    let mut v = ids(&ctx["state"][key]);
+    if let Some(i) = v.iter().position(|x| x == id) {
+        v.remove(i);
+    } else {
+        v.push(id.to_string());
+    }
+    ab::set(key, v);
+}
+
+fn main_feature(id: &str, ctx: &Value) -> String {
+    match id.strip_prefix("branch:") {
+        Some(leg) => ctx["factory"]["legs"].as_array().and_then(|a| a.iter().find(|l| s(l, "id") == leg)).map(|l| s(l, "feature_id").to_string()).unwrap_or_default(),
+        None => id.to_string(),
+    }
+}
+
+fn init() {
+    ab::on("start", |_, ctx| {
+        ab::patch(json!({ "id": "theme", "set": ctx["settings"]["quest_journal"]["theme"] }));
+        publish(&ctx);
+    });
+    ab::on("model", |_, ctx| publish(&ctx));
+    // Going to another chat puts the quest page away, so it never covers what TJ just opened.
+    ab::on("select", |_, ctx| {
+        if ctx["state"]["quest_pane_open"].as_bool() == Some(true) {
+            ab::set("quest_pane_open", false);
+        }
+    });
+
+    ab::action("questlog.tab", |args, _| {
+        if let Some(t) = args["tab"].as_str() {
+            ab::set("questlog_tab", t);
+        }
+        publish(&ab::context());
+    });
+    // Opens the quest's main chat, or with `page_only` its page over the chat pane.
+    ab::action("questlog.open", |args, ctx| {
+        let id = args["id"].as_str().unwrap_or("").to_string();
+        let page_only = args["page_only"].as_bool() == Some(true);
+        ab::set("questlog_open", id.as_str());
+        ab::set("quest_pane_open", page_only);
+        let src = SRC.with(|m| m.borrow().get(&id).cloned()).unwrap_or(Value::Null);
+        if !page_only && !src.is_null() && s(&src, "source") != "feature" {
+            if !s(&src, "main_chat").is_empty() {
+                let ch = s(&src, "main_chat");
+                ab::run(json!([{ "do": "chat.open", "chat": ch }, { "do": "chat.show", "chat": ch }]));
+            } else if !s(&src, "main_dir").is_empty() {
+                ab::run(json!({ "do": "chat.new", "dir": s(&src, "main_dir"), "name": format!("Main · {}", s(&src, "name")) }));
+            }
+        } else if !page_only {
+            let fid = main_feature(&id, &ctx);
+            let name = ctx["factory"]["features"].as_array().and_then(|a| a.iter().find(|f| s(f, "id") == fid)).map(|f| s(f, "name").to_string()).unwrap_or_default();
+            if !fid.is_empty() {
+                ab::run(json!({ "do": "factory.open_main", "feature": fid, "name": name }));
+            }
+        }
+        publish(&ab::context());
+    });
+    ab::action("questlog.track", |args, ctx| {
+        let Some(id) = args["id"].as_str().or_else(|| args["dragged"].as_str()) else { return };
+        match args["set"].as_bool() {
+            Some(want) => {
+                let mut v = ids(&ctx["state"]["quest_tracked"]);
+                v.retain(|x| x != id);
+                if want {
+                    v.push(id.to_string());
+                }
+                ab::set("quest_tracked", v);
+            }
+            None => toggle_in("quest_tracked", id, &ctx),
+        }
+        publish(&ab::context());
+    });
+    ab::action("questlog.kind", |args, ctx| {
+        let Some(id) = args["id"].as_str() else { return };
+        let mut kinds = ctx["state"]["quest_kind"].as_object().cloned().unwrap_or_default();
+        let is_main = SRC.with(|m| m.borrow().get(id).is_some_and(|q| q["is_main"].as_bool() == Some(true)));
+        let want = args["kind"].as_str().unwrap_or(if is_main { "side" } else { "main" });
+        kinds.insert(id.to_string(), json!(want));
+        ab::set("quest_kind", Value::Object(kinds));
+        publish(&ab::context());
+    });
+    // Branches an objective (leg) into its own quest; `merge` puts it back.
+    ab::action("questlog.branch", |args, ctx| {
+        let Some(leg) = args["leg"].as_str() else { return };
+        let mut br = ctx["state"]["quest_branches"].as_object().cloned().unwrap_or_default();
+        if args["merge"].as_bool() == Some(true) {
+            br.remove(leg);
+            ab::set("questlog_open", args["parent"].as_str().unwrap_or(""));
+        } else {
+            let parent = args["parent"].as_str().filter(|p| !p.is_empty()).map(str::to_string).unwrap_or_else(|| main_feature(&format!("branch:{leg}"), &ctx));
+            br.insert(leg.to_string(), json!(parent));
+            let qid = format!("branch:{leg}");
+            let mut t = ids(&ctx["state"]["quest_tracked"]);
+            if !t.contains(&qid) && t.contains(&parent) {
+                t.push(qid.clone());
+                ab::set("quest_tracked", t);
+            }
+            ab::set("questlog_open", qid.as_str());
+        }
+        ab::set("quest_branches", Value::Object(br));
+        publish(&ab::context());
+    });
+    // The order stays in this app's state: the factory's own order also drives the quest rail.
+    ab::action("questlog.move", |args, _| {
+        let Some(id) = args["dragged"].as_str().or_else(|| args["id"].as_str()).map(str::to_string) else { return };
+        let mut order = ORDER.with(|o| o.borrow().clone());
+        let Some(from) = order.iter().position(|x| x.0 == id) else { return };
+        let moved = order.remove(from);
+        let at = if let Some(target) = args["target"].as_str() {
+            order.iter().position(|x| x.0 == target).map(|i| i + (args["zone"].as_str() == Some("after")) as usize)
+        } else if args["delta"].as_i64().unwrap_or(0) < 0 {
+            // Past the row above it in its own list: the ones between are in lists that aren't showing.
+            order[..from].iter().rposition(|x| x.1 == moved.1)
+        } else {
+            order[from..].iter().position(|x| x.1 == moved.1).map(|i| from + i + 1)
+        };
+        let Some(at) = at else { return };
+        order.insert(at, moved);
+        ab::set("quest_order", order.into_iter().map(|x| x.0).collect::<Vec<_>>());
+        publish(&ab::context());
+    });
+    // A sub-quest's chat; a worktree without one gets one, and a part being built shows its worktree.
+    ab::action("questlog.open_sub", |args, _| {
+        let (chat, path) = (s(&args, "chat"), s(&args, "path"));
+        if !chat.is_empty() {
+            ab::run(json!([{ "do": "chat.open", "chat": chat }, { "do": "chat.show", "chat": chat }]));
+        } else if path.is_empty() {
+            return;
+        } else if s(&args, "sub") == "worktree" {
+            ab::run(json!({ "do": "chat.new", "dir": path, "name": s(&args, "title") }));
+        } else {
+            ab::run(json!({ "do": "select", "worktree": path }));
+        }
+        ab::set("quest_pane_open", false);
+    });
+    // New quest: a section with that name, a worktree in it, and its main chat; it starts out tracked.
+    ab::action("questlog.new", |args, ctx| {
+        let name = args["name"].as_str().unwrap_or("").trim().to_string();
+        let leaf = slug(&name);
+        if leaf.is_empty() {
+            ab::notify("A quest needs a name with letters or numbers.");
+            return;
+        }
+        let repo = args["repo"].as_str().map(str::trim).filter(|r| !r.is_empty()).map(str::to_string).unwrap_or_else(|| default_repo(&ctx));
+        ab::run(json!({ "do": "worktree.new", "repo": repo, "host": default_host(&ctx), "branch": format!("tj/{leaf}"), "name": leaf, "select": false,
+            "then": [
+                { "do": "section.new", "name": name, "assign": "{{ .path }}" },
+                { "do": "chat.new", "dir": "{{ .path }}", "name": format!("Main · {name}") },
+            ] }));
+        let mut p = ids(&ctx["state"]["quest_pending_track"]);
+        p.push(name);
+        ab::set("quest_pending_track", p);
+        ab::set("questlog_tab", "tracking");
+        publish(&ab::context());
+    });
+    ab::action("questlog.add_sub", |args, ctx| {
+        let target = s(&ctx["state"], "quest_add_target").to_string();
+        let id = args["id"].as_str().unwrap_or(&target);
+        let name = s(&args, "name").trim();
+        let Some(src) = SRC.with(|m| m.borrow().get(id).cloned()) else { return };
+        if slug(name).is_empty() {
+            ab::notify("A sub-quest needs a name with letters or numbers.");
+            return;
+        }
+        let (repo, host, quest) = (s(&src, "repo"), s(&src, "host"), s(&src, "name"));
+        let feature = s(&src, "source") == "feature";
+        let section = if feature { feature_section(id, &ctx) } else { id.strip_prefix("section:").map(str::to_string) };
+        if let Some(sec) = section {
+            start_sub(&sec, quest, name, repo, host);
+            return;
+        }
+        let mut new = json!({ "do": "section.new", "name": quest, "host": host });
+        match s(&src, "source") {
+            "worktree" => new["assign"] = src["main_dir"].clone(),
+            "chat" => {
+                let mut m = ctx["state"]["quest_member_of"].as_object().cloned().unwrap_or_default();
+                m.insert(id.to_string(), json!(quest));
+                ab::set("quest_member_of", Value::Object(m));
+            }
+            _ => {}
+        }
+        ab::set("quest_pending_sub", json!({ "quest": quest, "sub": name, "repo": repo, "host": host,
+            "from": if feature { "" } else { id }, "main_chat": src["main_chat"] }));
+        ab::run(new);
+    });
+}

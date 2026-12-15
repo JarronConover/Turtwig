@@ -15,6 +15,7 @@ Commands:
   factory-orch status [FEATURE_ID]
 """
 import argparse
+import fcntl
 import json
 import os
 import subprocess
@@ -29,6 +30,11 @@ CHAT_BIN = BIN_DIR / "chat"
 INGEST_BIN = BIN_DIR / "factory-ingest"
 LEDGER_DIR = Path.home() / ".local/state/redo/ship-feature"
 ORCH_LOG_DIR = Path.home() / ".local/state/redo/factory-orch"
+# A pass is killed after PASS_SECS, so a wake that waited longer than that is not behind a healthy pass.
+PASS_SECS = 600
+LOCK_WAIT_SECS = 2 * PASS_SECS
+# Quest ids TJ has paused, one per line. Their agents don't start; --force runs one pass he asked for.
+PAUSE_FILE = Path.home() / ".local/state/redo/factory-paused"
 
 
 def load_json(path, default=None):
@@ -58,6 +64,13 @@ def factory_snapshot():
         return json.loads(r.stdout)
     except ValueError:
         return {"features": [], "legs": [], "needs": []}
+
+
+def paused_features():
+    try:
+        return set(PAUSE_FILE.read_text().split())
+    except OSError:
+        return set()
 
 
 def find_feature(snap, fid):
@@ -108,6 +121,22 @@ def build_wake_prompt(fid, feat, snap, reason, steer=None):
     return "\n".join(lines)
 
 
+def lock_passes(fid, wait=LOCK_WAIT_SECS):
+    """Wait until no other headless pass of this feature runs: two resumes of one session at once repeat each
+    other's work. The lock lasts until this process exits. After `wait` seconds the wake goes ahead anyway."""
+    ORCH_LOG_DIR.mkdir(parents=True, exist_ok=True)
+    f = open(ORCH_LOG_DIR / f"{fid}.lock", "a")
+    end = time.monotonic() + wait
+    while True:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return f
+        except BlockingIOError:
+            if time.monotonic() >= end:
+                return f
+            time.sleep(1)
+
+
 def cmd_wake(args, steer=None):
     snap = factory_snapshot()
     feat = find_feature(snap, args.feature)
@@ -122,6 +151,10 @@ def cmd_wake(args, steer=None):
 
     if getattr(args, "dry_run", False):
         print(json.dumps({"ok": True, "feature": args.feature, "orch_chat_id": cid, "orch_state": orch_state, "prompt": prompt}))
+        return 0
+
+    if args.feature in paused_features() and not getattr(args, "force", False):
+        print(json.dumps({"ok": False, "paused": True, "feature": args.feature, "reason": reason}))
         return 0
 
     ts = time.strftime("%H:%M")
@@ -141,8 +174,14 @@ def cmd_wake(args, steer=None):
             print(json.dumps({"ok": True, "mode": "live", "chat_id": cid}))
             return 0
 
-    # Dormant headless resumable pass: check if this Claude session already exists on disk.
-    ORCH_LOG_DIR.mkdir(parents=True, exist_ok=True)
+    # Dormant headless resumable pass, one at a time. The pass before may have changed the state: read it again.
+    _lock = lock_passes(args.feature)
+    snap = factory_snapshot()
+    feat = find_feature(snap, args.feature) or feat
+    prompt = build_wake_prompt(args.feature, feat, snap, reason, steer=steer)
+    ts = time.strftime("%H:%M")
+
+    # Check if this Claude session already exists on disk.
     log_file = ORCH_LOG_DIR / f"{args.feature}.log"
     claude = os.environ.get("CLAUDE_BIN") or "claude"
     has_session = any(Path.home().glob(f".claude/projects/*/{cid}.jsonl"))
@@ -157,7 +196,7 @@ def cmd_wake(args, steer=None):
     if not Path(cwd).exists():
         cwd = os.getcwd()
 
-    r = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=600)
+    r = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=PASS_SECS)
     out_text = (r.stdout or "").strip()
     summary = out_text.splitlines()[-1][:140] if out_text else f"rc={r.returncode}"
     with open(log_file, "a") as lf:
@@ -311,12 +350,14 @@ def main():
     wk.add_argument("feature")
     wk.add_argument("--reason", default="event wake")
     wk.add_argument("--dry-run", action="store_true")
+    wk.add_argument("--force", action="store_true", help="run even while paused")
 
     st = sub.add_parser("steer")
     st.add_argument("feature")
     st.add_argument("instruction")
     st.add_argument("--reason", default="Main Session steering")
     st.add_argument("--dry-run", action="store_true")
+    st.add_argument("--force", action="store_true", help="run even while paused")
 
     op = sub.add_parser("open")
     op.add_argument("feature")

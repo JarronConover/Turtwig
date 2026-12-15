@@ -71,7 +71,7 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("worktree.label", "{path, label?}: rename a worktree in the sidebar; a leading emoji becomes its icon (asks when label is missing)"),
     ("worktree.test_local", "{branch}: check the branch out on the Mac with the box's latest work"),
     ("prompt", "{title, placeholder?, value?, then}: ask for text; `then` runs with it as `.input`"),
-    ("form", "{title, fields: [{label, value?} | label], then}: ask for several values at once; `then` runs with them as `.inputs` (in order) and the first as `.input`"),
+    ("form", "{title, fields: [{label, value?} | label], button?, then}: ask for several values at once; `then` runs with them as `.inputs` (in order) and the first as `.input`"),
     ("palette.open", "the command palette (drawn by `views.palette` when settings define one: `.app.palette`)"),
     ("palette.move / palette.confirm / palette.close", "{by?} / {index?}: for a palette drawn by `views.palette`: move the highlight, run an entry (default the highlighted one), close it. What's typed is state `palette_query`"),
     ("steps.expand_all / steps.collapse_all", "{chat?}: open or close every step line in a chat's transcript"),
@@ -79,6 +79,7 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("ui.menu", "{id? | node?, item}: run an item of a node's right-click menu (node by exact id, else id or tooltip containing `node`; item by label, exact or containing)"),
     ("dialog.submit", "{values?: [..]}: fill the open dialog's fields in order (`.app.dialog`, values in inspect.json) and save it. With `views.dialog` in settings, text dialogs are drawn by it and each field is state `dialog_field:N`"),
     ("dialog.cancel", "close the open dialog without saving"),
+    ("app.open_url", "{url}: handle an `abox://` URL as if the system opened it in a.box (the `url` event; `abox://store/connect?...` connects to the store)"),
     ("palette.run", "{label | index}: run a command palette entry (label exact, else the first containing it) without opening the palette"),
     ("chat.answer", "{chat?, option: index | label | \"cancel\", question?}: answer a waiting chat's question card (its options are in `.chats[].waiting_on`), with its agent's `answer_key` / `cancel_keys`; on a card of several questions, picks for `question` (0-based; default the first unpicked), then sends every answer and `submit_keys` once each has one"),
     ("chat.jump_to_latest", "{chat?}: scroll to the newest message and keep following"),
@@ -95,11 +96,13 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("system.refresh", "{detail?: true}: ask every machine for its CPU, memory and disk now (detail: and its busiest programs) for `.system`"),
     ("dictation.cancel", "stop recording and drop what it heard"),
     ("composer.dictate", "{chat?}: start macOS dictation into a chat's message box (what Edit > Start Dictation does there)"),
+    ("composer.insert", "{chat?, text}: type text into a chat's message box at the caret, unsent (it stays a draft)"),
     ("composer.recall", "{chat?, by?: -1 | 1}: put an earlier message you sent back in the box (-1 older, 1 newer; past the newest empties it)"),
     ("focus", "{area: composer | terminal | none, chat?, path?}: put typing in a chat's message box or a terminal (the active tab at `path`, default the selected worktree's; one just asked for is waited for)"),
     ("chat.attach_clipboard", "{chat?}: attach the files or image on the clipboard to a chat"),
     ("<a script action>", "any name a script registers with ab.action(name, fn) works as an action everywhere"),
     ("inspect.refresh", "write inspect.json now (`abx state` asks first; otherwise it's written every `inspect.interval_ms`)"),
+    ("app.restart", "restart now into the newest build, saving unsent drafts first (what a pulled update otherwise waits for: `app.update_restart`)"),
     ("app.snapshot", "{path?, then?}: capture the window to path (default snapshot.png in the settings folder, for agents to look at); then `then` runs with `.path`, and the `app.snapshot_done` event fires"),
     ("drop.preview", "{key, zone: before|inside|after, kind?, value?}: show a drop target's indicator without dragging (for styling), as if `value` were being dragged; cleared by the next drag"),
     ("diff.refresh", "reload the selected worktree's diff now"),
@@ -644,10 +647,22 @@ impl Workspace {
                     .max_by_key(|c| (c.alive, c.last_activity.map(|t| (t * 1000.0) as i64).unwrap_or(0)))
                     .cloned();
 
+                // The feature's name, else the one the caller passed (a feature too new for the model), else its id.
+                let feat_name = feat.as_ref().map(|f| f.name.clone()).or_else(|| s("name").filter(|n| !n.is_empty())).unwrap_or_else(|| target.clone());
                 if let Some(c) = existing {
                     let id = c.id.clone();
                     self.closed.remove(&id);
                     self.opened.insert(id.clone());
+                    let want_name = format!("Main · {feat_name}");
+                    if !is_meta && feat_name != target && c.name == format!("Main · {target}") {
+                        self.mutate(
+                            Call::ChatRename { chat_id: id.clone(), name: want_name.clone() },
+                            crate::optimistic::Mutation::ChatRename { chat_id: id.clone(), name: want_name },
+                            true,
+                            15.0,
+                            cx,
+                        );
+                    }
                     if !c.alive {
                         self.mutate(
                             Call::ChatStart { chat_id: id.clone() },
@@ -683,7 +698,6 @@ impl Workspace {
 
                     // 2. Always place Main Session chats in the main checkout (`redo` primary) so full
                     // history is preserved and every feature/orchestrator/leg worktree can be deleted cleanly.
-                    let feat_name = feat.as_ref().map(|f| f.name.clone()).unwrap_or_else(|| target.clone());
                     let chat_name = if is_meta { "Meta Main".into() } else { format!("Main · {feat_name}") };
                     let prompt = if is_meta { "/main-session *".into() } else { format!("/main-session {target}") };
                     let saved_agent = self
@@ -1467,7 +1481,7 @@ impl Workspace {
                         o => (o.get("label").map(super::render::value_text).unwrap_or_default(), o.get("value").map(super::render::value_text).unwrap_or_default()),
                     }).collect())
                     .unwrap_or_default();
-                self.fields_dialog(&title, fields, window, cx, move |ws, vals, cx| {
+                self.fields_dialog_button(&title, fields, s("button"), window, cx, move |ws, vals, cx| {
                     let first = vals.first().cloned().unwrap_or_default();
                     let ctx = with(&ws.context(), vec![("inputs".into(), to_val(&json!(vals))), ("input".into(), to_val(&Value::String(first)))]);
                     let resolved = ws.exprs.resolve_action(&then, &ctx);
@@ -1861,7 +1875,12 @@ impl Workspace {
             }
             "open" => {
                 if let Some(u) = s("url") {
-                    cx.open_url(&u);
+                    open_web(&u, cx);
+                }
+            }
+            "app.open_url" => {
+                if let Some(u) = s("url") {
+                    self.open_system_url(&u, window, cx);
                 }
             }
             "shell" => {
@@ -2002,6 +2021,7 @@ impl Workspace {
                 window.activate_window();
             }
             "app.quit" => cx.quit(),
+            "app.restart" => self.restart_into_update(cx),
             "chat.show" => {
                 if let Some(id) = chat() {
                     self.show_chat(&id, window, cx);
@@ -2058,6 +2078,12 @@ impl Workspace {
             "spelling.learn" | "spelling.ignore" => {
                 if let Some(word) = s("word").filter(|w| !w.is_empty()) {
                     self.spelling_accept(&word, name == "spelling.learn", cx);
+                }
+            }
+            "composer.insert" => {
+                if let Some(c) = chat().and_then(|id| self.composers.get(&id).cloned()) {
+                    let text = a.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+                    c.update(cx, |s, cx| s.insert(text, window, cx));
                 }
             }
             "composer.recall" => {
@@ -2177,4 +2203,17 @@ fn free_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
         _ => (name, String::new()),
     };
     (2..).map(|n| dir.join(format!("{stem} {n}{ext}"))).find(|p| !p.exists()).unwrap_or(first)
+}
+
+/** Opens a web page; `AGENT_BOX_BROWSER` (a command given the URL) replaces the system browser, so a test
+instance can send pages to a headless browser instead of the person's screen. */
+fn open_web(url: &str, cx: &mut App) {
+    match std::env::var("AGENT_BOX_BROWSER").ok().filter(|b| !b.trim().is_empty()) {
+        Some(cmd) => {
+            if let Ok(mut child) = std::process::Command::new("/bin/sh").arg("-c").arg(format!("{cmd} \"$1\"")).arg("sh").arg(url).spawn() {
+                std::thread::spawn(move || child.wait());
+            }
+        }
+        None => cx.open_url(url),
+    }
 }

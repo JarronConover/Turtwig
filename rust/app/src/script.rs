@@ -1025,7 +1025,8 @@ fn init() {
         let mut inline = Map::new();
         inline.insert("hello.rs".into(), json!(source));
         let mut s = Scripts::load(&inline, options.clone(), 1).unwrap();
-        let (b, o) = s.take_builds().pop().expect("a build");
+        // This machine's own scripts folder is loaded too.
+        let (b, o) = s.take_builds().into_iter().find(|(b, _)| b.name == "hello.rs").expect("a build");
         let wasm = build(&b, &o).expect("it compiles");
         let out = s.built("hello.rs", Ok(wasm), Ctx::text("{}"));
         let key = json!({"type": "key", "key": {"key": "cmd-shift-g", "do": {"do": "greet"}}});
@@ -1047,11 +1048,9 @@ fn init() {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /** Compiles `scripts/quest_rail.rs` to Wasm and verifies live start/select/resolve/refresh delivery. */
-    #[test]
-    #[ignore]
-    fn quest_rail_script_builds_and_publishes_live_data() {
-        let dir = std::env::temp_dir().join(format!("abx-quest-rail-{}", std::process::id()));
+    /** One of the app's own scripts, compiled to Wasm and loaded. */
+    fn load_bundled(name: &str, source: &str, ctx: &Ctx) -> (Scripts, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("abx-{name}-{}", std::process::id()));
         let home = std::env::var("HOME").unwrap_or_default();
         let options = Options {
             build_dir: dir.clone(),
@@ -1060,17 +1059,29 @@ fn init() {
             time_limit_ms: 500,
             path: format!("{home}/.cargo/bin:/usr/bin:/bin"),
         };
-        let mut inline = Map::new();
-        inline.insert("quest_rail.rs".into(), json!(include_str!("../../../scripts/quest_rail.rs")));
-        let mut s = Scripts::load(&inline, options.clone(), 1).unwrap();
-        let (b, o) = s
-            .take_builds()
-            .into_iter()
-            .find(|(b, _)| b.name == "quest_rail.rs")
-            .expect("quest_rail build");
-        let wasm = build(&b, &o).expect("quest_rail.rs compiles to wasm");
-        let _ = s.built("quest_rail.rs", Ok(wasm), Ctx::text("{}"));
+        let mut s = Scripts::load(&[(name.to_string(), json!(source))].into_iter().collect(), options, 1).unwrap();
+        let (b, o) = s.take_builds().into_iter().find(|(b, _)| b.name == name).expect("a build");
+        let wasm = build(&b, &o).expect("compiles to wasm");
+        let _ = s.built(name, Ok(wasm), ctx.clone());
         assert!(s.errors.is_empty(), "{:?}", s.errors);
+        (s, dir)
+    }
+
+    /** Compiles the built-in `scripts/store_orders.rs` to Wasm. */
+    #[test]
+    #[ignore]
+    fn store_orders_script_builds() {
+        let (s, dir) = load_bundled("store_orders.rs", include_str!("../../../scripts/store_orders.rs"), &Ctx::text("{}"));
+        assert!(s.has_action("store.poll"));
+        assert!(s.has_action("store.undo"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /** Compiles `scripts/quest_rail.rs` to Wasm and verifies live start/select/resolve/refresh delivery. */
+    #[test]
+    #[ignore]
+    fn quest_rail_script_builds_and_publishes_live_data() {
+        let (mut s, dir) = load_bundled("quest_rail.rs", include_str!("../../../scripts/quest_rail.rs"), &Ctx::text("{}"));
         assert!(s.has_action("quest.resolve_need"));
         assert!(s.has_action("quest.refresh"));
         assert!(s.has_action("quest.discuss_need"));
@@ -1111,6 +1122,89 @@ fn init() {
             ctx_str,
         );
         assert!(res_out.iter().any(|m| m["action"]["do"] == "factory.resolve_need"), "{res_out:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /** New quest and Add a sub-quest through the real script: what they ask the app to do, and what carries over. */
+    #[test]
+    #[ignore]
+    fn quest_log_script_adds_quests_and_sub_quests() {
+        let base = json!({
+            "now": 1797318000.0,
+            "settings": { "quest_journal": { "theme": {} }, "worktree": { "default_repo": "redo" } },
+            "app": { "default_host": "box" },
+            "state": {},
+            "chats": [
+                { "id": "loose", "name": "Ideas", "dir": "/r/redo", "repo": "redo", "status": "running", "last_activity": 5.0 },
+                { "id": "w1", "name": "Fix-it", "dir": "/wt/a", "repo": "agent-box", "status": "running", "last_activity": 4.0 },
+            ],
+            "worktrees": [{ "id": "a", "path": "/wt/a", "branch": "tj/a", "repo": "agent-box" }],
+            "sections": [],
+            "factory": { "features": [
+                { "id": "F-1", "name": "Past answers", "quest": { "at": 1.0, "status": "You need to pick one.", "yours": true, "next": "Pick one." } },
+                { "id": "F-2", "name": "Later" },
+            ], "legs": [{ "id": "L-1", "feature_id": "F-1", "title": "Search", "phase": "building", "phase_since": 1.0, "worktree_path": "/wt/l1", "repo": "redo" }], "needs": [] },
+        });
+        let ctx = |v: &Value| Ctx::text(&v.to_string());
+        let (mut s, dir) = load_bundled("quest_log.rs", include_str!("../../../scripts/quest_log.rs"), &ctx(&base));
+        let actions = |out: &[Value]| -> Vec<Value> { out.iter().filter(|m| m["type"] == "do").flat_map(|m| m["action"].as_array().cloned().unwrap_or_else(|| vec![m["action"].clone()])).collect() };
+        let did = |out: &[Value], what: &str| actions(out).into_iter().find(|a| a["do"] == what);
+        let state_of = |out: &[Value], key: &str| actions(out).into_iter().rev().find(|a| a["do"] == "state.set" && a["key"] == key).map(|a| a["value"].clone());
+        let log = |out: &[Value]| out.iter().rev().find(|m| m["type"] == "data" && m["name"] == "questlog").expect("publishes").clone()["value"].clone();
+        let action = |name: &str, args: Value| json!({"type": "action", "name": name, "args": args});
+        let model = || json!({"type": "event", "name": "model"});
+
+        let out = s.deliver(json!({"type": "event", "name": "start"}), ctx(&base));
+        let v = log(&out);
+        assert_eq!(v["tab"], "untracked", "nothing is tracked yet, so the first look isn't an empty list");
+        assert_eq!(v["mains"][0]["status"], "You need to pick one.");
+        assert_eq!(v["mains"][0]["next_list"], json!(["Pick one."]));
+        assert_eq!(v["sides"].as_array().map(Vec::len), Some(2));
+
+        // New quest: a hyphenated name is still the one that gets tracked.
+        let out = s.deliver(action("questlog.new", json!({"name": "Re-do the app", "repo": ""})), ctx(&base));
+        let new = did(&out, "worktree.new").expect("a worktree");
+        assert_eq!((new["repo"].clone(), new["host"].clone(), new["branch"].clone()), (json!("redo"), json!("box"), json!("tj/re-do-the-app")));
+        let mut later = base.clone();
+        later["state"]["quest_pending_track"] = state_of(&out, "quest_pending_track").unwrap();
+        later["sections"] = json!([{ "id": "S1", "name": "Re-do the app", "items": [{ "id": "n", "path": "/wt/n", "branch": "tj/re-do-the-app", "repo": "redo" }] }]);
+        let out = s.deliver(model(), ctx(&later));
+        assert_eq!(state_of(&out, "quest_tracked"), Some(json!(["section:S1"])));
+
+        // A sub-quest on a quest that has a section starts right away, in that section.
+        let out = s.deliver(action("questlog.add_sub", json!({"id": "section:S1", "name": "Part two"})), ctx(&later));
+        assert_eq!(did(&out, "worktree.new").expect("a worktree")["then"][0]["section"], "S1");
+
+        // On a loose worktree it makes the section first; tracking and the main chat carry over to it.
+        let mut loose = base.clone();
+        loose["state"]["quest_tracked"] = json!(["a"]);
+        let out = s.deliver(action("questlog.add_sub", json!({"id": "a", "name": "Tests"})), ctx(&loose));
+        let sec = did(&out, "section.new").expect("a section");
+        assert_eq!((sec["name"].clone(), sec["assign"].clone()), (json!("Fix it"), json!("/wt/a")));
+        loose["state"]["quest_pending_sub"] = state_of(&out, "quest_pending_sub").unwrap();
+        loose["sections"] = json!([{ "id": "S2", "name": "Fix it", "items": [base["worktrees"][0].clone()] }]);
+        let out = s.deliver(model(), ctx(&loose));
+        let wt = did(&out, "worktree.new").expect("a worktree");
+        assert_eq!((wt["repo"].clone(), wt["then"][0]["section"].clone()), (json!("agent-box"), json!("S2")));
+        assert_eq!(state_of(&out, "quest_tracked"), Some(json!(["section:S2"])));
+        assert_eq!(state_of(&out, "quest_main").unwrap()["section:S2"], "w1");
+
+        // On a feature without a section, the section shows up as part of the feature and the sub-quest still starts.
+        let mut feature = base.clone();
+        let out = s.deliver(action("questlog.add_sub", json!({"id": "F-2", "name": "First part"})), ctx(&feature));
+        assert_eq!(did(&out, "section.new").expect("a section")["name"], "Later");
+        feature["state"]["quest_pending_sub"] = state_of(&out, "quest_pending_sub").unwrap();
+        feature["sections"] = json!([{ "id": "S3", "name": "Later", "items": [] }]);
+        let out = s.deliver(model(), ctx(&feature));
+        assert_eq!(did(&out, "worktree.new").expect("a worktree")["then"][0]["section"], "S3");
+
+        // Move up passes the row above in its own list; marking a sidequest flips it the first time.
+        s.deliver(model(), ctx(&base));
+        let out = s.deliver(action("questlog.move", json!({"id": "F-2", "delta": -1})), ctx(&base));
+        assert_eq!(state_of(&out, "quest_order").unwrap()[0], "F-2");
+        let out = s.deliver(action("questlog.kind", json!({"id": "a"})), ctx(&base));
+        assert_eq!(state_of(&out, "quest_kind"), Some(json!({"a": "main"})));
+        assert!(s.errors.is_empty(), "{:?}", s.errors);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

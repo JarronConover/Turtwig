@@ -58,8 +58,6 @@ name = "abox-exts"
 version = "0.1.0"
 dependencies = [
  "abox-ext",
- "abox-ext-oauth",
- "abox-ext-webview",
 ]
 
 [[package]]

@@ -91,6 +91,74 @@ class FactoryIngestTests(unittest.TestCase):
             self.assertEqual(by_leg["L-3"], "queued", "queued snapshot legs beyond plan must be synced")
             self.assertFalse(any(c[0] == "need-post" for c in calls), "active worker leg must not auto-post a need")
 
+    def test_sync_feature_mac_offline_waits_instead_of_parking(self):
+        with tempfile.TemporaryDirectory() as td:
+            ledger = Path(td)
+            (ledger / "F-7.feature.json").write_text(json.dumps({"name": "Mac", "engine": "v2"}))
+            (ledger / "F-7.snapshot.json").write_text(json.dumps({"parent": "F-7", "issues": [
+                {"id": "L-MAC", "title": "Mac leg", "status": "Todo"},
+                {"id": "L-BOX", "title": "Box leg", "status": "Todo"},
+            ]}))
+            status_rows = {
+                "L-MAC": {"leg": "L-MAC", "stage": "blocked (verify): host_exec to 'mac' timed out", "status": "Todo"},
+                "L-BOX": {"leg": "L-BOX", "stage": "parked: fix cap (3 sends)", "status": "Todo"},
+            }
+            labels_out = json.dumps([{"plan": [], "watch": {}}])
+            existing_legs = {
+                "L-MAC": {"id": "L-MAC", "phase": "verifying", "detail": "Mac snapshot run",
+                          "claim_owner": "pid:77@tj-MacBook-Pro", "claim_kind": "verify", "claim_at": time.time() - 5 * 3600},
+                "L-BOX": {"id": "L-BOX", "phase": "verifying", "detail": "cursor verifying"},
+            }
+            calls = []
+            with mock.patch.object(self.mod, "LEDGER_DIR", ledger), \
+                 mock.patch.object(self.mod, "SHIP_PY", ledger / "F-7.feature.json"), \
+                 mock.patch.object(self.mod, "load_status_rows", return_value=(status_rows, None)), \
+                 mock.patch.object(self.mod, "local_host_tag", return_value="box"), \
+                 mock.patch.object(self.mod.macstate, "local_host_tags", return_value={"box"}), \
+                 mock.patch.object(self.mod.macstate, "offline", return_value=True), \
+                 mock.patch.object(self.mod, "find_leg_worktree", return_value=None), \
+                 mock.patch.object(self.mod.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=labels_out, stderr="")), \
+                 mock.patch.object(self.mod, "factory_cmd", side_effect=lambda *a: calls.append(a)):
+                self.assertTrue(self.mod.leg_claim_alive(existing_legs["L-MAC"]), "an old Mac claim is paused, not dead")
+                legs = dict(self.mod.sync_feature("F-7", {}, existing_legs=existing_legs, open_needs=[]))
+            self.assertEqual(legs["L-MAC"], "verifying", "the Mac leg keeps its phase while the Mac is away")
+            mac_up = next(c for c in calls if c[0] == "upsert-leg" and c[1] == "L-MAC")
+            self.assertEqual(mac_up[mac_up.index("--detail") + 1], "Waiting for the Mac")
+            self.assertEqual(legs["L-BOX"], "needs_you", "box legs still park as before")
+            self.assertEqual([c[2] for c in calls if c[0] == "need-post"], ["L-BOX"], "no need is raised for the Mac leg")
+
+    def test_labels_timeout_keeps_last_state_and_heals_once_when_it_persists(self):
+        with tempfile.TemporaryDirectory() as td:
+            ledger = Path(td)
+            feats = {"F-1": {}, "F-2": {}}
+            for fid in feats:
+                (ledger / f"{fid}.snapshot.json").write_text(json.dumps({"parent": fid, "issues": []}))
+            snap = {"features": [], "needs": [],
+                    "legs": [{"id": "L-1", "feature_id": "F-1", "title": "One", "phase": "verifying"}]}
+            calls, spawned = [], []
+
+            def run(cmd, **kw):
+                if "labels" in cmd:
+                    raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+                return mock.Mock(returncode=0, stdout="/usr/bin/claude\n", stderr="")
+
+            with mock.patch.object(self.mod, "LEDGER_DIR", ledger), \
+                 mock.patch.object(self.mod, "SHIP_PY", ledger / "F-1.snapshot.json"), \
+                 mock.patch.object(self.mod, "STATE_FILE", ledger / "state.json"), \
+                 mock.patch.object(self.mod, "factory_snapshot", return_value=snap), \
+                 mock.patch.object(self.mod, "discover_v2_features", return_value=feats), \
+                 mock.patch.object(self.mod, "load_status_rows", return_value=({}, None)), \
+                 mock.patch.object(self.mod.subprocess, "run", side_effect=run), \
+                 mock.patch.object(self.mod.subprocess, "Popen", side_effect=lambda *a, **k: spawned.append(a)), \
+                 mock.patch.object(self.mod, "factory_cmd", side_effect=lambda *a: calls.append(a)):
+                for _ in range(self.mod.LABELS_TIMEOUTS_TO_HEAL - 1):
+                    active, _ = self.mod.run_pass()
+                    self.assertTrue(active, "a feature with a live leg keeps the fast cadence")
+                self.assertEqual(spawned, [], "a slow read is load, not a bug")
+                self.mod.run_pass()
+                self.assertEqual(len(spawned), 1, "one healer for the cause, not one per feature")
+            self.assertFalse(any(c[0] in ("upsert-leg", "need-post") for c in calls), "legs keep their last state")
+
     def test_heal_dead_claims_releases_and_marks_drift(self):
         snap = {
             "legs": [
@@ -378,6 +446,39 @@ class FactoryDetailAndBridgeTests(unittest.TestCase):
             self.assertEqual(m_rem.call_args[0][0], "mac")
 
 
+
+class QuestBriefTests(unittest.TestCase):
+    def test_card_says_paused_only_while_the_quest_is_listed(self):
+        mod = load_script("quest-brief")
+        with tempfile.TemporaryDirectory() as tmp:
+            mod.DESIGNS = mod.LEDGER = Path(tmp)
+            mod.PAUSE_FILE = Path(tmp) / "factory-paused"
+            f = {"id": "ade-store", "name": "ADE Store", "slug": "ade-store"}
+            before = mod.card(f)
+            mod.PAUSE_FILE.write_text("ade-store\na-room\n")
+            paused = mod.card(f)
+            self.assertTrue(paused["paused"])
+            self.assertNotIn("paused", mod.card({**f, "id": "ade"}))
+            self.assertNotEqual(paused["sig"], before["sig"])
+            mod.PAUSE_FILE.write_text("a-room\n")
+            self.assertEqual(mod.card(f), before)
+
+    def test_progress_never_slips_back_without_an_added_part(self):
+        progress = load_script("quest-brief").progress
+        leg = lambda i, phase, *past, detail="": {"id": i, "phase": phase, "detail": detail, "history": [{"phase": p} for p in past]}
+        first = progress([leg("a", "done"), leg("b", "ci")], None, 1000)
+        self.assertEqual((first["value"], first["added"]), (0.85, 0))
+        back = progress([leg("a", "done"), leg("b", "fixing", "ci")], first, 1100)
+        self.assertEqual(back["value"], 0.85)
+        grown = progress([leg("a", "done"), leg("b", "ci"), leg("c", "queued")], back, 1200)
+        self.assertEqual((grown["value"], grown["added"]), (0.567, 1))
+        self.assertEqual(progress([leg("a", "done"), leg("b", "ci"), leg("c", "queued")], grown, 1200 + 3 * 86400)["added"], 0)
+        live = progress([leg("a", "done"), leg("b", "deployed"), leg("x", "queued", detail="canceled")], first, 1300)
+        self.assertEqual(live["value"], 1.0)
+        self.assertLess(progress([leg("a", "done"), leg("b", "fixing")], live, 1400)["value"], 1.0)
+        self.assertLess(progress([leg(str(i), "done") for i in range(99)] + [leg("z", "deploying")], None, 1)["value"], 0.98)
+        self.assertEqual(progress([leg("a", "needs_you", "verifying", "drift")], None, 1)["value"], 0.5)
+        self.assertIsNone(progress([leg("x", "queued", detail="canceled")], None, 1))
 
 
 if __name__ == "__main__":

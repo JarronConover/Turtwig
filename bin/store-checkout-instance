@@ -1,0 +1,33 @@
+#!/usr/bin/env python3
+"""The only store-checkout commands a verify agent may run outside its sandbox: the test instance, piece sync, and
+abx against the before-instance (whose settings copy sits beside the run), in that instance's sandbox.
+usage: store-checkout-instance start [--before] | stop | sync-pieces | abx-before ABX_ARGS...
+         --repo R --settings-dir S --order O"""
+import os
+import re
+import sys
+
+ABX_OK = {"state", "layout", "do", "shot", "clickable", "click", "problems", "log"}
+argv = sys.argv[1:]
+if not argv or argv[0] not in ("start", "stop", "sync-pieces", "abx-before"):
+    sys.exit(__doc__)
+op, rest, top, sub, extra = argv[0], argv[1:], [], [], []
+while rest:
+    a = rest.pop(0)
+    if a in ("--repo", "--settings-dir") and rest:
+        top += [a, rest.pop(0)]
+    elif a == "--order" and rest:
+        sub += [a, rest.pop(0)]
+    elif a == "--before" and op == "start":
+        sub.append(a)
+    elif op == "abx-before":
+        extra.append(a)
+    else:
+        sys.exit(f"store-checkout-instance: unexpected argument {a!r}")
+here = os.path.dirname(os.path.realpath(__file__))
+if op == "abx-before":
+    order = sub[1] if len(sub) == 2 else ""
+    if not re.fullmatch(r"[0-9a-f-]{8,36}", order) or not extra or extra[0] not in ABX_OK:
+        sys.exit(f"store-checkout-instance abx-before: needs --order and one of {', '.join(sorted(ABX_OK))}")
+cmd = [op] if op in ("sync-pieces", "abx-before") else ["instance", op]
+os.execv(os.path.join(here, "store-checkout"), [os.path.join(here, "store-checkout"), *top, *cmd, *sub, *extra])

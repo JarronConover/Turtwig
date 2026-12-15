@@ -33,6 +33,7 @@
   },
 
   "theme": {
+    "id": "theme",
     // Token overrides while the window's appearance is light (`window.appearance` light, or system with macOS
     // light), merged over the tokens here key by key; null removes one. Empty: light keeps these colors.
     "light": {},
@@ -156,6 +157,7 @@
         { "type": "FactoryOrchDrawer", "id": "factory-orch-drawer" },
         { "type": "ChangesPanel", "id": "changes-panel", "if": ".state.changes_place == \"right\" and .selected.worktree", "region": true },
         { "type": "DesignerPanel", "id": "designer", "if": ".state.designer_open", "region": true },
+        { "type": "JournalPane", "id": "journal-pane" },
         { "type": "Confirm", "id": "confirm" },
         { "type": "Setup", "id": "setup" }
       ]
@@ -166,7 +168,7 @@
     "Sidebar": {
       "about": "The left column: projects, sections, worktree rows, footer buttons. Resizable (state.sidebar_width).",
       "type": "stack",
-      "style": { "width": "{{ .state.sidebar_width }}", "height": "full", "shrink": 0, "background": "@window" },
+      "style": { "width": "{{ if .settings.quest_journal.enabled == true and .data.questlog.has_data then ([.state.sidebar_width, .settings.quest_journal.min_width] | max) else .state.sidebar_width end }}", "height": "full", "shrink": 0, "background": "{{ if .settings.quest_journal.enabled == true and .data.questlog.has_data then .settings.quest_journal.sidebar_color else \"@window\" end }}" },
       "animate": { "from": { "opacity": 0, "x": -16 }, "duration": 180 },
       "children": [
         {
@@ -183,7 +185,10 @@
                 { "id": "sidebar-drag", "type": "spacer", "style": { "height": "full" }, "on": { "mouse_down": "window.move", "double_click": "window.zoom" } }
               ]
             },
+            { "if": ".settings.quest_journal.enabled == true and .data.questlog.has_data", "type": "JournalLog", "id": "quest-journal" },
+            { "if": ".settings.quest_journal.enabled == true and .data.questlog == null", "type": "text", "props": { "text": "Getting your quest journal ready. The first time takes a minute or two." }, "style": { "shrink": 0, "font_size": 12, "line_height": 1.4, "color": "@text_muted", "padding": [4, 16, 10, 16] } },
             {
+              "if": "(.settings.quest_journal.enabled == true and .data.questlog.has_data) | not",
               "id": "sidebar-list",
               "type": "scroll",
               "props": { "virtual": true },
@@ -450,6 +455,13 @@
                 { "id": "footer-new-section", "type": "IconButton", "props": { "icon": "folder-plus", "tooltip": "New section", "do": "section.new" } },
                 { "id": "footer-new-chat", "type": "IconButton", "props": { "icon": "plus", "tooltip": "New chat  ⌘N", "do": { "do": "chat.new", "dir": "{{ .selected.worktree.path }}" } } },
                 { "type": "spacer" },
+                {
+                  "if": ".app.update_ready",
+                  "type": "text", "props": { "text": "restart to update" },
+                  "style": { "font_size": 11, "color": "@accent", "cursor": "pointer" },
+                  "tooltip": "A new a.box build is ready. It restarts by itself once no message box holds unsent text and you've stopped typing; click to restart now (drafts are saved).",
+                  "on": { "click": "app.restart" }
+                },
                 {
                   "if": ".app.settings_error or (.app.errors | length > 0)",
                   "type": "text", "props": { "text": "settings error" },
@@ -3094,9 +3106,235 @@
       ]
     },
 
+    // The quest journal (`quest_journal.enabled`): JournalLog is the sidebar, JournalPane the opened quest.
+    "JournalRule": {
+      "about": "A thin line across with a label in the middle. props: text.",
+      "type": "row",
+      "style": { "align": "center", "gap": 10, "padding": [4, 0] },
+      "children": [
+        { "type": "box", "style": { "grow": 1, "height": 1, "background": "#e9e6df26" } },
+        { "type": "text", "props": { "text": "{{ .props.text }}" }, "style": { "font_family": "{{ .settings.quest_journal.label_font }}", "font_size": 12, "color": "@text_faint" } },
+        { "type": "box", "style": { "grow": 1, "height": 1, "background": "#e9e6df26" } }
+      ]
+    },
+
+    "JournalText": {
+      "about": "A line of journal text. props: text, size?, color?, italic?.",
+      "type": "text",
+      "props": { "text": "{{ .props.text }}" },
+      "style": { "grow": 1, "min_width": 0, "font_family": "{{ .settings.quest_journal.font }}", "font_size": "{{ .props.size // 16 }}", "line_height": 1.4, "italic": "{{ .props.italic == true }}", "color": "{{ .props.color // \"@text\" }}" }
+    },
+
+    "JournalRow": {
+      "about": "One quest in the journal's list: its name and what's happening now. props: q.",
+      "type": "column",
+      "id": "quest-row:{{ .props.q.id }}",
+      "style": { "position": "relative", "gap": 4, "padding": [11, 20], "cursor": "pointer", "hover": { "background": "#ffffff0a" }, "background": "{{ if .data.questlog.quest.id == .props.q.id then \"#ffffff0d\" else \"transparent\" end }}" },
+      "drag": { "kind": "quest", "value": "{{ .props.q.id }}", "label": "{{ .props.q.name }}" },
+      "drop_key": "journal:{{ .props.q.id }}",
+      "drop_zones": "edges",
+      "tooltip": "Click to read its quest log · right-click for more",
+      "on": {
+        "click": { "do": "questlog.open", "id": "{{ .props.q.id }}", "page_only": true },
+        "drop_item": { "accept": "quest", "valid": ".dragged != .props.q.id", "do": { "do": "questlog.move", "target": "{{ .props.q.id }}" } }
+      },
+      "menu": [
+        { "label": "Open chat", "icon": "message-square", "do": { "do": "questlog.open", "id": "{{ .props.q.id }}" } },
+        { "label": "Read the quest log", "icon": "scroll-text", "do": { "do": "questlog.open", "id": "{{ .props.q.id }}", "page_only": true } },
+        { "if": ".props.q.completed | not", "label": "{{ if .props.q.tracked then \"Stop tracking\" else \"Track\" end }}", "icon": "eye", "do": { "do": "questlog.track", "id": "{{ .props.q.id }}" } },
+        { "label": "{{ if .props.q.is_main then \"Mark as sidequest\" else \"Mark as main story\" end }}", "icon": "star", "do": { "do": "questlog.kind", "id": "{{ .props.q.id }}" } },
+        { "if": ".props.q.virtual", "label": "Merge back into its quest", "icon": "git-merge", "do": { "do": "questlog.branch", "leg": "{{ .props.q.leg_id }}", "merge": true, "parent": "{{ .props.q.main_id }}" } },
+        { "if": ".props.q.virtual | not", "label": "Add a sub-quest", "icon": "plus", "do": [{ "do": "state.set", "key": "quest_add_target", "value": "{{ .props.q.id }}" }, { "do": "form", "title": "Add a sub-quest", "fields": [{ "label": "Sub-quest name" }], "then": { "do": "questlog.add_sub", "name": "{{ .inputs[0] }}" } }] },
+        { "label": "New quest", "icon": "square-plus", "do": { "do": "form", "title": "New quest", "fields": [{ "label": "Quest name" }, { "label": "Repo", "value": "{{ .settings.worktree.default_repo }}" }], "then": { "do": "questlog.new", "name": "{{ .inputs[0] }}", "repo": "{{ .inputs[1] }}" } } },
+        { "separator": true },
+        { "label": "Move up", "icon": "arrow-up", "do": { "do": "questlog.move", "id": "{{ .props.q.id }}", "delta": -1 } },
+        { "label": "Move down", "icon": "arrow-down", "do": { "do": "questlog.move", "id": "{{ .props.q.id }}", "delta": 1 } }
+      ],
+      "children": [
+        { "type": "DropLine", "props": { "key": "journal:{{ .props.q.id }}" } },
+        { "type": "text", "props": { "text": "{{ .props.q.name }}" }, "style": { "truncate": true, "font_family": "{{ .settings.quest_journal.label_font }}", "font_size": 18, "font_weight": "medium", "color": "{{ if .props.q.is_main then \"@text\" else \"@text_muted\" end }}" } },
+        { "type": "text", "props": { "text": "{{ .props.q.status }}" }, "style": { "truncate": 3, "font_family": "{{ .settings.quest_journal.font }}", "font_size": 15, "italic": true, "line_height": 1.35, "color": "{{ if .props.q.status_you then \"@warning\" else \"@text_muted\" end }}" } }
+      ]
+    },
+
+    "JournalLog": {
+      "about": "Every piece of work as a quest, in the left column in place of projects and worktrees (scripts/quest_log.rs).",
+      "type": "column",
+      "style": { "grow": 1, "min_height": 0, "color": "@text" },
+      "children": [
+        {
+          "type": "row",
+          "style": { "align": "center", "gap": 12, "padding": [4, 18, 10, 18] },
+          "children": [
+            { "type": "box", "style": { "grow": 1, "height": 1, "background": "#e9e6df26" } },
+            { "type": "text", "props": { "text": "QUESTS" }, "style": { "font_family": "{{ .settings.quest_journal.label_font }}", "font_size": 25 } },
+            { "type": "box", "style": { "grow": 1, "height": 1, "background": "#e9e6df26" } }
+          ]
+        },
+        {
+          "type": "row",
+          "style": { "justify": "center", "gap": 20, "padding": [2, 0, 8, 0] },
+          "children": [
+            {
+              "for": "[\"untracked\", \"tracking\", \"completed\"]",
+              "as": "tab",
+              "key": ".tab",
+              "id": "quest-tab:{{ .tab }}",
+              "type": "column",
+              "style": { "align": "center", "gap": 4, "cursor": "pointer" },
+              "on": { "click": { "do": "questlog.tab", "tab": "{{ .tab }}" } },
+              "children": [
+                { "type": "text", "props": { "text": "{{ .tab | ascii_upcase }}" }, "style": { "font_family": "{{ .settings.quest_journal.label_font }}", "font_size": 13.5, "color": "{{ if .data.questlog.tab == .tab then \"@text\" else \"@text_faint\" end }}" } },
+                { "type": "box", "style": { "width": 34, "height": 1, "background": "{{ if .data.questlog.tab == .tab then \"@text\" else \"transparent\" end }}" } }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "quest-list",
+          "type": "scroll",
+          "style": { "grow": 1, "min_height": 0 },
+          "children": [
+            { "if": ".data.questlog.empty", "type": "text", "props": { "text": "{{ .data.questlog.empty_text }}" }, "style": { "font_family": "{{ .settings.quest_journal.font }}", "italic": true, "font_size": 15, "color": "@text_muted", "text_align": "center", "padding": [24, 20] } },
+            { "if": ".data.questlog.mains | length > 0", "type": "box", "style": { "padding": [2, 14, 0, 14] }, "children": [{ "type": "JournalRule", "props": { "text": "MAIN STORY" } }] },
+            { "for": ".data.questlog.mains", "as": "q", "key": ".q.id", "type": "JournalRow", "props": { "q": "{{ .q }}" } },
+            { "if": ".data.questlog.sides | length > 0", "type": "box", "style": { "padding": [2, 14, 0, 14] }, "children": [{ "type": "JournalRule", "props": { "text": "SIDEQUESTS" } }] },
+            { "for": ".data.questlog.sides", "as": "q", "key": ".q.id", "type": "JournalRow", "props": { "q": "{{ .q }}" } }
+          ]
+        }
+      ]
+    },
+
+    "JournalSub": {
+      "about": "One sub-quest on a quest's page. props: o, q.",
+      "type": "row",
+      "id": "sub-quest:{{ .props.o.id }}",
+      "style": { "gap": 11, "align": "start", "padding": [7, 6], "cursor": "pointer", "hover": { "background": "#ffffff0a" } },
+      "on": { "click": { "do": "questlog.open_sub", "chat": "{{ .props.o.chat // \"\" }}", "path": "{{ .props.o.path // \"\" }}", "sub": "{{ .props.o.sub }}", "title": "{{ .props.o.title }}" } },
+      "tooltip": "{{ if .props.q.virtual or .props.q.total > 1 then \"Click to open its chat · right-click for more\" else \"Click to open its chat\" end }}",
+      "menu": [
+        { "if": "(.props.q.virtual | not) and .props.q.total > 1", "label": "Branch into its own quest", "icon": "git-branch", "do": { "do": "questlog.branch", "leg": "{{ .props.o.id }}", "parent": "{{ .props.q.id }}" } },
+        { "if": ".props.q.virtual", "label": "Merge back into its quest", "icon": "git-merge", "do": { "do": "questlog.branch", "leg": "{{ .props.o.id }}", "merge": true, "parent": "{{ .props.q.main_id }}" } }
+      ],
+      "children": [
+        { "type": "box", "style": { "width": 10, "height": 10, "margin": [6, 0, 0, 0], "shrink": 0, "border": 1, "border_color": "{{ if .props.o.state == \"done\" then \"@text_faint\" elif .props.o.state == \"yours\" then \"@warning\" else \"@text_muted\" end }}", "background": "{{ if .props.o.state == \"done\" then \"@text_faint\" elif .props.o.state == \"yours\" then \"@warning\" else \"transparent\" end }}" } },
+        {
+          "type": "column",
+          "style": { "grow": 1, "min_width": 0, "gap": 2 },
+          "children": [
+            { "type": "JournalText", "props": { "text": "{{ .props.o.title }}", "color": "{{ if .props.o.state == \"done\" then \"@text_muted\" else \"@text\" end }}" } },
+            { "type": "JournalText", "props": { "text": "{{ .props.o.line }}", "size": 14, "italic": true, "color": "{{ if .props.o.state == \"yours\" then \"@warning\" elif .props.o.state == \"done\" then \"@text_faint\" else \"@text_muted\" end }}" } }
+          ]
+        }
+      ]
+    },
+
+    "JournalPane": {
+      "about": "The opened quest over the chat pane: what it is, what's happened, what's next, its sub-quests and its whole log by day. Esc closes it.",
+      "if": ".settings.quest_journal.enabled == true and .data.questlog.has_data and .data.questlog.is_open and .state.quest_pane_open == true",
+      "type": "column",
+      "occlude": true,
+      "style": { "position": "absolute", "top": 0, "bottom": 0, "right": 0, "left": "{{ if .state.sidebar_open then (if .settings.quest_journal.enabled == true and .data.questlog.has_data then ([.state.sidebar_width, .settings.quest_journal.min_width] | max) else .state.sidebar_width end) else 0 end }}", "background": "@window", "color": "@text" },
+      "animate": { "from": { "opacity": 0 }, "duration": 140 },
+      "children": [{ "type": "JournalPage", "props": { "q": "{{ .data.questlog.quest }}" } }]
+    },
+
+    "JournalPage": {
+      "about": "A quest's page, inside JournalPane. props: q.",
+      "type": "column",
+      "style": { "grow": 1, "min_height": 0 },
+      "children": [
+        {
+          "type": "scroll",
+          "id": "quest-page",
+          "style": { "grow": 1, "min_height": 0, "align": "center", "padding": [52, 40, 40, 40] },
+          "children": [
+            {
+              "type": "column",
+              "style": { "width": "full", "max_width": 760, "gap": 18 },
+              "children": [
+                {
+                  "type": "row",
+                  "style": { "align": "end", "gap": 20 },
+                  "children": [
+                    { "type": "JournalText", "props": { "text": "{{ .props.q.name }}", "size": 32 } },
+                    { "type": "text", "id": "quest-open-chat", "props": { "text": "Open chat" }, "style": { "shrink": 0, "font_family": "{{ .settings.quest_journal.font }}", "font_size": 16, "color": "@accent", "cursor": "pointer", "text_decoration": "underline", "hover": { "color": "@text" } }, "tooltip": "Go to this quest's main chat", "on": { "click": { "do": "questlog.open", "id": "{{ .props.q.id }}" } } },
+                    { "type": "text", "id": "quest-close", "props": { "text": "Close" }, "style": { "shrink": 0, "font_family": "{{ .settings.quest_journal.font }}", "font_size": 16, "color": "@accent", "cursor": "pointer", "text_decoration": "underline", "hover": { "color": "@text" } }, "tooltip": "Back to the chat  Esc", "on": { "click": { "do": "state.set", "key": "quest_pane_open", "value": false } } }
+                  ]
+                },
+                { "if": ".props.q.what != \"\"", "type": "JournalText", "props": { "text": "{{ .props.q.what }}", "size": 17 } },
+                { "type": "JournalText", "props": { "text": "{{ .props.q.status }}", "size": 17, "italic": true, "color": "{{ if .props.q.status_you then \"@warning\" else \"@text_muted\" end }}" } },
+                {
+                  "type": "row",
+                  "style": { "gap": 32, "align": "start" },
+                  "children": [
+                    {
+                      "type": "column",
+                      "style": { "grow": 1, "basis": 0, "min_width": 0, "gap": 6 },
+                      "children": [
+                        { "type": "JournalRule", "props": { "text": "WHAT'S HAPPENED" } },
+                        { "if": ".props.q.has_done | not", "type": "JournalText", "props": { "text": "Nothing finished yet.", "italic": true, "color": "@text_muted" } },
+                        {
+                          "for": ".props.q.done_list", "as": "d", "key": ".d", "type": "row", "style": { "gap": 8, "align": "start" },
+                          "children": [
+                            { "type": "text", "props": { "text": "✓" }, "style": { "font_size": 12, "color": "@success", "padding": [3, 0, 0, 0] } },
+                            { "type": "JournalText", "props": { "text": "{{ .d }}" } }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "type": "column",
+                      "style": { "grow": 1, "basis": 0, "min_width": 0, "gap": 6 },
+                      "children": [
+                        { "type": "JournalRule", "props": { "text": "WHAT'S NEXT" } },
+                        {
+                          "for": ".props.q.next_list", "as": "n", "key": ".n", "type": "row", "style": { "gap": 8, "align": "start" },
+                          "children": [
+                            { "type": "text", "props": { "text": "›" }, "style": { "font_size": 16, "color": "{{ if (.n | startswith(\"You \")) or (.n | contains(\"for you\")) then \"@warning\" else \"@text\" end }}" } },
+                            { "type": "JournalText", "props": { "text": "{{ .n }}", "color": "{{ if (.n | startswith(\"You \")) or (.n | contains(\"for you\")) then \"@warning\" else \"@text\" end }}" } }
+                          ]
+                        },
+                        { "if": ".props.q.has_reward", "type": "JournalRule", "props": { "text": "REWARD" } },
+                        { "if": ".props.q.has_reward", "type": "JournalText", "props": { "text": "{{ .props.q.reward }}" } }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "type": "column",
+                  "style": { "gap": 2 },
+                  "children": [
+                    { "type": "JournalRule", "props": { "text": "SUB-QUESTS" } },
+                    { "for": ".props.q.objectives", "as": "o", "key": ".o.id", "type": "JournalSub", "props": { "o": "{{ .o }}", "q": "{{ .props.q }}" } },
+                    { "if": ".props.q.virtual | not", "type": "row", "style": { "padding": [6, 6] }, "children": [{ "type": "text", "id": "quest-add-sub", "props": { "text": "Add a sub-quest" }, "style": { "shrink": 0, "font_family": "{{ .settings.quest_journal.font }}", "font_size": 16, "color": "@accent", "cursor": "pointer", "text_decoration": "underline", "hover": { "color": "@text" } }, "tooltip": "Starts a new worktree and chat for it", "on": { "click": [{ "do": "state.set", "key": "quest_add_target", "value": "{{ .props.q.id }}" }, { "do": "form", "title": "Add a sub-quest", "fields": [{ "label": "Sub-quest name" }], "then": { "do": "questlog.add_sub", "name": "{{ .inputs[0] }}" } }] } }] }
+                  ]
+                },
+                { "type": "JournalRule", "props": { "text": "QUEST LOG" } },
+                { "if": ".props.q.has_log | not", "type": "JournalText", "props": { "text": "Nothing written in the log yet.", "italic": true, "color": "@text_muted" } },
+                {
+                  "for": ".props.q.log_days", "as": "g", "key": ".g.day", "type": "column", "style": { "gap": 10, "padding": [4, 0, 8, 0] },
+                  "children": [
+                    { "type": "text", "props": { "text": "{{ .g.day | ascii_upcase }}" }, "style": { "font_family": "{{ .settings.quest_journal.label_font }}", "font_size": 14, "color": "@text_faint" } },
+                    {
+                      "for": ".g.items", "as": "e", "key": ".e.time + .e.text", "type": "row", "style": { "gap": 18, "align": "start" },
+                      "children": [
+                        { "type": "text", "props": { "text": "{{ .e.time }}" }, "style": { "width": 72, "shrink": 0, "font_family": "{{ .settings.quest_journal.label_font }}", "font_size": 14, "color": "@text_faint", "padding": [2, 0, 0, 0] } },
+                        { "type": "JournalText", "props": { "text": "{{ .e.text }}", "size": 17 } }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+
     "FactoryQuestRail": {
       "about": "Tactical Quest Rail (upper-stage right sidebar beside Chat/Tiles, hidden when no factory features exist).",
-      "if": ".data.quest.has_data and (.state.quest_rail_hidden | not)",
+      "if": ".data.quest.has_data and (.state.quest_rail_hidden | not) and (.settings.quest_journal.enabled == true | not)",
       "type": "row",
       "style": { "height": "full", "shrink": 0 },
       "children": [
@@ -3899,6 +4137,7 @@
     // Dictation: start, or stop and put the words in; Esc while it listens throws the recording away.
     { "key": "cmd-shift-m", "if": ".selected.chat", "do": { "do": "dictation.toggle", "chat": "{{ .app.dictation.chat // .selected.chat.id }}" } },
     { "key": "escape", "if": ".app.dictation.state == \"recording\"", "do": "dictation.cancel" },
+    { "key": "escape", "if": ".settings.quest_journal.enabled == true and .state.quest_pane_open == true", "do": { "do": "state.set", "key": "quest_pane_open", "value": false } },
     { "key": "escape", "if": ".state.setup_step == \"tour\"", "do": { "do": "state.set", "key": "setup_step", "value": "done" } },
     { "key": "cmd-w", "if": ".selected.chat", "do": { "do": "if", "cond": "{{ .selected.chat.state == \"working\" or .selected.chat.state == \"waiting\" }}", "then": { "do": "confirm", "title": "Stop “{{ .selected.chat.name }}”?", "text": "It's still working. Closing the tab stops its {{ .agents[.selected.chat.agent].name // \"agent\" }} process; the chat stays under the clock to reopen later.", "confirm": "Stop and close", "cancel": "Keep it running", "then": { "do": "chat.close", "chat": "{{ .selected.chat.id }}" } }, "else": { "do": "chat.close", "chat": "{{ .selected.chat.id }}" } } }
   ],
@@ -3921,7 +4160,10 @@
     { "label": "Sidebar: worktrees only", "if": ".state.sidebar_rows == \"chats\"", "do": { "do": "state.set", "key": "sidebar_rows", "value": "worktrees" } },
     { "label": "Toggle sidebar", "do": { "do": "state.toggle", "key": "sidebar_open" } },
     { "label": "Toggle terminal", "do": { "do": "state.toggle", "key": "terminal_open" } },
-    { "label": "Factory: toggle Tactical Quest Rail", "do": { "do": "state.toggle", "key": "quest_rail_hidden" } },
+    { "label": "Sidebar: use the quest journal", "if": ".settings.quest_journal.enabled != true", "do": { "do": "settings.set", "key": "quest_journal.enabled", "value": true } },
+    { "label": "Sidebar: go back to projects and worktrees", "if": ".settings.quest_journal.enabled == true", "do": { "do": "settings.set", "key": "quest_journal.enabled", "value": false } },
+    { "label": "New quest…", "if": ".settings.quest_journal.enabled == true", "do": { "do": "form", "title": "New quest", "fields": [{ "label": "Quest name" }, { "label": "Repo", "value": "{{ .settings.worktree.default_repo }}" }], "then": { "do": "questlog.new", "name": "{{ .inputs[0] }}", "repo": "{{ .inputs[1] }}" } } },
+    { "label": "Factory: toggle Tactical Quest Rail", "if": ".settings.quest_journal.enabled != true", "do": { "do": "state.toggle", "key": "quest_rail_hidden" } },
     { "label": "Factory: collapse/expand Quest Rail spine", "if": ".data.quest.has_data", "do": "quest.toggle_open" },
     { "label": "Factory: refresh status / load changes", "do": "quest.refresh" },
     { "label": "Factory: show all features", "if": ".data.quest.has_data", "do": "quest.go_overall" },
@@ -4409,14 +4651,16 @@
   "palette": { "placeholder": "Type a command or a worktree…", "worktrees": true, "worktree_label": "Go to {title}" },
 
   // Keep a.box itself current: every update_check_secs, fast-forward ~/dev/agent-box to its remote's main
-  // (when the checkout is clean, on main), rebuild the daemon if it changed, and bundle and restart the app if
-  // it did. Changes pushed from the box ship to the Mac this way.
+  // (when the checkout is clean, on main), rebuild the daemon if it changed, and bundle the app if it did.
+  // Changes pushed from the box ship to the Mac this way. A new app build restarts by update_restart:
+  // "idle" waits until no message box holds unsent text and typing paused update_idle_secs (the footer says
+  // "restart to update" meanwhile), "manual" waits for the app.restart action, "now" restarts at once.
   // update_command / restart_command: null runs the built-in ones (the update gets the checkout as
   // $AGENT_BOX_SOURCE). local_host: the machine the app runs on; default_host: where things go when
   // nothing says. source_dir: a.box's checkout; bin_dir: its scripts (null: source_dir/bin); path: PATH
   // for everything the app runs.
   "app": {
-    "auto_update": true, "update_check_secs": 60, "min_update_check_secs": 15, "update_off_check_secs": 300,
+    "auto_update": true, "update_restart": "idle", "update_idle_secs": 120, "update_check_secs": 60, "min_update_check_secs": 15, "update_off_check_secs": 300,
     "update_command": null, "restart_command": null,
     "local_host": "mac", "default_host": "mac",
     "source_dir": "~/dev/agent-box", "bin_dir": null,
@@ -4556,6 +4800,28 @@
     "select_order": "[.projects[].items[].path] + [.sections[] | select(.collapsed | not) | .items[].path]"
   },
 
+  // The quest journal: the sidebar lists all your work as quests, and clicking one opens its story over the
+  // chat. Off: projects and worktrees, as usual. The command palette has both ("Sidebar: …").
+  "quest_journal": {
+    "enabled": false,
+    "font": "Baskerville",
+    "label_font": "Avenir Next Condensed",
+    // The sidebar is at least this wide while the journal is on.
+    "min_width": 420,
+    "sidebar_color": "#0b0c0d",
+    // Laid over `theme` while the journal is on.
+    "theme": {
+      "font_ui": "Baskerville",
+      "window": "#0e0f10", "card": "#16181a", "line": "#2c2f32",
+      "text": "#ece9e2", "text_muted": "#bdb8af", "text_faint": "#948f87", "age": "#bdb8af",
+      "accent": "#cfc6b0", "warning": "#e2c27e", "success": "#a9a59e",
+      "hover": "#1c1e20", "selection": "#232629", "selection_border": "#2c2f32",
+      "pill": "#16181a", "pill_hover": "#1c1e20", "user_bubble": "#16181a", "code_bg": "#16181a",
+      "composer": "#16181a", "waiting_bg": "#1c1e20", "tab_border": "#2c2f32", "tab_bg": "#16181a",
+      "diff_file_bg": "#16181a", "diff_hunk_bg": "#16181a"
+    }
+  },
+
   // Back and forward: how many visits to remember.
   "nav": { "max": 200 },
 
@@ -4589,6 +4855,13 @@
   // dependencies are crates every script may use ({"regex": "1"}); build_dir holds builds (null: ~/.agent-box/script-build).
   "scripts_options": { "context_cache_ms": 250, "min_timer_ms": 16, "keep_data": true, "time_limit_ms": 1000, "dependencies": {}, "build_dir": null },
   "settings_options": { "reload_debounce_ms": 80 },
+
+  // The built-in store_orders script: with <settings dir>/store.json ({"url", "token"}), picks up this box's
+  // store checkouts and runs bin/store-checkout for them. false turns it off.
+  // Only you can set these (a template may not): "test_internet": true lets the test copies a checkout runs in reach the
+  // internet. "runner_repos": ["https://..."], in ~/.abox-runner/settings/settings.jsonc on a remote runner, names the
+  // private repos it may read with your git login; any order that names one can then read it.
+  "store": { "orders": true },
 
   // Each machine's daemon and scripts (sent to it on connect and when settings change; kept in
   // ~/.agent-box/config.json there for bin/chat and sync-worker).

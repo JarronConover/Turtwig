@@ -1,0 +1,5 @@
+#!/bin/sh
+# Stands in for every agent CLI inside a store-checkout test instance: no model, no network, no files written.
+# A chat shows whatever transcript file the verify agent writes for it; what is typed into it is discarded.
+printf '> '
+exec cat > /dev/null

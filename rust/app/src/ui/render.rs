@@ -487,7 +487,11 @@ impl Workspace {
                 let chat = props.get("chat").and_then(Value::as_str).map(str::to_string).or_else(|| self.current_chat().map(|c| c.id.clone()));
                 let term = chat.and_then(|c| self.chat_screen(&c, window, cx));
                 if let Some(t) = &term {
-                    t.update(cx, |t, cx| t.set_overrides(&props, &theme, cx));
+                    let shown = (self.render_generation, window.is_window_active());
+                    t.update(cx, |t, cx| {
+                        t.set_overrides(&props, &theme, cx);
+                        t.note_shown(shown.0, shown.1);
+                    });
                 }
                 term.map(|t| div().size_full().child(t).into_any_element()).into_iter().collect()
             }
@@ -495,7 +499,11 @@ impl Workspace {
                 let path = props.get("path").and_then(Value::as_str).map(str::to_string).or_else(|| self.selected.clone());
                 let term = path.and_then(|p| self.active_terminal(&p, cx));
                 if let Some(t) = &term {
-                    t.update(cx, |t, cx| t.set_overrides(&props, &theme, cx));
+                    let shown = (self.render_generation, window.is_window_active());
+                    t.update(cx, |t, cx| {
+                        t.set_overrides(&props, &theme, cx);
+                        t.note_shown(shown.0, shown.1);
+                    });
                 }
                 term.map(|t| div().size_full().child(t).into_any_element()).into_iter().collect()
             }

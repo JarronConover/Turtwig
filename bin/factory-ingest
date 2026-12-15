@@ -27,6 +27,9 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 BIN_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(BIN_DIR))
+import macstate  # noqa: E402
+
 FACTORY_BIN = BIN_DIR / "factory"
 CHAT_BIN = BIN_DIR / "chat"
 SHIP_PY = Path.home() / ".claude/skills/ship-feature/ship.py"
@@ -40,6 +43,9 @@ STATE_FILE = Path.home() / ".local/state/redo/factory-ingest/state.json"
 TICKET_RE = re.compile(r"^[A-Z][A-Z0-9]*-\d+$")
 AM_TASK_RE = re.compile(r"^After Merge \d+ \(")
 _STATUS_MOD = None
+LABELS_TIMEOUT_S = 180  # ship.py labels waits on Cursor, GitLab and a.box: ~20s when quiet, over 60s on a loaded box
+LABELS_TIMEOUTS_TO_HEAL = 3  # this many in a row on one feature is a hang, not load
+_LABELS_TIMEOUTS = {}  # feature id -> labels timeouts in a row
 
 WAKE_EVENT = threading.Event()
 
@@ -117,6 +123,9 @@ def leg_claim_alive(leg_rec):
     if owner.startswith("pid:") and owner_is_local(owner):
         pid_str = owner.split(":", 1)[1].split("@", 1)[0]
         return pid_alive(pid_str)
+    # A Mac worker's claim can't age out while the Mac is unreachable: it's paused, not dead.
+    if macstate.claim_is_remote(owner) and macstate.offline():
+        return True
     claim_at = leg_rec.get("claim_at") or 0
     return (time.time() - float(claim_at)) < 4 * 3600
 
@@ -337,9 +346,11 @@ def sync_feature(fid, fmeta, existing_legs=None, open_needs=None):
     feat_rec = load_json(LEDGER_DIR / f"{fid}.feature.json", {}) or {}
     snap_doc = load_json(LEDGER_DIR / f"{fid}.snapshot.json", {}) or {}
     name = feat_rec.get("name") or fmeta.get("name") or fid
+    # Write only the ledger's own values: fmeta was read at the start of the pass, minutes ago by now, so
+    # writing it back would undo an edit made meanwhile. Omitted fields keep what the daemon has.
     slug = feat_rec.get("slug") or fmeta.get("slug")
-    section_id = feat_rec.get("section_id") or fmeta.get("section_id")
-    orch_chat_id = feat_rec.get("orch_chat_id") or fmeta.get("orch_chat_id")
+    section_id = feat_rec.get("section_id")
+    orch_chat_id = feat_rec.get("orch_chat_id")
     short_titles = feat_rec.get("short") if isinstance(feat_rec.get("short"), dict) else {}
     snap_titles = {
         iss.get("id"): iss.get("title")
@@ -350,8 +361,8 @@ def sync_feature(fid, fmeta, existing_legs=None, open_needs=None):
     status_rows, parent_url = load_status_rows(fid)
 
     uf_args = ["upsert-feature", fid, name]
-    if slug:
-        uf_args += ["--slug", slug]
+    if feat_rec.get("slug"):
+        uf_args += ["--slug", feat_rec["slug"]]
     if section_id:
         uf_args += ["--section", section_id]
     if orch_chat_id:
@@ -363,8 +374,17 @@ def sync_feature(fid, fmeta, existing_legs=None, open_needs=None):
     if not SHIP_PY.exists() or not (LEDGER_DIR / f"{fid}.snapshot.json").exists():
         return []
 
-    r = subprocess.run([sys.executable, str(SHIP_PY), "labels", fid, "--json", "--dry-run"],
-                       capture_output=True, text=True, timeout=60)
+    try:
+        r = subprocess.run([sys.executable, str(SHIP_PY), "labels", fid, "--json", "--dry-run"],
+                           capture_output=True, text=True, timeout=LABELS_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        n = _LABELS_TIMEOUTS[fid] = _LABELS_TIMEOUTS.get(fid, 0) + 1
+        if n >= LABELS_TIMEOUTS_TO_HEAL:
+            raise
+        # A slow read says nothing about the legs: keep what the last pass wrote and try again next pass.
+        log(f"labels for {fid} took over {LABELS_TIMEOUT_S}s ({n} in a row); keeping its last synced state")
+        return [(l["id"], l.get("phase")) for l in (existing_legs or {}).values() if l.get("feature_id") == fid]
+    _LABELS_TIMEOUTS.pop(fid, None)
     watch = {}
     plan = {}
     if r.returncode == 0 and r.stdout.lstrip().startswith("["):
@@ -373,6 +393,15 @@ def sync_feature(fid, fmeta, existing_legs=None, open_needs=None):
             blk = blocks[0]
             watch = blk.get("watch") or {}
             plan = {p["leg"]: p for p in blk.get("plan") or [] if p.get("leg")}
+
+    # Re-read live claims once after ship.py labels (which can take ~30-45s) so a newly launched
+    # worker's claim is never missed and stomped back to needs_you by stale ship.py stage.
+    fresh_snap = factory_snapshot()
+    if isinstance(fresh_snap, dict):
+        for fl in (fresh_snap.get("legs") or []):
+            if isinstance(fl, dict) and fl.get("id"):
+                existing_legs = dict(existing_legs or {})
+                existing_legs[fl["id"]] = fl
 
     # Sync ALL feature legs: active plan legs plus queued/todo/held child legs from snapshot/status_rows.
     all_leg_ids = list(plan.keys())
@@ -392,6 +421,7 @@ def sync_feature(fid, fmeta, existing_legs=None, open_needs=None):
 
     existing_legs = existing_legs or {}
     open_needs = open_needs or []
+    mac_offline = macstate.offline()
     synced_legs = []
     for leg_id in all_leg_ids:
         p = plan.get(leg_id) or {}
@@ -400,6 +430,10 @@ def sync_feature(fid, fmeta, existing_legs=None, open_needs=None):
         stage_str = w.get("stage") or srow.get("stage") or p.get("stage") or ""
         phase = map_ship_stage(stage_str)
         handoff = load_json(HANDOFFS_DIR / leg_id / "handoff.json", {}) or {}
+        # A leg TJ retired as superseded (its MR closed, the fix shipped elsewhere) is done, not blocked.
+        if handoff.get("superseded_by") and phase == "needs_you":
+            phase = "done"
+            stage_str = f"superseded by {handoff['superseded_by']}"
         mr_url = srow.get("mr") or (handoff.get("mr") if isinstance(handoff, dict) else None)
         mr_num = w.get("iid") or srow.get("mr_iid")
         if not mr_num and isinstance(mr_url, str) and "/merge_requests/" in mr_url:
@@ -439,19 +473,39 @@ def sync_feature(fid, fmeta, existing_legs=None, open_needs=None):
         notes = build_leg_notes(stage_str, srow, handoff)
         if phase == "queued":
             leg_ev = (load_json(LEDGER_DIR / f"{leg_id}.json", {}) or {}).get("events") or {}
-            hold_why = (leg_ev.get("hold") or {}).get("why")
+            hold = leg_ev.get("hold") or {}
+            hold_why = None if hold.get("released") else hold.get("why")
             if hold_why:
                 hold_note = f"on hold: {hold_why}"
                 if hold_note not in notes:
                     notes.insert(0, hold_note)
 
-        # Never let stale ship.py stage (e.g. legacy parked fixcap) stomp over a live running worker's phase.
+        # Never let stale ship.py stage stomp a live running worker's phase back to needs_you.
         cur_leg = existing_legs.get(leg_id)
         worker_active = leg_claim_alive(cur_leg)
         effective_detail = stage_str
-        if worker_active and cur_leg.get("phase") in ("building", "fixing", "verifying", "in_review", "ci", "deploying"):
-            phase = cur_leg["phase"]
-            effective_detail = cur_leg.get("detail") or f"worker active ({cur_leg.get('claim_kind') or 'running'})"
+        if worker_active:
+            active_phases = ("building", "fixing", "verifying", "in_review", "ci", "deploying")
+            if cur_leg.get("phase") in active_phases:
+                phase = cur_leg["phase"]
+            else:
+                kind = (cur_leg.get("claim_kind") or "").lower()
+                phase = "in_review" if "review" in kind else ("verifying" if "verify" in kind else "fixing")
+            cur_detail = cur_leg.get("detail") or ""
+            if cur_detail and not cur_detail.startswith("Resolved (auto-cleared"):
+                effective_detail = cur_detail
+            else:
+                effective_detail = f"worker active ({cur_leg.get('claim_kind') or 'running'})"
+
+        # Mac offline: a leg whose next step needs it keeps its phase and says it's waiting; never parked or raised.
+        mac_waiting = False
+        if mac_offline and isinstance(cur_leg, dict) and not (
+                worker_active and not macstate.claim_is_remote(cur_leg.get("claim_owner"))):
+            if macstate.leg_needs_mac(cur_leg) or macstate.leg_needs_mac({**cur_leg, "detail": effective_detail}):
+                mac_waiting = True
+                phase = cur_leg.get("phase") or phase
+                cur_detail = cur_leg.get("detail") or ""
+                effective_detail = cur_detail if cur_detail.startswith(macstate.WAITING) else macstate.WAITING
 
         meta = {
             "lgtm_url": lgtm_url(mr_url),
@@ -494,7 +548,9 @@ def sync_feature(fid, fmeta, existing_legs=None, open_needs=None):
         # Keep factory_needs in sync for un-claimed needs_you legs so the Quest Rail shows them (never posted into chats).
         auto_need_id = f"ingest-{leg_id}"
         leg_open_needs = [n for n in open_needs if n.get("leg_id") == leg_id]
-        if phase == "needs_you" and not worker_active:
+        if mac_waiting:
+            pass
+        elif phase == "needs_you" and not worker_active:
             if not leg_open_needs:
                 problem_notes = [n for n in notes if not n.startswith("After Merge:")]
                 problem = "; ".join(problem_notes[:3]) or stage_str or "Leg is blocked and needs your call."
@@ -533,9 +589,10 @@ def heal_dead_claims(snap):
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def self_heal_exception(err_text, state):
-    """Uncapped self-healing for ingester/tooling bugs with exponential cooldown per unique error signature."""
-    sig = hashlib.sha1(err_text.encode("utf-8", "replace")).hexdigest()[:12]
+def self_heal_exception(err_text, state, key=None):
+    """Uncapped self-healing for ingester/tooling bugs with exponential cooldown per unique error signature
+    (`key` when given, for one cause whose traceback differs per feature)."""
+    sig = hashlib.sha1((key or err_text).encode("utf-8", "replace")).hexdigest()[:12]
     heals = state.setdefault("heals", {})
     rec = heals.get(sig, {"attempts": 0, "last_at": 0.0})
     now = time.time()
@@ -605,6 +662,15 @@ def cleanup_shipped_features(snap):
         log(f"retired shipped feature {fid} ({feat.get('name')}) from active Quest Rail")
 
 
+def refresh_quest_cards():
+    try:
+        r = subprocess.run([str(Path(__file__).resolve().parent / "quest-brief")], capture_output=True, text=True, timeout=60)
+        if r.returncode != 0:
+            log(f"quest-brief failed: {(r.stderr or r.stdout).strip()[:300]}")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log(f"quest-brief failed: {e}")
+
+
 def run_pass(only_feature=None):
     state = load_json(STATE_FILE, {}) or {}
     snap = factory_snapshot()
@@ -619,10 +685,12 @@ def run_pass(only_feature=None):
                 any_active = True
         except Exception as e:
             import traceback
-            self_heal_exception(traceback.format_exc(), state)
+            key = "labels-timeout" if isinstance(e, subprocess.TimeoutExpired) and "labels" in e.cmd else None
+            self_heal_exception(traceback.format_exc(), state, key=key)
     snap2 = factory_snapshot()
     heal_dead_claims(snap2)
     cleanup_shipped_features(snap2)
+    refresh_quest_cards()
     # Heartbeat: the Quest Rail's "synced N ago" reads this, and shows the sync as stalled when it ages.
     factory_cmd("synced")
     return any_active, snap2.get("refresh_requested_at", 0.0)

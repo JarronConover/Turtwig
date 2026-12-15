@@ -1475,10 +1475,13 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, req_id: u64, call: Call) -> Re
             }
             return Ok(json!({}));
         }
-        Call::TermResize { term_id, cols, rows } => {
+        Call::TermResize { term_id, cols, rows, claim } => {
             let terms = conn.terms.lock().unwrap();
             let t = terms.get(&term_id).ok_or("no such terminal")?;
             t.resize(cols.max(2), rows.max(1)).map_err(|e| e.to_string())?;
+            if claim {
+                t.claim();
+            }
             return Ok(json!({}));
         }
         Call::TermClose { term_id } => {

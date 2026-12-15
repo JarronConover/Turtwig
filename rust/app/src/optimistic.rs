@@ -233,7 +233,9 @@ impl Mutation {
                             feat.active_count = active_c;
                             feat.ready_count = ready_c;
                             feat.total_count = flegs.len() as u32;
-                            if flegs.is_empty() {
+                            if !f.legs.iter().any(|l| l.feature_id == feat.id) {
+                                // No legs yet: the daemon's "Not started" stands.
+                            } else if flegs.is_empty() {
                                 feat.status = "Shipped".into();
                                 feat.tone = "done".into();
                                 feat.icon = "circle-check".into();

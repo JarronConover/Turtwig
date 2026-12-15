@@ -48,10 +48,26 @@ people can read. Without it nothing is backed up: chats stay on their
 machine and can't move between machines.
 
 - `state`: durable orchestrator state (designs, handoffs, review JSON,
-  registry), committed on write.
+  registry), committed on write. The store's files beside the settings
+  (`settings/store.json`, which holds tokens, and `store-checkouts/`,
+  `store-backups/`, `store-cache/`) are ignored; a.box adds those rules itself.
 - `sessions/<host>`: the latest snapshot of that host's Claude transcripts
   and WIP bundles. One amended commit, force-pushed after every turn, so
   the branch never grows history.
+
+A state repo from before those rules may still track old mirrors in
+`store-cache/` (the cache is now `~/.agent-box/store-cache`). Take them out
+once, from one machine, while no store checkout runs on any of them:
+
+```
+git -C ~/.agent-box/state check-ignore -q --no-index store-cache/x \
+  && git -C ~/.agent-box/state rm -r -q --cached store-cache \
+  && git -C ~/.agent-box/state commit -q -m "Stop tracking the store cache" \
+  && git -C ~/.agent-box/state push origin HEAD:state
+```
+
+The files stay on that machine. The others delete theirs when they pull,
+which loses nothing: mirrors are fetched again when needed.
 
 ## Write-through
 
