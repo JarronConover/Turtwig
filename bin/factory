@@ -77,6 +77,19 @@ def dispatch(args, payload=None):
     return last_rc or 1
 
 
+
+def _need_options(raw):
+    """boxd wants [{key,label}]; accept plain strings too (keys a, b, c...)."""
+    opts = json.loads(raw) if raw else []
+    out = []
+    for i, o in enumerate(opts):
+        if isinstance(o, str):
+            out.append({"key": chr(ord("a") + i), "label": o})
+        else:
+            out.append(o)
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(prog="factory")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -190,7 +203,7 @@ def main():
     if a.cmd == "need-post":
         return dispatch(["need-post"], {
             "id": a.id, "leg_id": a.leg_id, "feature_id": a.feature_id, "title": a.title,
-            "problem": a.problem, "options": json.loads(a.options), "recommend": a.recommend,
+            "problem": a.problem, "options": _need_options(a.options), "recommend": a.recommend,
         })
     if a.cmd == "need-resolve":
         return dispatch(["need-resolve"], {

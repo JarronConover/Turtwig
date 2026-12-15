@@ -13,32 +13,27 @@ const MAX_CACHED_TRANSCRIPTS: usize = 120;
 struct Writer {
     pending: Mutex<HashMap<PathBuf, Vec<u8>>>,
     wake: Condvar,
+    /** Held from taking a batch until it's written, so a flush never lands before older bytes. */
+    in_flight: Mutex<()>,
 }
 
 static WRITER: LazyLock<Writer> = LazyLock::new(|| {
-    let w = Writer { pending: Mutex::new(HashMap::new()), wake: Condvar::new() };
+    let w = Writer { pending: Mutex::new(HashMap::new()), wake: Condvar::new(), in_flight: Mutex::new(()) };
     std::thread::Builder::new()
         .name("abox-persist".into())
         .spawn(|| {
             let mut transcript_writes = 0usize;
             loop {
-                let batch = {
+                {
                     let mut map = WRITER.pending.lock().unwrap();
                     while map.is_empty() {
                         map = WRITER.wake.wait(map).unwrap();
                     }
-                    std::mem::take(&mut *map)
-                };
+                }
+                let _writing = WRITER.in_flight.lock().unwrap();
+                let batch = std::mem::take(&mut *WRITER.pending.lock().unwrap());
                 for (path, bytes) in batch {
-                    if let Some(parent) = path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
-                    tmp_name.push(".tmp");
-                    let tmp = path.with_file_name(tmp_name);
-                    if std::fs::write(&tmp, &bytes).is_ok() {
-                        let _ = std::fs::rename(&tmp, &path);
-                    }
+                    write_now(&path, &bytes);
                     if path.parent().and_then(|p| p.file_name()).is_some_and(|n| n == "transcripts") {
                         transcript_writes += 1;
                         if transcript_writes % 20 == 0 {
@@ -53,6 +48,28 @@ static WRITER: LazyLock<Writer> = LazyLock::new(|| {
         .ok();
     w
 });
+
+/** Writes `bytes` to `path` atomically (temp file, then rename), on the calling thread. */
+fn write_now(path: &Path, bytes: &[u8]) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = path.with_file_name(tmp_name);
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+/** Writes everything still queued, on the calling thread: for quitting, so nothing queued is lost. */
+pub(crate) fn flush_pending() {
+    let _writing = WRITER.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+    let batch = std::mem::take(&mut *WRITER.pending.lock().unwrap());
+    for (path, bytes) in batch {
+        write_now(&path, &bytes);
+    }
+}
 
 /** Enqueues an atomic write to `path` on the background thread; repeated writes to the same path
 before the writer wakes collapse into a single write of the newest bytes. */
@@ -180,6 +197,19 @@ mod tests {
         flush_path(&transcript_path(&dir, id));
         let loaded = load_transcript_from(&dir, id);
         assert_eq!(loaded, Some((40, entries)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flush_pending_writes_queued_bytes_before_returning() {
+        let dir = std::env::temp_dir().join(format!("abox-persist-flush-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("drafts.json");
+        for n in 0..50 {
+            write_async(path.clone(), format!("{{\"chat\": \"draft {n}\"}}"));
+        }
+        flush_pending();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"chat\": \"draft 49\"}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

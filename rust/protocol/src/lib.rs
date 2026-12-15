@@ -154,7 +154,15 @@ pub enum Call {
     (inspect.json, activity.log, problems.txt, snapshot.png), base64. */
     AppFile { name: String, data: String },
     TermInput { term_id: u64, data: String },
-    TermResize { term_id: u64, cols: u16, rows: u16 },
+    /** `claim`: this view is the one being looked at, so it sizes the tmux window (see the daemon's
+    `Term::claim`); daemons from before it ignore it. */
+    TermResize {
+        term_id: u64,
+        cols: u16,
+        rows: u16,
+        #[serde(default)]
+        claim: bool,
+    },
     TermClose { term_id: u64 },
     /** Past chats, newest first: `{chats: [{id, name, dir, host, agent, kind, branch, last_activity, closed}]}`.
     `ChatStart` reopens any of them. */
@@ -524,7 +532,7 @@ pub struct FactoryFeature {
     pub orch_last_at: Option<f64>,
     #[serde(default)]
     pub orch_log: Vec<String>,
-    /** Derived aggregate section status (e.g. "Needs decision (1)", "In flight", "Ready to ship", "Shipped"). */
+    /** Derived aggregate section status (e.g. "Needs decision (1)", "Not started", "In flight", "Ready to ship", "Shipped"). */
     #[serde(default)]
     pub status: String,
     #[serde(default)]
