@@ -562,6 +562,19 @@ class RemoteCheckTests(ApplyTests):
     def fix_request(self):
         return next((c["body"] for c in self.store.calls if c["body"] and c["body"].get("action") == "request_fix"), None)
 
+    def test_a_result_that_comes_again_forgets_what_stopped_the_last(self):
+        """review 6a T1, for another runner's result"""
+        real, stopped = self.apply_run, {"blocked": [{"id": "weather", "title": "Weather"}], "notRun": "The Mac's display was off"}
+
+        def before(result):
+            run = real(result)
+            run.report.update(stopped)
+            return run
+        with mock.patch.object(self, "apply_run", before):
+            run, _, adopt, _ = self.apply_with(self.result(pending=(), platform="macos"))
+        adopt.assert_called_once()
+        self.assertFalse(set(stopped) & set(run.report))
+
     def test_a_listing_check_the_runner_never_reported_is_run_here(self):
         run, seen, adopt, _ = self.apply_with(self.result(pending=(), platform="macos"))
         self.assertEqual([c["id"] for c in seen["checks"]], ["pins"])
