@@ -649,6 +649,15 @@ def cleanup_shipped_features(snap):
         log(f"retired shipped feature {fid} ({feat.get('name')}) from active Quest Rail")
 
 
+def refresh_quest_cards():
+    try:
+        r = subprocess.run([str(Path(__file__).resolve().parent / "quest-brief")], capture_output=True, text=True, timeout=60)
+        if r.returncode != 0:
+            log(f"quest-brief failed: {(r.stderr or r.stdout).strip()[:300]}")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log(f"quest-brief failed: {e}")
+
+
 def run_pass(only_feature=None):
     state = load_json(STATE_FILE, {}) or {}
     snap = factory_snapshot()
@@ -667,6 +676,7 @@ def run_pass(only_feature=None):
     snap2 = factory_snapshot()
     heal_dead_claims(snap2)
     cleanup_shipped_features(snap2)
+    refresh_quest_cards()
     # Heartbeat: the Quest Rail's "synced N ago" reads this, and shows the sync as stalled when it ages.
     factory_cmd("synced")
     return any_active, snap2.get("refresh_requested_at", 0.0)

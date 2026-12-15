@@ -635,10 +635,22 @@ impl Workspace {
                     .max_by_key(|c| (c.alive, c.last_activity.map(|t| (t * 1000.0) as i64).unwrap_or(0)))
                     .cloned();
 
+                // The feature's name, else the one the caller passed (a feature too new for the model), else its id.
+                let feat_name = feat.as_ref().map(|f| f.name.clone()).or_else(|| s("name").filter(|n| !n.is_empty())).unwrap_or_else(|| target.clone());
                 if let Some(c) = existing {
                     let id = c.id.clone();
                     self.closed.remove(&id);
                     self.opened.insert(id.clone());
+                    let want_name = format!("Main · {feat_name}");
+                    if !is_meta && feat_name != target && c.name == format!("Main · {target}") {
+                        self.mutate(
+                            Call::ChatRename { chat_id: id.clone(), name: want_name.clone() },
+                            crate::optimistic::Mutation::ChatRename { chat_id: id.clone(), name: want_name },
+                            true,
+                            15.0,
+                            cx,
+                        );
+                    }
                     if !c.alive {
                         self.mutate(
                             Call::ChatStart { chat_id: id.clone() },
@@ -674,7 +686,6 @@ impl Workspace {
 
                     // 2. Always place Main Session chats in the main checkout (`redo` primary) so full
                     // history is preserved and every feature/orchestrator/leg worktree can be deleted cleanly.
-                    let feat_name = feat.as_ref().map(|f| f.name.clone()).unwrap_or_else(|| target.clone());
                     let chat_name = if is_meta { "Meta Main".into() } else { format!("Main · {feat_name}") };
                     let prompt = if is_meta { "/main-session *".into() } else { format!("/main-session {target}") };
                     let saved_agent = self

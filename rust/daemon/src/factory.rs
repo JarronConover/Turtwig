@@ -777,6 +777,7 @@ pub fn snapshot(conn: &Connection, now: f64) -> FactorySnapshot {
             let meta_raw: String = r.get::<_, String>(9).unwrap_or_else(|_| "{}".into());
             let meta: Value = serde_json::from_str(&meta_raw).unwrap_or(Value::Null);
             let linear_url = meta.get("linear_url").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+            let object = |key: &str| meta.get(key).filter(|v| v.is_object()).cloned();
             Ok(FactoryFeature {
                 id: r.get(0)?,
                 name: r.get(1)?,
@@ -788,6 +789,8 @@ pub fn snapshot(conn: &Connection, now: f64) -> FactorySnapshot {
                 orch_passes: r.get(6)?,
                 orch_last_at: r.get(7)?,
                 orch_log,
+                quest: object("quest"),
+                quest_card: object("quest_card"),
                 ..Default::default()
             })
         }) {
