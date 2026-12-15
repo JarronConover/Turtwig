@@ -532,7 +532,7 @@ pub struct FactoryFeature {
     pub orch_last_at: Option<f64>,
     #[serde(default)]
     pub orch_log: Vec<String>,
-    /** Derived aggregate section status (e.g. "Needs decision (1)", "In flight", "Ready to ship", "Shipped"). */
+    /** Derived aggregate section status (e.g. "Needs decision (1)", "Not started", "In flight", "Ready to ship", "Shipped"). */
     #[serde(default)]
     pub status: String,
     #[serde(default)]

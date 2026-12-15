@@ -814,7 +814,13 @@ pub fn snapshot(conn: &Connection, now: f64) -> FactorySnapshot {
         f.ready_count = ready_c;
         f.total_count = total_c;
 
-        if total_c == 0 {
+        if total_c == 0 && !legs.iter().any(|l| l.feature_id == f.id) {
+            // Nothing planned yet. "Shipped" would archive its Main chat (factory-ingest's cleanup).
+            f.status = "Not started".into();
+            f.tone = "idle".into();
+            f.icon = "clock".into();
+            f.status_since = f.orch_last_at.unwrap_or(now);
+        } else if total_c == 0 {
             f.status = "Shipped".into();
             f.tone = "done".into();
             f.icon = "circle-check".into();
@@ -1268,6 +1274,22 @@ mod tests {
         assert!(s2.needs.is_empty());
         assert_eq!(s2.features[0].status, "Ready to ship");
         assert_eq!(s2.features[0].ready_count, 2);
+    }
+
+    #[test]
+    fn a_quest_without_legs_is_not_started_and_one_with_all_legs_done_is_shipped() {
+        let c = mem_db();
+        for id in ["new", "done"] {
+            upsert_feature(&c, &FeatureUpsert { id, name: id, slug: None, section_id: None, orch_chat_id: None, orch_state: None, orch_log_entry: None, meta: None }, 10.0).unwrap();
+        }
+        upsert_leg(&c, &LegUpsert {
+            id: "l1", feature_id: "done", title: "leg", worktree_path: None, branch: None, repo: None,
+            phase: "done", round: None, mr_number: None, mr_url: None, ci: None, worker: None,
+            detail: None, scenarios_done: None, scenarios_total: None, note: None, meta: None,
+        }, 10.0).unwrap();
+        let s = snapshot(&c, 20.0);
+        let status = |id: &str| s.features.iter().find(|f| f.id == id).unwrap().status.clone();
+        assert_eq!((status("new"), status("done")), ("Not started".into(), "Shipped".into()));
     }
 
     #[test]
