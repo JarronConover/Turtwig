@@ -4893,12 +4893,12 @@ def scripts_settled(settings, names, t0, limit=90):
 
 def instance_problems(run, before, scripts=()):
     """Starts a test instance, waits for its scripts to build, and returns problems.txt's lines."""
-    t0 = time.time()
     pid, msg = start_instance(run, before=before)
     if not pid:
         return [f"the {'current' if before else 'new'} build did not start: {msg}"]
     settings = run.before_dir if before else run.test_dir
-    pending = scripts_settled(settings, scripts, t0)
+    # From launch, not from the call: waiting for the machine's one instance slot can take many minutes.
+    pending = scripts_settled(settings, scripts, instance_pidfile(run, before).stat().st_mtime)
     time.sleep(float(os.environ.get("STORE_CHECKOUT_SMOKE_SECONDS") or 5))
     f = settings / "problems.txt"
     text = f.read_text() if f.exists() else ""
@@ -6170,11 +6170,19 @@ def publish_check(box, pub, item, pieces, checks, args, written_on=None):
     return rep
 
 
-def wait_turn(box, pub, limit=3 * 3600):
-    """One run at a time on a box (one test instance, one release build): wait while a checkout or publish runs."""
+def wait_turn(box, pub, store=None, limit=3 * 3600):
+    """One run at a time on a box (one test instance, one release build): wait while a checkout or publish runs.
+    A background install check gives way to this publish, as it does to orders."""
     t0 = time.time()
     while True:
         s = busy(box, besides=os.getpid())
+        if s and store is not None and (read_json_file(box.runs / "spawned.json") or {}).get("kind") == "install_check":
+            try:
+                if yield_install_check(box, store):
+                    pub.log("a background install check gave way to this publish")
+                    continue
+            except Exception as e:  # noqa: BLE001
+                pub.log(f"yield: {e}")
         if not s:
             return
         if time.time() - t0 > limit:
@@ -6268,7 +6276,7 @@ def cmd_publish(box, store, args):
         draft["behaviorChecks"] = cached["behaviorChecks"]
         pub.log(f"reusing the check that passed on core {box.core_sha()[:12]} for these same pieces")
     else:
-        wait_turn(box, pub)
+        wait_turn(box, pub, store if store.ok else None)
         pub.set("verifying", f"Checking {draft['title']} on core in a test instance")
         rep = publish_check(box, pub, item, pkg["pieces"], draft["behaviorChecks"], args, written_on=base)
         if rep.get("verified") and rep.get("status") != "failed":
@@ -6537,6 +6545,10 @@ def yield_install_check(box, store):
             store.action("release_install_check", checkId=s["checkId"])
         except Exception as e:  # noqa: BLE001
             print(f"store-checkout: release_install_check: {e}", file=sys.stderr)
+    try:  # the stopped check can't clear its own line in the box pill
+        store.api("report_activity", {"activity": None}, timeout=5)
+    except Exception:  # noqa: BLE001
+        pass
     (box.runs / "spawned.json").unlink(missing_ok=True)
     return s.get("order")
 
