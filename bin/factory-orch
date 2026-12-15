@@ -33,7 +33,7 @@ ORCH_LOG_DIR = Path.home() / ".local/state/redo/factory-orch"
 # A pass is killed after PASS_SECS, so a wake that waited longer than that is not behind a healthy pass.
 PASS_SECS = 600
 LOCK_WAIT_SECS = 2 * PASS_SECS
-# While this file exists nothing starts an agent by itself; --force runs one pass TJ asked for.
+# Quest ids TJ has paused, one per line. Their agents don't start; --force runs one pass he asked for.
 PAUSE_FILE = Path.home() / ".local/state/redo/factory-paused"
 
 
@@ -64,6 +64,13 @@ def factory_snapshot():
         return json.loads(r.stdout)
     except ValueError:
         return {"features": [], "legs": [], "needs": []}
+
+
+def paused_features():
+    try:
+        return set(PAUSE_FILE.read_text().split())
+    except OSError:
+        return set()
 
 
 def find_feature(snap, fid):
@@ -146,7 +153,7 @@ def cmd_wake(args, steer=None):
         print(json.dumps({"ok": True, "feature": args.feature, "orch_chat_id": cid, "orch_state": orch_state, "prompt": prompt}))
         return 0
 
-    if PAUSE_FILE.exists() and not getattr(args, "force", False):
+    if args.feature in paused_features() and not getattr(args, "force", False):
         print(json.dumps({"ok": False, "paused": True, "feature": args.feature, "reason": reason}))
         return 0
 
