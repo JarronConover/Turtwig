@@ -360,7 +360,7 @@ def sort_out(a, s):
 def settings_port_leaves(merge, path=()):
     out = []
     for k, v in merge.items():
-        if isinstance(v, dict) and v and len(path) < 2:
+        if isinstance(v, dict) and v and len(path) < 2 and path not in (("views",), ("components",)):
             out += settings_port_leaves(v, (*path, k))
         elif isinstance(v, list) and path + (k,) in (("keys",), ("commands",)):
             out += [(f"{k}: {e.get('key') or e.get('label') or e.get('id')}", None if settings_port.asleep(k, e) else e.get("do")) for e in v]
@@ -478,6 +478,9 @@ def apply(args, repo, settings):
             raise Refused("changed", f"Your fork changed since. Start again: {again('apply', fork.path, repo)}")
         if move.state["phase"] == "build_failed":
             return build_it(move, fork, repo, fixed(move, fork, s))
+        for f in move.state["files"]:  # going without your change to one: core's version of it again
+            if f["path"] in args.leave_out:
+                git(move.checkout, "checkout", "-q", "HEAD", "--", f["to"])
         left = marked_files(move)
         if left:
             raise Refused("unsettled", f"Still to settle in {move.checkout}: {', '.join(left[:6])}")
@@ -497,7 +500,7 @@ def apply(args, repo, settings):
         stage = a["conflicts"][0]["stage"]
         now_there = [c for c in a["conflicts"] if c["stage"] == stage]
         fill(move.checkout, s, a["tip"], a["marked"])
-        move.save(**said, phase="conflicts", stage=stage, files=[c.get("to") or c["path"] for c in now_there if c.get("marked")], at=now())
+        move.save(**said, phase="conflicts", stage=stage, files=[{"path": c["path"], "to": c["to"]} for c in now_there if c.get("marked")], at=now())
         text = [f"{plural(len(now_there), 'file')} of yours need{'s' if len(now_there) == 1 else ''} a decision. Nothing in your a.box changed.", ""]
         for c in now_there:
             text.append(f"  - {c['path']}: {c['why']}." + (f" Both versions are in {move.checkout / c['to']}, between <<<<<<< and >>>>>>>." if c.get("marked")
@@ -567,7 +570,7 @@ def fill(checkout, s, old, new):
 
 
 def marked_files(move):
-    return [p for p in move.state.get("files") or [] if (move.checkout / p).is_file()
+    return [p for p in (f["to"] for f in move.state.get("files") or []) if (move.checkout / p).is_file()
             and re.search(rb"(?m)^(<{7}|>{7}|\|{7}) ", (move.checkout / p).read_bytes())]
 
 
@@ -693,6 +696,12 @@ def try_out(args, repo, settings):
 
 # ---------------------------------------------------------------- adopt
 
+def stop_after(name):
+    """A test stops here, as a crash or a closed laptop would."""
+    if os.environ.get("ABOX_CORE_STOP_AFTER") == name:
+        os._exit(9)
+
+
 def put_files(repo, branch, old_tree, new_tree, old_main, new_main):
     """Takes a checkout from one state to another: files from `old_tree` (exactly what is on disk) to `new_tree`, main from one
     commit to the other. What `new_tree` has beyond its commit is left uncommitted. Git refuses when the disk isn't `old_tree`."""
@@ -733,14 +742,18 @@ def adopt(args, repo, settings):
         say("Recording everything needed to go back")
         before = record(move, fork, s, st)
         move.save(phase="adopting", before=before, adoptedAt=now())
+        stop_after("record")
         try:
             say("Switching your checkout")
             # Your files and main, then where updates come from, then the settings: each can be undone on its own.
             put_files(fork.path, fork.branch, st["disk"], st["new_disk"], st["main"], st["new_main"])
+            stop_after("put_files")
             to_core_origin(fork.path, st, move, fork.branch)
+            stop_after("to_core_origin")
             sc.refresh_stack_shas(box)
             say("Putting your edits to the defaults into your settings")
             switch_settings(box, st, move)
+            stop_after("switch_settings")
             say("Rebuilding your a.box")
             ok, why, _ = rebuild(box, st["main"], st["new_main"], move.dir / "rebuild.log", relaunch=not args.no_relaunch)
         except (GitError, OSError, ValueError) as e:
