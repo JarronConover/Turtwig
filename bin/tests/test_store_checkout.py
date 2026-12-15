@@ -432,16 +432,16 @@ class ApplyTests(BoxCase):
         self.assertEqual(get["auth"], "Bearer abx_boxtoken")
 
     def bundled(self, change):
-        """A result whose bundle holds what `change(clone)` left in the worktree, committed."""
+        """A result whose bundle holds what `change(clone)` left in the worktree, committed (unless it returns True: it did)."""
         src = self.tmp / "hostile"
         shutil.rmtree(src, True)
         git(self.tmp, "clone", "-q", str(self.repo), str(src))
         git(src, "config", "user.email", "r@example.invalid")
         git(src, "config", "user.name", "R")
         git(src, "checkout", "-q", "-b", "store/checkout-x", self.base)
-        change(src)
-        git(src, "add", "-A", "-f")
-        git(src, "commit", "-q", "-m", "result")
+        if change(src) is not True:
+            git(src, "add", "-A", "-f")
+            git(src, "commit", "-q", "-m", "result")
         bundle = self.tmp / "h.bundle"
         git(src, "bundle", "create", str(bundle), "store/checkout-x", f"^{self.base}")
         self.store.files[f"/api/box/bundle/{BUNDLE_ID}"] = bundle.read_bytes()
@@ -459,6 +459,15 @@ class ApplyTests(BoxCase):
                 (src / path).symlink_to(to)
             return make
 
+        def link_in_git(path, to):
+            """The link only in the commit: a Mac's disk takes `ru\u017ft` for the `rust` that is already there."""
+            def make(src):
+                blob = subprocess.run(["git", "-C", str(src), "hash-object", "-w", "--stdin"], input=to, check=True, capture_output=True, text=True).stdout.strip()
+                git(src, "update-index", "--add", "--cacheinfo", f"120000,{blob},{path}")
+                git(src, "commit", "-q", "-m", "result")
+                return True
+            return make
+
         def planted(folder):
             def make(src):
                 (src / folder / "release").mkdir(parents=True)
@@ -471,7 +480,7 @@ class ApplyTests(BoxCase):
             (src / "rust/deep/l").symlink_to("s/../..")
         bad = {"rust/target is a link": link("rust/target", self.repo / "rust/target"), "a ready-made rust/target": planted("rust/target"),
                "in another case": link("rust/Target", "../x"), "with a long s": planted("ru\u017ft/target"),
-               "as a link with a long s": link("ru\u017ft", "docs"), "with a character HFS+ skips": planted("rust/tar\u200cget"), "a link out": link("docs/up", "../../agent-box"),
+               "as a link with a long s": link_in_git("ru\u017ft", "docs"), "with a character HFS+ skips": planted("rust/tar\u200cget"), "a link out": link("docs/up", "../../agent-box"),
                "an absolute link": link("abs", "/etc"), "a link out through another link": inner}
         for why, change in bad.items():
             with self.subTest(why), mock.patch.object(sc, "build", return_value=(True, "")) as build, mock.patch.object(sc, "stop_instance"), \
