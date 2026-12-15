@@ -124,8 +124,14 @@ def probe(timeout_secs=8):
     return False, ((r.stderr or r.stdout or "").strip().splitlines() or [f"rc={r.returncode}"])[-1][:200]
 
 
-def local_host_tag():
-    return os.environ.get("AGENT_HOST") or socket.gethostname().split(".")[0]
+def local_host_tags():
+    """Every name a claim made on this machine can carry: workers tag claims with $AGENT_HOST when set
+    (box services set it to "box") and the hostname otherwise."""
+    tags = {socket.gethostname().split(".")[0]}
+    if os.environ.get("AGENT_HOST"):
+        tags.add(os.environ["AGENT_HOST"])
+    tags.add("mac" if on_mac() else "box")
+    return tags
 
 
 def claim_is_remote(owner):
@@ -134,7 +140,7 @@ def claim_is_remote(owner):
     rest = owner.split(":", 1)[1] if ":" in owner else owner
     if "@" not in rest:
         return False
-    return rest.split("@", 1)[1].split(".")[0] != local_host_tag()
+    return rest.split("@", 1)[1].split(".")[0] not in local_host_tags()
 
 
 def leg_needs_mac(leg):

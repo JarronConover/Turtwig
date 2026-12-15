@@ -109,7 +109,14 @@ def set_detail(leg, detail):
 def mark_waiting(snap, st):
     """Offline: mark every Mac-dependent leg without a live box worker "Waiting for the Mac" (phase kept)."""
     waiting = st.setdefault("waiting", {})
-    feats = set(st.get("wake_features") or [])
+    feats = set()  # features to wake on return: those with a leg that still waits for the Mac
+    by_id = {l["id"]: l for l in snap.get("legs") or []}
+    for lid, rec in list(waiting.items()):  # a box worker runs it (again): its own detail is the truth
+        leg = by_id.get(lid)
+        if leg and local_worker_alive(leg) and (leg.get("detail") or "").startswith(macstate.WAITING):
+            set_detail(leg, rec.get("prev_detail") or "worker active")
+            waiting.pop(lid, None)
+            log(f"{leg['feature_id']}/{lid}: a box worker is running it; detail restored")
     for leg in snap.get("legs") or []:
         if not macstate.leg_needs_mac(leg) or local_worker_alive(leg):
             continue

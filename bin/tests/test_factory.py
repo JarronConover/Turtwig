@@ -114,7 +114,7 @@ class FactoryIngestTests(unittest.TestCase):
                  mock.patch.object(self.mod, "SHIP_PY", ledger / "F-7.feature.json"), \
                  mock.patch.object(self.mod, "load_status_rows", return_value=(status_rows, None)), \
                  mock.patch.object(self.mod, "local_host_tag", return_value="box"), \
-                 mock.patch.object(self.mod.macstate, "local_host_tag", return_value="box"), \
+                 mock.patch.object(self.mod.macstate, "local_host_tags", return_value={"box"}), \
                  mock.patch.object(self.mod.macstate, "offline", return_value=True), \
                  mock.patch.object(self.mod, "find_leg_worktree", return_value=None), \
                  mock.patch.object(self.mod.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=labels_out, stderr="")), \
