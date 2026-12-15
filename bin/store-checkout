@@ -4155,16 +4155,19 @@ def adopt_remove(box, run, args):
     """Takes the listing out of your box: its commits off main (dropped, or reverted under commits of yours), its
     settings and scripts reversed. Crash-safe the same way an adopt is (prepared, merged, applied)."""
     saved = run.load("units.json") or {}
-    dropped = []
-    for d in saved.get("drops") or []:
-        sha = find_stack_commit(box, d["key"])
-        if not sha:
-            run.fail(f"{order_title(run.order)}'s code is no longer in your agent-box main, so it was not taken out. Nothing in your box changed.")
-        dropped.append({**d, "sha": sha, **({"also": [{**a, "sha": c} for a in d["also"] for c in [find_stack_commit(box, a["key"])] if c]} if "also" in d else {})})
+
+    def drops():
+        out = []
+        for d in saved.get("drops") or []:
+            sha = find_stack_commit(box, d["key"])
+            if not sha:
+                run.fail(f"{order_title(run.order)}'s code is no longer in your agent-box main, so it was not taken out. Nothing in your box changed.")
+            out.append({**d, "sha": sha, **({"also": [{**a, "sha": c} for a in d["also"] for c in [find_stack_commit(box, a["key"])] if c]} if "also" in d else {})})
+        return out
+    lock, rechecked = lock_and_recheck(run, lambda: sorted({x for d in drops() for x in git(
+        box.repo, "diff", "--name-only", "--end-of-options", f"{d['sha']}^", d["sha"])[1].splitlines() if x}), recheck=bool(saved.get("drops")))
+    dropped = drops()  # main may have moved until the lock was ours
     shas = [d["sha"] for d in dropped]
-    paths = sorted({x for sha in shas for x in git(box.repo, "diff", "--name-only", "--end-of-options", f"{sha}^", sha)[1].splitlines() if x})
-    lock = wait_for_box(run, paths, "adopting")
-    rechecked = reverify(run) if shas else None
     run.set("adopting", "Taking it out of your box")
     pre = git(box.repo, "rev-parse", "HEAD")[1].strip()
     new, how, why, dropped = plan_drop(box, dropped, f"Remove {order_title(run.order)} (store order {run.short})\n\n{STACK_TRAILER}: {order_key(run)}\n") \
@@ -5475,10 +5478,17 @@ def instance_problems(run, before, scripts=()):
         [f"{n} did not finish building in 90s" for n in pending]
 
 
-def smoke(run):
+class DisplayOff(Exception):
+    """The Mac's display is off and the caller holds the adopt lock: it lets go of that before it waits (lock_and_recheck)."""
+
+
+def smoke(run, wait=True):
     """load_test with the Mac's display on from start to end: an instance can stall with it off."""
     while True:
-        wait_for_display(run)
+        if wait:
+            wait_for_display(run)
+        elif display_off():
+            raise DisplayOff
         went_off = watch_display()
         problems = load_test(run)
         if not went_off() or not isinstance(run, Run):
@@ -5499,15 +5509,17 @@ def load_test(run):
 
 def reverify(run):
     """When the box's main (or settings) moved since the checks ran, rebases the branch onto today's main, rebuilds and
-    runs the agent-free check before anything is merged. Returns a note, or None when nothing moved."""
+    runs the agent-free check before anything is merged. Returns a note, or None when nothing moved. Raises DisplayOff
+    rather than wait for the display; what it had still to check is kept for the next call (`recheckDue`)."""
     box, wt, rep = run.box, run.worktree, run.report
     was, head = rep.get("rebasedOntoEngineSha") or rep.get("baseCommitSha"), box.core_sha()
     main_moved = bool(was) and head != was
     settings_moved = rep.get("settingsHashAtCheck") not in (None, settings_hash(box))
-    if not main_moved and not settings_moved:
+    if not main_moved and not settings_moved and not rep.get("recheckDue"):
         return None
-    if wait_for_display(run, "adopting"):
-        return reverify(run)  # more may have moved meanwhile
+    if display_off():
+        raise DisplayOff
+    rep["recheckDue"] = what = "main" if main_moved else rep.get("recheckDue") or "settings"
     if main_moved:
         n = git(box.repo, "rev-list", "--count", f"{was}..{head}")[1].strip()
         run.set("adopting", f"Checks passed, but your agent-box main moved {n} commit(s) since; checking again on today's main")
@@ -5527,17 +5539,34 @@ def reverify(run):
             run.fail(f"Checks passed, but on today's main the checkout no longer builds ({last}). Nothing was adopted; "
                      "Try again in the store runs it fresh on today's main.")
     else:
-        run.set("adopting", "Checks passed, but your settings changed since; checking again")
+        run.set("adopting", f"Checks passed, but your {'settings changed' if what == 'settings' else 'agent-box main moved'} since; checking again")
         ok, err = (True, "") if build_binary(run).exists() else build(run)  # deleted when the run that checked it ended
         if not ok:
             run.fail(f"Checks passed, but it could not be built again to check it with your new settings ({(err.strip().splitlines() or ['see build.log'])[-1][:300]}). "
                      "Nothing was adopted; Try again in the store runs it fresh.")
-    problems = smoke(run)
+    problems = smoke(run, wait=False)
     if problems:
         run.fail(f"Checks passed, but on today's box the pieces load with problems: {'; '.join(problems)[:400]}. "
                  "Nothing was adopted; Try again in the store runs it fresh on today's box.")
     rep["settingsHashAtCheck"] = settings_hash(box)
-    return f"checked again on today's main {head[:10]}" if main_moved else "checked again with today's settings"
+    rep.pop("recheckDue")
+    return f"checked again on today's main {head[:10]}" if what == "main" else "checked again with today's settings"
+
+
+def lock_and_recheck(run, paths, recheck=True):
+    """The adopt lock, with everything checked again while holding it: (lock, reverify's note). A wait for the Mac's display
+    happens without the lock, so an Undo or an a.box update can go ahead, and then all of it is looked at anew."""
+    while True:
+        lock = wait_for_box(run, paths(), "adopting")
+        owners = (run.load("units.json") or {}).get("owners") if order_kind(run.order) != "install" else None
+        if owners is not None and set(owners) != {d.name for i in run.order.get("items") or [] for d in listing_runs(run.box, i, exclude=run.dir)}:
+            run.fail(f"{order_title(run.order)} was taken out of your box or changed there while this order was on its way in. "
+                     "Nothing was adopted; Try again in the store goes by what is in your box now.")
+        try:
+            return lock, reverify(run) if recheck else None
+        except DisplayOff:
+            lock.close()
+        wait_for_display(run, "adopting")
 
 
 # Store adoptions sit on main as a patch stack: one commit per order, each carrying this trailer, above origin/main.
@@ -5683,10 +5712,8 @@ def cmd_adopt(box, run, args):
     if order_kind(run.order) == "remove":
         return adopt_remove(box, run, args)
     main = box.main_branch()
-    base = rep.get("rebasedOntoEngineSha") or rep.get("baseCommitSha") or box.core_sha()
-    paths = [x for x in git(box.repo, "diff", "--name-only", "--end-of-options", base, run.branch)[1].splitlines() if x]
-    lock = wait_for_box(run, paths, "adopting")
-    rechecked = reverify(run)
+    lock, rechecked = lock_and_recheck(run, lambda: [x for x in git(
+        box.repo, "diff", "--name-only", "--end-of-options", rep.get("rebasedOntoEngineSha") or rep.get("baseCommitSha") or box.core_sha(), run.branch)[1].splitlines() if x])
     run.set("adopting", "Putting it in your box")
     pre = git(box.repo, "rev-parse", "HEAD")[1].strip()
     if git(box.repo, "merge-base", "--is-ancestor", pre, run.branch)[0]:

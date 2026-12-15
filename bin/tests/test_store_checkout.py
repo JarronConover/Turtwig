@@ -1785,6 +1785,54 @@ class ListingRecordTests(ListingRecordCase):
         self.has("two")
         self.assertFalse((self.repo / "mine").exists())
 
+    def waiting(self, run, meanwhile):
+        """The run goes in with the display off; `meanwhile` happens during the wait, in front of the Mac."""
+        run.report["settingsHashAtCheck"] = "your settings have changed since"  # so it has something to check again
+        off, sleep = ["off"], sc.time.sleep
+
+        def nap(secs):
+            if secs != 31:
+                return sleep(secs)
+            meanwhile()
+            off.clear()
+        with mock.patch.object(sc, "display_off", side_effect=lambda: off[0] if off else None), mock.patch.object(sc.time, "sleep", nap), \
+                mock.patch.dict(os.environ, {"STORE_CHECKOUT_WAIT_SECONDS": "31"}):
+            sc.cmd_adopt(self.box, run, self.args())
+
+    def test_an_undo_during_the_last_wait(self):
+        """review 5 S4: the wait lets go of the lock, so what was planned before it can be out of date after it."""
+        one = self.ready_to_go_in("one", "aaaaaaaa")
+        sc.cmd_adopt(self.box, one, self.args())
+        two = self.ready_to_go_in("two", "bbbbbbbb")
+        self.waiting(two, lambda: self.undo(one))
+        self.has("two")
+        self.assertIn("checked again on today's main", json.loads((two.dir / "report.json").read_text())["message"])
+
+    def test_a_remove_finds_its_commit_where_it_went_during_the_wait(self):
+        self.items = [self.item("one"), self.item("two")]
+        one, two = self.ready_to_go_in("one", "aaaaaaaa"), self.ready_to_go_in("two", "bbbbbbbb")
+        for run in (one, two):
+            sc.cmd_adopt(self.box, run, self.args())
+        gone = sc.Run(self.box, {"id": "cccccccc-1111-2222-3333-444444444444", "kind": "remove", "items": [self.items[1]]}, None)
+        self.addCleanup(shutil.rmtree, gone.worktree, True)
+        sc.run_change(self.box, gone, self.args(no_adopt=True))
+        self.waiting(gone, lambda: self.undo(one))
+        self.has()
+        self.assertEqual(self.status(two), "removed")
+
+    def test_an_update_of_what_was_undone_during_the_wait_does_not_go_in(self):
+        one = self.ready_to_go_in("one", "aaaaaaaa")
+        sc.cmd_adopt(self.box, one, self.args())
+        new = [{**self.ONE, "source": "fn init() { /* one v2 */ }\n"}, self.code(self.c1)]
+        update = sc.Run(self.box, {"id": "cccccccc-1111-2222-3333-444444444444", "kind": "update",
+                                   "items": [self.item("one", new, basePieces=[self.ONE, self.code(self.c1)])]}, None)
+        self.addCleanup(shutil.rmtree, update.worktree, True)
+        sc.run_change(self.box, update, self.args(no_adopt=True))
+        with self.assertRaises(SystemExit):
+            self.waiting(update, lambda: self.undo(one))
+        self.has()
+        self.assertIn("One was taken out of your box or changed there", update.report["message"])
+
     def test_the_runner_names_an_adaptation_for_every_listing_it_may_serve(self):
         self.install()
         commits = git(self.repo, "rev-list", "--reverse", f"{self.base}..store/checkout-{ORDER_ID[:8]}").split()[1:]
@@ -3169,12 +3217,46 @@ class DisplayTests(CombinedCase):
             sc.wait_turn(self.box, pub, limit=120)
         pub.fail.assert_not_called()
 
+    def lock_is_free(self):
+        lock = sc.take_lock(self.box)
+        if lock:
+            lock.close()
+        return bool(lock)
+
+    def test_the_last_wait_leaves_the_adopt_lock_free_and_checks_again(self):
+        """review 5 S4: an Undo and a.box's updates need it, for up to a day."""
+        run = self.on_the_boxs_build("runner")
+        run.report.update(verified=True, settingsHashAtCheck=sc.settings_hash(self.box))
+        self.box_moves()
+        self.off, free, real = "off", [], sc.load_test
+
+        def nap():
+            free.append(self.lock_is_free())
+            self.off = None
+        self.on_nap = nap
+
+        def load(r):
+            problems = real(r)
+            if len(self.started) == 1:
+                self.off = "locked"  # it goes off in the middle of the load test too
+            return problems
+        with mock.patch.object(sc, "load_test", side_effect=load), mock.patch.object(sc, "box_blockers", return_value=[]) as blockers:
+            lock, note = sc.lock_and_recheck(run, lambda: [])
+        self.assertEqual((free, self.lock_is_free()), ([True, True], False))
+        lock.close()
+        self.assertEqual(self.started, ["the new build"] * 2)  # the one cut short says nothing, also once main is no news
+        self.assertIn("today's main", note)
+        self.assertEqual(blockers.call_count, 3)
+        self.assertNotIn("recheckDue", run.report)
+
     def test_it_waits_again_before_it_goes_in(self):
         run = self.ready()
         run.report.update(verified=True, settingsHashAtCheck="old")
         self.off = "off"
         with mock.patch.object(sc, "smoke", return_value=[]) as smoke, mock.patch.object(sc, "build", return_value=(True, "")):
-            self.assertIn("today's settings", sc.reverify(run))
+            lock, note = sc.lock_and_recheck(run, lambda: [])
+            lock.close()
+        self.assertIn("today's settings", note)
         smoke.assert_called_once()
         self.assertEqual(len(self.naps), 1)
 
