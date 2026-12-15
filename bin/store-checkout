@@ -6093,7 +6093,8 @@ class DisplayOff(Exception):
 
 
 def smoke(run, wait=True):
-    """load_test with the Mac's display on from start to end: an instance can stall with it off."""
+    """load_test with the Mac's display on from start to end: an instance can stall with it off. A problem that is only a
+    script missing the internet ends the run as blocked."""
     while True:
         if wait:
             wait_for_display(run)
@@ -6101,24 +6102,27 @@ def smoke(run, wait=True):
             raise DisplayOff
         went_off = watch_display()
         problems = load_test(run)
-        if not went_off() or not isinstance(run, Run):
+        if not isinstance(run, Run):
             return problems
+        if went_off():
+            continue
+        offline = [] if test_internet(run.box) else [l for l in problems if NO_NET_RE.search(l)]
+        if offline:
+            rest = [l for l in problems if l not in offline]
+            stop_blocked(run, [{"id": "starts-clean", "title": "Loading it in a test copy", "note": "; ".join(offline)[:1500]}],
+                         also="It also loads with problems: " + "; ".join(rest)[:400] if rest else "")
+        return problems
 
 
 def load_test(run):
     """The agent-free check: the checkout's build starts with today's settings plus the pieces and loads them with no
-    problem that today's box does not already have. One that is only a script missing the internet ends the run as blocked."""
+    problem that today's box does not already have."""
     prep_test_settings(run, run.test_dir, with_pieces=True)
     after = instance_problems(run, before=False, scripts=[p["name"] for p in load_pieces(run) if p["kind"] == "script"])
     if after and (run.box.repo / "rust/target/release/agent-box").exists():
         prep_test_settings(run, run.before_dir, with_pieces=False)
         known = set(instance_problems(run, before=True))
         after = [l for l in after if l not in known]
-    offline = [] if test_internet(run.box) else [l for l in after if NO_NET_RE.search(l)]
-    if offline and isinstance(run, Run):
-        rest = [l for l in after if l not in offline]
-        stop_blocked(run, [{"id": "starts-clean", "title": "Loading it in a test copy", "note": "; ".join(offline)[:1500]}],
-                     also="It also loads with problems: " + "; ".join(rest)[:400] if rest else "")
     return after
 
 

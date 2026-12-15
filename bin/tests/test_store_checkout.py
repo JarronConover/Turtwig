@@ -3396,6 +3396,27 @@ class DisplayTests(CombinedCase):
             self.assertEqual(sc.smoke(run), [])
         self.assertEqual(seen, [None, None])
 
+    def test_a_known_problem_the_display_hid_blocks_nothing(self):
+        """review 6a M1: a script of the buyer's own misses the internet, and the screen went off while today's box was looked at."""
+        run, seen = self.ready(self.packaged(via="apply")), []
+        (self.repo / "rust/target/release").mkdir(parents=True, exist_ok=True)
+        (self.repo / "rust/target/release/agent-box").write_text("")
+        line = "weather.rs: curl: (6) Could not resolve host: api.weather.example"
+
+        def problems(r, before, scripts=()):
+            seen.append(before)
+            if seen == [False, True]:
+                self.off = "off"
+                return []
+            return [line]
+        with mock.patch.object(sc, "instance_problems", side_effect=problems):
+            self.assertEqual(sc.smoke(run), [])
+            self.assertEqual(seen, [False, True, False, True])
+            self.assertNotIn("blocked", run.report)
+            with mock.patch.object(sc, "instance_problems", side_effect=lambda r, before, scripts=(): [] if before else [line]), self.assertRaises(SystemExit):
+                sc.smoke(run)  # with the screen on it is the order's
+        self.assertEqual([b["id"] for b in run.report["blocked"]], ["starts-clean"])
+
     def test_the_instance_does_not_start_for_an_agent(self):
         run = self.ready(self.packaged(via="apply"))  # no build to make first
         self.off = "off"
