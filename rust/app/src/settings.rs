@@ -1,11 +1,14 @@
 /*! Settings are the whole app: views, components, theme, state, keys, and commands, as JSON with
-comments, deep-merged over the built-in defaults (which are themselves just settings). */
+comments, deep-merged over the box's layers and the built-in defaults (which are themselves just settings). */
 
 use anyhow::{Context as _, Result};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::path::PathBuf;
 
+use crate::layers;
+
+/** Core's defaults: what every a.box has before any layer (see `layers`). */
 pub const DEFAULTS: &str = include_str!("../default-settings.jsonc");
 
 #[derive(Debug, Clone, Deserialize)]
@@ -25,6 +28,7 @@ pub struct Settings {
     pub keys: Vec<Value>,
     /** Extra command palette entries: `{"label", "do", "if"}`. */
     pub commands: Vec<Value>,
+    #[serde(default)]
     pub chat: std::rc::Rc<Value>,
     /** Layout glides, enter animations, and style easing (see SETTINGS.md, Motion). */
     #[serde(default)]
@@ -53,14 +57,18 @@ pub struct Settings {
     /** Look of the built-in diff view. */
     #[serde(default)]
     pub diff: Value,
+    #[serde(default)]
     pub terminal: TerminalSettings,
     /** Every other top-level section (window, strings, dialogs, palette, mouse, sidebar, daemon, inspect, ...),
     read with `Settings::get("section.key")`. */
     #[serde(flatten)]
     pub extra: Map<String, Value>,
-    /** Problems applying `patch` (unknown ids and the like), shown with other settings problems. */
+    /** Problems with layers and `patch` (unknown names, ids and the like), shown with other settings problems. */
     #[serde(skip)]
     pub warnings: Vec<String>,
+    /** The layers under these settings, for what they bring besides settings (scripts). */
+    #[serde(skip)]
+    pub layers: std::rc::Rc<Vec<layers::Layer>>,
     /** The merged settings as JSON (after `patch`), for `.settings` and runtime patches from scripts. */
     #[serde(skip)]
     pub raw: Value,
@@ -75,17 +83,14 @@ pub struct Connection {
     /** Extra `ssh` arguments for the box connection. */
     #[serde(default = "default_ssh_options")]
     pub ssh_options: Vec<String>,
-    /** How often to copy skills, CLAUDE.md and the like to the box (`bin/env-push`); 0 turns it off. */
-    #[serde(default = "default_env_push")]
+    /** How often to copy skills, CLAUDE.md and the like to the box (`bin/env-push`); 0 (unless a layer
+    says otherwise) turns it off. */
+    #[serde(default)]
     pub env_push_seconds: u64,
 }
 
 fn default_ssh_options() -> Vec<String> {
     ["-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"].map(String::from).to_vec()
-}
-
-fn default_env_push() -> u64 {
-    60
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -105,13 +110,19 @@ pub struct TerminalSettings {
     pub extra: Map<String, Value>,
 }
 
+/** A terminal where no layer describes one. */
+impl Default for TerminalSettings {
+    fn default() -> Self {
+        Self { font_family: "Menlo".into(), font_size: 13., line_height: 1.25, padding: [14., 6.], foreground: "#f5f5f7".into(), background: "#1e1e1f".into(), keys: Map::new(), extra: Map::new() }
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         from_raw(defaults_value()).expect("built-in settings are complete")
     }
 }
 
-/** The settings folder: `AGENT_BOX_SETTINGS_DIR`, else ~/.agent-box/state/settings. */
 /** Files the app keeps for itself, not backed up: beside the test settings when AGENT_BOX_SETTINGS_DIR
 is set, else ~/.agent-box/cache. */
 pub fn cache_dir() -> PathBuf {
@@ -121,6 +132,7 @@ pub fn cache_dir() -> PathBuf {
     }
 }
 
+/** The settings folder: `AGENT_BOX_SETTINGS_DIR`, else ~/.agent-box/state/settings. */
 pub fn dir() -> PathBuf {
     match std::env::var("AGENT_BOX_SETTINGS_DIR") {
         Ok(d) if !d.is_empty() => PathBuf::from(d),
@@ -160,25 +172,66 @@ pub fn defaults_text() -> String {
     live_defaults_path().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_else(|| DEFAULTS.to_string())
 }
 
-pub fn defaults_value() -> Value {
+/** Core's defaults, parsed (the built-in copy when the live file doesn't parse). */
+pub fn core_value() -> Value {
     serde_json_lenient::from_str(&defaults_text()).or_else(|_| serde_json_lenient::from_str(DEFAULTS)).expect("built-in settings parse")
 }
 
-/** The user's file over the defaults. Objects merge key by key; `keys` merge by `id`, else by `key` and
-`if` together, and `commands` by `id`, else `label`; an event given as a list of handlers adds to the
-default's (by `id`); any other array replaces the default; `null` removes a default. */
-pub fn load() -> Result<Settings> {
-    let mut base: Value = serde_json_lenient::from_str(&defaults_text()).context("parsing the default settings")?;
-    let p = path();
-    if p.exists() {
-        let text = std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?;
-        let user: Value = serde_json_lenient::from_str(&text).with_context(|| format!("parsing {}", p.display()))?;
-        merge(&mut base, user, "");
+/** What your own settings go over: core's defaults with this box's layers on them. */
+pub fn defaults_value() -> Value {
+    layers::defaults(core_value(), &box_layers().0).0
+}
+
+/** The names of this box's layers, from its settings file, and what is wrong with them. A box from before layers
+that hasn't been told which it has (its file didn't parse at its first start, say) has what it had. */
+fn layer_names() -> (Vec<String>, Vec<String>) {
+    // Tests see the whole app, whatever the machine they run on has set up.
+    if cfg!(test) {
+        return (vec![layers::CLASSIC.into()], vec![]);
     }
-    let warnings = match base.as_object_mut().and_then(|o| o.remove("patch")) {
-        Some(Value::Array(ops)) => crate::ui::patch::apply(&mut base, &ops),
-        _ => vec![],
+    match std::fs::read_to_string(path()).ok().and_then(|t| layers::named_in(&t)) {
+        None if crate::first_start::needs_classic() => (vec![layers::CLASSIC.into()], vec![]),
+        setting => layers::names(setting.as_ref()),
+    }
+}
+
+/** This box's layers, loaded, and what is wrong with them. */
+pub fn box_layers() -> (Vec<layers::Layer>, Vec<String>) {
+    let (names, mut problems) = layer_names();
+    let (loaded, more) = layers::load_all(&names);
+    problems.extend(more);
+    (loaded, problems)
+}
+
+/** The user's file over the layers it names, over core's defaults. Objects merge key by key; `keys` merge by `id`,
+else by `key` and `if` together, and `commands` by `id`, else `label`; an event given as a list of handlers adds
+to the default's (by `id`); any other array replaces the default; `null` removes a default. */
+pub fn load() -> Result<Settings> {
+    let core: Value = serde_json_lenient::from_str(&defaults_text()).context("parsing the default settings")?;
+    let p = path();
+    let user = match p.exists() {
+        true => {
+            let text = std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?;
+            Some(serde_json_lenient::from_str(&text).with_context(|| format!("parsing {}", p.display()))?)
+        }
+        false => None,
     };
+    let (layers, mut warnings) = box_layers();
+    let mut s = build(core, &layers, user)?;
+    warnings.append(&mut s.warnings);
+    s.warnings = warnings;
+    s.layers = std::rc::Rc::new(layers);
+    Ok(s)
+}
+
+/** Core, then the layers, then the user's own settings, whose `patch` runs last. */
+fn build(core: Value, layers: &[layers::Layer], user: Option<Value>) -> Result<Settings> {
+    let (mut base, mut warnings) = layers::defaults(core, layers);
+    if let Some(mut user) = user {
+        let ops = layers::take_patch(&mut user);
+        merge(&mut base, user, "");
+        warnings.extend(crate::ui::patch::apply(&mut base, &ops));
+    }
     let mut s = from_raw(base)?;
     s.warnings = warnings;
     Ok(s)
@@ -248,7 +301,23 @@ fn same_entry(list: &str, a: &Value, b: &Value) -> bool {
     }
 }
 
+/** In `keys` and `commands`, `{"before": "cmd-q"}` on its own names the entry (by `id`, `key` or `label`) that the
+new entries after it go in front of; null is the end of the list again. */
+fn before(item: &Value) -> Option<&Value> {
+    item.as_object().filter(|o| o.len() == 1)?.get("before")
+}
+
 fn merge(base: &mut Value, over: Value, path: &str) {
+    merge_as(base, over, path, false)
+}
+
+/** Lays a layer on the settings below it, by the same rules. Its `null` for a key nothing below has stays: that
+is the key's default, as in core's own file. */
+pub fn merge_layer(base: &mut Value, over: Value) {
+    merge_as(base, over, "", true)
+}
+
+fn merge_as(base: &mut Value, over: Value, path: &str, layer: bool) {
     let key = path.rsplit('.').next().unwrap_or(path);
     let is_event = path.strip_prefix("events.").is_some_and(|e| !e.is_empty());
     match (base, over) {
@@ -272,18 +341,30 @@ fn merge(base: &mut Value, over: Value, path: &str) {
                     continue;
                 }
                 if v.is_null() {
-                    b.remove(&k);
+                    if b.remove(&k).is_none_or(|had| had.is_null()) && layer {
+                        b.insert(k, Value::Null);
+                    }
                     continue;
                 }
                 let child = if path.is_empty() { k.clone() } else { format!("{path}.{k}") };
-                merge(b.entry(k.clone()).or_insert(Value::Null), v, &child);
+                merge_as(b.entry(k.clone()).or_insert(Value::Null), v, &child, layer);
             }
         }
         (Value::Array(b), Value::Array(o)) if key == "keys" || key == "commands" => {
+            // New entries go at the end, or where the last `{"before": ...}` in the list says.
+            let mut place = None;
             for item in o {
-                match b.iter_mut().find(|x| same_entry(key, x, &item)) {
-                    Some(existing) => *existing = item,
-                    None => b.push(item),
+                if let Some(anchor) = before(&item) {
+                    place = b.iter().position(|x| ["id", "key", "label"].iter().any(|k| !anchor.is_null() && x.get(k) == Some(anchor)));
+                    continue;
+                }
+                match (b.iter_mut().find(|x| same_entry(key, x, &item)), place.as_mut()) {
+                    (Some(existing), _) => *existing = item,
+                    (None, Some(at)) => {
+                        b.insert(*at, item);
+                        *at += 1;
+                    }
+                    (None, None) => b.push(item),
                 }
             }
         }
@@ -405,11 +486,106 @@ mod tests {
 
     #[test]
     fn the_defaults_define_each_agent_the_daemon_launches() {
-        let v: serde_json::Value = serde_json_lenient::from_str(super::DEFAULTS).expect("defaults parse");
+        let v = super::defaults_value();
         let agents = &v["daemon"]["agents"];
         assert_eq!(agents["claude"]["session"], "assigned");
         assert_eq!(agents["codex"]["transcripts"], "codex");
         assert_eq!(agents["codex"]["prompt_char"], "›");
         assert!(agents["codex"]["resume"].as_array().is_some_and(|a| a.iter().any(|x| x == "{session}")));
+    }
+
+    /** A box with no layers: core alone is whole, and has nothing of chats, worktrees or agents' work. */
+    #[test]
+    fn core_alone_loads_and_is_a_bare_window() {
+        let core: serde_json::Value = serde_json_lenient::from_str(super::DEFAULTS).unwrap();
+        let s = super::build(core, &[], Some(json!({"strings": {"app_name": "mine"}}))).unwrap();
+        assert_eq!(s.warnings, Vec::<String>::new());
+        assert_eq!(s.text("app_name", ""), "mine");
+        assert_eq!(s.connection.env_push_seconds, 0, "a bare box copies nothing between machines");
+        for section in ["sidebar", "usage", "system", "worktree", "quest_journal", "dictation", "setup"] {
+            assert!(s.get(section).is_none(), "{section} belongs to a layer");
+        }
+        // What the window draws is core's own or a node kind, all the way down.
+        fn types(v: &serde_json::Value, out: &mut Vec<String>) {
+            match v {
+                serde_json::Value::Object(o) => {
+                    out.extend(o.get("type").and_then(|t| t.as_str()).map(str::to_string));
+                    o.values().for_each(|v| types(v, out));
+                }
+                serde_json::Value::Array(a) => a.iter().for_each(|v| types(v, out)),
+                _ => {}
+            }
+        }
+        let mut used = vec![];
+        types(&s.views["main"], &mut used);
+        s.components.values().for_each(|c| types(c, &mut used));
+        for t in used.iter().filter(|t| t.starts_with(char::is_uppercase)) {
+            assert!(s.components.contains_key(t), "core uses the component {t}, which it doesn't have");
+        }
+        let text = super::DEFAULTS.to_string();
+        for theirs in [".selected.", ".worktrees", ".chats", ".inbox", ".projects", "@claude", "terminal."] {
+            let line = text.lines().find(|l| l.contains(theirs) && !l.trim_start().starts_with("//"));
+            assert_eq!(line, None, "core's settings use {theirs}, which is a layer's");
+        }
+    }
+
+    /** JSON with its objects' keys sorted: the same text whatever file a key came from. */
+    fn canonical(v: &serde_json::Value) -> String {
+        match v {
+            serde_json::Value::Object(o) => {
+                let sorted: std::collections::BTreeMap<_, _> = o.iter().collect();
+                format!("{{{}}}", sorted.iter().map(|(k, v)| format!("{}:{}", json!(k), canonical(v))).collect::<Vec<_>>().join(","))
+            }
+            serde_json::Value::Array(a) => format!("[{}]", a.iter().map(canonical).collect::<Vec<_>>().join(",")),
+            other => other.to_string(),
+        }
+    }
+
+    /** Core with abox-classic on it: the a.box everyone had before layers. */
+    fn classic() -> serde_json::Value {
+        let core = serde_json_lenient::from_str(super::DEFAULTS).unwrap();
+        let (merged, problems) = super::layers::defaults(core, &[super::layers::builtin_classic()]);
+        assert_eq!(problems, Vec::<String>::new());
+        merged
+    }
+
+    /** Moving a setting between core and abox-classic must not change the classic a.box. This is FNV-1a of the
+    merged JSON with sorted keys (bin/tests/test_abxcfg.py checks the Python merge against it); it changes whenever a default does. If you meant to change one, put the number the failure prints
+    here. If you only moved things, something got lost: `cargo test -- --ignored classic_is_the_old_a_box` says what. */
+    #[test]
+    fn core_and_classic_are_together_what_they_were() {
+        const PINNED: u64 = 0x74366083706287c8;
+        let now = canonical(&classic()).bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+        assert_eq!(now, PINNED, "core + abox-classic changed. Meant to change a default? Set PINNED to {now:#x}. Only moved one? Something was lost.");
+    }
+
+    /** The one file the defaults were before layers (commit 6336fd9), read from git, against core + abox-classic.
+    Deliberate changes since are listed here. Run it with `cargo test -- --ignored classic_is_the_old_a_box`. */
+    #[test]
+    #[ignore]
+    fn classic_is_the_old_a_box() {
+        let out = std::process::Command::new("git").args(["show", "6336fd9:rust/app/default-settings.jsonc"]).current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let old: serde_json::Value = serde_json_lenient::from_str(&String::from_utf8(out.stdout).unwrap()).unwrap();
+        fn differ(a: &serde_json::Value, b: &serde_json::Value, at: &str, out: &mut Vec<String>) {
+            use serde_json::Value::{Array, Object};
+            match (a, b) {
+                (Object(x), Object(y)) => {
+                    for k in x.keys().chain(y.keys().filter(|k| !x.contains_key(*k))) {
+                        match (x.get(k), y.get(k)) {
+                            (Some(m), Some(n)) => differ(m, n, &format!("{at}.{k}"), out),
+                            (Some(_), None) => out.push(format!("{at}.{k}: lost")),
+                            _ => out.push(format!("{at}.{k}: new")),
+                        }
+                    }
+                }
+                (Array(x), Array(y)) if x.len() == y.len() => x.iter().zip(y).enumerate().for_each(|(i, (m, n))| differ(m, n, &format!("{at}[{i}]"), out)),
+                _ if a != b => out.push(format!("{at}: {a} is now {b}")),
+                _ => {}
+            }
+        }
+        let mut changes = vec![];
+        differ(&old, &classic(), "", &mut changes);
+        assert_eq!(changes, Vec::<String>::new());
     }
 }
