@@ -1371,8 +1371,8 @@ class ListingItemsTests(BoxCase):
 
 
 class ListingRecordCase(BoxCase):
-    """Orders of several listings that really go into a box, come out and get updated: only the builds, the checks and the
-    app's rebuild are made up."""
+    """Orders of several listings that really go into a box, come out and get updated: only the builds, the checks, the
+    agents and the app's rebuild are made up."""
 
     apply_run, args, last_report, bundled = ApplyTests.apply_run, RemoteCheckTests.args, ApplyTests.last_report, ApplyTests.bundled
     ONE = {"kind": "script", "name": "one.rs", "source": "fn init() { /* one */ }\n"}
@@ -1395,6 +1395,7 @@ class ListingRecordCase(BoxCase):
             return [{"item": c["item"], "id": c["id"], "passed": True, "note": "ok"} for c in sc.checks_of(plan_)], [], []
         for name, kw in {"build": {"return_value": (True, "")}, "smoke": {"return_value": []}, "verify_loop": {"side_effect": verify}, "stop_instance": {},
                          "prep_test_settings": {}, "rebuild": {"return_value": (True, "", [])}, "require_sandbox": {},
+                         "claude": {"return_value": (0, "")},  # an agent that changes nothing; never a real one on this account
                          "now": {"side_effect": (f"2026-12-15T{n // 3600:02d}:{n // 60 % 60:02d}:{n % 60:02d}+00:00" for n in range(86400)).__next__}}.items():
             p = mock.patch.object(sc, name, **kw)
             p.start()
