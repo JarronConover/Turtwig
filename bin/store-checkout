@@ -2625,7 +2625,8 @@ def checkout_reads(run):
     history, and the run folder."""
     cargo_home, rustup = Path(os.environ.get("CARGO_HOME") or HOME / ".cargo"), Path(os.environ.get("RUSTUP_HOME") or HOME / ".rustup")
     history = git_common_dir(run.worktree)
-    return [rustup, *(cargo_home / d for d in ("bin", "registry", "git")), run.worktree, *([history] if history else []), run.dir]
+    tools = [Path(os.confstr(65537)) / "xcrun_db"] if sys.platform == "darwin" else []  # where the developer tools are; without it each one complains
+    return [*tools, rustup, *(cargo_home / d for d in ("bin", "registry", "git")), run.worktree, *([history] if history else []), run.dir]
 
 
 def confined(run, reads, writes, files=()):
@@ -2642,8 +2643,8 @@ def confined(run, reads, writes, files=()):
 
 
 def instance_writes(run):
-    """Where a test instance writes: its settings copies, daemon, tmux, chats, script builds and shots, not the run's own records."""
-    dirs = [run.shots, *(run.dir / d for d in ("daemon", "daemon-before", "tmux", "transcripts", "chats", "script-build", "instance-tmp"))]
+    """Where a test instance writes: its own home, settings copies, daemon, tmux, chats, script builds and shots, not the run's own records."""
+    dirs = [run.shots, *(run.dir / d for d in ("home", "home-before", "daemon", "daemon-before", "tmux", "transcripts", "chats", "script-build", "instance-tmp"))]
     for d in dirs:
         d.mkdir(parents=True, exist_ok=True)
     return [run.test_dir, run.before_dir, *dirs]
@@ -2654,7 +2655,7 @@ def instance_profile(run):
     only what a build does plus the box's own build, and writes only to the run's scratch folders. Scripts may call the
     internet (`http`), but nothing on this Mac: no local port, and no socket but its own daemon's and tmux's."""
     writes = instance_writes(run)
-    reads = [*checkout_reads(run), BIN, *(r / d for r in (run.box.repo, DEFAULT_REPO) for d in ("bin", "rust")), target_dir(run) / "release", HOME / "Library/Fonts"]
+    reads = [*checkout_reads(run), BIN, *(r / d for r in (run.box.repo, DEFAULT_REPO) for d in ("bin", "lib", "rust", "scripts", "shim", "web")), target_dir(run) / "release", HOME / "Library/Fonts"]
     sockets = " ".join(f"(remote unix-socket {r})" for r in (sb_paths([w]) for w in writes))
     return (f"(version 1)(allow default)(deny network-outbound (remote ip \"localhost:*\") (remote unix-socket))"
             f"(allow network-outbound {sockets} (remote unix-socket (literal \"/private/var/run/mDNSResponder\")))"
@@ -2725,6 +2726,20 @@ def wait_instance_slot(run):
         time.sleep(20)
 
 
+def instance_home(run, before):
+    """$HOME of a test instance. Yours is out of its reach, and bin/chat and the sc shim keep their state in ~/.agent-box
+    whatever AGENT_BOX_HOME says, so that is its daemon's folder here. Links lead to what it runs under its usual ~ path."""
+    home = run.dir / ("home-before" if before else "home")
+    links = {home / ".agent-box": run.dir / ("daemon-before" if before else "daemon"), home / ".cargo/bin": Path(os.environ.get("CARGO_HOME") or HOME / ".cargo") / "bin"}
+    links.update({home / r.relative_to(HOME): r for r in (DEFAULT_REPO, run.box.repo) if r.is_relative_to(HOME)})
+    for link, to in links.items():
+        link.parent.mkdir(parents=True, exist_ok=True)
+        if link.is_symlink() or not link.exists():
+            link.unlink(missing_ok=True)
+            link.symlink_to(to)
+    return home
+
+
 def fetch_script_crates(run, settings):
     """Downloads what the scripts of a test instance build with: it can't write cargo's downloads itself."""
     try:
@@ -2761,7 +2776,9 @@ def start_instance(run, before=False):
     # AGENT_BOX_OPTIONS too: bin/chat in an a.box from before abxcfg honored AGENT_BOX_HOME reads ~/.agent-box.
     env = child_env(AGENT_BOX_SETTINGS_DIR=settings, AGENT_BOX_SOURCE=run.worktree, GPUI_DRAW_OCCLUDED=1, AGENT_BOX_HOME=home,
                     TMUX_TMPDIR=instance_tmux(run), AGENT_BOX_OPTIONS=json.dumps({"agents": stub_agents(run, settings)}),
-                    TMPDIR=run.dir / "instance-tmp", CARGO_NET_OFFLINE="true", GIT_CONFIG_GLOBAL="/dev/null")
+                    HOME=instance_home(run, before), CARGO_HOME=os.environ.get("CARGO_HOME") or HOME / ".cargo",
+                    RUSTUP_HOME=os.environ.get("RUSTUP_HOME") or HOME / ".rustup", TMPDIR=run.dir / "instance-tmp",
+                    CARGO_NET_OFFLINE="true", GIT_CONFIG_GLOBAL="/dev/null")
     env.pop("TMUX", None)
     log = open(run.dir / ("instance-before.log" if before else "instance.log"), "a")
     if not SANDBOX_EXEC.exists():

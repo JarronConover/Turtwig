@@ -826,6 +826,27 @@ class SandboxTests(BoxCase):
         for k in ("ABOX_RUNNER_TOKEN", "GITLAB_TOKEN", "SSH_AUTH_SOCK"):
             self.assertNotIn(k, env)
 
+    def test_a_test_instance_has_a_home_of_its_own(self):
+        """bin/chat writes ~/.agent-box and the agents' trust files: an instance's chats must not land in yours"""
+        fake = self.tmp / "sandbox-exec"
+        fake.write_text("")
+        (self.repo / "rust/target/release").mkdir(parents=True)
+        (self.repo / "rust/target/release/agent-box").write_text("")
+        run = sc.Run(self.box, self.order(), None)
+        sc.prep_test_settings(run, run.before_dir, with_pieces=False)
+        with mock.patch.object(sc, "SANDBOX_EXEC", fake), mock.patch.object(sc, "HOME", self.tmp), mock.patch.object(sc.subprocess, "Popen") as popen, \
+                mock.patch.object(sc, "git_common_dir", return_value=None), mock.patch.object(sc, "stop_instance"):
+            popen.return_value.pid, popen.return_value.poll.return_value = 4242, 1
+            sc.start_instance(run, before=True)
+        env = popen.call_args[1]["env"]
+        home = Path(env["HOME"])
+        self.assertTrue(home.is_relative_to(run.dir))
+        self.assertEqual((home / ".agent-box").resolve(), Path(env["AGENT_BOX_HOME"]).resolve())
+        self.assertEqual((home / "agent-box").resolve(), self.repo.resolve())  # ~/<the box's checkout> still leads to it
+        self.assertEqual(env["CARGO_HOME"], str(self.tmp / ".cargo"))
+        build_dir = sc.jsonc_load((run.before_dir / "settings.jsonc").read_text())["scripts_options"]["build_dir"]
+        self.assertTrue(Path(build_dir).is_relative_to(run.dir))
+
     def test_build_errors_leave_out_the_sandboxs_own_noise(self):
         run = sc.Run(self.box, self.order(via="apply"), None)
         sc.make_worktree(run, [])
