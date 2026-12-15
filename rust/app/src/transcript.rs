@@ -227,7 +227,8 @@ pub enum Item {
     Assistant { text: String },
     Thinking { text: String },
     Tool { id: String, name: String, summary: String, input: Value, result: Option<String>, is_error: bool },
-    Notice { text: String },
+    /** A line between messages: something broke (`error`), or just news (a task finished, the agent switched). */
+    Notice { text: String, error: bool },
     /** Where the agent starts a turn on its own (a subagent or background task reporting back): the
     transcript folds such turns (`chat.fold_background`). Draws nothing. */
     Wake,
@@ -575,7 +576,7 @@ impl Transcript {
                     content.as_array().into_iter().flatten().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n")
                 });
                 if !text.trim().is_empty() {
-                    self.items.push(Item::Notice { text });
+                    self.items.push(Item::Notice { text, error: false });
                 }
             }
             return;
@@ -699,7 +700,7 @@ impl Transcript {
                 if let Some(t) = e.get("content").and_then(Value::as_str) {
                     let handoff = e.get("subtype").and_then(Value::as_str) == Some("handoff");
                     if handoff || (opts.errors && e.get("level").and_then(Value::as_str) == Some("error")) {
-                        self.items.push(Item::Notice { text: t.to_string() });
+                        self.items.push(Item::Notice { text: t.to_string(), error: !handoff });
                     }
                 }
             }
@@ -767,7 +768,7 @@ impl Transcript {
             match opts.task_notifications.as_str() {
                 "hidden" => self.items.push(Item::Wake),
                 "message" => self.items.push(Item::User { text: t.to_string() }),
-                _ => self.items.extend([Item::Wake, Item::Notice { text: summary }]),
+                _ => self.items.extend([Item::Wake, Item::Notice { text: summary, error: false }]),
             }
             return;
         }
@@ -777,7 +778,7 @@ impl Transcript {
         }
         if t.starts_with("<command-") || t.starts_with("<local-command") || t.starts_with("<system-reminder") {
             if opts.wrappers {
-                self.items.push(Item::Notice { text: t.to_string() });
+                self.items.push(Item::Notice { text: t.to_string(), error: false });
             }
             return;
         }
@@ -934,10 +935,10 @@ mod compaction_tests {
         let mut t = Transcript::default();
         t.append(0, &[
             json!({"type": "system", "subtype": "handoff", "content": "Switched from Claude to Antigravity · Gemini 4 Neon"}),
-            json!({"type": "user", "message": {"content": [{"type": "text", "text": "This conversation started in Claude, and you're taking it over. The transcript so far is in /Users/tj/.agent-box/handoffs/abc.md."}]}}),
+            json!({"type": "user", "message": {"content": [{"type": "text", "text": "This conversation started in Claude, and you're taking it over. The transcript so far is in /Users/me/.agent-box/handoffs/abc.md."}]}}),
             json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Caught up."}]}}),
         ]);
-        assert!(matches!(&t.items[0], Item::Notice { text } if text.contains("Gemini 4 Neon")));
+        assert!(matches!(&t.items[0], Item::Notice { text, error: false } if text.contains("Gemini 4 Neon")));
         assert!(matches!(&t.items[1], Item::Tool { name, .. } if name == "Handoff"));
         assert!(matches!(&t.items[2], Item::Assistant { text } if text == "Caught up."));
     }
@@ -1104,7 +1105,7 @@ mod options_tests {
         set_options(&json!({}));
         let mut t = Transcript::default();
         t.append(0, &lines);
-        assert!(matches!(t.items.as_slice(), [Item::Wake, Item::Notice { text }] if text == "done"));
+        assert!(matches!(t.items.as_slice(), [Item::Wake, Item::Notice { text, error: false }] if text == "done"));
         set_options(&json!({"show": {"meta": true, "wrappers": true, "task_notifications": "hidden"}, "labels": {"activity_thinking": "Pondering"}}));
         let mut t = Transcript::default();
         t.append(0, &lines);

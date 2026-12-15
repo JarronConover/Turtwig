@@ -634,6 +634,7 @@ def launch(chat, resume, restore_from=None, wait_rc=True, fork_from=None):
     cmd = [str(Path(__file__).parent / "agent-env")] + cmd
     run(["tmux", "new-session", "-d", "-s", name, "-x", str(option("chat_tmux_cols", 220)), "-y", str(option("chat_tmux_rows", 60)), "-c", str(directory),
          shlex.join(cmd)])
+    chat.pop("restart_when_idle", None)  # it starts on the settings saved by now
     chat["dir"] = str(directory)
     if wait_rc and agent.get("remote_control"):
         chat["rc_url"] = wait_for_rc_url(name, pattern=agent.get("rc_url_pattern")) or chat.get("rc_url")
@@ -1007,20 +1008,98 @@ def cmd_scope(args):
     print(f"{chat['id']}  {chat['name']}  scope={val or ''}")
 
 
+def last_turn_event(chat):
+    """(event, payload) of the newest hook of the chat's own turns, or None. A subagent's hooks carry its
+    parent's session id, and a compaction's SessionStart comes in the middle of a turn."""
+    import sqlite3
+    try:
+        db = sqlite3.connect(f"file:{AGENT_HOME / 'boxd.db'}?mode=ro", uri=True, timeout=3)
+        row = db.execute("SELECT event, payload FROM events WHERE session_id = ? AND event NOT IN ('Notification', 'SubagentStop')"
+                         " AND json_extract(payload, '$.agent_id') IS NULL"
+                         " AND NOT (event = 'SessionStart' AND json_extract(payload, '$.source') IS 'compact')"
+                         " ORDER BY seq DESC LIMIT 1", (session_of(chat),)).fetchone()
+        return row and (row[0], json.loads(row[1]))
+    except (sqlite3.Error, ValueError):
+        return None
+
+
+def interrupted(chat):
+    """Whether you stopped the chat's last turn (Esc), which no hook reports."""
+    t = transcript(chat)
+    if not (t and t.exists()):
+        return False
+    with open(t, "rb") as f:
+        f.seek(max(0, f.seek(0, os.SEEK_END) - int(option("idle_tail_bytes", 262144))))
+        lines = f.read().decode("utf-8", "replace").splitlines()
+    for line in reversed(lines):
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(entry, dict) and entry.get("type") in ("user", "assistant"):
+            return entry["type"] == "user" and "[Request interrupted by user" in json.dumps(entry.get("message"))
+    return False
+
+
+QUIET_SECS = 120
+
+
+def working(chat):
+    """Whether a restart now would cut something off: a turn, or an agent or command it left in the background.
+    From the chat's hooks; with none, or after an interrupt, from what still moves."""
+    event, payload = last_turn_event(chat) or (None, {})
+    if event in ("SessionStart", "SessionEnd"):
+        return False
+    if event == "Stop":
+        return any(t.get("status") == "running" for t in payload.get("background_tasks") or [])
+    if event and not interrupted(chat):
+        return True
+    table = run(["ps", "-A", "-o", "pid=,ppid=,command="], check=False, capture_output=True).stdout.splitlines()
+    return bool(busy_shells(chat, table)) or time.time() - (last_turn(chat) or 0) < QUIET_SECS
+
+
+def restart(chat, message):
+    """Stop a running chat and resume it on its saved settings."""
+    run(["tmux", "kill-session", "-t", "=" + tmux_name(chat)], check=False)
+    launch(chat, resume=True, wait_rc=False)
+    save(chat, message)
+    after_launch(chat)
+
+
 def cmd_permissions(args):
-    """Set whether the chat skips tool permission prompts: saved, and a running chat restarts on it, resumed."""
+    """Set whether the chat skips tool permission prompts: saved, and a running chat restarts on it, resumed,
+    once nothing it runs would be cut off. Setting it back before then leaves the chat alone."""
     chat = find(args.chat)
     if chat["host"] != HOST:
         sys.exit(f"{chat['name']} lives on {chat['host']}; change it there")
+    # What the running process was started with: a change that still waits hasn't reached it.
+    started_with = (chat.pop("restart_when_idle", None) or {}).get("args", permission_args(agent_def(chat), chat))
     chat["skip_permissions"] = args.mode == "skip"
-    running = tmux_alive(tmux_name(chat))
-    if running:
-        run(["tmux", "kill-session", "-t", tmux_name(chat)], check=False)
-        launch(chat, resume=True, wait_rc=False)
-    save(chat, f"chat permissions: {chat['name']} -> {args.mode}")
-    if running:
-        after_launch(chat)
+    message = f"chat permissions: {chat['name']} -> {args.mode}"
+    if not tmux_alive(tmux_name(chat)) or permission_args(agent_def(chat), chat) == started_with:
+        save(chat, message)
+    elif working(chat):
+        chat["restart_when_idle"] = {"args": started_with, "at": time.time()}
+        save(chat, message)
+        background("_restart_when_idle", chat["id"], repr(chat["restart_when_idle"]["at"]))
+        print("it's working: this applies when it finishes", file=sys.stderr)
+    else:
+        restart(chat, message)
     print(f"{chat['id']}  {chat['name']}  {chat.get('dir')}")
+
+
+def cmd__restart_when_idle(args, poll=5):
+    """Restart a chat on its saved permissions once it's idle two looks in a row (a queued message starts the next
+    turn right after one ends). Ends when the chat stopped, restarted or got another change meanwhile."""
+    idle = 0
+    while True:
+        chat = load(args.chat)
+        if not chat or (chat.get("restart_when_idle") or {}).get("at") != args.at or not tmux_alive(tmux_name(chat)):
+            return
+        idle = 0 if working(chat) else idle + 1
+        if idle == 2:
+            return restart(chat, f"chat permissions applied: {chat['name']}")
+        time.sleep(poll)
 
 
 HANDOFF_PROMPT = ("This conversation started in {from_agent}{from_model}, and you're taking it over. The "
@@ -2343,7 +2422,7 @@ def main():
     md.add_argument("model", help="empty: the agent's default")
     md.set_defaults(fn=cmd_model)
 
-    pm = sub.add_parser("permissions", help="set whether a chat skips permission prompts (restarts it if running)")
+    pm = sub.add_parser("permissions", help="set whether a chat skips permission prompts (a running chat restarts on it once it's idle)")
     pm.add_argument("chat")
     pm.add_argument("mode", choices=["skip", "ask"])
     pm.set_defaults(fn=cmd_permissions)
@@ -2469,6 +2548,10 @@ def main():
     h = sub.add_parser("_rc")
     h.add_argument("chat")
     h.set_defaults(fn=cmd__rc)
+    h = sub.add_parser("_restart_when_idle", help="apply a chat's new permissions once it's idle")
+    h.add_argument("chat")
+    h.add_argument("at", type=float)
+    h.set_defaults(fn=cmd__restart_when_idle)
     h = sub.add_parser("_session", help="record a Codex chat's session id once its rollout exists")
     h.add_argument("chat")
     h.add_argument("--background", action="store_true")

@@ -202,7 +202,7 @@ def parse_scenarios_from_cursor(agent_id):
 
 
 def lgtm_url(url):
-    """Wrap GitLab URLs through LGTM (TJ's rule: GitLab links he opens go through LGTM)."""
+    """Wrap GitLab URLs through LGTM (GitLab links the person opens go through it)."""
     if isinstance(url, str) and url.startswith("https://gitlab.com/"):
         return "https://lgtm.redo.builders/open?url=" + urllib.parse.quote(url, safe="")
     return url if isinstance(url, str) and url else None
@@ -413,7 +413,7 @@ def sync_feature(fid, fmeta, existing_legs=None, open_needs=None):
             continue
         all_leg_ids.append(lid)
 
-    # Map redo branches to ticket IDs for stacked base display ("stacked: AIOPSUP-941").
+    # Map redo branches to ticket IDs for stacked base display ("stacked: ABC-2").
     by_branch = {}
     for sr in status_rows.values():
         if sr.get("branch") and sr.get("repo") == "redo":
@@ -430,7 +430,7 @@ def sync_feature(fid, fmeta, existing_legs=None, open_needs=None):
         stage_str = w.get("stage") or srow.get("stage") or p.get("stage") or ""
         phase = map_ship_stage(stage_str)
         handoff = load_json(HANDOFFS_DIR / leg_id / "handoff.json", {}) or {}
-        # A leg TJ retired as superseded (its MR closed, the fix shipped elsewhere) is done, not blocked.
+        # A leg the person retired as superseded (its MR closed, the fix shipped elsewhere) is done, not blocked.
         if handoff.get("superseded_by") and phase == "needs_you":
             phase = "done"
             stage_str = f"superseded by {handoff['superseded_by']}"
@@ -646,7 +646,7 @@ def cleanup_shipped_features(snap):
             c for c in chats
             if (c.get("scope") or "").strip() == want_scope and c.get("status") != "archived"
         ]
-        # If TJ is actively talking in that feature's Main chat right now, wait until it's idle.
+        # If the person is talking in that feature's Main chat right now, wait until it's idle.
         if any(c.get("alive") and c.get("state") in ("working", "waiting") for c in single_scoped):
             continue
         for c in single_scoped:

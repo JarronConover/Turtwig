@@ -1,4 +1,4 @@
-"""macstate: whether TJ's Mac is reachable from the box, kept in boxd.db's factory_meta.
+"""macstate: whether the Mac is reachable from the box, kept in boxd.db's factory_meta.
 
 bin/mac-watch probes the Mac every minute and writes the state here; factory-ingest, factory-worker
 and watchdogs read it so Mac-hosted work waits ("Waiting for the Mac") instead of being marked dead,

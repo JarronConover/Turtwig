@@ -10,7 +10,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from corelib import DEFAULTS, GENERATED_RE, LOCKFILE, GitError, classify, extensions_in, git, git_env
+from corelib import DEFAULTS, OLD_DEFAULTS, GENERATED_RE, LOCKFILE, GitError, classify, extensions_in, git, git_env
 
 BIG = 5_000_000  # bytes: an uncommitted file over this stays in your folder and isn't carried
 
@@ -124,7 +124,7 @@ class Carry:
         self.dropped = [n for n in lists[0] if n not in lists[1]]
         shipped = {p for p in changes if re.match(r"^packages/[^/]+/settings\.jsonc$", p) and changes[p][0]}
         for path, (old, new) in sorted(changes.items()):
-            if path == DEFAULTS or path in shipped:
+            if path in (DEFAULTS, OLD_DEFAULTS) or path in shipped:
                 self.defaults.append(path)
             elif GENERATED_RE.match(path):
                 continue  # bin/ext writes these again

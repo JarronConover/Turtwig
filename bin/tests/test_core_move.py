@@ -1,12 +1,16 @@
 """`core move`: an a.box fork onto core and back, on real git repos (core_fixture)."""
 import json
+import os
+import subprocess
 import sys
 import unittest
+from pathlib import Path
 
 from core_fixture import BIN, CUT, DEFAULTS, SETTINGS, TERMINAL, WORKSPACE, CoreCase, jsonc
 
 sys.path.insert(0, str(BIN))
 import abxcfg  # noqa: E402
+import corelib  # noqa: E402
 import settings_port  # noqa: E402
 from jsonc import jsonc_load  # noqa: E402
 
@@ -64,13 +68,37 @@ class MoveCase(CoreCase):
         self.step("apply", *apply_args)
         a = self.step("adopt")
         self.assertEqual((a["status"], a["previousMainSha"], a["newMainSha"]), ("adopted", self.git(self.fork, "rev-parse", "refs/core-move/before^"), self.main()))
-        self.assertIn("window can look empty", a["text"])
         (self.settings / "box.json").write_text('{"version": 1, "existing": true}')  # what a.box writes when it starts
         self.assertEqual(self.step("undo")["status"], "undone")
         self.assertSame(was, self.seen(self.fork))
         self.step("apply", *apply_args)
         self.step("adopt")
+        self.assertFalse((self.fork / "rust/app/default-settings.jsonc").exists(), "an old a.box still running would read it")
         return plan
+
+
+class TheLine(MoveCase):
+    def test_the_readmes_line_gets_core_and_plans_and_can_run_again(self):
+        """Word for word, with core's address standing for the test's repo, and the fork where a.box lives."""
+        line = next(x for x in (BIN.parent / "README.md").read_text().splitlines() if "move plan" in x and "git clone" in x)
+        self.assertIn(corelib.CORE_URL, line)
+        files = {f"bin/{f.name}": f.read_text() for f in BIN.iterdir() if f.is_file() and (f.suffix == ".py" or f.name in ("core", "store-checkout", "ext"))}
+        self.write(self.src, files)
+        (self.src / "bin/core").chmod(0o755)
+        self.next_core("bin/core", {})
+        home = Path(self.env["HOME"])
+        self.commit(self.fork, "Mine", {"rust/app/src/mine.rs": "pub fn mine() {}\n"})
+        (home / "dev").mkdir(exist_ok=True)
+        os.rename(self.fork, home / "dev/agent-box")
+        was = self.seen(home / "dev/agent-box")
+        self.git(self.tmp, "config", "--global", f"url.{self.core_url}.insteadOf", corelib.CORE_URL)
+        env = {**self.env, "AGENT_BOX_SETTINGS_DIR": str(self.settings)}
+        for _ in range(2):
+            r = subprocess.run(["sh", "-c", line], capture_output=True, text=True, env=env, cwd=str(self.tmp))
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn(f"{home}/dev/agent-box: 1 commit of your own", r.stdout)
+            self.assertIn(f"{home}/dev/abox-core/bin/core move apply --from {home}/dev/agent-box", r.stdout)
+            self.assertSame(was, self.seen(home / "dev/agent-box"))
 
 
 class Whole(MoveCase):

@@ -201,7 +201,7 @@ mod tests {
         assert!(super::auto_named(&json!({"name": "From SE", "imported_from": "super.engineering"})));
         assert!(!super::auto_named(&json!({"name": "legacy leg"})));
         assert!(!super::auto_named(&json!({"name": "New chat", "kind": "orchestrator", "name_source": "auto"})));
-        assert!(!super::auto_named(&json!({"name": "Ship Feature AIOPSUP-1", "imported_from": "super.engineering", "kind": "feature"})));
+        assert!(!super::auto_named(&json!({"name": "Ship Feature ABC-1", "imported_from": "super.engineering", "kind": "feature"})));
     }
 
     #[test]

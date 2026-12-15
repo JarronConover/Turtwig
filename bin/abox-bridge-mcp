@@ -35,7 +35,7 @@ TOOLS = [
     {
         "name": "ask_opus",
         "description": (
-            "Run a task or question on Claude Opus via TJ's Anthropic subscription (`claude -p --model opus`). "
+            "Run a task or question on Claude Opus via the person's Anthropic subscription (`claude -p --model opus`). "
             "Has full file/shell access in `cwd` (or plan/read-only mode if `read_only: true`). "
             "Returns Opus's response and a `session_id` you can pass back on follow-up turns."
         ),
@@ -56,7 +56,7 @@ TOOLS = [
     {
         "name": "ask_claude",
         "description": (
-            "Run a task on any Claude model (`opus`, `sonnet`, `haiku`) via TJ's Anthropic subscription."
+            "Run a task on any Claude model (`opus`, `sonnet`, `haiku`) via the person's Anthropic subscription."
         ),
         "inputSchema": {
             "type": "object",
@@ -76,7 +76,7 @@ TOOLS = [
     {
         "name": "ask_neon",
         "description": (
-            "Run a task or question on Gemini 4 Neon (`agy`) via TJ's Google Antigravity subscription. "
+            "Run a task or question on Gemini 4 Neon (`agy`) via the person's Google Antigravity subscription. "
             "Useful when a Claude session wants a second opinion or work done on the Neon subscription."
         ),
         "inputSchema": {
@@ -98,7 +98,7 @@ TOOLS = [
         "name": "delegate_start",
         "description": (
             "Start a non-blocking background cross-subscription task (e.g. kick off Claude Opus on a heavy task "
-            "while continuing to chat with TJ). Returns a `job_id` for `delegate_status` / `delegate_wait`."
+            "while you go on chatting). Returns a `job_id` for `delegate_status` / `delegate_wait`."
         ),
         "inputSchema": {
             "type": "object",
@@ -146,7 +146,7 @@ TOOLS = [
     {
         "name": "run_on_host",
         "description": (
-            "Run any terminal command directly on TJ's Mac ('mac') or Coder Box ('box') over the live a.box bridge. "
+            "Run any terminal command directly on the Mac ('mac') or the box ('box') over the live a.box bridge. "
             "Full shell capability (wt, don, cargo, bazel, git, glab, Playwright, builds, local stacks) across devices."
         ),
         "inputSchema": {
@@ -200,7 +200,7 @@ TOOLS = [
     },
     {
         "name": "read_host_file",
-        "description": "Read a text file directly from TJ's Mac ('mac') or Coder Box ('box').",
+        "description": "Read a text file directly from the Mac ('mac') or the box ('box').",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -214,7 +214,7 @@ TOOLS = [
     },
     {
         "name": "write_host_file",
-        "description": "Write or update a file directly on TJ's Mac ('mac') or Coder Box ('box').",
+        "description": "Write or update a file directly on the Mac ('mac') or the box ('box').",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -227,7 +227,7 @@ TOOLS = [
     },
     {
         "name": "list_hosts",
-        "description": "Check live reachability and latency of TJ's Mac ('mac') and Coder Box ('box') over the a.box bridge.",
+        "description": "Check live reachability and latency of the Mac ('mac') and the box ('box') over the a.box bridge.",
         "inputSchema": {"type": "object", "properties": {}},
     },
 ]

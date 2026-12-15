@@ -27,8 +27,8 @@ if sys.version_info < (3, 9):
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from corelib import (  # noqa: E402
-    BIN, GENERATED_RE, LOCKFILE, Box, GitError, Refused, build_and_check, classify, contains, extensions_in, git, git_ok, last_line,
-    manifest_text, merge_base, now, plural, read_json, rebuild, restart_pending, rev, say, sc, shown_url, write_json)
+    BIN, GENERATED_RE, LOCKFILE, OLD_DEFAULTS, Box, GitError, Refused, build_and_check, classify, contains, extensions_in, git, git_ok, last_line,
+    manifest_text, merge_base, need_own_app, now, plural, read_json, rebuild, restart_pending, rev, say, sc, shown_url, write_json)
 
 HELD = "refs/core/held"  # the core you undid: a.box's own updater leaves your main alone until core moves on (UPDATE_SCRIPT)
 
@@ -246,7 +246,27 @@ def move_main(box, rec, old, new, log, args):
     return ok, why
 
 
+def old_edits(box, core, main, to):
+    """Your commits that edit the one file all default settings were in, when `to` no longer has it. Merged as text an edit
+    would be lost with the file or land in another one; a move makes it a setting of your own."""
+    if not core or not git_ok(box.repo, "cat-file", "-e", f"{core}:{OLD_DEFAULTS}") or git_ok(box.repo, "cat-file", "-e", f"{to}:{OLD_DEFAULTS}") \
+            or git_ok(box.repo, "diff", "--quiet", core, main, "--", OLD_DEFAULTS):
+        return []
+    return conflict_list(box, [OLD_DEFAULTS], core, main)
+
+
+def store_updates(box):
+    """Whether core comes as a store order here: connected, and orders not turned off (workspace.rs `connected_to_store`)."""
+    try:
+        store = sc.jsonc_load((box.settings / "settings.jsonc").read_text()).get("store")
+    except (OSError, ValueError, AttributeError):
+        store = None
+    return bool((read_json(box.settings / "store.json") or {}).get("token")) and not (isinstance(store, dict) and store.get("orders") is False)
+
+
 def update(box, args):
+    if not args.no_adopt and not args.no_rebuild:
+        need_own_app(box)
     with box.lock():
         box.ready_for_change()
         newest = box.core_main(fetch=True)
@@ -263,7 +283,7 @@ def update(box, args):
         if args.auto:
             if box.core_remote()[0] != "origin":
                 raise Refused("not_origin", "This box follows its own origin, not core.")
-            if (read_json(box.settings / "store.json") or {}).get("token"):
+            if store_updates(box):
                 raise Refused("store_updates", "The store brings this box its core updates.")
             if rev(box.repo, HELD) == to:
                 raise Refused("held", "You undid this core.")
@@ -284,6 +304,10 @@ def update(box, args):
             tip = ready["tip"]
             in_the_way(box, main, tip)
         else:
+            lost = old_edits(box, core, main, to)
+            if lost:
+                return failed("conflict", "old defaults", f"You edited a.box's default settings in {OLD_DEFAULTS}, which core has taken apart. Nothing was "
+                              "changed. Move onto core instead: your edits become settings of your own. Start with: bin/core move plan", conflicts=lost)
             say(f"Putting core {to[:10]} and your commits together in a worktree")
             wt = worktree(box)
             tip, conflicts = combine(box, wt, main, to)
@@ -323,6 +347,7 @@ def update(box, args):
 
 
 def undo(box, args):
+    need_own_app(box)
     with box.lock():
         box.ready_for_change()
         rows = [r for r in records(box) if r.get("status") == "adopted" and (not args.to or (len(args.to) >= 7 and r["previousMainSha"].startswith(args.to)))]

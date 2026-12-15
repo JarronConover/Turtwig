@@ -625,7 +625,7 @@ mod tests {
                 feature_id: "F-1".into(),
                 repo: Some("redo".into()),
                 title: "Add toggle".into(),
-                branch: Some("tj/toggle".into()),
+                branch: Some("me/toggle".into()),
                 worktree_path: Some("/wt/a".into()),
                 phase: "needs_you".into(),
                 phase_label: "Needs you".into(),

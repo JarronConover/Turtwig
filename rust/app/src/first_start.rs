@@ -4,7 +4,8 @@
 whether the folder had been used before (a settings file, saved window state or a designer conversation), so a box
 from before layers keeps everything it had and a new one starts bare. Each step in `STEPS` runs once per folder,
 in order; add a step at the end and it runs on boxes that had their first start already, too. A step must be safe
-to run twice and never change something the person set. */
+to run twice and never change something the person set: when settings from before all this are put back (an undo, a
+backup), which shows in their having no `layers`, the steps run again. */
 
 use crate::{layers, settings};
 use anyhow::{Context as _, Result};
@@ -21,12 +22,12 @@ pub struct Start<'a> {
 
 type Step = fn(&Start) -> Result<()>;
 
-const STEPS: &[(&str, Step)] = &[("layers", keep_classic), ("agent", keep_agent)];
+const STEPS: &[(&str, Step)] = &[("layers", keep_classic), ("agent", keep_agent), ("claude_settings", keep_claude_settings), ("branch_prefix", keep_branch_prefix)];
 
 /** Runs what hasn't run yet; returns what went wrong (it is tried again at the next start or settings change). */
 pub fn run() -> Vec<String> {
     let dir = settings::dir();
-    if !due(&read(&dir), STEPS) {
+    if !due(&read(&dir), STEPS) && !put_back(&dir) {
         return vec![];
     }
     // The settings load right after this, so what it wrote in them is no news.
@@ -51,6 +52,29 @@ fn existing(dir: &Path, b: &Map<String, Value>) -> bool {
     b.get("existing").and_then(Value::as_bool).unwrap_or_else(|| ["settings.jsonc", "ui-state.json", "designer-session"].iter().any(|f| dir.join(f).exists()))
 }
 
+/** The settings file is from before layers, though this box has had its first start. */
+fn put_back(dir: &Path) -> bool {
+    existing(dir, &read(dir)) && person(dir).is_ok_and(|s| s.is_some_and(|s| s.is_object() && s.get("layers").is_none()))
+}
+
+/** The person's settings file, if there is one. */
+fn person(dir: &Path) -> Result<Option<Value>> {
+    let path = dir.join("settings.jsonc");
+    let Ok(text) = std::fs::read_to_string(&path) else { return Ok(None) };
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    serde_json_lenient::from_str(&text).map(Some).with_context(|| format!("parsing {}", path.display()))
+}
+
+/** Writes one setting into the person's file, its comments kept. */
+fn put(dir: &Path, key: &[&str], value: &Value) -> Result<()> {
+    let path = dir.join("settings.jsonc");
+    let text = std::fs::read_to_string(&path).ok().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "{\n}\n".into());
+    let key: Vec<String> = key.iter().map(|k| k.to_string()).collect();
+    std::fs::write(&path, crate::jsonc_edit::set(&text, &key, value)?).with_context(|| format!("writing {}", path.display()))
+}
+
 fn due(b: &Map<String, Value>, steps: &[(&str, Step)]) -> bool {
     steps.iter().any(|(name, _)| !done(b, name))
 }
@@ -61,7 +85,8 @@ fn done(b: &Map<String, Value>, step: &str) -> bool {
 
 fn run_in(dir: &Path, steps: &[(&str, Step)]) -> Vec<String> {
     let mut b = read(dir);
-    if !due(&b, steps) {
+    let again = put_back(dir);
+    if !due(&b, steps) && !again {
         return vec![];
     }
     let start = Start { dir, existing: existing(dir, &b) };
@@ -71,10 +96,12 @@ fn run_in(dir: &Path, steps: &[(&str, Step)]) -> Vec<String> {
     let mut problems = vec![];
     let mut ran: Vec<Value> = b.get("steps").and_then(Value::as_array).cloned().unwrap_or_default();
     for (name, step) in steps {
-        if done(&b, name) {
+        let before = done(&b, name);
+        if before && !again {
             continue;
         }
         match step(&start) {
+            Ok(()) if before => {}
             Ok(()) => ran.push(json!(name)),
             Err(e) => problems.push(format!("first start ({name}): {e:#}")),
         }
@@ -95,23 +122,10 @@ fn write(dir: &Path, v: &Value) -> Result<()> {
 
 /** A box from before layers had what is now the abox-classic layer: it says so in its settings. */
 fn keep_classic(s: &Start) -> Result<()> {
-    if !s.existing {
+    if !s.existing || person(s.dir)?.is_some_and(|p| p.get("layers").is_some()) {
         return Ok(());
     }
-    add_classic(&s.dir.join("settings.jsonc"))
-}
-
-fn add_classic(path: &Path) -> Result<()> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) if !t.trim().is_empty() => t,
-        _ => "{\n}\n".into(),
-    };
-    let have: Value = serde_json_lenient::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-    if have.get("layers").is_some() {
-        return Ok(());
-    }
-    let out = crate::jsonc_edit::set(&text, &["layers".into()], &json!([layers::CLASSIC]))?;
-    std::fs::write(path, out).with_context(|| format!("writing {}", path.display()))
+    put(s.dir, &["layers"], &json!([layers::CLASSIC]))
 }
 
 /** A box from before agents were connected ran Claude Code by itself. If it was used and is still here, it is now the
@@ -124,6 +138,42 @@ fn keep_agent(s: &Start) -> Result<()> {
     let bin = if cfg!(test) { Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bin") } else { settings::source_dir().join("bin") };
     let tool = crate::agent::Tool { bin, path, settings: s.dir.to_path_buf() };
     tool.run(&["keep"]).map(|_| ()).map_err(|(_, message)| anyhow::anyhow!(message))
+}
+
+/** The box (the Linux machine, host `box`) used to run Claude Code without permission prompts unless told otherwise.
+Where that was so, it is now the person's own setting; their machine gets it with the rest of `daemon` (bin/abxcfg.py
+goes on with the old value until then). */
+fn keep_claude_settings(s: &Start) -> Result<()> {
+    let p = person(s.dir)?.unwrap_or_default();
+    let said = p.pointer("/daemon/hosts/box").is_some_and(|b| b.is_null() || b.get("claude_settings").is_some());
+    if !s.existing || said || !(reaches_box(&p) || is_box()) {
+        return Ok(());
+    }
+    let old = json!({"enableAllProjectMcpServers": true, "permissions": {"defaultMode": "bypassPermissions"}, "skipDangerousModePermissionPrompt": true});
+    put(s.dir, &["daemon", "hosts", "box", "claude_settings"], &old)
+}
+
+/** These settings connect the app to the box over ssh. */
+fn reaches_box(p: &Value) -> bool {
+    ["/connection/ssh_host", "/hosts/box/connection/ssh_host", "/daemon/ssh_host", "/daemon/hosts/box/ssh"].iter().any(|k| p.pointer(k).and_then(Value::as_str).is_some_and(|h| !h.is_empty()))
+}
+
+/** The app runs on the box itself. */
+fn is_box() -> bool {
+    !cfg!(test) && match std::env::var("AGENT_BOX_HOST") {
+        Ok(h) if !h.is_empty() => h == "box",
+        _ => std::env::var("CODER_AGENT_URL").is_ok_and(|u| !u.is_empty()),
+    }
+}
+
+/** The quest journal named its branches `tj/…`. Where it is in use it goes on doing that. */
+fn keep_branch_prefix(s: &Start) -> Result<()> {
+    let p = person(s.dir)?.unwrap_or_default();
+    let journal = p.get("quest_journal");
+    if !s.existing || journal.and_then(|j| j.get("enabled")) != Some(&json!(true)) || journal.is_some_and(|j| j.get("branch_prefix").is_some()) {
+        return Ok(());
+    }
+    put(s.dir, &["quest_journal", "branch_prefix"], &json!("tj/"))
 }
 
 #[cfg(test)]
@@ -142,6 +192,46 @@ mod tests {
         layers::named_in(&std::fs::read_to_string(dir.join("settings.jsonc")).ok()?)
     }
 
+    fn all_steps() -> Value {
+        json!(STEPS.iter().map(|(n, _)| *n).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn a_box_in_use_keeps_the_old_defaults_that_were_in_effect() {
+        let start = |name: &str, settings: &str, existing: bool| {
+            let d = folder(name);
+            std::fs::write(d.join("settings.jsonc"), settings).unwrap();
+            std::fs::write(d.join("box.json"), json!({"version": 1, "existing": existing}).to_string()).unwrap();
+            assert_eq!(run_in(&d, &STEPS[2..]), Vec::<String>::new());
+            let p = person(&d).unwrap().unwrap();
+            std::fs::remove_dir_all(d).unwrap();
+            (p.pointer("/daemon/hosts/box/claude_settings/permissions/defaultMode").cloned(), p.pointer("/quest_journal/branch_prefix").cloned())
+        };
+        let remote = r#"{ "layers": [], "connection": { "ssh_host": "dev.example" }, "quest_journal": { "enabled": true } }"#;
+        assert_eq!(start("old-both", remote, true), (Some(json!("bypassPermissions")), Some(json!("tj/"))));
+        assert_eq!(start("old-new-box", remote, false), (None, None));
+        assert_eq!(start("old-unused", r#"{ "layers": [], "quest_journal": { "font": "Serif" } }"#, true), (None, None));
+        let said = r#"{ "layers": [], "connection": { "ssh_host": "dev.example" }, "daemon": { "hosts": { "box": { "claude_settings": {} } } },
+                       "quest_journal": { "enabled": true, "branch_prefix": "" } }"#;
+        assert_eq!(start("old-said", said, true), (None, Some(json!(""))));
+    }
+
+    #[test]
+    fn settings_put_back_from_before_get_what_the_first_start_gave_them() {
+        let d = folder("undo");
+        let old = r#"{ "connection": { "ssh_host": "dev.example" } } // mine"#;
+        std::fs::write(d.join("settings.jsonc"), old).unwrap();
+        run_in(&d, &STEPS[..1]);
+        run_in(&d, &STEPS[2..]);
+        let after = std::fs::read_to_string(d.join("settings.jsonc")).unwrap();
+        std::fs::write(d.join("settings.jsonc"), old).unwrap();
+        assert!(put_back(&d));
+        run_in(&d, &[STEPS[0], STEPS[2], STEPS[3]]);
+        assert_eq!(std::fs::read_to_string(d.join("settings.jsonc")).unwrap(), after);
+        assert!(!put_back(&d));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
     #[test]
     fn a_box_in_use_gets_the_classic_layer_once_and_keeps_its_comments() {
         let d = folder("used");
@@ -151,7 +241,7 @@ mod tests {
         assert!(text.contains("// my colors") && text.contains("// red"), "{text}");
         assert_eq!(layers_of(&d), Some(json!(["abox-classic"])));
         let b = read(&d);
-        assert_eq!((&b["version"], &b["existing"], &b["steps"]), (&json!(1), &json!(true), &json!(["layers", "agent"])));
+        assert_eq!((&b["version"], &b["existing"], &b["steps"]), (&json!(1), &json!(true), &all_steps()));
         // Taking the layer out later is the person's choice; settings from before layers still mean classic.
         std::fs::write(d.join("settings.jsonc"), "{ \"layers\": [] }").unwrap();
         run_in(&d, STEPS);
@@ -235,7 +325,7 @@ mod tests {
         run_in(&d, STEPS);
         assert_eq!(run_in(&d, &[STEPS[0], ("mark", mark)]), Vec::<String>::new());
         assert_eq!(std::fs::read_to_string(d.join("mark")).unwrap(), "true");
-        assert_eq!(read(&d)["steps"], json!(["layers", "agent", "mark"]));
+        assert_eq!(read(&d)["steps"], json!(["layers", "agent", "claude_settings", "branch_prefix", "mark"]));
         std::fs::remove_dir_all(d).unwrap();
     }
 }

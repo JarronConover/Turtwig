@@ -1111,7 +1111,7 @@ fn init() {
         assert!(s.has_action("quest.discuss_need"));
         let sample_ctx = json!({
             "now": 1000.0,
-            "selected": { "worktree": { "path": "/wt/a", "branch": "tj/leg-1" }, "chat": { "id": "c1", "scope": "feature:F-1" } },
+            "selected": { "worktree": { "path": "/wt/a", "branch": "me/leg-1" }, "chat": { "id": "c1", "scope": "feature:F-1" } },
             "factory": {
                 "pending_reload": true,
                 "pending_reload_note": "Fix ready",
@@ -1122,7 +1122,7 @@ fn init() {
                     "orch_state": "dormant", "orch_log": ["pass 1"], "leg_nodes": []
                 }],
                 "legs": [{
-                    "id": "L-1", "feature_id": "F-1", "title": "Add filter", "worktree_path": "/wt/a", "branch": "tj/leg-1",
+                    "id": "L-1", "feature_id": "F-1", "title": "Add filter", "worktree_path": "/wt/a", "branch": "me/leg-1",
                     "phase": "needs_you", "phase_label": "Needs you", "icon": "bell", "tone": "needs", "step": 5,
                     "phase_since": 940.0, "created_at": 700.0, "round": 1, "mr_number": 101,
                     "scenarios_done": 2, "scenarios_total": 3, "detail": "Waiting on option"
@@ -1155,14 +1155,14 @@ fn init() {
     fn quest_log_script_adds_quests_and_sub_quests() {
         let base = json!({
             "now": 1797318000.0,
-            "settings": { "quest_journal": { "theme": {} }, "worktree": { "default_repo": "redo" } },
+            "settings": { "quest_journal": { "branch_prefix": "me/", "theme": {} }, "worktree": { "default_repo": "redo" } },
             "app": { "default_host": "box" },
             "state": {},
             "chats": [
                 { "id": "loose", "name": "Ideas", "dir": "/r/redo", "repo": "redo", "status": "running", "last_activity": 5.0 },
                 { "id": "w1", "name": "Fix-it", "dir": "/wt/a", "repo": "agent-box", "status": "running", "last_activity": 4.0 },
             ],
-            "worktrees": [{ "id": "a", "path": "/wt/a", "branch": "tj/a", "repo": "agent-box" }],
+            "worktrees": [{ "id": "a", "path": "/wt/a", "branch": "me/a", "repo": "agent-box" }],
             "sections": [],
             "factory": { "features": [
                 { "id": "F-1", "name": "Past answers", "quest": { "at": 1.0, "status": "You need to pick one.", "yours": true, "next": "Pick one." } },
@@ -1188,10 +1188,10 @@ fn init() {
         // New quest: a hyphenated name is still the one that gets tracked.
         let out = s.deliver(action("questlog.new", json!({"name": "Re-do the app", "repo": ""})), ctx(&base));
         let new = did(&out, "worktree.new").expect("a worktree");
-        assert_eq!((new["repo"].clone(), new["host"].clone(), new["branch"].clone()), (json!("redo"), json!("box"), json!("tj/re-do-the-app")));
+        assert_eq!((new["repo"].clone(), new["host"].clone(), new["branch"].clone()), (json!("redo"), json!("box"), json!("me/re-do-the-app")));
         let mut later = base.clone();
         later["state"]["quest_pending_track"] = state_of(&out, "quest_pending_track").unwrap();
-        later["sections"] = json!([{ "id": "S1", "name": "Re-do the app", "items": [{ "id": "n", "path": "/wt/n", "branch": "tj/re-do-the-app", "repo": "redo" }] }]);
+        later["sections"] = json!([{ "id": "S1", "name": "Re-do the app", "items": [{ "id": "n", "path": "/wt/n", "branch": "me/re-do-the-app", "repo": "redo" }] }]);
         let out = s.deliver(model(), ctx(&later));
         assert_eq!(state_of(&out, "quest_tracked"), Some(json!(["section:S1"])));
 

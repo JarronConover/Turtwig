@@ -11,6 +11,8 @@
                           only rust/extensions.toml. Nothing in the checkout changes: it builds in rust/target/boxed.
   ext renew-daemon        end this machine's running daemon when it lacks an extension this box needs; the app
                           (or its tmux service) starts the new one. Nothing happens when it has them all.
+  ext end-daemon          end this box's running daemon (the one on its own socket, no other box's), so a newly built
+                          one starts in its place
 
 An extension's folder holds a crate named abox-ext-NAME whose lib.rs has `pub static EXT` (an `abox_ext::AppExt`).
 With a daemon half, a crate abox-ext-NAME-daemon in its `daemon` folder has another (an `abox_ext_daemon::DaemonExt`).
@@ -19,7 +21,7 @@ Cargo.toml under [package.metadata.abox] (nodes, actions) is what an a.box witho
 
 Generated: rust/exts, rust/exts-daemon and rust/script-sdk/src/ext.rs.
 """
-import json, os, re, shutil, signal, socket, subprocess, sys
+import json, os, re, shutil, signal, socket, struct, subprocess, sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -268,6 +270,24 @@ def renew_daemon():
         os.kill(pid, signal.SIGTERM)
 
 
+def end_daemon():
+    """The process at the other end of this box's socket, asked of the system: daemons from before `hello` had a pid are
+    ended too. Never by name: other a.boxes on the machine (a test copy, the one in use) have a daemon of the same name."""
+    home, _ = folders()
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(5)
+            s.connect(str(home / "boxd.sock"))
+            if sys.platform == "darwin":
+                pid = s.getsockopt(0, 2)  # SOL_LOCAL, LOCAL_PEERPID
+            else:
+                pid = struct.unpack("3i", s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
+    except OSError:
+        return  # none runs
+    if pid > 1 and pid != os.getpid():
+        os.kill(pid, signal.SIGTERM)
+
+
 def main(args):
     if not args or args[0] in ("-h", "--help"):
         print(__doc__)
@@ -287,6 +307,8 @@ def main(args):
         sys.exit(cargo(args[1:]))
     elif cmd == "renew-daemon":
         renew_daemon()
+    elif cmd == "end-daemon":
+        end_daemon()
     elif cmd == "add" and len(args) in (2, 3):
         name, path = args[1], args[2] if len(args) == 3 else f"ext/{args[1]}"
         if not NAME.fullmatch(name) or not re.fullmatch(r"[A-Za-z0-9_./-]+", path):

@@ -873,8 +873,8 @@ mod tests {
     #[test]
     fn the_status_line_gives_upstream_and_counts() {
         let mut g = GitInfo::default();
-        parse_head("## tj/x...origin/tj/x [ahead 2, behind 3]", &mut g);
-        assert_eq!((g.unpushed, g.behind_count, g.behind, g.upstream.as_deref()), (2, 3, true, Some("origin/tj/x")));
+        parse_head("## me/x...origin/me/x [ahead 2, behind 3]", &mut g);
+        assert_eq!((g.unpushed, g.behind_count, g.behind, g.upstream.as_deref()), (2, 3, true, Some("origin/me/x")));
         let mut g = GitInfo::default();
         parse_head("## main", &mut g);
         assert_eq!((g.unpushed, g.behind_count, g.upstream), (0, 0, None));
