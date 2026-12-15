@@ -122,7 +122,9 @@ pub(crate) fn toggle_menu(ws: &mut Workspace, id: &str, spec: &[Value], ctx: &Va
     let entries = ws.menu_entries(spec, ctx);
     let theme = ws.settings.theme.clone();
     let view = cx.entity();
-    let menu = PopupMenu::build(window, cx, move |m, window, cx| build_menu(m, entries, &view, &theme, window, cx));
+    // Closing the menu gives the keyboard back to whatever had it.
+    let back = window.focused(cx).unwrap_or_else(|| ws.focus_handle_root());
+    let menu = PopupMenu::build(window, cx, move |m, window, cx| build_menu(m, entries, &view, &theme, window, cx).action_context(back));
     menu.read(cx).focus_handle(cx).focus(window, cx);
     let dismiss = cx.subscribe_in(&menu, window, |_: &mut Workspace, _, _: &DismissEvent, _, cx| {
         ui(|u| u.menu = None);

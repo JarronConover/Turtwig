@@ -18,7 +18,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 pub const NODE_TYPES: &[(&str, &str)] = &[
-    ("input", "A text field bound to a state key: `props.state` (key; the field follows it, except while the user is typing in it: from their first edit until Enter or leaving the field), `props.placeholder`, `props.autofocus`, `props.appearance` (false: no border), `props.password` (masked; `props.mask_toggle` adds an eye button), `props.disabled`, `props.max_length`, `props.field` (style object for the field: color, font_size, background, padding...). `props.multiline` makes it a text area (`props.rows`, or `props.min_rows`/`props.max_rows` to grow; Enter adds a line unless `props.submit_on_enter`, cmd-Enter submits). Read the text as `.state.<key>`. Or `props.value` (follows the context the same way). `on.submit` runs on Enter, `on.change` on every edit, both with the text as `.input`."),
+    ("input", "A text field bound to a state key: `props.state` (key; the field follows it, except while the user is typing in it: from their first edit until Enter or leaving the field), `props.placeholder`, `props.autofocus` (takes the keyboard each time the field comes on screen), `props.appearance` (false: no border), `props.password` (masked; `props.mask_toggle` adds an eye button), `props.disabled`, `props.max_length`, `props.field` (style object for the field: color, font_size, background, padding...). `props.multiline` makes it a text area (`props.rows`, or `props.min_rows`/`props.max_rows` to grow; Enter adds a line unless `props.submit_on_enter`, cmd-Enter submits). Read the text as `.state.<key>`. Or `props.value` (follows the context the same way). `on.submit` runs on Enter, `on.change` on every edit, both with the text as `.input`."),
     ("spinner", "A loading spinner. `props.size`: xsmall | small | medium | large, or points; `props.color` (else style `color`)."),
     ("checkbox", "A checkbox bound to `props.state` (true/false; or `props.checked` without state) with `props.label`. `props.disabled`; looks: `props.box`, `props.box_checked` (style objects), `props.icon` (check), `props.icon_size`. `on.change` gets `.value`. Agents: `ui.click {id}`."),
     ("switch", "A toggle switch, like checkbox: `props.state` | `props.checked`, `props.label`, `props.disabled`; looks: `props.track`, `props.track_on`, `props.thumb` (style objects)."),
@@ -644,14 +644,14 @@ impl Workspace {
                         }
                         _ => {}
                     }));
-                    if flag(props, "autofocus") {
-                        e.update(cx, |s, cx| s.focus(window, cx));
-                    }
                     TEXTAREAS.with(|t| t.borrow_mut().insert(id.to_string(), e.clone()));
                     self.field_owners.insert(id.to_string(), (super::region::owner(), std::time::Instant::now()));
                     e
                 }
             };
+            if flag(props, "autofocus") && self.newly_shown(&entity.read(cx).focus_handle(cx), window) {
+                entity.update(cx, |s, cx| s.focus(window, cx));
+            }
             if changed_look(id, &placeholder, false) {
                 entity.update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
             }
@@ -693,14 +693,14 @@ impl Workspace {
                         on_submit(ws, text, window, cx);
                     }
                 }));
-                if flag(props, "autofocus") {
-                    e.update(cx, |s, cx| s.focus(window, cx));
-                }
                 self.inputs.insert(id.to_string(), e.clone());
                 self.field_owners.insert(id.to_string(), (super::region::owner(), std::time::Instant::now()));
                 e
             }
         };
+        if flag(props, "autofocus") && self.newly_shown(&entity.read(cx).focus_handle(cx), window) {
+            entity.update(cx, |s, cx| s.focus(window, cx));
+        }
         if changed_look(id, &placeholder, password) {
             entity.update(cx, |s, cx| {
                 s.set_placeholder(placeholder, window, cx);
@@ -716,6 +716,11 @@ impl Workspace {
         }
         let input = Input::new(&entity).appearance(appearance).disabled(disabled).when(password && flag(props, "mask_toggle"), |i| i.mask_toggle());
         vec![style::apply_plain(input, &field, &theme).into_any_element()]
+    }
+
+    /** Whether the last frame didn't show `field`, so this one brings it (back) on screen. */
+    fn newly_shown(&self, field: &FocusHandle, window: &Window) -> bool {
+        !self.focus_handle_root().contains(field, window)
     }
 
     /** Lets go of fields whose region hasn't been placed for 10 s. */
