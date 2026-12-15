@@ -1104,7 +1104,22 @@
           "if": ".settings.quest_journal.enabled == true and .data.questlog.strips[.data.questlog.of[.selected.chat.id // \"\"] // \"\"] != null",
           "id": "quest-header",
           "type": "row",
-          "style": { "height": 32, "shrink": 0, "padding": [0, 4, 0, 6], "align": "stretch", "border_bottom": 1, "border_color": "@line" },
+          "style": { "height": 34, "shrink": 0, "padding": [0, 14], "align": "stretch", "border_bottom": 1, "border_color": "#d4c5a038" },
+          // Equal sides, so the toggle sits at the middle of the pane and a long name gives way to it.
+          "children": [
+            {
+              "type": "row",
+              "style": { "grow": 1, "basis": 0, "min_width": 0, "align": "center" },
+              "children": [{ "type": "text", "props": { "text": "{{ .data.questlog.strips[.data.questlog.of[.selected.chat.id // \"\"] // \"\"].name // .selected.worktree.title }}" }, "style": { "font_size": 12.5, "font_weight": "semibold", "truncate": true, "min_width": 0 } }]
+            },
+            { "type": "JournalToggle", "props": { "chat": "{{ .selected.chat.id }}" } },
+            { "type": "box", "style": { "grow": 1, "basis": 0, "min_width": 0 } }
+          ]
+        },
+        {
+          "if": ".settings.quest_journal.enabled == true and .data.questlog.strips[.data.questlog.of[.selected.chat.id // \"\"] // \"\"] != null and .data.questlog.pages[.state.quest_view[.selected.chat.id // \"\"] // \"\"] == null",
+          "type": "row",
+          "style": { "height": 30, "shrink": 0, "padding": [0, 4, 0, 6], "align": "stretch", "border_bottom": 1, "border_color": "@line" },
           "children": [{ "type": "JournalTabs", "props": { "chat": "{{ .selected.chat.id }}" } }]
         },
         { "if": "(.settings.quest_journal.enabled == true and .data.questlog.strips[.data.questlog.of[.selected.chat.id // \"\"] // \"\"] != null) | not", "type": "ChatTabs" },
@@ -3409,7 +3424,7 @@
             "padding": [0, 9],
             "align": "center",
             "cursor": "pointer",
-            "background": "{{ if .data.questlog.pages[.state.quest_view[(.props.chat // \"\")] // \"\"] == null then \"#ffffff0d\" else \"transparent\" end }}",
+            "gradient": "{{ if .data.questlog.pages[.state.quest_view[(.props.chat // \"\")] // \"\"] == null then {angle: 180, from: \"#8f8be800\", to: \"#8f8be840\"} else null end }}",
             "color": "{{ if .data.questlog.pages[.state.quest_view[(.props.chat // \"\")] // \"\"] == null then \"@text\" else \"@text_faint\" end }}",
             "hover": { "color": "@text" }
           },
@@ -3424,7 +3439,14 @@
               "if": ".data.questlog.pages[.state.quest_view[(.props.chat // \"\")] // \"\"] == null",
               "type": "box",
               "motion": false,
-              "style": { "position": "absolute", "left": 0, "right": 0, "bottom": 0, "height": 2, "background": "{{ .settings.quest_journal.trim }}" }
+              "style": { "position": "absolute", "left": 6, "right": 6, "bottom": 0, "height": 1, "background": "{{ .settings.quest_journal.trim }}" }
+            },
+            {
+              "if": ".data.questlog.pages[.state.quest_view[(.props.chat // \"\")] // \"\"] == null",
+              "type": "box",
+              "motion": false,
+              "style": { "position": "absolute", "left": 0, "right": 0, "bottom": -5, "height": 11, "align": "center", "justify": "center" },
+              "children": [{ "type": "icon", "props": { "name": "journal-star", "size": 11, "color": "{{ .settings.quest_journal.trim }}" } }]
             }
           ]
         },
@@ -3437,7 +3459,7 @@
             "padding": [0, 9],
             "align": "center",
             "cursor": "pointer",
-            "background": "{{ if .data.questlog.pages[.state.quest_view[(.props.chat // \"\")] // \"\"] != null then \"#ffffff0d\" else \"transparent\" end }}",
+            "gradient": "{{ if .data.questlog.pages[.state.quest_view[(.props.chat // \"\")] // \"\"] != null then {angle: 180, from: \"#8f8be800\", to: \"#8f8be840\"} else null end }}",
             "color": "{{ if .data.questlog.pages[.state.quest_view[(.props.chat // \"\")] // \"\"] != null then \"@text\" else \"@text_faint\" end }}",
             "hover": { "color": "@text" }
           },
@@ -3452,7 +3474,14 @@
               "if": ".data.questlog.pages[.state.quest_view[(.props.chat // \"\")] // \"\"] != null",
               "type": "box",
               "motion": false,
-              "style": { "position": "absolute", "left": 0, "right": 0, "bottom": 0, "height": 2, "background": "{{ .settings.quest_journal.trim }}" }
+              "style": { "position": "absolute", "left": 6, "right": 6, "bottom": 0, "height": 1, "background": "{{ .settings.quest_journal.trim }}" }
+            },
+            {
+              "if": ".data.questlog.pages[.state.quest_view[(.props.chat // \"\")] // \"\"] != null",
+              "type": "box",
+              "motion": false,
+              "style": { "position": "absolute", "left": 0, "right": 0, "bottom": -5, "height": 11, "align": "center", "justify": "center" },
+              "children": [{ "type": "icon", "props": { "name": "journal-star", "size": 11, "color": "{{ .settings.quest_journal.trim }}" } }]
             }
           ]
         }
@@ -3460,19 +3489,12 @@
     },
 
     "JournalTabs": {
-      "about": "A quest's header in its pane: the Chat | Quest log toggle, then the quest's open chats as tabs (one menu when the pane is narrow), + for a new chat in the quest, its closed chats under the clock, and the worktree the chat on screen works in. props: chat, tile? (tile id; none: the single chat view), w? (the pane's width).",
+      "about": "The row under a quest's header: its open chats as tabs (one menu when the pane is narrow), + for a new chat in the quest, its closed chats under the clock, and the worktree the chat on screen works in. props: chat, tile? (tile id; none: the single chat view), w? (the pane's width).",
       "if": ".settings.quest_journal.enabled == true and .data.questlog.strips[.data.questlog.of[(.props.chat // \"\")] // \"\"] != null",
       "id": "quest-tabs",
       "type": "row",
       "style": { "height": "full", "grow": 1, "min_width": 0, "align": "stretch" },
       "children": [
-        { "type": "JournalToggle", "props": { "chat": "{{ .props.chat }}" } },
-        {
-          "if": ".data.questlog.pages[.state.quest_view[(.props.chat // \"\")] // \"\"] == null",
-          "type": "divider",
-          "props": { "axis": "y" },
-          "style": { "height": 14, "self": "center", "margin": [0, 4], "shrink": 0 }
-        },
         {
           "if": ".data.questlog.pages[.state.quest_view[(.props.chat // \"\")] // \"\"] == null and (((((.props.chat // \"\") as $me | .data.questlog.strips[.data.questlog.of[(.props.chat // \"\")] // \"\"].tabs // [] | map(select(.open or .id == $me))) | length) as $n | $n > 1 and (.props.w // 9999) < 560) | not)",
           "id": "quest-tabs-scroll",
@@ -3841,21 +3863,127 @@
       ]
     },
 
+    "JournalSky": {
+      "about": "The night sky behind a pane's content while the quest journal is on: stars and an astrolabe, faint enough to read over. Goes first in a `position: relative` node that hides its overflow. props: page (a little brighter, for the quest log).",
+      "if": ".settings.quest_journal.enabled == true",
+      "type": "box",
+      "region": true,
+      "motion": false,
+      "style": { "position": "absolute", "top": 0, "left": 0, "width": "full", "height": "full", "overflow": "hidden" },
+      "children": [
+        {
+          "type": "box",
+          "style": { "position": "absolute", "right": -150, "bottom": -130, "width": 420, "height": 420, "opacity": "{{ if .props.page then 0.085 else 0.07 end }}" },
+          "children": [{ "type": "icon", "props": { "name": "journal-wheel", "size": 420, "color": "#8f8be8" } }]
+        },
+        {
+          "type": "box",
+          "style": { "position": "absolute", "right": 0, "top": 0, "width": 400, "height": 400, "opacity": "{{ if .props.page then 0.36 else 0.28 end }}" },
+          "children": [{ "type": "icon", "props": { "name": "journal-sky", "size": 400, "color": "#c9d2ff" } }]
+        }
+      ]
+    },
+
+    "JournalFrame": {
+      "about": "The double rule around a pane while the quest journal is on, its corners turned in around a star. Goes last in a `position: relative` node. props: lit (the selected pane).",
+      "if": ".settings.quest_journal.enabled == true",
+      "type": "box",
+      "region": true,
+      "motion": false,
+      "style": { "position": "absolute", "top": 0, "left": 0, "width": "full", "height": "full", "opacity": "{{ if .props.lit then 0.95 else 0.42 end }}" },
+      "children": [
+        { "type": "box", "style": { "position": "absolute", "top": 3, "left": 19, "right": 19, "height": 1, "background": "{{ .settings.quest_journal.trim }}", "opacity": 0.6 } },
+        { "type": "box", "style": { "position": "absolute", "bottom": 3, "left": 19, "right": 19, "height": 1, "background": "{{ .settings.quest_journal.trim }}", "opacity": 0.6 } },
+        { "type": "box", "style": { "position": "absolute", "left": 3, "top": 19, "bottom": 19, "width": 1, "background": "{{ .settings.quest_journal.trim }}", "opacity": 0.6 } },
+        { "type": "box", "style": { "position": "absolute", "right": 3, "top": 19, "bottom": 19, "width": 1, "background": "{{ .settings.quest_journal.trim }}", "opacity": 0.6 } },
+        {
+          "type": "box",
+          "style": { "position": "absolute", "top": 3, "left": 3, "width": 16, "height": 16, "opacity": 1 },
+          "children": [{ "type": "icon", "props": { "name": "journal-corner-tl", "size": 16, "color": "{{ .settings.quest_journal.trim }}" } }]
+        },
+        {
+          "type": "box",
+          "style": { "position": "absolute", "top": 3, "right": 3, "width": 16, "height": 16, "opacity": 1 },
+          "children": [{ "type": "icon", "props": { "name": "journal-corner-tr", "size": 16, "color": "{{ .settings.quest_journal.trim }}" } }]
+        },
+        {
+          "type": "box",
+          "style": { "position": "absolute", "bottom": 3, "right": 3, "width": 16, "height": 16, "opacity": 1 },
+          "children": [{ "type": "icon", "props": { "name": "journal-corner-br", "size": 16, "color": "{{ .settings.quest_journal.trim }}" } }]
+        },
+        {
+          "type": "box",
+          "style": { "position": "absolute", "bottom": 3, "left": 3, "width": 16, "height": 16, "opacity": 1 },
+          "children": [{ "type": "icon", "props": { "name": "journal-corner-bl", "size": 16, "color": "{{ .settings.quest_journal.trim }}" } }]
+        }
+      ]
+    },
+
+    "JournalDivide": {
+      "about": "A section's heading on a quest's log: a label between two stars, its rules fading out to the edges. props: text.",
+      "type": "row",
+      "style": { "align": "center", "gap": 9, "padding": [6, 0, 4, 0] },
+      "children": [
+        { "type": "box", "style": { "grow": 1, "height": 1, "gradient": { "angle": 90, "from": "#d4c5a000", "to": "#d4c5a0a0" } } },
+        { "type": "icon", "props": { "name": "journal-mark", "size": 13, "color": "{{ .settings.quest_journal.trim }}" } },
+        {
+          "type": "text",
+          "props": { "text": "{{ .props.text }}" },
+          "style": { "font_family": "{{ .settings.quest_journal.label_font }}", "font_size": 13.5, "font_weight": "medium", "color": "{{ .settings.quest_journal.trim }}" }
+        },
+        { "type": "icon", "props": { "name": "journal-mark", "size": 13, "color": "{{ .settings.quest_journal.trim }}" } },
+        { "type": "box", "style": { "grow": 1, "height": 1, "gradient": { "angle": 90, "from": "#d4c5a0a0", "to": "#d4c5a000" } } }
+      ]
+    },
+
     "JournalPage": {
       "about": "A quest's log, in place of its chat: how far along it is, what's happened, what's next, its sub-quests and its whole log by day. props: q.",
       "type": "column",
-      "style": { "grow": 1, "min_height": 0 },
+      "style": { "grow": 1, "min_height": 0, "position": "relative" },
       "children": [
+        { "type": "JournalSky", "props": { "page": true } },
         {
           "type": "scroll",
           "id": "quest-page",
-          "style": { "grow": 1, "min_height": 0, "align": "center", "padding": [20, 24, 28, 24] },
+          "style": { "grow": 1, "min_height": 0, "align": "center", "padding": [30, 36, 46, 36] },
           "children": [
             {
               "type": "column",
-              "style": { "width": "full", "max_width": 760, "gap": 14 },
+              "style": { "width": "full", "max_width": 760, "gap": 14, "position": "relative" },
               "children": [
-                { "type": "JournalText", "props": { "text": "{{ .props.q.name }}", "size": 28 } },
+                {
+                  "type": "row",
+                  "style": { "gap": 16, "align": "center", "padding": [4, 0, 2, 0] },
+                  "children": [
+                    {
+                      "type": "box",
+                      "style": {
+                        "position": "relative",
+                        "width": 68,
+                        "height": 68,
+                        "shrink": 0,
+                        "align": "center",
+                        "justify": "center",
+                        "radius": 4,
+                        "gradient": { "angle": 150, "from": "#3a2f72", "to": "#123244" },
+                        "shadow": "journal_candle"
+                      },
+                      "children": [
+                        {
+                          "type": "box",
+                          "style": { "position": "absolute", "top": 0, "left": 0, "width": 68, "height": 68, "opacity": 0.95 },
+                          "children": [{ "type": "icon", "props": { "name": "journal-crest", "size": 68, "color": "{{ .settings.quest_journal.trim }}" } }]
+                        },
+                        {
+                          "type": "text",
+                          "props": { "text": "{{ (.props.q.name // \"?\") | .[0:1] | ascii_upcase }}" },
+                          "style": { "font_family": "{{ .settings.quest_journal.font }}", "font_size": 36, "line_height": 1, "color": "#f3e7c4" }
+                        }
+                      ]
+                    },
+                    { "type": "JournalText", "props": { "text": "{{ .props.q.name }}", "size": 27 } }
+                  ]
+                },
                 { "type": "JournalBar", "props": { "q": "{{ .props.q }}" } },
                 { "if": ".props.q.what != \"\"", "type": "JournalText", "props": { "text": "{{ .props.q.what }}", "size": 15.5 } },
                 {
@@ -3870,7 +3998,7 @@
                       "type": "column",
                       "style": { "grow": 1, "basis": 260, "min_width": 0, "gap": 6 },
                       "children": [
-                        { "type": "JournalRule", "props": { "text": "WHAT'S HAPPENED" } },
+                        { "type": "JournalDivide", "props": { "text": "WHAT'S HAPPENED" } },
                         { "if": ".props.q.has_done | not", "type": "JournalText", "props": { "text": "Nothing finished yet.", "color": "@text_muted" } },
                         {
                           "for": ".props.q.done_items // .props.q.done_list",
@@ -3912,7 +4040,7 @@
                       "type": "column",
                       "style": { "grow": 1, "basis": 260, "min_width": 0, "gap": 6 },
                       "children": [
-                        { "type": "JournalRule", "props": { "text": "WHAT'S NEXT" } },
+                        { "type": "JournalDivide", "props": { "text": "WHAT'S NEXT" } },
                         {
                           "for": ".props.q.next_items // .props.q.next_list",
                           "as": "n",
@@ -3957,7 +4085,7 @@
                             }
                           ]
                         },
-                        { "if": ".props.q.has_reward", "type": "JournalRule", "props": { "text": "REWARD" } },
+                        { "if": ".props.q.has_reward", "type": "JournalDivide", "props": { "text": "REWARD" } },
                         { "if": ".props.q.has_reward", "type": "JournalText", "props": { "text": "{{ .props.q.reward }}" } }
                       ]
                     }
@@ -3967,7 +4095,7 @@
                   "type": "column",
                   "style": { "gap": 2 },
                   "children": [
-                    { "type": "JournalRule", "props": { "text": "SUB-QUESTS" } },
+                    { "type": "JournalDivide", "props": { "text": "SUB-QUESTS" } },
                     { "for": ".props.q.objectives", "as": "o", "key": ".o.id", "type": "JournalSub", "props": { "o": "{{ .o }}", "q": "{{ .props.q }}" } },
                     {
                       "if": ".props.q.virtual | not",
@@ -3999,7 +4127,7 @@
                     }
                   ]
                 },
-                { "type": "JournalRule", "props": { "text": "QUEST LOG" } },
+                { "type": "JournalDivide", "props": { "text": "QUEST LOG" } },
                 { "if": ".props.q.has_log | not", "type": "JournalText", "props": { "text": "Nothing written in the log yet.", "color": "@text_muted" } },
                 {
                   "for": ".props.q.log_days",
@@ -4029,6 +4157,26 @@
                       ]
                     }
                   ]
+                },
+                {
+                  "type": "box",
+                  "style": { "position": "absolute", "top": -24, "left": -28, "width": 58, "height": 58, "opacity": 0.55 },
+                  "children": [{ "type": "icon", "props": { "name": "journal-vine-tl", "size": 58, "color": "{{ .settings.quest_journal.trim }}" } }]
+                },
+                {
+                  "type": "box",
+                  "style": { "position": "absolute", "top": -24, "right": -28, "width": 58, "height": 58, "opacity": 0.55 },
+                  "children": [{ "type": "icon", "props": { "name": "journal-vine-tr", "size": 58, "color": "{{ .settings.quest_journal.trim }}" } }]
+                },
+                {
+                  "type": "box",
+                  "style": { "position": "absolute", "bottom": -40, "right": -28, "width": 58, "height": 58, "opacity": 0.55 },
+                  "children": [{ "type": "icon", "props": { "name": "journal-vine-br", "size": 58, "color": "{{ .settings.quest_journal.trim }}" } }]
+                },
+                {
+                  "type": "box",
+                  "style": { "position": "absolute", "bottom": -40, "left": -28, "width": 58, "height": 58, "opacity": 0.55 },
+                  "children": [{ "type": "icon", "props": { "name": "journal-vine-bl", "size": 58, "color": "{{ .settings.quest_journal.trim }}" } }]
                 }
               ]
             }
@@ -5524,6 +5672,12 @@
       // Red is only for what broke: these would otherwise be red.
       "on_accent": "#14110b", "alarm": "@warning", "confirm": "@accent", "on_confirm": "#14110b", "recording": "@warning", "spelling": "@text_faint",
       "menu": { "danger": "@text" },
+      // Candlelight: around the illuminated letter, the selected tile and its message box.
+      "shadows": {
+        "journal_candle": { "color": "#d4c5a040", "x": 0, "y": 0, "blur": 14, "spread": 0 },
+        "journal_lit": [{ "color": "#e6cf9a66", "x": 0, "y": 0, "blur": 16, "spread": 1 }, { "color": "#d9b96a18", "x": 0, "y": 0, "blur": 46, "spread": 0, "inset": true }],
+        "journal_dim": { "color": "#4b45a024", "x": 0, "y": 0, "blur": 34, "spread": 0, "inset": true }
+      },
       "drag_preview": { "border_color": "#d4c5a0" },
       "hover": "#1c1e20", "selection": "#232629", "selection_border": "#2c2f32",
       "pill": "#16181a", "pill_hover": "#1c1e20", "user_bubble": "#16181a", "code_bg": "#16181a",

@@ -104,6 +104,26 @@ struct Assets;
 
 const GITLAB_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="m23.6 9.6-.03-.09-3.27-8.52a.85.85 0 0 0-1.62.09l-2.2 6.75H7.53L5.32 1.08a.85.85 0 0 0-1.62-.09L.43 9.51l-.03.09a6.07 6.07 0 0 0 2.01 7.01l.01.01.03.02 4.98 3.73 2.46 1.86 1.5 1.13a1 1 0 0 0 1.22 0l1.5-1.13 2.46-1.86 5.01-3.75.01-.01a6.07 6.07 0 0 0 2.01-7.01z"/></svg>"#;
 
+/** The quest journal's ornaments. */
+fn journal_svg(name: &str) -> Option<&'static [u8]> {
+    Some(match name {
+        "journal-corner-bl.svg" => include_bytes!("../icons/journal-corner-bl.svg"),
+        "journal-corner-br.svg" => include_bytes!("../icons/journal-corner-br.svg"),
+        "journal-corner-tl.svg" => include_bytes!("../icons/journal-corner-tl.svg"),
+        "journal-corner-tr.svg" => include_bytes!("../icons/journal-corner-tr.svg"),
+        "journal-crest.svg" => include_bytes!("../icons/journal-crest.svg"),
+        "journal-mark.svg" => include_bytes!("../icons/journal-mark.svg"),
+        "journal-sky.svg" => include_bytes!("../icons/journal-sky.svg"),
+        "journal-star.svg" => include_bytes!("../icons/journal-star.svg"),
+        "journal-vine-bl.svg" => include_bytes!("../icons/journal-vine-bl.svg"),
+        "journal-vine-br.svg" => include_bytes!("../icons/journal-vine-br.svg"),
+        "journal-vine-tl.svg" => include_bytes!("../icons/journal-vine-tl.svg"),
+        "journal-vine-tr.svg" => include_bytes!("../icons/journal-vine-tr.svg"),
+        "journal-wheel.svg" => include_bytes!("../icons/journal-wheel.svg"),
+        _ => return None,
+    })
+}
+
 impl gpui_kit::AssetSource for Assets {
     fn load(&self, path: &str) -> anyhow::Result<Option<std::borrow::Cow<'static, [u8]>>> {
         if let Some(name) = path.strip_prefix("icons/") {
@@ -112,6 +132,9 @@ impl gpui_kit::AssetSource for Assets {
             }
             if let Some(svg) = usage::gauge_svg(name) {
                 return Ok(Some(svg.into_bytes().into()));
+            }
+            if let Some(svg) = journal_svg(name) {
+                return Ok(Some(svg.into()));
             }
             if name == "gitlab.svg" {
                 return Ok(Some(GITLAB_SVG.into()));
