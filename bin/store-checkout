@@ -5035,10 +5035,11 @@ class Unsettled(Exception):
 
 
 def own_runner(box, got):
-    """Whether this box's own runner made the result: the only one whose word on a check the box takes."""
+    """Whether this box's own runner made the result: the only one whose word on a check the box takes. Another machine's
+    a.box is `abox_local` too, so without an id to compare it is not this one."""
     runner = got.get("runner") or {}
     mine = ((read_json_file(box.runs / "runner.json") or {}).get("runner") or {}).get("id")
-    return runner.get("type") == "abox_local" and (not mine or not runner.get("id") or runner["id"] == mine)
+    return runner.get("type") == "abox_local" and bool(mine) and runner.get("id") == mine
 
 
 def settle_items(order, result, pieces, commits):
@@ -5676,8 +5677,9 @@ def cmd_adopt(box, run, args):
     undo = run.load("undo.json")
     if rep.get("status") == "adopting" and undo and undo.get("phase") in ("merged", "applied"):
         return finish_adopt(box, run, args, undo, hold_lock(box), "finished after an interruption")
-    if not rep.get("verified") and not args.force:
-        die(f"order {run.short} has not passed its checks ({rep.get('status') or 'not run'}); --force to adopt anyway")
+    remote = run.order.get("via") == "apply"  # another runner's result: nothing skips this box's own checks of it
+    if not rep.get("verified") and (remote or not args.force):
+        die(f"order {run.short} has not passed its checks ({rep.get('status') or 'not run'})" + ("" if remote else "; --force to adopt anyway"))
     if rep.get("status") == "adopted":
         die(f"order {run.short} is already adopted")
     if order_kind(run.order) == "remove":

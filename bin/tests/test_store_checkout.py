@@ -564,6 +564,7 @@ class RemoteCheckTests(ApplyTests):
 
     def test_every_check_passed_by_this_boxs_own_runner_on_macos_needs_only_the_start_check(self):
         self.runner_type = "abox_local"
+        sc.write_json(self.box.runs / "runner.json", {"runner": {"id": "r-1"}})
         run, seen, adopt, build = self.apply_with(self.result(pending=(), platform="macos", checks=[{"id": "pins", "passed": True}]))
         self.assertNotIn("checks", seen)
         build.assert_called_once()
@@ -579,6 +580,61 @@ class RemoteCheckTests(ApplyTests):
                 run, seen, adopt, _ = self.apply_with(done)
                 self.assertEqual([c["id"] for c in seen.get("checks") or []], ["pins"])
                 self.assertEqual([c["note"] for c in run.report["checks"]], ["On your box: ok"])
+
+    def ran_here(self, result):
+        self.store.calls.clear()
+        shutil.rmtree(self.box.runs / ORDER_ID[:8], True)
+        at = []
+        with mock.patch.object(sc, "own_result", return_value=False):
+            run, seen, adopt, _ = self.apply_with(result, verify=lambda b, r, p, a: at.append([(c["id"], c["screenshot"]) for c in sc.checks_of(p)]) or (
+                [{"item": "sticky", "id": "pins", "passed": True, "note": "ok"}], [], []))
+        return at, adopt
+
+    def test_no_runner_type_result_field_or_setting_skips_a_screenshot_check(self):
+        passed = [{"id": "pins", "passed": True, "mediaIds": [MEDIA_ID], "screenshot": False, "checkedOnBox": True}]
+        plain = self.result(pending=(), platform="macos", checks=passed)
+        shot_free = [{"id": "pins", "title": "Pins", "expect": "x", "screenshot": False, "covers": ["script:sticky.rs"]}]
+        fields = {"as a Mac": {}, "its own word": {"trusted": True, "verified_on_box": True, "checkedOnBox": True, "ownRunner": True, "status": "verified"},
+                  "skipped": {"verified": {**plain["verified"], "checks": [{"id": "compiles", "passed": True}], "skipped": [{"id": "pins", "reason": "no display"}]}},
+                  "defined without one": {"verified": {**plain["verified"], "checkDefs": shot_free, "pending": ["pins"], "checks": []}},
+                  "not mentioned": {"verified": {"platform": "macos", "checks": [{"id": "compiles", "passed": True}], "pending": []}}}
+        everything = {"store": {"screenshots": False, "test_internet": True, "skip_checks": True, "runner_repos": ["x"], "trust_runners": True, "orders": False}}
+        for known in (None, "this-boxs-own"):  # with no record of its own runner the box trusts none
+            (self.box.runs / "runner.json").unlink(missing_ok=True)
+            if known:
+                sc.write_json(self.box.runs / "runner.json", {"runner": {"id": known, "type": "abox_local"}})
+            for kind in ("coder", "other", "abox_local", "", None):
+                for name, extra in fields.items():
+                    with self.subTest(known=known, kind=kind, field=name):
+                        (self.settings / "settings.jsonc").write_text(json.dumps(everything if known else {}))
+                        self.runner_type = kind
+                        at, adopt = self.ran_here({**plain, **extra})
+                        self.assertEqual(at, [[("pins", True)]])
+                        adopt.assert_called_once()
+
+    def test_a_box_that_cannot_run_them_adopts_nothing(self):
+        for caps in ("", "screenshots,cargo_check,wasm_scripts"):
+            with mock.patch.dict(os.environ, {"ABOX_RUNNER_CAPS": caps}):
+                at, adopt = self.ran_here(self.result(pending=(), platform="macos", checks=[{"id": "pins", "passed": True}]))
+            self.assertEqual(at, [])
+            adopt.assert_not_called()
+
+    def test_a_pass_without_a_fresh_screenshot_is_none(self):
+        run = self.apply_run(self.result())
+        run.shots.mkdir()
+        old = run.shots / "after-pins.png"
+        old.write_text("x")
+        os.utime(old, (1, 1))
+        check = {"item": "sticky", "id": "pins", "screenshot": True}
+        for shots in ([], [str(old)], [str(self.repo / "README")]):
+            got = sc.backed_by_evidence(run, [check], [{"item": "sticky", "id": "pins", "passed": True, "evidence": "state", "screenshots": shots}], 10)
+            self.assertFalse(got[0]["passed"])
+
+    def test_adopt_by_hand_does_not_force_it_in(self):
+        run = self.apply_run(self.result())
+        with mock.patch.object(sc, "wait_for_box") as wait, mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+            sc.cmd_adopt(self.box, run, mock.Mock(force=True))
+        wait.assert_not_called()
 
     def test_a_failed_runner_check_is_never_adopted(self):
         run, seen, adopt, build = self.apply_with(self.result(pending=(), platform="macos", checks=[
