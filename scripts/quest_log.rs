@@ -678,7 +678,7 @@ fn work_quests(ctx: &Value, c: &Ctx, branches: &Value, quests: &mut Vec<Value>, 
     for chats in c.dirs.values() {
         for ch in chats {
             let scope = s(ch, "scope");
-            let scoped = scope.starts_with("feature:") || scope.starts_with("leg:");
+            let scoped = scope.starts_with("feature:") || scope.starts_with("leg:") || scope.starts_with("quest:");
             let dir = s(ch, "dir");
             if s(ch, "status") != "running" || scoped || !ch["feature"].is_null() || worktree_paths.contains(&dir) || claimed.contains(&dir) {
                 continue;
@@ -745,16 +745,18 @@ fn source_of(q: &Value, ctx: &Value) -> Value {
             "repo": pick(&[s(q, "repo"), s(&first, "repo"), &default_repo(ctx)]), "host": host })
 }
 
-/** The main chat `factory.open_main` goes to for a feature: scoped to it, not its orchestrator, running ones first. */
+/** The main chat `factory.open_main` goes to for a feature: scoped to it, not its orchestrator, running ones first.
+The one it had (`quest_tab_main`) stays main while it's open, so a fork of it doesn't take over. */
 fn feature_chat(fid: &str, ctx: &Value) -> Option<String> {
     let scope = format!("feature:{fid}");
     let features = ctx["factory"]["features"].as_array()?;
     let orch = features.iter().find(|f| s(f, "id") == fid).map(|f| s(f, "orch_chat_id")).unwrap_or("");
+    let was = s(&ctx["state"]["quest_tab_main"], fid);
     let chats = ctx["chats"].as_array()?;
     chats
         .iter()
         .filter(|c| (orch.is_empty() || s(c, "id") != orch) && s(c, "scope").split(',').any(|p| p.trim() == scope))
-        .max_by_key(|c| (c["alive"].as_bool() == Some(true), (c["last_activity"].as_f64().unwrap_or(0.0) * 1000.0) as i64))
+        .max_by_key(|c| (s(c, "id") == was && c["open"].as_bool() == Some(true), c["alive"].as_bool() == Some(true), (c["last_activity"].as_f64().unwrap_or(0.0) * 1000.0) as i64))
         .map(|c| s(c, "id").to_string())
 }
 
@@ -772,6 +774,129 @@ fn set_view(chat: &str, quest: Option<&str>, ctx: &Value) {
         None => views.remove(chat),
     };
     ab::set("quest_view", Value::Object(views));
+}
+
+/** What says which quest a chat is in, besides its own scope: the worktrees of each quest's parts. */
+struct Links {
+    quests: Vec<String>,
+    legs: std::collections::HashMap<String, String>,
+    dirs: std::collections::HashMap<String, String>,
+    orchs: Vec<String>,
+}
+
+fn links(quests: &[Value], legs: &[Value], ctx: &Value) -> Links {
+    let primary: Vec<&str> = ctx["worktrees"].as_array().into_iter().flatten().filter(|w| w["is_primary"].as_bool() == Some(true)).map(|w| s(w, "path")).collect();
+    let mut dirs: std::collections::HashMap<String, String> = Default::default();
+    for l in legs.iter().filter(|l| !s(l, "worktree_path").is_empty()) {
+        dirs.insert(s(l, "worktree_path").to_string(), s(l, "feature_id").to_string());
+    }
+    let own: Vec<&Value> = quests.iter().filter(|q| s(q, "source") != "chat").collect();
+    for q in &own {
+        for path in q["objectives"].as_array().into_iter().flatten().map(|o| s(o, "path")).chain([s(q, "main_dir")]).filter(|p| !p.is_empty()) {
+            dirs.entry(path.to_string()).or_insert_with(|| s(q, "id").to_string());
+        }
+    }
+    dirs.retain(|path, _| !primary.contains(&path.as_str()));
+    Links {
+        quests: own.iter().map(|q| s(q, "id").to_string()).collect(),
+        legs: legs.iter().map(|l| (s(l, "id").to_string(), s(l, "feature_id").to_string())).collect(),
+        dirs,
+        orchs: ctx["factory"]["features"].as_array().into_iter().flatten().map(|f| s(f, "orch_chat_id").to_string()).filter(|o| !o.is_empty()).collect(),
+    }
+}
+
+/** The quest a chat belongs to: what its own scope says, else the quest its worktree is a part of. `*` is the Meta
+Main chat, which is over every quest and in none. Orchestrators and chats with no quest have none. */
+fn quest_of(chat: &Value, links: &Links) -> Option<String> {
+    if s(chat, "kind") == "orchestrator" || links.orchs.iter().any(|o| o == s(chat, "id")) {
+        return None;
+    }
+    let known = |id: &str| links.quests.iter().any(|q| q == id).then(|| id.to_string());
+    for part in s(chat, "scope").split(',').map(str::trim) {
+        let found = match part.split_once(':') {
+            None if part == "*" => Some("*".to_string()),
+            Some(("quest" | "feature", id)) => known(id),
+            Some(("leg", id)) => links.legs.get(id).and_then(|f| known(f)),
+            _ => None,
+        };
+        if found.is_some() {
+            return found;
+        }
+    }
+    links.dirs.get(s(chat, "dir")).and_then(|q| known(q))
+}
+
+/** How many closed chats a quest's clock menu lists. */
+const CLOSED_SHOWN: usize = 15;
+
+/** Each quest's tabs: its main chat, then its other open chats in the order they were opened (`quest_tabs`). A closed
+chat that a pane still shows is in there too, marked not open. The rest of its closed chats are under its clock. */
+fn strips(quests: &[Value], links: &Links, ctx: &Value) -> (Value, Value) {
+    let state = &ctx["state"];
+    let mut order = state["quest_tabs"].as_object().cloned().unwrap_or_default();
+    let mut mains = state["quest_tab_main"].as_object().cloned().unwrap_or_default();
+    let mut shown: Vec<&str> = state["tiles"].as_array().into_iter().flatten().map(|t| s(t, "chat")).collect();
+    shown.push(s(&ctx["selected"]["chat"], "id"));
+    let titles: std::collections::HashMap<&str, &str> = ctx["worktrees"].as_array().into_iter().flatten().map(|w| (s(w, "path"), s(w, "title"))).collect();
+    let mut of = json!({});
+    let mut groups: std::collections::HashMap<String, Vec<&Value>> = Default::default();
+    for c in ctx["chats"].as_array().into_iter().flatten().filter(|c| s(c, "status") != "archived") {
+        if let Some(q) = quest_of(c, links) {
+            of[s(c, "id")] = json!(q);
+            groups.entry(q).or_default().push(c);
+        }
+    }
+    let mut out = json!({});
+    for q in quests.iter().filter(|q| s(q, "source") != "chat") {
+        let id = s(q, "id");
+        let main = SRC.with(|m| m.borrow().get(id).and_then(|src| quest_chat(id, src, ctx))).filter(|c| of[c] == json!(id));
+        let mut chats = groups.remove(id).unwrap_or_default();
+        if chats.is_empty() {
+            continue;
+        }
+        chats.sort_by(|a, b| s(a, "created_at").cmp(s(b, "created_at")));
+        let is_main = |c: &Value| main.as_deref() == Some(s(c, "id"));
+        let (mut tabs, mut closed): (Vec<&Value>, Vec<&Value>) =
+            chats.into_iter().partition(|c| c["open"].as_bool() == Some(true) || shown.contains(&s(c, "id")));
+        let before = order.get(id).map(ids).unwrap_or_default();
+        let mut now: Vec<String> = before.iter().filter(|o| tabs.iter().any(|c| s(c, "id") == *o)).cloned().collect();
+        now.extend(tabs.iter().map(|c| s(c, "id").to_string()).filter(|c| !before.contains(c)));
+        tabs.sort_by_key(|c| (!is_main(c), now.iter().position(|o| o == s(c, "id"))));
+        if now != before {
+            order.insert(id.to_string(), json!(now));
+        }
+        if let Some(m) = &main {
+            mains.insert(id.to_string(), json!(m));
+        }
+        let place = |c: &Value| titles.get(s(c, "dir")).filter(|t| !t.is_empty()).map(|t| t.to_string()).unwrap_or_else(|| s(c, "dir").rsplit('/').next().unwrap_or("").to_string());
+        let count = closed.len();
+        closed.sort_by(|a, b| b["last_activity"].as_f64().unwrap_or(0.0).total_cmp(&a["last_activity"].as_f64().unwrap_or(0.0)));
+        out[id] = json!({
+            "id": id,
+            "name": q["name"],
+            "main": main,
+            "tabs": tabs.iter().map(|c| json!({ "id": c["id"], "name": c["name"], "state": c["state"], "host": c["host"], "agent": c["agent"], "skip_permissions": c["skip_permissions"],
+                "open": c["open"], "main": is_main(c), "moved": s(c, "scope").contains("quest:"), "worktree": place(c) })).collect::<Vec<_>>(),
+            "closed": closed.iter().take(CLOSED_SHOWN).map(|c| json!({ "id": c["id"], "name": c["name"], "host": c["host"], "age_text": c["age_text"] })).collect::<Vec<_>>(),
+            "closed_count": count,
+        });
+    }
+    for (key, v) in [("quest_tabs", order), ("quest_tab_main", mains)] {
+        let v = Value::Object(v);
+        if state[key] != v && !(state[key].is_null() && v == json!({})) {
+            ab::set(key, v);
+        }
+    }
+    (of, out)
+}
+
+/** The tile showing one of a quest's chats, the open tab's first: its id and chat. */
+fn quest_tile(quest: &str, ctx: &Value) -> Option<(String, String)> {
+    let tab = s(&ctx["state"], "tile_active_tab");
+    let of = &ctx["data"]["questlog"]["of"];
+    let tiles = ctx["state"]["tiles"].as_array()?;
+    let here = |t: &&Value| of[s(t, "chat")].as_str() == Some(quest);
+    tiles.iter().filter(|t| s(t, "tab") == tab).find(here).or_else(|| tiles.iter().find(here)).map(|t| (s(t, "id").to_string(), s(t, "chat").to_string()))
 }
 
 fn tiles_on(ctx: &Value) -> bool {
@@ -931,21 +1056,15 @@ fn publish(ctx: &Value) {
     let (mains, sides): (Vec<&Value>, Vec<&Value>) = quests.iter().filter(|q| tab_of(q) == tab).partition(|q| q["is_main"].as_bool() == Some(true));
     let current = quests.iter().find(|q| !open.is_empty() && s(q, "id") == open);
     let views = &state["quest_view"];
-    let mut by_chat = json!({});
+    let (of, strips) = strips(&quests, &links(&quests, &legs, ctx), ctx);
     let mut pages = json!({});
     let mut showing: Vec<String> = views.as_object().into_iter().flat_map(|m| m.values()).filter_map(Value::as_str).map(str::to_string).collect();
-    for q in quests.iter().filter(|q| s(q, "source") != "chat") {
+    for q in quests.iter().filter(|q| s(state, "quest_view_next") == s(q, "id")) {
         let id = s(q, "id");
         let Some(chat) = SRC.with(|m| m.borrow().get(id).and_then(|src| quest_chat(id, src, ctx))) else { continue };
-        // A part branched off a feature shares its main chat; the toggle goes to the feature's own log.
-        if q["virtual"].as_bool() != Some(true) || by_chat[&chat].is_null() {
-            by_chat[&chat] = json!(id);
-        }
-        if s(state, "quest_view_next") == id {
-            set_view(&chat, Some(id), ctx);
-            ab::set("quest_view_next", Value::Null);
-            showing.push(id.to_string());
-        }
+        set_view(&chat, Some(id), ctx);
+        ab::set("quest_view_next", Value::Null);
+        showing.push(id.to_string());
     }
     for q in quests.iter().filter(|q| showing.iter().any(|id| id == s(q, "id"))) {
         pages[s(q, "id")] = q.clone();
@@ -965,7 +1084,9 @@ fn publish(ctx: &Value) {
             },
             "quest": current,
             "is_open": current.is_some(),
-            "by_chat": by_chat,
+            "of": of,
+            "strips": strips,
+            "targets": quests.iter().filter(|q| s(q, "source") != "chat" && q["completed"].as_bool() != Some(true) && q["virtual"].as_bool() != Some(true)).map(|q| json!({ "id": q["id"], "name": q["name"] })).collect::<Vec<_>>(),
             "pages": pages,
         }),
     );
@@ -1013,6 +1134,25 @@ fn init() {
         let keep = args["log"].is_null();
         ab::set("questlog_open", id.as_str());
         let src = SRC.with(|m| m.borrow().get(&id).cloned()).unwrap_or(Value::Null);
+        // A pane already on one of this quest's chats is the quest's pane, whichever of its tabs it shows.
+        let quest = if s(&src, "source") == "feature" { main_feature(&id, &ctx) } else { id.clone() };
+        let pane = if tiles_on(&ctx) {
+            quest_tile(&quest, &ctx).map(|t| t.1)
+        } else {
+            Some(s(&ctx["selected"]["chat"], "id").to_string()).filter(|c| ctx["data"]["questlog"]["of"][c].as_str() == Some(quest.as_str()))
+        };
+        if let Some(chat) = &pane {
+            if log {
+                set_view(chat, Some(&id), &ctx);
+            } else if !keep || !on_screen(chat, &ctx) {
+                set_view(chat, None, &ctx);
+            }
+            if tiles_on(&ctx) {
+                ab::run(json!({ "do": "tiles.open", "chat": chat }));
+            }
+            publish(&ab::context());
+            return;
+        }
         let chat = quest_chat(&id, &src, &ctx);
         let feature = s(&src, "source") == "feature";
         let fid = main_feature(&id, &ctx);
@@ -1048,6 +1188,69 @@ fn init() {
                     "then": [{ "do": "state.set", "key": "quest_view_next", "value": next }, start] }));
             }
         }
+        publish(&ab::context());
+    });
+    // A new chat in the quest, where its main chat works. `quest:` puts it in the quest without making it a main chat.
+    ab::action("questlog.new_chat", |args, ctx| {
+        let quest = s(&args, "quest").to_string();
+        let src = SRC.with(|m| m.borrow().get(&quest).cloned()).unwrap_or(Value::Null);
+        let main = quest_chat(&quest, &src, &ctx);
+        let dir = main.and_then(|id| ctx["chats"].as_array()?.iter().find(|c| s(c, "id") == id).map(|c| s(c, "dir").to_string())).filter(|d| !d.is_empty());
+        let dir = dir.unwrap_or_else(|| s(&src, "main_dir").to_string());
+        if dir.is_empty() {
+            return;
+        }
+        let tile = s(&args, "tile");
+        let mut req = json!({ "do": if tile.is_empty() { "chat.new" } else { "tiles.new_chat_in_tile" }, "dir": dir, "scope": format!("quest:{quest}") });
+        for (key, v) in [("id", tile), ("agent", s(&args, "agent")), ("model", s(&args, "model"))] {
+            if !v.is_empty() {
+                req[key] = json!(v);
+            }
+        }
+        ab::run(req);
+    });
+    // Puts a chat in a quest, or with no `quest` back where its own worktree or scope has it.
+    ab::action("questlog.move_chat", |args, ctx| {
+        let chat = args["chat"].as_str().or(args["dragged"].as_str()).unwrap_or("");
+        let quest = s(&args, "quest");
+        let Some(c) = ctx["chats"].as_array().and_then(|a| a.iter().find(|c| s(c, "id") == chat)) else { return };
+        let strips = &ctx["data"]["questlog"]["strips"];
+        let of = s(&ctx["data"]["questlog"]["of"], chat);
+        if of == "*" || s(&strips[of], "main") == chat || of == quest {
+            return;
+        }
+        let rest: Vec<&str> = s(c, "scope").split(',').map(str::trim).filter(|p| !p.is_empty() && !p.starts_with("quest:") && (quest.is_empty() || !p.starts_with("feature:"))).collect();
+        let scope = if quest.is_empty() { rest.join(",") } else { [format!("quest:{quest}")].into_iter().chain(rest.iter().map(|p| p.to_string())).collect::<Vec<_>>().join(",") };
+        ab::run(json!({ "do": "chat.set_scope", "chat": chat, "scope": scope }));
+    });
+    // Closes a chat as its tab does anywhere (`chat.close`). With one chat showing, the quest's next tab takes its
+    // place, not whichever chat is next in the closed one's worktree, which may be another quest's.
+    ab::action("questlog.close_tab", |args, ctx| {
+        let chat = s(&args, "chat");
+        let log = &ctx["data"]["questlog"];
+        let tabs = log["strips"][s(&log["of"], chat)]["tabs"].as_array().cloned().unwrap_or_default();
+        let open: Vec<&str> = tabs.iter().filter(|c| c["open"].as_bool() == Some(true) || s(c, "id") == chat).map(|c| s(c, "id")).collect();
+        let next = open.iter().position(|c| *c == chat).and_then(|i| open.get(i + 1).or_else(|| i.checked_sub(1).and_then(|p| open.get(p))));
+        ab::run(json!({ "do": "chat.close", "chat": chat }));
+        if let Some(next) = next.filter(|_| !tiles_on(&ctx) && s(&ctx["selected"]["chat"], "id") == chat) {
+            ab::run(json!({ "do": "chat.show", "chat": next }));
+        }
+    });
+    // A tab dragged beside another in its quest. The main chat stays first.
+    ab::action("questlog.move_tab", |args, ctx| {
+        let (chat, target) = (args["dragged"].as_str().unwrap_or(""), s(&args, "target"));
+        let of = &ctx["data"]["questlog"]["of"];
+        let quest = s(of, target);
+        if chat.is_empty() || chat == target || s(of, chat) != quest {
+            return;
+        }
+        let mut order = ctx["state"]["quest_tabs"].as_object().cloned().unwrap_or_default();
+        let mut tabs = order.get(quest).map(ids).unwrap_or_default();
+        tabs.retain(|c| c != chat);
+        let at = tabs.iter().position(|c| c == target).map(|i| i + usize::from(s(&args, "zone") == "after")).unwrap_or(tabs.len());
+        tabs.insert(at, chat.to_string());
+        order.insert(quest.to_string(), json!(tabs));
+        ab::set("quest_tabs", Value::Object(order));
         publish(&ab::context());
     });
     // The toggle in a quest's pane: its chat, or its log in the same place.

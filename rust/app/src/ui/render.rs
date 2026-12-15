@@ -1343,7 +1343,8 @@ pub(crate) fn build_menu(
     window: &mut Window,
     cx: &mut Context<gpui_kit::component::menu::PopupMenu>,
 ) -> gpui_kit::component::menu::PopupMenu {
-    let danger_color = style::color(&Value::String("@danger".into()), theme);
+    // `theme.menu.danger`: the color of items that delete something (default @danger).
+    let danger_color = style::color(theme.get("menu").and_then(|m| m.get("danger")).unwrap_or(&Value::String("@danger".into())), theme);
     let faint = style::color(&Value::String("@text_faint".into()), theme);
     // `theme.menu`: min_width, max_height (it scrolls past that), scrollable.
     if let Some(look) = theme.get("menu").and_then(Value::as_object) {
