@@ -43,10 +43,9 @@ struct St {
     pics: Value,
     sending: Option<(u64, String)>, // the button that's off until its answer is there
     view: Value,
-    seen: HashSet<String>,
+    seen: HashSet<String>, // the lists drawn so far: each keeps its scroll while the view is open
     narrow: bool,
     changed: bool, // something on the open screen changed while an answer was on its way
-    lists: String, // a page keeps its scroll while the view is open: its list is named after this opening
 }
 
 thread_local! {
@@ -244,22 +243,23 @@ fn arrive(why: Why, place: Place, mut v: Value) {
         s.pics = v["pics"].take();
         new && why != Why::Back
     });
-    let key = v["key"].as_str().unwrap_or("").to_string();
+    let (list, drawn) = (format!("store-page-{}", v["key"].as_str().unwrap_or("")), v["key"] != "");
     ab::data("store_pics", st(|s| s.pics.clone()));
     ab::data("store_screen", v["rows"].take());
     show_fields();
-    show(json!({ "busy": false, "note": null, "text": null, "why": null, "title": v["title"], "list": st(|s| format!("store-page-{}-{key}", s.lists)) }));
+    show(json!({ "busy": false, "note": null, "text": null, "why": null, "title": v["title"], "list": list }));
     // Drawn before and opened anew: from the top. Back keeps it where it was.
-    if new && st(|s| !s.seen.insert(key.clone())) {
-        ab::run(json!({ "do": "ui.scroll", "id": format!("store-page-{}-{key}", st(|s| s.lists.clone())), "to": "top" }));
+    if drawn && st(|s| !s.seen.insert(list.clone())) && new {
+        to_top(&list);
     }
 }
 
+fn to_top(list: &str) {
+    ab::run(json!({ "do": "ui.scroll", "id": list, "to": "top" }));
+}
+
 fn start() {
-    let now = ab::ctx("now").as_f64().unwrap_or(0.);
     st(|s| {
-        s.lists = format!("{}", (now * 1000.) as u64);
-        s.seen.clear();
         s.trail.clear();
         s.here = None;
         s.typed.clear();
@@ -273,6 +273,7 @@ fn start() {
 
 fn close() {
     st(|s| s.open = false);
+    st(|s| std::mem::take(&mut s.seen)).iter().for_each(|l| to_top(l));
     for name in ["store_screen", "store_pics", "store_now", "store_view"] {
         ab::data(name, Value::Null);
     }
@@ -317,7 +318,6 @@ fn init() {
         let at = ab::ctx("data.store_view.at");
         if ab::ctx("data.store_view.open") == true {
             st(|s| (s.open, s.view) = (true, json!({ "open": true })));
-            st(|s| s.lists = "again".into());
             ask(Why::Go, Place { screen: at["screen"].as_str().unwrap_or("").into(), params: at["params"].clone() }, json!({}));
         } else {
             ab::run(json!({ "do": "script.suspend", "name": ME }));

@@ -552,6 +552,7 @@
           "if": "(.data.store_view.text == null) and .data.store_view.list",
           "type": "scroll",
           "id": "{{ .data.store_view.list }}",
+          "region": true,
           "props": { "virtual": true, "scrollbar": "scrolling", "overdraw": 500 },
           "style": { "grow": 1, "min_height": 0, "width": "full" },
           "children": [
