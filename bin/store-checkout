@@ -43,6 +43,7 @@ never). A run's files live in `<settings dir>/../store-checkouts/<short id>/`.
 """
 import argparse
 import base64
+import collections
 import copy
 import difflib
 import fcntl
@@ -3646,10 +3647,18 @@ def settings_pieces(old_text, new_text, dropped, personal=False):
     except ValueError as e:
         raise Refused(f"settings.jsonc does not parse ({e})") from e
     pieces = []
-    old_patch = {entry_id(e) or json.dumps(e, sort_keys=True): e for e in old.get("patch") or [] if isinstance(e, dict)}
-    entries = [e for e in new.get("patch") or [] if isinstance(e, dict)
-               and old_patch.get(entry_id(e) or json.dumps(e, sort_keys=True)) != e]
-    gone = set(old_patch) - {entry_id(e) or json.dumps(e, sort_keys=True) for e in new.get("patch") or [] if isinstance(e, dict)}
+    def key(e):
+        return json.dumps(e, sort_keys=True)
+    old_entries = [e for e in old.get("patch") or [] if isinstance(e, dict)]
+    left = collections.Counter(key(e) for e in old_entries)  # entries may share an id (several `set`s on one node)
+    entries = []
+    for e in (e for e in new.get("patch") or [] if isinstance(e, dict)):
+        if left[key(e)] > 0:
+            left[key(e)] -= 1
+        else:
+            entries.append(e)
+    new_ids = {entry_id(e) or key(e) for e in new.get("patch") or [] if isinstance(e, dict)}
+    gone = {entry_id(e) or key(e) for e in old_entries} - new_ids
     if gone:
         dropped.append({"what": f"{len(gone)} removed patch entr{'y' if len(gone) == 1 else 'ies'}", "why": "a listing only adds to a box's settings"})
     if entries:
