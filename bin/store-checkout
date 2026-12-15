@@ -25,9 +25,6 @@
                                      sentence, requirements and behavior checks; the install check proves it on core
                                      main in a test instance; then it is listed in the store (`publish_listing`) with
                                      the check's screenshots. Publishing the same branch again makes a new revision.
-  store-checkout contribute [--worktree DIR | --branch B] [--title T] [--summary S] [--draft] [--dry-run]
-                                     send what a worktree or branch changes in a.box core itself to the store: its core
-                                     files only, as a git bundle (nothing is pushed), for a check and a maintainer's review
   store-checkout apply ORDER         the box applies a result another runner made (claimed with `next_apply`): refuses
                                      one built on a core its main doesn't contain, fetches its git bundle, runs the
                                      checks the runner couldn't in a test instance, adopts it (undo record as above),
@@ -105,6 +102,7 @@ from jsonc import (  # noqa: E402
     merge_leaves, object_members, remove_span, top_insert, value_span)
 import store_core  # noqa: E402  (what the store does with a.box core itself)
 store_core.bind(globals())
+import store_layers  # noqa: E402  (what this box's layers add)
 import store_templates  # noqa: E402
 # Mirrors, the shared build folder and the clip encoder. Never inside ~/.agent-box/state: that is a git repo a.box pushes.
 CACHE = DEFAULT_CACHE = HOME / ".agent-box/store-cache"
@@ -8160,7 +8158,7 @@ def box_facts(box):
     core = box.core_sha()
     core_facts, core_caps = store_core.facts(box)
     # What the running binary says it can do goes first: the rest is read off its files, which an older core needs.
-    own = [*store_core.names_list(insp.get("capabilities")), *core_caps]
+    own = [*store_core.names_list(insp.get("capabilities")), *core_caps.union(*store_layers.call(box, "capabilities", box, core_facts))]
     caps |= {"runner:order-kinds:install", "runner:order-kinds:update", "runner:order-kinds:remove", "runner:install-check"}
     return {"coreSha": core, "boxName": name, "host": host,
             "aboxVersion": f"main@{core[:12]}", "capabilities": sorted([*dict.fromkeys(own), *sorted(caps - set(own))][:1000]), "scripts": scripts[:500],
@@ -8233,7 +8231,7 @@ def yield_install_check(box, store):
     claim goes back to the store's queue at its old place, so it runs again once the box is free."""
     s = read_json_file(box.runs / "spawned.json") or {}
     pid = int(s.get("pid") or 0)
-    named = {"install_check": " install-check ", "core_check": " core-job "}.get(s.get("kind"))
+    named = " install-check " if s.get("kind") == "install_check" else f" {s['gives_way']} " if s.get("gives_way") else None
     if not named or not alive(pid) or named not in sh(["ps", "-o", "command=", "-p", str(pid)])[1]:
         return None  # nothing to give way, or a record of a finished check whose pid is another process by now
     try:
@@ -8246,8 +8244,7 @@ def yield_install_check(box, store):
             os.killpg(pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
         pass
-    if s.get("kind") == "core_check":
-        store_core.yield_check(box, store, s)
+    list(store_layers.call(box, "gave_way", box, store, s))
     d = box.runs / str(s.get("order") or "")
     if s.get("order") and d.is_dir() and s.get("kind") == "install_check":
         stop_instance(types.SimpleNamespace(dir=d, box=box))
@@ -8274,7 +8271,7 @@ def check_to_yield(box):
     """The install check that is the only run here, when it is time to ask the store whether an order waits; else None."""
     f = box.runs / "spawned.json"
     s = read_json_file(f) or {}
-    if s.get("kind") not in ("install_check", "core_check") or not alive(s.get("pid")) or busy(box, besides=int(s["pid"])) \
+    if not (s.get("kind") == "install_check" or s.get("gives_way")) or not alive(s.get("pid")) or busy(box, besides=int(s["pid"])) \
             or time.time() - float(s.get("askedAt") or 0) < CHECK_ASK_SECS:
         return None
     write_json(f, {**s, "askedAt": time.time()})
@@ -8330,7 +8327,7 @@ def next_work(box, store, facts=True):
         r = claim_work(box, store, checking)
         if not checking and not r.get("started"):
             prune_builds(box)  # what a run that was stopped left
-            r = store_core.idle_work(box, store) or r
+            r = next((x for x in store_layers.call(box, "idle", box, store) if x), r)
         return {**r, "busy": True} if checking and not r.get("started") else r
 
 
@@ -9208,10 +9205,16 @@ def load_run(box, store, args):
 
 
 def main():
-    ap = argparse.ArgumentParser(prog="store-checkout", description=__doc__.split("\n\n")[0])
-    ap.add_argument("--repo", default=str(DEFAULT_REPO))
-    ap.add_argument("--settings-dir", default=os.environ.get("AGENT_BOX_SETTINGS_DIR") or str(DEFAULT_SETTINGS))
-    ap.add_argument("--store-url")
+    which = argparse.ArgumentParser(add_help=False)
+    which.add_argument("--repo", default=str(DEFAULT_REPO))
+    which.add_argument("--settings-dir", default=os.environ.get("AGENT_BOX_SETTINGS_DIR") or str(DEFAULT_SETTINGS))
+    which.add_argument("--store-url")
+    ap = argparse.ArgumentParser(prog="store-checkout", description=__doc__.split("\n\n")[0], parents=[which])
+    which.add_argument("cmd", nargs="?")
+    first = which.parse_known_args()[0]  # whose box it is says which layers bring commands
+    off = store_layers.needed_for(first.settings_dir, first.cmd)
+    if off:
+        die(off)
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("plan", "run", "adopt", "undo", "install-check", "status", "apply"):
         p = sub.add_parser(name)
@@ -9252,20 +9255,12 @@ def main():
     p.add_argument("--agent-timeout", type=int, default=3600)
     p.add_argument("--budget", action="append", default=[], metavar="KEY=VALUE")
     p.add_argument("--with-branch", action="append", default=[], help="merge this branch into the check's core first")
-    p = sub.add_parser("contribute", help="send what a worktree or branch changes in a.box core to the store, for review; never pushes")
-    p.add_argument("--worktree", help="the checkout to send (default: the current directory); only its commits go")
-    p.add_argument("--branch", help="a branch of --repo to send instead of a worktree")
-    p.add_argument("--title", help="default: its first commit's subject")
-    p.add_argument("--summary", help="one sentence")
-    p.add_argument("--description")
-    p.add_argument("--whats-new", help="the one line people see when they get it")
-    p.add_argument("--draft", action="store_true", help="keep it to yourself until you press Send in the store")
-    p.add_argument("--replace", metavar="ID", help="a contribution of yours this one replaces (default: the open one this branch was sent as)")
-    p.add_argument("--mr-url", help="the merge request you already opened for it")
-    p.add_argument("--major-bump", action="store_true", help="it takes away a capability on purpose")
-    p.add_argument("--needed-by", action="append", default=[], metavar="TYPE/SLUG", help="a listing that needs it")
-    p.add_argument("--dry-run", action="store_true", help="show what would be sent")
-    sub.add_parser("core-job").add_argument("file", help=argparse.SUPPRESS)
+    sub.add_parser("turn-on", help="turn on a layer that brings tools for the store").add_argument("layer")
+    layer_of = {}
+    for t in store_layers.tools(first.settings_dir):
+        known = set(sub.choices)
+        t.add_commands(sub)
+        layer_of.update(dict.fromkeys(set(sub.choices) - known, t))
     sub.add_parser("next")
     sub.add_parser("restack", help="replay store adoptions on a moved origin main (a.box's updater runs this)")
     sub.add_parser("report-box").add_argument("--force", action="store_true")
@@ -9297,6 +9292,13 @@ def main():
     sub.add_parser("listen", help="hold the store's live stream open and claim work the moment it arrives").add_argument(
         "--no-keepalive", action="store_true", help="keep running without a.box refreshing store-checkouts/link-keepalive")
     args = ap.parse_args()
+    layer = layer_of.get(args.cmd)
+    if args.cmd == "turn-on":
+        try:
+            print(store_layers.turn_on(args.settings_dir, args.layer))
+            return 0
+        except (OSError, ValueError) as e:
+            die(str(e))
     if args.cmd == "runner" and args.action == "install":
         return cmd_runner_install(args)
     if args.cmd == "runner" and args.action in ("start", "restart", "stop", "status", "supervise"):
@@ -9311,9 +9313,9 @@ def main():
     ensure_identity(box.repo)
     store = Store(box, args.store_url)
     try:
-        return cmd_main(box, store, args)
+        return cmd_main(box, store, args, layer)
     finally:
-        if args.cmd in ("run", "adopt", "apply", "install-check", "publish", "restack", "core-job"):
+        if layer or args.cmd in ("run", "adopt", "apply", "install-check", "publish", "restack"):
             try:
                 prune_builds(box)
             except Exception as e:  # noqa: BLE001  (the run's own outcome stands)
@@ -9371,17 +9373,15 @@ def cmd_instance(box, args):
     return 0 if pid else 1
 
 
-def cmd_main(box, store, args):
+def cmd_main(box, store, args, layer=None):
+    if layer:
+        return layer.run(box, store, args)
     if args.cmd == "restack":
         return cmd_restack(box, args)
     if args.cmd == "next":
         return cmd_next(box, store, args)
     if args.cmd == "publish":
         return cmd_publish(box, store, args)
-    if args.cmd == "contribute":
-        return store_core.cmd_contribute(box, store, args)
-    if args.cmd == "core-job":
-        return store_core.cmd_core_job(box, store, args)
     if args.cmd == "runner" and args.action == "loop":
         return cmd_runner_loop(box, store, args)
     if args.cmd == "runner":
