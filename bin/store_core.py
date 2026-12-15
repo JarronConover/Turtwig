@@ -1122,13 +1122,13 @@ def do_check(box, store, job):
     base_wt, head_wt = scratch(box, "core-check-base"), scratch(box, "core-check-head")
     off = sc.watch_display()
     try:
-        sc.git(base_wt, "checkout", "-q", "--detach", job["base"])
+        in_scratch(base_wt, "checkout", "-q", "--detach", job["base"])
         try:
             head = put_contribution(head_wt, job["base"], job)[-1] if job["contribution"] else job["head"]
         except CoreError as e:
             return {"base": job["base"], "head": job["contribution"]["head"], "status": "failed", "message": f"It doesn't go on the current a.box core: {e}"[:2000],
                     "checks": []}
-        sc.git(head_wt, "checkout", "-q", "--detach", head)
+        in_scratch(head_wt, "checkout", "-q", "--detach", head)
         report = {"base": job["base"], "head": head}
         base, change = check_side(box, base_wt, "base"), check_side(box, head_wt, "head")
         for side in (change, base):
