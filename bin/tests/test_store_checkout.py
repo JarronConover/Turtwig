@@ -31,6 +31,7 @@ def load_script(name):
 
 
 sc = load_script("store-checkout")
+real_display_off, sc.display_off = sc.display_off, lambda: None  # no test waits for the display of the Mac it runs on
 
 
 def git(repo, *args):
@@ -1259,6 +1260,19 @@ class MacSandboxTests(BoxCase):
         out = self.sh(f"echo ok > '{self.target}/a' && echo ok > \"$TMPDIR/b\" && echo ok > /dev/null && cat '{self.target}/a' \"$TMPDIR/b\"")
         self.assertEqual(out, "ok\nok")
 
+    def test_an_order_writes_only_its_own_build_folder(self):
+        """review 4 R4"""
+        mine, other = (sc.Run(self.box, self.order(id=n + ORDER_ID[1:]), report=False) for n in "12")
+        for run in (mine, other):
+            sc.clean_build_folders(run)
+            run.save("status.json", {"status": "verifying", "pid": os.getpid()})
+        target, theirs = sc.target_dir(mine), sc.target_dir(other)
+        self.assertTrue(theirs.is_dir())
+        sh = lambda script: sc.sh(sc.jailed(mine, ["/bin/bash", "-c", script]), cwd="/", env=sc.build_env(mine, target), timeout=60)[1]  # noqa: E731
+        self.assertEqual(sh(f"echo ok > '{target}/a' && cat '{target}/a'"), "ok")
+        for f in (theirs / "a", target.parents[1] / "run", sc.builds_dir() / "x"):
+            self.assertIn("Operation not permitted", sh(f"echo EVIL >> '{f}'"), f)
+
     def test_it_reaches_no_network_or_socket(self):
         port = self.store.server.server_address[1]
         tcp = f"(exec 3<>/dev/tcp/127.0.0.1/{port}) 2>/dev/null && echo REACHED || echo none"
@@ -1743,6 +1757,66 @@ class ListingRecordTests(ListingRecordCase):
         self.remove("two")
         self.has()
 
+    def test_undoing_an_update_brings_back_nothing_of_a_listing_removed_since(self):
+        """review 5 S2: One and Two updated together, One removed, then the update undone."""
+        card, both = ({"kind": "settings_merge", "value": {"theme": {k: "#000"}}} for k in ("card", "both"))
+        line = {"kind": "settings_patch", "entries": [{"id": "one-line", "op": "insert"}]}
+        gone = {"kind": "script", "name": "dropped.rs", "source": "fn init() { /* dropped in v2 */ }\n"}
+        new = {"kind": "script", "name": "new.rs", "source": "fn init() { /* new in v2 */ }\n"}
+        v1 = {"one": [self.ONE, gone, card, both, line, self.code(self.c1)], "two": [self.TWO, both, self.code(self.c2)]}
+        v2 = {"one": [{**self.ONE, "source": "fn init() { /* one v2 */ }\n"}, new, {"kind": "settings_merge", "value": {"theme": {"late": 1}}}, self.code(self.c1)],
+              "two": [{**self.TWO, "source": "fn init() { /* two v2 */ }\n"}, self.code(self.c2)]}
+        for slug in ("one", "two"):
+            with self.subTest(removed=slug):
+                (self.settings / "scripts").mkdir()
+                (self.settings / "scripts/new.rs").write_text("// the buyer's own\n")
+                (self.settings / "settings.jsonc").write_text('{"theme": {"mine": 1}}\n')
+                start = self.state()
+                self.items = [self.item(x, v1[x]) for x in ("one", "two")]
+                run = sc.Run(self.box, self.order(), None)
+                self.addCleanup(shutil.rmtree, run.worktree, True)
+                run.save("plan.json", {"summary": "s", "items": [{"slug": i["slug"], "pieces": i["install"]["pieces"], "checks": i["install"]["behaviorChecks"]} for i in self.items]})
+                sc.cmd_run(self.box, run, self.args())
+                before = self.state()
+                update = self.change("update", *(self.item(x, v2[x], basePieces=v1[x]) for x in ("one", "two")))
+                self.assertEqual(self.state()[2]["theme"], {"mine": 1, "late": 1})
+                self.remove(slug)
+                self.undo(update)
+                engine, scripts, settings = self.state()
+                if slug == "one":  # Two is as it was before the update, and so is the buyer's own file
+                    self.assertEqual(scripts, {"two.rs": self.TWO["source"], "new.rs": "// the buyer's own\n"})
+                    self.assertEqual((sorted(engine), settings["theme"], settings.get("patch") or []), (["two"], {"mine": 1, "both": "#000"}, []))
+                else:
+                    self.assertEqual((sorted(engine), scripts, settings), (["one"], {k: v for k, v in before[1].items() if k != "two.rs"}, before[2]))
+                self.undo(run)
+                self.assertEqual(self.state()[:2], start[:2])
+                git(self.repo, "reset", "-q", "--hard", self.base)
+                shutil.rmtree(self.box.runs)
+                shutil.rmtree(self.settings / "scripts")
+
+    def test_undoing_the_order_after_a_partial_remove_gives_the_buyer_theirs(self):
+        """A script and a setting of the buyer's own that One replaced, and what they wrote after One was removed."""
+        for since in ({}, {"one.rs": "// written after the remove\n"}):
+            with self.subTest(since=since):
+                (self.settings / "scripts").mkdir()
+                (self.settings / "scripts/one.rs").write_text("// the buyer's own\n")
+                (self.settings / "settings.jsonc").write_text('{"theme": {"card": "#fff"}}\n')
+                start = self.state()
+                self.items = [self.item("one", [self.ONE, {"kind": "settings_merge", "value": {"theme": {"card": "#000"}}}, self.code(self.c1)]), self.item("two")]
+                run = sc.Run(self.box, self.order(), None)
+                self.addCleanup(shutil.rmtree, run.worktree, True)
+                run.save("plan.json", {"summary": "s", "items": [{"slug": i["slug"], "pieces": i["install"]["pieces"], "checks": i["install"]["behaviorChecks"]} for i in self.items]})
+                sc.cmd_run(self.box, run, self.args())
+                self.remove("one")
+                for name, text in since.items():
+                    (self.settings / "scripts" / name).write_text(text)
+                self.undo(run)
+                self.assertEqual(self.state(), (start[0], {**start[1], **since}, start[2]))
+                self.assertIsNone(json.loads((run.dir / "report.json").read_text()).get("undoKept"))
+                git(self.repo, "reset", "-q", "--hard", self.base)
+                shutil.rmtree(self.box.runs)
+                shutil.rmtree(self.settings / "scripts")
+
     def test_a_setting_or_script_another_listing_has_too_stays(self):
         both = {"kind": "settings_merge", "value": {"theme": {"card": "#000"}}}
         mine = {"kind": "settings_merge", "value": {"theme": {"line": "#111"}}}
@@ -1779,6 +1853,34 @@ class ListingRecordTests(ListingRecordCase):
                 git(self.repo, "reset", "-q", "--hard", self.base)
                 shutil.rmtree(self.box.runs)
                 shutil.rmtree(self.settings / "scripts")
+
+    def ready_to_go_in(self, slug, oid):
+        """An order of one listing that passed its checks and hasn't gone in yet."""
+        item = self.item(slug)
+        run = sc.Run(self.box, {"id": f"{oid}-1111-2222-3333-444444444444", "kind": "install", "items": [item]}, None)
+        self.addCleanup(shutil.rmtree, run.worktree, True)
+        run.save("plan.json", {"summary": slug, "items": [{"slug": slug, "pieces": item["install"]["pieces"], "checks": item["install"]["behaviorChecks"]}]})
+        sc.cmd_run(self.box, run, self.args(no_adopt=True))
+        return run
+
+    def test_an_order_undone_since_does_not_come_back_with_the_next(self):
+        """Two was checked with One in the box: its branch holds One's commit, which rebasing onto a main without it replayed."""
+        one = self.ready_to_go_in("one", "aaaaaaaa")
+        sc.cmd_adopt(self.box, one, self.args())
+        two = self.ready_to_go_in("two", "bbbbbbbb")
+        self.undo(one)
+        sc.cmd_adopt(self.box, two, self.args())
+        self.has("two")
+
+    def test_main_that_moved_and_moved_back_is_checked_again(self):
+        two = self.ready_to_go_in("two", "bbbbbbbb")
+        start = git(self.repo, "rev-parse", "HEAD")
+        self.mine()
+        self.assertIn("today's main", sc.reverify(two))
+        git(self.repo, "reset", "-q", "--hard", start)
+        sc.cmd_adopt(self.box, two, self.args())
+        self.has("two")
+        self.assertFalse((self.repo / "mine").exists())
 
     def test_the_runner_names_an_adaptation_for_every_listing_it_may_serve(self):
         self.install()
@@ -2057,6 +2159,108 @@ class CacheTests(BoxCase):
         shutil.rmtree(runs[2].dir)
         sc.prune_builds(self.box)
         self.assertEqual([sc.target_dir(r).exists() for r in runs], [False, True, False])
+
+    def finished_remote(self, oid, status="adopted", pid=0):
+        """A remote order that was built in its worktree, and is over."""
+        run = sc.Run(self.box, {**self.order(), "id": oid + ORDER_ID[1:], "via": "apply"}, report=False)
+        sc.make_worktree(run, [])
+        self.addCleanup(shutil.rmtree, run.worktree, True)
+        sc.clean_build_folders(run)
+        for f in (sc.target_dir(run) / "release/agent-box", run.dir / "build/tmp/x"):
+            f.parent.mkdir(parents=True)
+            f.write_text("gigabytes\n")
+        run.save("status.json", {"status": status, "pid": pid})
+        return run
+
+    def builds(self, run):
+        return [d.exists() for d in (sc.order_builds(run), run.worktree / "rust/target", run.dir / "build")]
+
+    def someone(self, *cmd):
+        p = subprocess.Popen(cmd or ["sleep", "60"], stdin=subprocess.PIPE)
+        self.addCleanup(p.stdin.close)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        return p
+
+    def test_a_remote_orders_build_goes_from_its_worktree_once_it_is_over(self):
+        """review 5 S3: an adopted one kept gigabytes for good."""
+        run = self.finished_remote("1")
+        sc.prune_builds(self.box)
+        self.assertEqual(self.builds(run), [False] * 3)
+        self.assertTrue((run.worktree / "rust/app/lib.rs").exists())
+        self.assertEqual(list(sc.builds_dir().glob("*")), [])
+
+    def test_a_build_something_running_uses_stays(self):
+        working = self.someone()
+        over, ending, starting, by_hand = (self.finished_remote(n, pid=working.pid) for n in "1234")
+        over.save("status.json", {"status": "adopted", "pid": 0})
+        by_hand.save("status.json", {"status": "failed", "pid": 0})
+        (starting.dir / "status.json").unlink()  # it has built before its first report
+        (sc.order_builds(starting) / "pid").write_text(str(working.pid))
+        self.someone("bash", "-c", "read", str(sc.target_dir(by_hand) / "release/agent-box"))
+        sc.prune_builds(self.box)
+        self.assertEqual([self.builds(r) for r in (over, ending, starting)], [[False] * 3, [True] * 3, [True] * 3])
+        self.assertTrue(sc.target_dir(by_hand).exists())
+        other = sc.Run(sc.Box(self.repo, self.tmp / "other/settings"), over.order, report=False)  # the same order, at work elsewhere: one worktree
+        sc.clean_build_folders(other)
+        (sc.order_builds(other) / "pid").write_text(str(working.pid))
+        (over.worktree / "rust/target").mkdir()
+        sc.prune_builds(self.box)
+        self.assertTrue((over.worktree / "rust/target").exists())
+
+    def test_a_link_in_a_worktree_leads_nowhere(self):
+        run, mine = self.finished_remote("1"), self.repo / "rust/target/release/agent-box"
+        mine.parent.mkdir(parents=True)
+        mine.write_text("the box's build\n")
+        shutil.rmtree(run.worktree / "rust")
+        (run.worktree / "rust").symlink_to(self.repo / "rust")
+        sc.prune_builds(self.box)
+        self.assertTrue(mine.exists())
+        (run.worktree / "rust").unlink()
+        (run.worktree / "rust").mkdir()
+        (run.worktree / "rust/target").symlink_to(self.repo / "rust/target")
+        sc.prune_builds(self.box)
+        self.assertTrue(mine.exists())
+
+    def test_a_runs_builds_go_when_it_ends(self):
+        for how in (None, SystemExit(2)):
+            with self.subTest(how=how):
+                def ran(box, store, args):
+                    run = self.finished_remote("1", "failed" if how else "adopted", os.getpid())
+                    self.assertEqual(self.builds(run), [True] * 3)
+                    self.run_ = run
+                    if how:
+                        raise how
+                with mock.patch.object(sc, "cmd_main", side_effect=ran), mock.patch.object(
+                        sys, "argv", ["store-checkout", "--repo", str(self.repo), "--settings-dir", str(self.settings), "apply", "1"]):
+                    if how:
+                        with self.assertRaises(SystemExit):
+                            sc.main()
+                    else:
+                        sc.main()
+                self.assertEqual(self.builds(self.run_), [False] * 3)
+
+    def test_an_idle_poll_deletes_what_a_stopped_run_left(self):
+        run = self.finished_remote("1", "cancelled")
+        self.store.answers.update({"hello": {"runner": {"id": "r1"}}, "claim": {"order": None}})
+        self.assertIsNone(sc.next_work(self.box, sc.Store(self.box), facts=False)["started"])
+        self.assertEqual(self.builds(run), [False] * 3)
+
+    def test_a_restack_keeps_its_build_while_it_works(self):
+        seen = []
+
+        def build(check):
+            (sc.target_dir(check) / "release").mkdir(parents=True, exist_ok=True)
+            with mock.patch.object(sc.os, "getpid", return_value=1 << 30):  # another run ends meanwhile
+                sc.prune_builds(self.box)
+            seen.append(sc.target_dir(check).exists())
+            return False, "error"
+        git(self.repo, "update-ref", "refs/remotes/origin/main", git(self.repo, "commit-tree", "HEAD^{tree}", "-p", self.base, "-m", "theirs"))
+        with mock.patch.object(sc, "build", side_effect=build), mock.patch.object(sc, "commit_order", return_value="x"), \
+                mock.patch.object(sc, "adopted_orders", return_value={"x": self.tmp}), mock.patch.object(sc, "replay", return_value=(self.base, None)):
+            self.assertEqual(sc.cmd_restack(self.box, None), 1)
+        self.addCleanup(shutil.rmtree, self.repo.parent / "agent-box-worktrees", True)
+        self.assertEqual(seen, [True])
 
     def test_remotes_at_a_mirror_that_moved_or_went_are_removed(self):
         here = sc.mirrors() / "here.git"
@@ -2945,6 +3149,313 @@ class EngineEditTests(CombinedCase):
             start.assert_not_called()
 
 
+class DisplayTests(CombinedCase):
+    """With the Mac's display off or locked no screenshot can be taken: the runner waits, and no check fails for it."""
+
+    CHECK = "33333333-4444-4555-8666-777777777777"
+    PASS = {"item": "sticky", "id": "jumps", "passed": True, "note": "ok", "evidence": "state"}
+    BLIND = {"item": "sticky", "id": "jumps", "passed": False, "note": "could not create image from window"}
+
+    def setUp(self):
+        super().setUp()
+        self.off, self.naps = None, []
+        self.on_nap = lambda: setattr(self, "off", None)
+        self.sleep = sc.time.sleep
+        for p in (mock.patch.object(sc, "display_off", self.look), mock.patch.object(sc.time, "sleep", self.nap),
+                  mock.patch.object(sc, "stop_instance"), mock.patch.dict(os.environ, {"STORE_CHECKOUT_WAIT_SECONDS": "31"})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def look(self):
+        return self.off
+
+    def nap(self, secs):
+        if secs != 31:  # some other thread's or subprocess's
+            return self.sleep(secs)
+        self.naps.append(secs)
+        self.on_nap()
+
+    def ready(self, order=None, store=None):
+        run = sc.Run(self.box, order or self.packaged(via="runner"), store or sc.Store(self.box))
+        run.budget = sc.Budget.for_run(self.box)
+        sc.make_worktree(run, [])
+        self.addCleanup(shutil.rmtree, run.worktree, True)
+        run.report["baseCommitSha"] = self.core
+        self.plan_ = {"summary": "s", "items": [{"slug": "sticky", "pieces": [], "checks": [{"id": "jumps", "expect": "x"}]}]}
+        sc.write_pieces(run, self.plan_)
+        return run
+
+    def verify(self, run, rounds, max_rounds=1):
+        """verify_loop with an agent whose nth pass does `rounds[n]`: (checks it writes, the display when it ends)."""
+        self.prompts = []
+
+        def agent(run, name, prompt, **k):
+            checks, self.off = rounds[len(self.prompts)]
+            self.prompts.append((name, prompt))
+            if checks is not None:
+                sc.write_json(run.dir / f"{name.replace('verify', 'verify-')}.json", {"checks": checks})
+        with mock.patch.object(sc, "claude", side_effect=agent), mock.patch.object(sc, "prep_test_settings"), \
+                mock.patch.object(sc, "build", return_value=(True, "")):
+            return sc.verify_loop(self.box, run, self.plan_, self.args(rounds=max_rounds))
+
+    def sent(self, path):
+        return [c["body"] for c in self.store.calls if c["path"].endswith(path)]
+
+    def test_it_waits_before_a_round_and_says_so(self):
+        self.off = "locked"
+        run = self.ready()
+        self.assertTrue(self.verify(run, [([self.PASS], None)])[0][0]["passed"])
+        self.assertEqual((len(self.naps), len(self.prompts)), (1, 1))
+        said = [p["label"] for p in self.sent("/runner/progress")]
+        self.assertTrue(any("Waiting for the Mac's display, which is locked" in x for x in said), said)
+        self.assertEqual(said[-1], "Checking the behavior in a test instance")
+        labels = [(b["activity"] or {}).get("label", "") for b in self.sent("/report_activity")]
+        self.assertTrue(any(x.startswith("Waiting for the Mac's display") for x in labels), labels)
+        sc.stop_instance.assert_called()
+
+    def test_a_round_it_went_off_in_does_not_count(self):
+        run = self.ready()
+        results, _, _ = self.verify(run, [([self.BLIND], "off"), (None, "off"), ([self.PASS], None)])
+        self.assertTrue(results[0]["passed"])
+        self.assertEqual(run.report["status"], "verifying")
+        self.assertEqual([n for n, _ in self.prompts], ["verify1"] * 3)
+        self.assertIn("is not a failure", self.prompts[1][1])
+
+    def test_a_round_left_unwritten_does_not_pass_on_the_one_before(self):
+        run = self.ready()
+        with self.assertRaises(SystemExit):
+            self.verify(run, [([self.PASS, {**self.BLIND, "id": "other"}], "off"), (None, None)])
+        self.assertIn("jumps: not checked", run.report["message"])
+
+    def test_a_real_failure_still_fails(self):
+        run = self.ready()
+        with self.assertRaises(SystemExit):
+            self.verify(run, [([{**self.PASS, "passed": False, "note": "the bar is gone"}], None)])
+        self.assertIn("the bar is gone", run.report["message"])
+        self.assertNotIn("notRun", run.report)
+
+    def stays_off(self):
+        self.off, clock = "off", [sc.time.time()]
+        self.on_nap = lambda: clock.__setitem__(0, clock[0] + 3600)
+        p = mock.patch.object(sc.time, "time", side_effect=lambda: clock[0])
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_it_gives_up_without_a_failed_check(self):
+        run = self.ready()
+        self.stays_off()
+        with self.assertRaises(SystemExit):
+            self.verify(run, [])
+        self.assertEqual(self.prompts, [])
+        result = self.sent("/runner/result")[-1]
+        self.assertEqual((result["outcome"], result["report"]["checks"]), ("failed", []))
+        self.assertIn("off or locked for 25 hours", result["report"]["message"])
+        self.assertIn("No check failed. Nothing in your box changed.", result["report"]["message"])
+
+    def test_three_rounds_cut_short_end_it_the_same_way(self):
+        run = self.ready()
+        with self.assertRaises(SystemExit):
+            self.verify(run, [([self.BLIND], "off")] * 3)
+        self.assertEqual(run.report["checks"], [])
+        self.assertIn("No check failed", run.report["message"])
+
+    def test_the_box_checking_a_result_sends_back_no_fix(self):
+        run = self.ready(self.packaged(via="apply"))
+        run.check_only = True
+        self.stays_off()
+        with self.assertRaises(SystemExit):
+            self.verify(run, [])
+        last = [b for b in self.sent("/cart_and_checkout") if b["action"] == "report_checkout"][-1]
+        self.assertEqual((last["status"], last["report"]["checks"]), ("failed", []))
+        self.assertNotIn("request_fix", [b["action"] for b in self.sent("/cart_and_checkout")])
+
+    def test_the_claim_is_kept_while_it_waits(self):
+        for via, calls in (("runner", "/runner/progress"), ("apply", "/cart_and_checkout")):
+            with self.subTest(via):
+                self.store.calls.clear()
+                run = self.ready(self.packaged(via=via))
+                run.set("verifying", "Checking")
+                self.off, self.on_nap = "off", lambda: threading.Event().wait(0.5) or setattr(self, "off", None)
+                with mock.patch.object(sc, "LEASE_BEAT", 0.1):
+                    run.keep_lease()
+                    sc.wait_for_display(run)
+                    run._beat.set()
+                held = [b for b in self.sent(calls) if b.get("status") == "verifying"
+                        and "Waiting for" in (b.get("label") or (b.get("report") or {}).get("message") or "")]
+                self.assertGreaterEqual(len(held), 3)
+
+    def test_a_load_test_waits_and_runs_again_when_it_went_off(self):
+        run, seen = self.ready(), []
+        self.off = "off"
+
+        def load(r):
+            seen.append(self.off)
+            self.off = "off" if len(seen) == 1 else None
+            return ["sticky.rs did not finish building in 90s"] if len(seen) == 1 else []
+        with mock.patch.object(sc, "load_test", side_effect=load):
+            self.assertEqual(sc.smoke(run), [])
+        self.assertEqual(seen, [None, None])
+
+    def test_the_instance_does_not_start_for_an_agent(self):
+        run = self.ready(self.packaged(via="apply"))  # no build to make first
+        self.off = "off"
+        with mock.patch.object(sc, "start_instance", return_value=(1, "running")) as start:
+            self.assertEqual(sc.cmd_instance(self.box, mock.Mock(cmd="instance", op="start", order=run.short, before=False)), 1)
+        start.assert_not_called()
+
+    def test_an_install_check_goes_back_to_the_queue_unreported(self):
+        self.stays_off()
+        claim = self.tmp / "claim.json"
+        claim.write_text(json.dumps({"packages": [self.packaged()["items"][0]]}))
+        with mock.patch.object(sc, "cmd_run", side_effect=lambda box, run, args: sc.wait_for_display(run, "verifying")):
+            code = sc.cmd_install_check(self.box, sc.Store(self.box), self.args(target="sticky", claim_file=str(claim), check_id=self.CHECK))
+        self.assertEqual((code, self.sent("/runner/result"), self.recorded_in_store()), (2, [], []))
+        self.assertEqual([b["checkId"] for b in self.sent("/cart_and_checkout") if b["action"] == "release_install_check"], [self.CHECK])
+        self.assertEqual(len(self.naps), 2)  # given back within the two hours the store keeps the claim
+        self.assertEqual(sc.read_json_file(self.box.runs / sc.short_id("install-check-sticky") / "status.json")["status"], "yielded")
+
+    def test_no_install_check_is_claimed_while_it_is_off(self):
+        self.off = "locked"
+        self.store.answers.update({"hello": {"runner": {"id": "r1"}}, "claim": {
+            "order": None, "kind": "install_check", "check": {"id": self.CHECK, "listing": {"slug": "sticky"}}}})
+        with mock.patch.object(sc, "spawn_detached") as spawn:
+            self.assertIsNone(sc.next_work(self.box, sc.Store(self.box), facts=False)["started"])
+        spawn.assert_not_called()
+        self.assertEqual(self.sent("/runner/claim"), [{"installChecks": False}])
+        self.assertIn("release_install_check", [b["action"] for b in self.sent("/cart_and_checkout")])
+
+    def test_a_publish_is_not_told_a_check_failed(self):
+        src = {"repo": self.repo, "dir": None, "branch": "pill", "tip": self.core}
+        rep = {"status": "failed", "checks": [], "runDir": "x", "notRun": "The Mac's display was off or locked for 25 hours, so its checks could not run. No check failed."}
+        draft = {"title": "Pill", "kind": "rust_script", "aisle": "other", "behaviorChecks": [], "summary": "s"}
+        pkg = {"pieces": [{"kind": "script", "name": "a.rs", "source": "x"}], "dropped": [], "engineFiles": [], "sidePaths": [], "commits": [],
+               "remote": None, "diffStat": "", "diff": "", "unpushed": []}
+        args = self.args(settings=None, fork_of=None, dry_run=False, engine_update=False, feature=False)
+        with mock.patch.multiple(sc, publish_source=mock.Mock(return_value=src), publish_base=mock.Mock(return_value=self.core),
+                                 package_changes=mock.Mock(return_value=pkg), derived_requires=mock.Mock(return_value=({}, [])),
+                                 fork_point=mock.Mock(return_value=(None, None)), contributors=mock.Mock(return_value=[]), claude=mock.Mock(),
+                                 draft_prompt=mock.Mock(return_value=""), clean_draft=mock.Mock(return_value=draft), wait_turn=mock.Mock(),
+                                 listing_slug=mock.Mock(return_value="pill"), publish_check=mock.Mock(return_value=rep)), self.assertRaises(SystemExit):
+            sc.cmd_publish(self.box, sc.Store(self.box), args)
+        said = sc.read_json_file(self.box.runs / "publish-pill/status.json")["message"]
+        self.assertIn("No check failed. Nothing was published.", said)
+        self.assertNotIn("did not pass", said)
+
+    def test_a_publish_in_line_behind_a_waiting_run_keeps_its_place(self):
+        """Its three hours don't run out on a run that waits for the display, as it would itself."""
+        pub, clock, naps = mock.Mock(fail=mock.Mock(side_effect=SystemExit)), [0.0], []
+
+        def nap(secs):
+            naps.append(secs)
+            clock[0] += secs
+            self.off = "off" if len(naps) < 5 else None
+        self.off = "off"
+        with mock.patch.object(sc, "busy", side_effect=lambda *a, **k: None if len(naps) == 8 else {"title": "Sticky prompt"}), \
+                mock.patch.object(sc, "time", mock.Mock(time=lambda: clock[0], sleep=nap)):
+            sc.wait_turn(self.box, pub, limit=120)
+        pub.fail.assert_not_called()
+
+    def test_it_waits_again_before_it_goes_in(self):
+        run = self.ready()
+        run.report.update(verified=True, settingsHashAtCheck="old")
+        self.off = "off"
+        with mock.patch.object(sc, "smoke", return_value=[]) as smoke, mock.patch.object(sc, "build", return_value=(True, "")):
+            self.assertIn("today's settings", sc.reverify(run))
+        smoke.assert_called_once()
+        self.assertEqual(len(self.naps), 1)
+
+    def box_moves(self, rebuilt=True):
+        """What a.box's updater does: main moves, and the box's own build is replaced."""
+        (self.repo / "rust/app/lib.rs").write_text("// an a.box update\n")
+        git(self.repo, "commit", "-q", "-am", "a.box update")
+        if rebuilt:
+            (self.repo / "rust/target/release/agent-box").write_text("the new build\n")
+        self.off = None
+
+    def on_the_boxs_build(self, via):
+        """An order with no engine code, built, and what its test instances start (`self.started`)."""
+        git(self.repo, "reset", "-q", "--hard", self.core)
+        mine = self.repo / "rust/target/release/agent-box"
+        mine.parent.mkdir(parents=True, exist_ok=True)
+        mine.write_text("the old build\n")
+        run, self.started = self.ready(self.packaged(via=via)), []
+        sc.clean_build_folders(run)
+        self.assertEqual(sc.build(run), (True, ""))
+
+        def start(r, before=False):
+            b = mine if before else sc.build_binary(r)
+            self.started.append(b.read_text().strip() if b.exists() else f"no build at {b}")
+            sc.instance_pidfile(r, before).write_text("0")
+            (r.test_dir / "problems.txt").parent.mkdir(exist_ok=True)
+            return (1, "running") if b.exists() else (None, self.started[-1])
+        for p in (mock.patch.object(sc, "start_instance", side_effect=start), mock.patch.object(sc, "prep_test_settings"),
+                  mock.patch.dict(os.environ, {"STORE_CHECKOUT_SMOKE_SECONDS": "0"})):
+            p.start()
+            self.addCleanup(p.stop)
+        return run
+
+    def test_an_update_during_the_wait_leaves_the_order_its_build(self):
+        """review 5 S1: the checks and the load test looked for the box's build by today's main, and failed the order."""
+        def agent(run, name, prompt, **k):
+            code = sc.cmd_instance(self.box, mock.Mock(cmd="instance", op="start", order=run.short, before=False))
+            sc.write_json(run.dir / f"{name.replace('verify', 'verify-')}.json", {"checks": [{**self.PASS, "passed": code == 0}]})
+        for via in ("runner", "apply"):
+            for rebuilt in (False, True):
+                for what in ("checks", "load test"):
+                    with self.subTest(via=via, rebuilt=rebuilt, what=what):
+                        run = self.on_the_boxs_build(via)
+                        run.check_only = via == "apply"
+                        self.off, self.on_nap, self.naps = "off", lambda: self.box_moves(rebuilt), []
+                        with mock.patch.object(sc, "claude", side_effect=agent):
+                            if what == "checks":
+                                self.assertTrue(sc.verify_loop(self.box, run, self.plan_, self.args())[0][0]["passed"])
+                            else:
+                                self.assertEqual(sc.smoke(run), [])
+                        self.assertEqual((len(self.naps), self.started), (1, ["the old build"]))
+
+    def test_an_update_between_two_starts_changes_nothing(self):
+        run = self.on_the_boxs_build("runner")
+        args = mock.Mock(cmd="instance", op="start", order=run.short, before=False)
+        self.assertEqual(sc.cmd_instance(self.box, args), 0)
+        self.box_moves()
+        self.assertEqual(sc.cmd_instance(self.box, args), 0)
+        self.assertEqual(sc.build(run), (True, ""))  # nor does a rebuild an agent asks for compile anything
+        self.assertEqual(sc.cmd_instance(self.box, args), 0)
+        self.assertEqual(self.started, ["the old build"] * 3)
+
+    def test_a_load_test_after_its_build_was_deleted_builds_again(self):
+        """review 5 S3: the run that checked it is over, and so is its build; your settings changed since."""
+        run = self.on_the_boxs_build("runner")
+        run.report.update(verified=True, settingsHashAtCheck="old")
+        shutil.rmtree(sc.order_builds(run))
+        self.assertIn("today's settings", sc.reverify(run))
+        self.assertEqual(self.started, ["the old build"])
+
+    def test_the_recheck_before_it_goes_in_is_on_todays_main(self):
+        run = self.on_the_boxs_build("runner")
+        run.report.update(verified=True, settingsHashAtCheck=sc.settings_hash(self.box))
+        self.box_moves()
+        self.assertIn("today's main", sc.reverify(run))
+        self.assertEqual(self.started, ["the new build"])
+        self.assertEqual(git(run.worktree, "rev-parse", "HEAD"), git(self.repo, "rev-parse", "main"))
+
+    def test_what_the_mac_says(self):
+        def says(asleep, *users):
+            import plistlib
+            plist = plistlib.dumps({"IOConsoleUsers": [{"kCGSSessionUserIDKey": uid, "CGSSessionScreenIsLocked": lock} for uid, lock in users]}).decode()
+            with mock.patch.object(sc.sys, "platform", "darwin"), \
+                    mock.patch.object(sc, "sh", side_effect=lambda cmd, **k: (0, plist if "ioreg" in cmd[0] else asleep) if users or "ioreg" not in cmd[0] else (1, "no")):
+                return real_display_off()
+        me = os.getuid()
+        self.assertEqual(says("1", (me, True)), "off")
+        self.assertEqual(says("0", (me, True)), "locked")
+        self.assertIsNone(says("0", (me, False), (me + 1, True)))  # someone else's session
+        self.assertIsNone(says("Traceback"))  # neither can be read: carry on
+        with mock.patch.object(sc.sys, "platform", "linux"), mock.patch.object(sc, "sh") as sh:
+            self.assertIsNone(real_display_off())
+        sh.assert_not_called()
+
+
 class PriorPassTests(CombinedCase):
     def test_a_pass_the_store_lists_is_not_this_boxs_own(self):
         _, verify = self.checkout(self.packaged(verified=[self.theirs()]))
@@ -3253,9 +3764,11 @@ class BoxBuildTests(CombinedCase):
     def test_scripts_and_settings_compile_nothing(self):
         run, cargo = self.built(False)
         self.assertEqual(cargo, [])
-        self.assertEqual(sc.build_binary(run), self.mine)
+        theirs = sc.build_binary(run)  # its own copy: an a.box update replaces the box's
+        self.assertEqual((theirs, theirs.read_text()), (sc.box_copy(run), "the box's build\n"))
+        self.assertIn(str(theirs.parent), sc.instance_profile(run))
         (run.worktree / "rust/app/lib.rs").write_text("// an agent changed it since\n")
-        self.assertNotEqual(sc.build_binary(run), self.mine)
+        self.assertNotEqual(sc.build_binary(run), theirs)
 
     def test_a_remote_results_engine_change_is_built_in_the_sandbox_apart_from_other_orders(self):
         run, cargo = self.built(True, via="apply")
