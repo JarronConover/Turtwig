@@ -267,6 +267,18 @@ pub fn since_last_stop(conn: &Connection, session: &str) -> Vec<HookEvent> {
     rows
 }
 
+/** The tool calls since `after` that started a background command in a session, oldest first. */
+pub fn command_launches(conn: &Connection, session: &str, after: f64) -> Vec<HookEvent> {
+    let Ok(mut st) = conn.prepare(
+        "SELECT seq, at, event, session_id, CASE WHEN event = 'PostToolUse' AND instr(payload, '\"backgroundTaskId\"') THEN payload ELSE '' END
+         FROM events WHERE session_id = ?1 ORDER BY seq DESC",
+    ) else { return vec![] };
+    let Ok(rows) = st.query_map(params![session], |r| Ok((r.get::<_, f64>(1)?, r.get_ref(4)?.as_str()? != "", row(r)))) else { return vec![] };
+    let mut out: Vec<HookEvent> = rows.flatten().take_while(|(at, ..)| *at >= after).filter(|(_, launch, _)| *launch).filter_map(|(.., e)| e.ok()).collect();
+    out.reverse();
+    out
+}
+
 pub fn max_seq(conn: &Connection) -> i64 {
     conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0)).unwrap_or(0)
 }

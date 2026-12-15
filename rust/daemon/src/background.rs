@@ -129,8 +129,10 @@ pub fn apply(e: &HookEvent) {
 /** A session's work as its logged hooks left it, for a daemon that just started. */
 pub fn load(conn: &rusqlite::Connection, session: &str) -> Work {
     let mut work = Work::default();
-    for e in crate::db::since_last_stop(conn, session) {
-        work.apply(&e);
+    // The last Stop lists the commands still running, not who started them or when.
+    let after = util::now() - config::num("background_command_max_secs", 3600.);
+    for e in crate::db::command_launches(conn, session, after).iter().chain(&crate::db::since_last_stop(conn, session)) {
+        work.apply(e);
     }
     work
 }
@@ -283,6 +285,21 @@ mod tests {
         // Left running by an agent that's done, it counts by itself.
         assert_eq!(counts(&w, &[("a1", 105.)], 110.), (1, 0));
         assert_eq!(counts(&w, &[("a1", 105.), ("b1", 106.)], 110.), (0, 0));
+    }
+
+    #[test]
+    fn a_restarted_daemon_still_knows_whose_command_it_is() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE events (seq INTEGER PRIMARY KEY, at REAL NOT NULL, event TEXT NOT NULL, session_id TEXT, payload TEXT NOT NULL)").unwrap();
+        let now = util::now();
+        for (ago, event, payload) in [
+            (60., "PostToolUse", json!({"agent_id": "a1", "tool_response": {"backgroundTaskId": "b1"}})),
+            (50., "Stop", json!({"background_tasks": []})),
+            (40., "Stop", json!({"background_tasks": [task("a1", "subagent"), task("b1", "shell")]})),
+        ] {
+            conn.execute("INSERT INTO events (at, event, session_id, payload) VALUES (?1, ?2, 's', ?3)", rusqlite::params![now - ago, event, payload.to_string()]).unwrap();
+        }
+        assert_eq!(counts(&load(&conn, "s"), &[], now), (1, 0));
     }
 
     #[test]
