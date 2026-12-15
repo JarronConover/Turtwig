@@ -1,6 +1,7 @@
 """bin/abxcfg.py: host identity, hosts and repos resolution, path aliases, the agent environment.
 Run: python3 -m unittest discover -s bin/tests"""
 
+import io
 import json
 import os
 import shutil
@@ -9,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 BIN = Path(__file__).resolve().parents[1]
 if "abxcfg" not in sys.modules:
@@ -235,6 +237,40 @@ class Environment(Config):
                 git("add", "-A")
                 self.assertEqual(git("ls-files").split(), [*([".gitignore"] if there else []), "settings/settings.jsonc"])
                 self.assertEqual((state / ".git/info/exclude").read_text().count("store-cache/"), 1)
+
+    def test_a_store_json_the_state_repo_already_tracks_comes_out_of_it(self):
+        """review 4 R8: ignore rules do nothing for a tracked file. Two machines share the repo; neither loses its own."""
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull), mock.patch.object(sys, "stderr", io.StringIO()) as err:
+            def git(at, *a):
+                r = subprocess.run(["git", "-C", str(Path(d) / at), "-c", "user.name=T", "-c", "user.email=t@example.invalid", *a], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                return r.stdout
+            git(".", "init", "-q", "--bare", "up")
+            git(".", "init", "-q", "a")
+            (Path(d) / "a/settings").mkdir()
+            for f in ("store.json", "settings.jsonc"):
+                (Path(d) / "a/settings" / f).write_text("old")
+            git("a", "add", "-A")
+            git("a", "commit", "-q", "-m", "an older branch connected the box")
+            git("a", "push", "-q", "../up", "HEAD:state")
+            git("up", "symbolic-ref", "HEAD", "refs/heads/state")
+            git(".", "clone", "-q", "up", "b")
+            for at in "ab":
+                state = Path(d) / at
+                (state / "settings/store.json").write_text(f"token of {at}")
+                (state / "note").write_text(at)
+                git(at, "add", "note")
+                abxcfg.ignore_store_files(state)
+                self.assertEqual(git(at, "ls-tree", "-r", "--name-only", "HEAD").split(), ["settings/settings.jsonc"])
+                self.assertEqual(git(at, "status", "--porcelain").split(), ["A", "note"])  # what was staged still is, uncommitted
+                n = git(at, "rev-list", "--count", "HEAD")
+                abxcfg.ignore_store_files(state)
+                self.assertEqual(git(at, "rev-list", "--count", "HEAD"), n)
+                git(at, "rm", "-q", "--cached", "note")
+                git(at, "pull", "-q", "--rebase", "--autostash", "../up", "state")
+                git(at, "push", "-q", "../up", "HEAD:state")
+                self.assertEqual((state / "settings/store.json").read_text(), f"token of {at}")
+            self.assertIn("connect to the store again", err.getvalue())
 
 
 if __name__ == "__main__":

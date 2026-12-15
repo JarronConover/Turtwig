@@ -23,6 +23,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 HOME = Path.home()
@@ -431,7 +432,8 @@ NO_BACKUP = ("no backup repo: set daemon.state_repo_url in settings to a private
 def ignore_store_files(state, settings="settings", shared=False):
     """Keeps what the a.box store writes beside the settings out of their git repo, which is committed whole and pushed:
     tokens (store.json), run folders with copies of the settings, backups and old caches. In this clone's info/exclude,
-    which is never a change to commit; with `shared`, in .gitignore too, for the machines that pull it."""
+    which is never a change to commit; with `shared`, in .gitignore too, for the machines that pull it. Rules do nothing
+    for a file git already tracks, so a tracked store.json is taken out of the repo (it stays on disk)."""
     state = Path(state)
     if not (state / ".git").exists():
         return
@@ -445,6 +447,30 @@ def ignore_store_files(state, settings="settings", shared=False):
             f.parent.mkdir(parents=True, exist_ok=True)
             with open(f, "a") as out:
                 out.write(("" if not text or text.endswith("\n") else "\n") + "\n".join(["# The a.box store's tokens, run folders and caches.", *missing]) + "\n")
+    untrack(state, f"{settings}/store.json")
+
+
+def untrack(repo, path):
+    """Takes a file out of a git repo in a commit of its own and leaves it on disk. It is committed, not just staged: a pull
+    that stashes a staged removal puts the old file back, or drops this machine's copy when another one removed it too."""
+    def git(*a, **env):
+        return subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, env={**os.environ, **env})
+    if not git("ls-files", "--", path).stdout.strip() and not git("ls-tree", "HEAD", "--", path).stdout.strip():
+        return
+    git("rm", "-q", "--cached", "--ignore-unmatch", "--", path)
+    if not git("ls-tree", "HEAD", "--", path).stdout.strip():
+        return  # it was only staged
+    name, email = git_author()
+    with tempfile.TemporaryDirectory() as d:  # an index of its own, so nothing else that is staged goes along
+        env = {"GIT_INDEX_FILE": f"{d}/index", "GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email, "GIT_COMMITTER_NAME": name, "GIT_COMMITTER_EMAIL": email}
+        git("read-tree", "HEAD", **env)
+        git("rm", "-q", "--cached", "--", path, **env)
+        r = git("commit", "-q", "--no-verify", "-m", f"Stop tracking {path}", **env)
+    if r.returncode:
+        print(f"abxcfg: could not take {path} out of {repo}: {r.stderr.strip()[-300:]}", file=sys.stderr)
+    else:
+        print(f"abxcfg: {path} was tracked in {repo} and no longer is. Its tokens are still in the history: connect to the store again "
+              "to get new ones", file=sys.stderr)
 
 
 def git_author():
