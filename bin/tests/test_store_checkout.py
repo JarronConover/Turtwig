@@ -36,6 +36,8 @@ sc = load_script("store-checkout")
 real_verify_loop = sc.verify_loop
 real_display_off, sc.display_off = sc.display_off, lambda: None  # no test waits for the display of the Mac it runs on
 real_login_out, sc.login_out = getattr(sc, "login_out", None), lambda box: None  # nor goes by the Claude login it runs with
+# nor asks which agent this machine's a.box is connected to, and none of them starts one for real
+real_connected_agent, sc.connected_agent = sc.connected_agent, lambda box: {"kind": "claude", "name": "Claude Code", "command": ["/bin/true"]}
 
 
 def git(repo, *args):
@@ -988,8 +990,11 @@ class RuleTests(unittest.TestCase):
         def array(name):
             m = re.search(name + r"\s*=\s*\[(.*?)\]", text, re.S)
             return [x for x in re.findall(r"'([^']*)'", m.group(1))] if m else None
-        self.assertEqual(sorted(array("REFUSED_SETTINGS_KEYS")), sorted(sc.REFUSED_SETTINGS_KEYS))
-        self.assertEqual(sorted(array("REFUSED_SETTINGS_PATHS")), sorted(".".join(p) for p in sc.REFUSED_SETTINGS_PATHS))
+        # What core brought, refused here whether or not the store's list has it yet. Nothing the store refuses may go through.
+        ours = {"REFUSED_SETTINGS_KEYS": ({"agent", "layers"}, set(sc.REFUSED_SETTINGS_KEYS)),
+                "REFUSED_SETTINGS_PATHS": ({"designer.command"}, {".".join(p) for p in sc.REFUSED_SETTINGS_PATHS})}
+        for name, (new, here) in ours.items():
+            self.assertEqual(set(array(name)) | new, here)
         self.assertIn("[A-Za-z0-9_][A-Za-z0-9_.-]*\\.rs$", text)
 
 
@@ -2551,7 +2556,7 @@ class LoginTests(BoxCase):
         env = {k: v for k, v in os.environ.items() if k not in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "STORE_CHECKOUT_WAIT_SECONDS")}
         for p in (mock.patch.object(sc, "time", time_), mock.patch.dict(os.environ, {**env, "CLAUDE_CONFIG_DIR": str(self.conf)}, clear=True),
                   mock.patch.multiple(sc, linux=lambda: True, require_sandbox=mock.DEFAULT, fetch_crates=mock.DEFAULT, stop_instance=mock.DEFAULT, login_out=real_login_out,
-                                      claude_bin=lambda: str(exe), agent_jail=lambda *a: (["jail"], {}), agent_settings=lambda *a: "{}", sh=self.sh)):
+                                      claude_bin=lambda *a: str(exe), agent_jail=lambda *a: (["jail"], {}), agent_settings=lambda *a: "{}", sh=self.sh)):
             p.start()
             self.addCleanup(p.stop)
         self.store.answers.update({"progress": {"ok": True, "cancel": False}, "result": {"ok": True}, "hello": {"runner": {"id": "r1"}},
@@ -3243,7 +3248,7 @@ class RunnerInstallTests(unittest.TestCase):
         self.home = home
 
     def install(self, token="abr_" + "x" * 30, **kw):
-        args = mock.Mock(store=self.store.url, token=token, type="coder", source=str(self.src), no_start=True, **kw)
+        args = mock.Mock(store=self.store.url, token=token, type="coder", source=str(self.src), no_start=True, **{"agent": None, **kw})
         with mock.patch("sys.stdout"):
             return sc.cmd_runner_install(args)
 
@@ -3257,7 +3262,7 @@ class RunnerInstallTests(unittest.TestCase):
         self.assertNotIn("abr_", json.dumps(cfg))
         self.assertEqual(git(self.home / "agent-box", "config", "remote.origin.url"), sc.CORE_REPO_URL)
         hellos = [c for c in self.store.calls if c["path"] == "/api/runner/hello"]
-        self.assertEqual(hellos[-1]["body"]["capabilities"], ["cargo_check", "wasm_scripts"])
+        self.assertEqual(hellos[-1]["body"]["capabilities"], ["cargo_check", "include_paths", "wasm_scripts"])
         self.assertTrue(all(c["path"].startswith("/api/runner/") for c in self.store.calls))
 
     def test_the_runners_agent_box_has_only_the_published_main(self):
