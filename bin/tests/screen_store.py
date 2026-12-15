@@ -2,7 +2,7 @@
 a test box: `python3 bin/tests/screen_store.py PORT [DIR or NAME [PICTURES]]`, with {"url": "http://127.0.0.1:PORT", "token": "test"}
 as its store.json. DIR holds screens as NAME.json, which it sends instead of its own (start.json is ""); with a NAME it
 opens on that one of its own. PICTURES is a folder of pictures it sends instead of its bands: 0-320.png, 0-640.png,
-0-1280.png, 1-320.webp and so on. It prints what it's asked, and sends each line typed as topics."""
+0-1280.png, 1-320.webp and so on. It prints what it's asked. Typed lines: `open NAME` opens on another one of its own, anything else are topics."""
 import http.server
 import json
 import struct
@@ -81,7 +81,7 @@ def page(i=0, long=False):
         text("What people say", size="title"),
         n("card", [text("It does what it says.", lines=3), text("A made-up person", size="small", tone="dim")]),
         n("input", id="note", placeholder="Write a note", lines=3),
-        n("row", [n("button", label="Send the note", do={"send": {"event": "note"}}), n("button", label="Take it out", kind="danger", do={"send": {"event": "take out"}}),
+        n("row", [n("button", label="Get it again", do={"send": {"event": "refuse"}}), n("button", label="Send the note", do={"send": {"event": "note"}}), n("button", label="Take it out", kind="danger", do={"send": {"event": "take out"}}),
                   n("button", label="Not yet", disabled=True, why="It needs a newer a.box."), n("button", label="Read more", icon="external-link", do={"link": "https://example.com/more"})]),
         n("row", [n("icon", name="check", tone="good"), text("Works on this box", tone="good"), text("Not checked on others", tone="bad", size="small")]),
     ]
@@ -216,7 +216,7 @@ class Store:
         name, i = body["screen"] or self.first, (body.get("params") or {}).get("i", 0)
         if name == "slow":
             self.slow.wait(20)
-        made = {"": lambda: cards(200), "few": lambda: cards(7), "page": lambda: page(i), "long": lambda: page(i, long=True), "slow": lambda: page(),
+        made = {"": lambda: cards(200), "cards": lambda: cards(200), "few": lambda: cards(7), "page": lambda: page(i), "long": lambda: page(i, long=True), "slow": lambda: page(),
                 "hostile": lambda: hostile(self.url), "deep": lambda: deep(24), "too-deep": lambda: deep(25),
                 "many": lambda: screen("many", "Many", *[text("x")] * 2998), "too-many": lambda: screen("many", "Many", *[n("nonsense")] * 3000),
                 "text": lambda: screen("text", "Text", text("x" * 20_001)), "texts": lambda: screen("text", "Text", *[text("x" * 19_000)] * 6),
@@ -253,7 +253,10 @@ if __name__ == "__main__":
                 print(op, json.dumps({k: v for k, v in body.items() if k not in ("nodes", "size", "v")}), flush=True)
             time.sleep(0.1)
     threading.Thread(target=say, daemon=True).start()
-    for line in sys.stdin:  # a topic a line
-        store.topic(*line.split())
+    for line in sys.stdin:
+        if line.startswith("open "):
+            store.first = line.split()[1]
+        else:
+            store.topic(*line.split())
     while True:
         time.sleep(3600)
