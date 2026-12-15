@@ -1293,6 +1293,14 @@ class Budget:
         return {"limits": self.limits, "spent": self.spent, "totalUsd": round(self.total(), 2)}
 
 
+def claude_bin():
+    """The claude CLI: on PATH, else where its installer puts it (a.box.app starts without ~/.local/bin on PATH)."""
+    for c in (shutil.which("claude"), HOME / ".local/bin/claude", HOME / ".claude/local/claude", "/opt/homebrew/bin/claude"):
+        if c and os.access(str(c), os.X_OK):
+            return str(c)
+    return None
+
+
 def claude(run, name, prompt, cwd, add_dirs=(), timeout=3600, phase=None):
     """A headless `claude -p` pass; its prompt, transcript and result are kept in the run folder. With a `phase`, the
     pass runs inside what is left of that phase's budget and its spend is added to it."""
@@ -1301,11 +1309,12 @@ def claude(run, name, prompt, cwd, add_dirs=(), timeout=3600, phase=None):
         run.log(f"agent `{name}` not started: {budget.over(phase)}")
         return None, ""
     (run.dir / f"{name}.prompt.md").write_text(prompt)
-    if not shutil.which("claude"):
-        run.fail("This box's runner can't find the claude CLI on its PATH, so no agent could run")
+    claude_cli = claude_bin()
+    if not claude_cli:
+        run.fail("This box's runner can't find the claude CLI (not on PATH or in ~/.local/bin), so no agent could run")
     env = child_env(for_claude=True, AGENT_BOX_SETTINGS_DIR=run.test_dir)  # a bare `abx` never reaches the real app
     # Not bypassPermissions: it approves every domain the sandbox asks about; acceptEdits keeps the allowlist.
-    cmd = ["claude", "-p", "--permission-mode", "acceptEdits", "--output-format", "json",
+    cmd = [claude_cli, "-p", "--permission-mode", "acceptEdits", "--output-format", "json",
            "--settings", agent_settings(run, phase or "verify")]
     for d in add_dirs:
         cmd += ["--add-dir", str(d)]
