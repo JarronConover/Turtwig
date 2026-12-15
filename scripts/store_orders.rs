@@ -2,7 +2,9 @@
 Connects the box: `abox://store/connect` links from the store (a sheet asks first), or palette "Connect to store"
 (a code from the store page, or a code this box shows). When `<settings dir>/store.json` exists, keeps the live
 link running (`bin/store-checkout listen`: the store's stream, so orders, undos and updates are claimed within a
-second) and asks every 30s (`bin/store-checkout next`) only while that link is down. Publishes every run's
+second) and asks every 30s (`bin/store-checkout next`) only while that link is down. Each ask is the box's (an undo,
+then a result another runner made, `next_apply`: its pending checks run here before it goes in, or it goes back to
+that runner as a fix) and then this box's own runner's (`claim` on the runner protocol). Publishes every run's
 progress as `.data.store_orders`, posts an inbox note when an order is in your box or failed, offers Undo in the
 palette, and restarts the app on an adopted build once you have been away from the window a minute.
 Palette "Publish this to the store" (the selected worktree) and "Publish my settings changes to the store" run
@@ -25,6 +27,7 @@ struct St {
     link_started: f64,
     keepalive_at: f64,
     link_state: String,
+    told_reconnect: bool,
 }
 
 thread_local! {
@@ -52,6 +55,7 @@ fn label(status: &str, kind: &str) -> &'static str {
         ("verifying", "publish") => "Checking on core",
         ("publishing", _) => "Publishing",
         ("claimed" | "planning" | "plan_ready" | "applying" | "adapting" | "verifying", "install_check") => "Checking on core",
+        ("verifying", "apply") => "Checking on your box",
         ("published", _) => "In the store",
         ("ready", "publish") => "Ready to confirm",
         ("failed", "publish") => "Publish failed",
@@ -70,12 +74,19 @@ fn label_of(status: &str) -> &'static str {
         "adopting" => "Adding to your box",
         "undoing" => "Taking out of your box",
         "adopted" => "In your box",
+        "apply_ready" => "Going into your box",
+        "fix_requested" => "Sent back to fix",
         "undone" => "Undone",
         "failed" => "Failed",
         "cancelled" => "Cancelled",
         "skipped" => "Left for another box",
         _ => "Queued",
     }
+}
+
+/** A run's kind for labels: `apply` while the box checks a result another runner made (status.json `ranOn`). */
+fn kind_of(r: &Value) -> &str {
+    if r["ranOn"].is_string() { "apply" } else { r["kind"].as_str().unwrap_or("install") }
 }
 
 fn short_title(t: &str) -> String {
@@ -171,6 +182,7 @@ fn refresh() {
             ("failed", "install_check") => Some((format!("Install check failed: {title}"), format!("{message} The listing keeps its last result.{all}"))),
             ("failed", k) if k != "publish" => Some((format!("Checkout failed: {title}"), format!("{message}{unchanged}{all}"))),
             ("undone", _) => Some((format!("Undone: {title}"), format!("{message}{all}"))),
+            ("fix_requested", _) => Some((format!("Sent back to fix: {title}"), format!("{message}{all}"))),
             ("published", _) => Some((format!("{title} is in the store"), format!("{message}{all}"))),
             ("ready", "publish") => Some((format!("Confirm {title} in the store"), format!("{message}{all}"))),
             ("failed", "publish") => Some((format!("Publish failed: {title}"), format!("{message}{all}"))),
@@ -188,7 +200,7 @@ fn refresh() {
         let part = parts.iter().find(|p| p["partOf"] == r["short"] && ACTIVE.contains(&p["status"].as_str().unwrap_or("")));
         json!({
             "order": r["order"], "short": r["short"], "status": status,
-            "label": format!("{}: {}", label(status, r["kind"].as_str().unwrap_or("install")), short_title(r["title"].as_str().unwrap_or("store order"))),
+            "label": format!("{}: {}", label(status, kind_of(r)), short_title(r["title"].as_str().unwrap_or("store order"))),
             "message": part.map(|p| p["message"].clone()).unwrap_or_else(|| r["message"].clone()),
         })
     });
@@ -350,6 +362,8 @@ fn poll() {
             if v["started"].is_string() {
                 ab::log(format!("store_orders: started {} for {}", v["started"], v["order"]));
                 refresh();
+            } else if v["reconnect"] == true && !ST.with(|s| std::mem::replace(&mut s.borrow_mut().told_reconnect, true)) {
+                ab::notify("Connect this box to the store again so it can keep running checkouts (palette: Connect to store)");
             }
         } else if !out.is_empty() || r["code"].as_i64().unwrap_or(0) != 0 {
             ab::log(format!("store_orders: next said {} {}", out, r["stderr"].as_str().unwrap_or("")));
