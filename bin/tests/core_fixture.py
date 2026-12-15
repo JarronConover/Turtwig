@@ -86,7 +86,8 @@ def jsonc(value, note="The built-in settings."):
 
 
 def git(repo, *args, **env):
-    r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, env={**os.environ, **env})
+    r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True,
+                       env={**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")}, **env})  # not the name or repo of who runs the tests
     if r.returncode:
         raise AssertionError(f"git {' '.join(args)}: {r.stderr or r.stdout}")
     return r.stdout.strip()
@@ -153,7 +154,7 @@ class CoreCase(unittest.TestCase):
         ext = {p: (BIN / p[4:]).read_text() if p.startswith("bin/") else None for p in ("bin/ext",)}
         self.commit(self.src, "Take a.box apart", {
             **ext, "core-paths.txt": (BIN.parent / "core-paths.txt").read_text(),
-            "rust/app/default-settings.jsonc": jsonc(empty, "What every box has."),
+            "rust/app/default-settings.jsonc": None, "rust/app/core-settings.jsonc": jsonc(empty, "What every box has."),
             "packages/abox-classic/settings.jsonc": jsonc(IN_CLASSIC, "a.box as it was."),
             "packages/abox-classic/package.json": json.dumps({"name": "abox-classic", "settings": "settings.jsonc", "scripts": ["scripts/quest_rail.rs"]}),
             "scripts/quest_rail.rs": None, "packages/abox-classic/scripts/quest_rail.rs": "fn init() {\n    draw_the_quest_rail();\n}\n",

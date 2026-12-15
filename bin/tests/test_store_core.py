@@ -131,7 +131,7 @@ class CoreCase(base.BoxCase):
     def setUp(self):
         super().setUp()
         self.bin = self.tmp / "fake-bin"
-        (self.repo / "rust/app/default-settings.jsonc").write_text('{ "state": { "sidebar_open": true } }\n')
+        (self.repo / "rust/app/core-settings.jsonc").write_text('{ "state": { "sidebar_open": true } }\n')
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "a.box as it was before core")
         self.old = git(self.repo, "rev-parse", "HEAD")

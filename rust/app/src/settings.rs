@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use crate::layers;
 
 /** Core's defaults: what every a.box has before any layer (see `layers`). */
-pub const DEFAULTS: &str = include_str!("../default-settings.jsonc");
+pub const DEFAULTS: &str = include_str!("../core-settings.jsonc");
 
 /** No section is needed for the rest to load: one that is missing or half there never takes the file down. */
 #[derive(Debug, Clone, Deserialize)]
@@ -148,12 +148,14 @@ pub fn source_dir() -> PathBuf {
 }
 
 /** A defaults file read live instead of the built-in copy: `AGENT_BOX_DEFAULTS`, or the source checkout's
-`default-settings.jsonc` when it exists. Editing it reloads the app like any settings change. */
+`core-settings.jsonc` when it exists. Editing it reloads the app like any settings change.
+Builds from before layers read `rust/app/default-settings.jsonc`, which was all of a.box. No file may have that
+name again: such a build would take it for everything there is, while it waits to be restarted on a newer one. */
 pub fn live_defaults_path() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("AGENT_BOX_DEFAULTS") {
         return Some(PathBuf::from(p));
     }
-    let p = source_dir().join("rust/app/default-settings.jsonc");
+    let p = source_dir().join("rust/app/core-settings.jsonc");
     p.exists().then_some(p)
 }
 

@@ -672,14 +672,15 @@ impl Workspace {
             let plan = this.update(cx, |ws, _| {
                 let on = ws.settings.get("app.auto_update").and_then(Value::as_bool) != Some(false);
                 let every = if on { ws.settings.num("app.update_check_secs", 60.).max(ws.settings.num("app.min_update_check_secs", 15.)) } else { ws.settings.num("app.update_off_check_secs", 300.) };
-                (on, every, ws.settings.get("app.update_command").and_then(Value::as_str).unwrap_or(UPDATE_SCRIPT).to_string(), ws.path_env(), settings::source_dir().to_string_lossy().into_owned())
+                let store = if ws.settings.get("store.orders").and_then(Value::as_bool) != Some(false) && connected_to_store() { "1" } else { "" };
+                (on, every, ws.settings.get("app.update_command").and_then(Value::as_str).unwrap_or(UPDATE_SCRIPT).to_string(), ws.path_env(), settings::source_dir().to_string_lossy().into_owned(), store)
             });
-            let Ok((on, every, script, path, source)) = plan else { break };
+            let Ok((on, every, script, path, source, store)) = plan else { break };
             cx.background_executor().timer(Duration::from_secs_f64(every.max(1.))).await;
             if !on {
                 continue;
             }
-            let out = cx.background_spawn(async move { std::process::Command::new("/bin/sh").arg("-c").arg(script).env("PATH", path).env("AGENT_BOX_SOURCE", source).output() }).await;
+            let out = cx.background_spawn(async move { std::process::Command::new("/bin/sh").arg("-c").arg(script).env("PATH", path).env("AGENT_BOX_SOURCE", source).env("ABOX_STORE_UPDATES", store).output() }).await;
             let text = out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
             if !text.starts_with("updated") {
                 continue;
@@ -7393,6 +7394,12 @@ pub(crate) fn image_element(src: &str, fit: &str) -> Img {
 /** `app.path` when unset. */
 const DEFAULT_PATH: &[&str] = &["~/.local/bin", "~/.cargo/bin", "~/.super.engineering/bin", "~/dev/redo-monorepo-worktrees/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"];
 
+/** Whether this box has a store that can send it orders (`bin/store-checkout connect` writes store.json). */
+fn connected_to_store() -> bool {
+    let text = std::fs::read_to_string(settings::dir().join("store.json")).unwrap_or_default();
+    serde_json::from_str::<Value>(&text).is_ok_and(|v| v["token"].as_str().is_some_and(|t| !t.is_empty()))
+}
+
 /** One auto-update check in the source checkout (`app.source_dir`, as $AGENT_BOX_SOURCE): fast-forward to origin/main when the checkout is clean, then
 rebuild and restart the daemon if its code changed and bundle the app if the app's did. Prints "updated"
 and what it rebuilt ("daemon", "app"), or nothing. */
@@ -7400,6 +7407,8 @@ const UPDATE_SCRIPT: &str = r#"cd "${AGENT_BOX_SOURCE:-$HOME/dev/agent-box}" || 
 export PATH="$HOME/.cargo/bin:$PATH:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 git fetch -q origin main 2>/dev/null || exit 0
 [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] && exit 0
+# Connected to the store, a box gets core as an order, once the store has checked it. Any other origin is still followed here.
+[ -n "$ABOX_STORE_UPDATES" ] && git remote get-url origin | grep -qE '(^|[/:])ade/core(\.git)?/?$' && exit 0
 # The core you took back out (bin/core undo) stays out until core moves on.
 [ "$(git rev-parse -q --verify refs/core/held)" = "$(git rev-parse origin/main)" ] && exit 0
 [ "$(git branch --show-current)" = main ] || exit 0

@@ -1,5 +1,5 @@
 // abox-classic: a.box as a place to run coding agents. Chats, worktrees, the sidebar, the terminal, diffs, usage and the
-// quest journal, laid over core's built-in settings (rust/app/default-settings.jsonc).
+// quest journal, laid over core's built-in settings (rust/app/core-settings.jsonc).
 {
   // Small edits to core's nodes by id, before yours. Core names the designer's conversation; here it keeps its old text.
   "patch": [

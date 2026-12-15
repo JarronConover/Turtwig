@@ -7296,9 +7296,14 @@ def publish_source(box, args):
         if branch == "HEAD":
             branch = f"detached-{git(top, 'rev-parse', '--short', 'HEAD')[1].strip()}"
         src = {"repo": top, "dir": str(top), "branch": branch, "tip": git(top, "rev-parse", "HEAD")[1].strip()}
-    if git(src["repo"], "cat-file", "-e", f"{src['tip']}:rust/app/default-settings.jsonc")[0]:
+    if not is_abox(src["repo"], src["tip"]):
         raise Refused(f"{src['dir'] or src['branch']} is not an a.box checkout; publish an agent-box worktree or branch")
     return src
+
+
+def is_abox(repo, commit):
+    """Whether a commit is of a.box: it has core's default settings, or the one file they were in before layers."""
+    return any(not git(repo, "cat-file", "-e", f"{commit}:rust/app/{f}-settings.jsonc")[0] for f in ("core", "default"))
 
 
 SESSION_GAP_MS = 2 * 3600 * 1000
@@ -8091,8 +8096,8 @@ def box_names():
 
 
 def core_defaults(root, box=None):
-    """The settings a checkout's a.box starts from, with the box's layers on them: rust/app/default-settings.jsonc is only
-    core's part. From a checkout as old as that file being all of it, that file."""
+    """The settings a checkout's a.box starts from, with the box's layers on them: rust/app/core-settings.jsonc is only
+    core's part. From a checkout from before layers, rust/app/default-settings.jsonc, which was all of them."""
     try:
         import abxcfg  # noqa: PLC0415
         if hasattr(abxcfg, "app_defaults"):

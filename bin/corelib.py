@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -19,7 +20,8 @@ BIN = Path(__file__).resolve().parent
 CORE_URL = "https://gitlab.com/redo/redoapp/internal/ade/core.git"
 CORE_NAME_RE = re.compile(r"(^|[/:])ade/core(\.git)?/?$")  # how a remote is recognized as core
 SHA_RE = re.compile(r"^[0-9a-f]{7,64}$")
-DEFAULTS = "rust/app/default-settings.jsonc"
+DEFAULTS = "rust/app/core-settings.jsonc"
+OLD_DEFAULTS = "rust/app/default-settings.jsonc"  # before layers: all of a.box's default settings in one file
 GENERATED_RE = re.compile(r"^rust/(extensions\.toml$|exts[^/]*/|script-sdk/src/ext\.rs$)")  # what a box compiles in (bin/ext)
 LOCKFILE = "rust/Cargo.lock"
 
@@ -335,6 +337,17 @@ def layers_in(box, wt):
             sc.sh(sc.cargo("metadata", "--format-version", "1", "--offline"), cwd=Path(wt) / "rust", timeout=300)
 
 
+def stop_daemon(repo):
+    """Ends the daemon built in this checkout, by what it runs, so no other daemon on the machine is touched (Linux)."""
+    built = str(Path(repo).resolve() / "rust/target/release/agent-boxd")
+    for p in Path("/proc").glob("[0-9]*"):
+        try:
+            if os.readlink(p / "exe").removesuffix(" (deleted)") == built and (p / "cmdline").read_bytes().split(b"\0")[1:2] == [b"run"]:
+                os.kill(int(p.name), signal.SIGTERM)
+        except OSError:
+            pass  # gone by now, or someone else's
+
+
 def rebuild(box, old, new, log, relaunch=True):
     """Rebuilds the box's own checkout after its main went from `old` to `new`, and leaves a.box to restart on it at a quiet
     moment: (ok, why, what was rebuilt)."""
@@ -350,7 +363,7 @@ def rebuild(box, old, new, log, relaunch=True):
         ok, out = build_daemon(box, box.repo)
         log.write_text(out)
         if ok and relaunch and sc.real_box(box):
-            sc.sh(["pkill", "-f", "[a]gent-boxd run"])  # its supervisor starts the new one
+            stop_daemon(box.repo)  # its supervisor starts the new one
         return ok, last_line(out), ["daemon"]
     ok, err, what = sc.rebuild(CheckRun(box, box.repo, "core-update"), old, new, relaunch)
     if err:

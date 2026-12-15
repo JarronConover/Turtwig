@@ -781,11 +781,15 @@ def box_layers(settings_dir=None):
 
 
 def app_defaults(root=None, layers=(), read=None):
-    """Core's default settings with these layers on them, as the app has them before a person's own: what
-    rust/app/default-settings.jsonc alone was before layers. `root`: the checkout (default this one); `read`: gets a
+    """Core's default settings with these layers on them, as the app has them before a person's own. In a checkout from
+    before layers rust/app/default-settings.jsonc is all of that. `root`: the checkout (default this one); `read`: gets a
     file's text by its path in the checkout instead (one commit's, say). A layer that isn't there is left out."""
     read = read or (lambda path: (Path(root or AGENT_BOX_DIR) / path).read_text())
-    out, ops = jsonc(read("rust/app/default-settings.jsonc")), []
+    try:
+        core = read("rust/app/core-settings.jsonc")
+    except OSError:
+        core = read("rust/app/default-settings.jsonc")
+    out, ops = jsonc(core), []
     for name in layers:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name):
             continue
