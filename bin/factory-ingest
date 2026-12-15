@@ -382,6 +382,15 @@ def sync_feature(fid, fmeta, existing_legs=None, open_needs=None):
             watch = blk.get("watch") or {}
             plan = {p["leg"]: p for p in blk.get("plan") or [] if p.get("leg")}
 
+    # Re-read live claims once after ship.py labels (which can take ~30-45s) so a newly launched
+    # worker's claim is never missed and stomped back to needs_you by stale ship.py stage.
+    fresh_snap = factory_snapshot()
+    if isinstance(fresh_snap, dict):
+        for fl in (fresh_snap.get("legs") or []):
+            if isinstance(fl, dict) and fl.get("id"):
+                existing_legs = dict(existing_legs or {})
+                existing_legs[fl["id"]] = fl
+
     # Sync ALL feature legs: active plan legs plus queued/todo/held child legs from snapshot/status_rows.
     all_leg_ids = list(plan.keys())
     for lid, sr in status_rows.items():
@@ -409,6 +418,10 @@ def sync_feature(fid, fmeta, existing_legs=None, open_needs=None):
         stage_str = w.get("stage") or srow.get("stage") or p.get("stage") or ""
         phase = map_ship_stage(stage_str)
         handoff = load_json(HANDOFFS_DIR / leg_id / "handoff.json", {}) or {}
+        # A leg TJ retired as superseded (its MR closed, the fix shipped elsewhere) is done, not blocked.
+        if handoff.get("superseded_by") and phase == "needs_you":
+            phase = "done"
+            stage_str = f"superseded by {handoff['superseded_by']}"
         mr_url = srow.get("mr") or (handoff.get("mr") if isinstance(handoff, dict) else None)
         mr_num = w.get("iid") or srow.get("mr_iid")
         if not mr_num and isinstance(mr_url, str) and "/merge_requests/" in mr_url:
@@ -448,19 +461,29 @@ def sync_feature(fid, fmeta, existing_legs=None, open_needs=None):
         notes = build_leg_notes(stage_str, srow, handoff)
         if phase == "queued":
             leg_ev = (load_json(LEDGER_DIR / f"{leg_id}.json", {}) or {}).get("events") or {}
-            hold_why = (leg_ev.get("hold") or {}).get("why")
+            hold = leg_ev.get("hold") or {}
+            hold_why = None if hold.get("released") else hold.get("why")
             if hold_why:
                 hold_note = f"on hold: {hold_why}"
                 if hold_note not in notes:
                     notes.insert(0, hold_note)
 
-        # Never let stale ship.py stage (e.g. legacy parked fixcap) stomp over a live running worker's phase.
+        # Never let stale ship.py stage stomp a live running worker's phase back to needs_you.
         cur_leg = existing_legs.get(leg_id)
         worker_active = leg_claim_alive(cur_leg)
         effective_detail = stage_str
-        if worker_active and cur_leg.get("phase") in ("building", "fixing", "verifying", "in_review", "ci", "deploying"):
-            phase = cur_leg["phase"]
-            effective_detail = cur_leg.get("detail") or f"worker active ({cur_leg.get('claim_kind') or 'running'})"
+        if worker_active:
+            active_phases = ("building", "fixing", "verifying", "in_review", "ci", "deploying")
+            if cur_leg.get("phase") in active_phases:
+                phase = cur_leg["phase"]
+            else:
+                kind = (cur_leg.get("claim_kind") or "").lower()
+                phase = "in_review" if "review" in kind else ("verifying" if "verify" in kind else "fixing")
+            cur_detail = cur_leg.get("detail") or ""
+            if cur_detail and not cur_detail.startswith("Resolved (auto-cleared"):
+                effective_detail = cur_detail
+            else:
+                effective_detail = f"worker active ({cur_leg.get('claim_kind') or 'running'})"
 
         # Mac offline: a leg whose next step needs it keeps its phase and says it's waiting; never parked or raised.
         mac_waiting = False
