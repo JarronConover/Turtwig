@@ -7401,6 +7401,8 @@ const UPDATE_SCRIPT: &str = r#"cd "${AGENT_BOX_SOURCE:-$HOME/dev/agent-box}" || 
 export PATH="$HOME/.cargo/bin:$PATH:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 git fetch -q origin main 2>/dev/null || exit 0
 [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] && exit 0
+# The core you took back out (bin/core undo) stays out until core moves on.
+[ "$(git rev-parse -q --verify refs/core/held)" = "$(git rev-parse origin/main)" ] && exit 0
 [ "$(git branch --show-current)" = main ] || exit 0
 [ -z "$(git status --porcelain --untracked-files=no)" ] || exit 0
 old=$(git rev-parse HEAD)
@@ -7408,9 +7410,10 @@ if git merge-base --is-ancestor HEAD origin/main; then
   git merge -q --ff-only origin/main || exit 0
 else
   # Store adoptions sit on top of origin/main as a patch stack: store-checkout replays them on the new origin/main
-  # (and checks the result) or leaves main alone; any other local commit keeps main yours to update.
+  # (and checks the result) or leaves main alone. With commits of your own on it, bin/core merges the new core in,
+  # builds and checks that in a worktree, and changes nothing when it doesn't work out.
   git merge-base --is-ancestor origin/main HEAD && exit 0
-  [ -x bin/store-checkout ] && bin/store-checkout --repo "$PWD" restack >/dev/null 2>&1 || exit 0
+  bin/store-checkout --repo "$PWD" restack >/dev/null 2>&1 || bin/core --repo "$PWD" update --auto --no-rebuild >/dev/null 2>&1 || exit 0
 fi
 changed=$(git diff --name-only "$old" HEAD)
 what=""

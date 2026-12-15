@@ -1,0 +1,484 @@
+#!/usr/bin/env python3
+"""core: a.box core on this box. What you're on, updating it, going back, and moving a fork onto it.
+
+  core status [--fetch]        the core this box is on, how far behind it is, its layers, extensions and your own commits
+  core update [--to SHA]       merge core's main (or that commit of it) into your main: in a worktree first, built and opened
+                               in a test copy, then put in. A conflict or a failed build changes nothing.
+       --no-adopt              stop once it's built and checked; the same command without this puts it in
+  core undo [--to SHA]         back to your main from before an update (its previousMainSha; default: the last one)
+  core split --base A --head B what those commits change, sorted into core, extensions, packages and settings (core-paths.txt)
+  core defaults [LAYER...]     core's default settings with this box's layers on them, as JSON
+  core move plan|apply|try|adopt|undo   move an a.box fork onto core, step by step (`core move --help`)
+
+--json prints the result as JSON on stdout; progress always goes to stderr. --repo DIR is the box's checkout (this one by
+default), --settings-dir DIR its settings. Exit code: 0 done, 1 it didn't work and nothing changed, 2 refused.
+Nothing here ever pushes, stashes, or drops work you haven't committed.
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+if sys.version_info < (3, 9):
+    sys.exit("bin/core needs Python 3.9 or newer")
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from corelib import (  # noqa: E402
+    BIN, GENERATED_RE, LOCKFILE, Box, GitError, Refused, build_and_check, classify, contains, extensions_in, git, git_ok, last_line,
+    manifest_text, merge_base, now, plural, read_json, rebuild, restart_pending, rev, say, sc, shown_url, write_json)
+
+HELD = "refs/core/held"  # the core you undid: a.box's own updater leaves your main alone until core moves on (UPDATE_SCRIPT)
+
+
+# ---------------------------------------------------------------- status
+
+def local_commits(box, core, main):
+    """Your commits on top of core, newest first. `inCore`: core has the same change by now."""
+    if not core:
+        return []
+    landed = {line[2:] for line in git(box.repo, "cherry", core, main).splitlines() if line.startswith("- ")}
+    newest = rev(box.repo, f"refs/remotes/{box.core_remote()[0]}/main")
+    if newest:
+        landed |= {line[2:] for line in git(box.repo, "cherry", newest, main).splitlines() if line.startswith("- ")}
+    out = []
+    for line in git(box.repo, "log", "--no-merges", "--format=%H%x00%s", f"{core}..{main}").splitlines():
+        sha, title = line.split("\0", 1)
+        order = sc.commit_order(box, sha)
+        out.append({"sha": sha, "title": title, **({"storeOrder": order} if order else {}), **({"inCore": True} if sha in landed else {})})
+    return out
+
+
+def status(box, args):
+    name, url = box.core_remote()
+    newest = box.core_main(fetch=args.fetch)
+    if not newest:
+        newest = box.core_main(fetch=True)
+    main = box.main()
+    core = merge_base(box.repo, newest, main)
+    insp = read_json(box.settings / "inspect.json", {}) or {}
+    built = insp.get("build") if isinstance(insp.get("build"), dict) else {}
+    out = {
+        "coreSha": core,
+        "committedAt": git(box.repo, "log", "-1", "--format=%cI", core) if core else None,
+        "upstream": {"url": shown_url(url), "remote": name, "branch": "main", "sha": newest},
+        "behind": int(git(box.repo, "rev-list", "--count", f"{core}..{newest}")) if core else None,
+        "layers": box.layers(),
+        "extensions": sorted(box.extensions()),
+        "localCommits": local_commits(box, core, main),
+        "mainSha": main,
+        "running": {"sha": built.get("sha"), "capabilities": insp.get("capabilities") or []},
+        "restartPending": restart_pending(box),
+    }
+    held = rev(box.repo, HELD)
+    if held:
+        out["held"] = held
+    return out
+
+
+def say_status(s):
+    if not s["coreSha"]:
+        return "This checkout shares no history with core. `bin/core move plan` sorts out what to do with it."
+    out = [f"Core {s['coreSha'][:10]} ({s['committedAt'][:10]}), " + ("up to date" if not s["behind"] else f"{plural(s['behind'], 'commit')} behind")]
+    out.append("Layers: " + (", ".join(s["layers"]) or "none") + "    Extensions: " + (", ".join(s["extensions"]) or "none"))
+    if s["localCommits"]:
+        out.append(f"{plural(len(s['localCommits']), 'commit')} of your own on top:")
+        out += [f"  {c['sha'][:10]} {c['title']}" + (" (from the store)" if c.get("storeOrder") else " (in core by now)" if c.get("inCore") else "")
+                for c in s["localCommits"][:15]]
+    if s["restartPending"]:
+        out.append("A newer build is ready. a.box restarts on it once you've been away from its window for a minute.")
+    if s.get("held") == s["upstream"]["sha"] and s["behind"]:
+        out.append("You undid the newest core, so a.box won't take it by itself. `bin/core update` does.")
+    elif s["behind"]:
+        out.append("Update with: bin/core update")
+    return "\n".join(out)
+
+
+# ---------------------------------------------------------------- putting your commits and core together, in a worktree
+
+def worktree(box):
+    """store-checkout's worktree for replaying your main, clean, whatever the last use left in it."""
+    wt = sc.stack_worktree(box)
+    for what in ("rebase", "merge", "cherry-pick"):
+        git_ok(wt, what, "--abort")
+    git(wt, "reset", "-q", "--hard")
+    git(wt, "clean", "-fdq")
+    return wt
+
+
+def shown(repo, at, path):
+    return git(repo, "show", f"{at}:{path}", ok=(0, 128)) if at and git_ok(repo, "cat-file", "-e", f"{at}:{path}") else ""
+
+
+def sync_extensions(wt, want):
+    """Makes `want` ({name: path}) what the checkout compiles in, through its own bin/ext."""
+    tool = Path(wt) / "bin/ext"
+    if not tool.is_file():
+        return
+    have = extensions_in((Path(wt) / "rust/extensions.toml").read_text())
+    todo = [["remove", n] for n in have if n not in want] + [["add", n, p] for n, p in want.items() if have.get(n) != p] + [["sync"]]
+    for args in todo:
+        r = subprocess.run([sys.executable, "-B", str(tool), *args], capture_output=True, text=True)
+        if r.returncode:
+            raise GitError(f"bin/ext {' '.join(args)}: {last_line(r.stderr or r.stdout)}")
+
+
+def settle(box, wt, base, mine, theirs):
+    """After a merge or cherry-pick in `wt`: which extensions are compiled in is worked out from both sides instead of merged
+    as text, and Cargo.lock comes from core (cargo adds what is missing). Returns the paths still in conflict."""
+    left = sc.unmerged(wt)
+    lists = [extensions_in(shown(box.repo, x, "rust/extensions.toml")) for x in (base, mine, theirs)]
+    made = [p for p in left if GENERATED_RE.match(p)]
+    if LOCKFILE in left:
+        (wt / LOCKFILE).write_text(shown(box.repo, theirs, LOCKFILE) + "\n")
+        git(wt, "add", "--", LOCKFILE)
+    if [p for p in left if p not in made and p != LOCKFILE]:
+        return [p for p in left if p not in made and p != LOCKFILE]
+    if made or lists[0] != lists[1]:
+        for p in made:
+            git(wt, "checkout", theirs, "--", p) if shown(box.repo, theirs, p) else (wt / p).unlink()
+        was, my, core = lists
+        want = {**{n: p for n, p in core.items() if n in my or n not in was}, **{n: p for n, p in my.items() if was.get(n) != p}}
+        sync_extensions(wt, want)
+        git(wt, "add", "-A", "--", "rust/extensions.toml", "rust/exts", "rust/script-sdk/src")
+    return []
+
+
+def conflict_list(box, paths, base, mine):
+    """Each path in conflict, with your commit that changed it last."""
+    out = []
+    for p in paths:
+        who = git(box.repo, "log", "-1", "--format=%h%x00%s", f"{base}..{mine}", "--", p)
+        sha, _, title = who.partition("\0")
+        out.append({"path": p, **({"commit": sha, "title": title} if sha else {})})
+    return out
+
+
+def pick(box, wt, sha):
+    """One of your commits on top of what `wt` has now: the conflicts, or [] once it's in."""
+    if git_ok(wt, "cherry-pick", "--allow-empty", "--keep-redundant-commits", sha):
+        return []
+    onto = rev(wt, "HEAD")
+    if not sc.unmerged(wt):
+        raise GitError(f"could not put {sha[:10]} on top of {onto[:10]}")
+    left = settle(box, wt, f"{sha}^", sha, onto)
+    if left:
+        return conflict_list(box, left, f"{sha}^", sha)
+    git(wt, "-c", "core.editor=true", "cherry-pick", "--continue")
+    return []
+
+
+def combine(box, wt, main, to):
+    """Your main with core `to` in it, made in `wt`: (commit, []) or (None, conflicts). Your own commits get core merged in.
+    Store orders on top are put on again one by one, as a.box's updater does, so each keeps its own Undo."""
+    ours, own, stack = sc.adopted_orders(box), main, []
+    while not contains(box.repo, to, own):
+        parents = git(box.repo, "rev-list", "--parents", "-n", "1", own).split()[1:]
+        if len(parents) != 1 or sc.commit_order(box, own) not in ours:
+            break
+        stack.insert(0, own)
+        own = parents[0]
+    if contains(box.repo, to, own):
+        git(wt, "checkout", "-q", "--detach", to)
+    else:
+        base = merge_base(box.repo, own, to)
+        if not base:
+            raise Refused("not_on_core", "Your checkout shares no history with core. Move it first: bin/core move plan")
+        git(wt, "checkout", "-q", "--detach", own)
+        clean = git_ok(wt, "merge", "-q", "--no-ff", "--no-commit", to)
+        if not clean and not sc.unmerged(wt):
+            raise GitError(f"could not merge {to[:10]}")
+        left = settle(box, wt, base, own, to)
+        if left:
+            return None, conflict_list(box, left, base, own)
+        git(wt, "commit", "-q", "--no-edit", "-m", f"Update a.box core to {to[:10]}")
+        if git(wt, "rev-parse", "HEAD^{tree}") == git(wt, "rev-parse", f"{to}^{{tree}}"):
+            git(wt, "checkout", "-q", "--detach", to)  # everything of yours is in core by now
+    for sha in stack:
+        left = pick(box, wt, sha)
+        if left:
+            return None, left
+    return rev(wt, "HEAD"), []
+
+
+def keep_lockfile(wt):
+    """Commits a Cargo.lock the build completed, so your checkout isn't left with a changed file. Returns the tip."""
+    if git(wt, "status", "--porcelain", "--", LOCKFILE):
+        git(wt, "commit", "-q", "-m", "Bring Cargo.lock up to date", "--", LOCKFILE)
+    return rev(wt, "HEAD")
+
+
+# ---------------------------------------------------------------- update, undo
+
+def records(box):
+    return read_json(box.state / "updates.json", []) or []
+
+
+def save_record(box, rec):
+    rows = [r for r in records(box) if r["id"] != rec["id"]] + [rec]
+    write_json(box.state / "updates.json", rows[-200:])
+
+
+def in_the_way(box, main, tip):
+    dirty = box.uncommitted(git(box.repo, "diff", "--name-only", "--no-renames", "-z", main, tip).split("\0"))
+    if dirty:
+        raise Refused("uncommitted", f"You have uncommitted changes in {', '.join(dirty[:5])}{' and more' if len(dirty) > 5 else ''}, which this also "
+                      "changes. Commit them first. Nothing was changed.", paths=dirty)
+
+
+def move_main(box, rec, old, new, log, args):
+    """The box's main from `old` to `new`, rebuilt. Puts it back when the rebuild fails: (ok, why)."""
+    git(box.repo, "update-ref", f"refs/core/before/{rec['id']}", old)
+    save_record(box, {**rec, "status": "going in"})
+    git(box.repo, "reset", "-q", "--keep", new)
+    sc.refresh_stack_shas(box)
+    if args.no_rebuild:
+        return True, ""
+    say("Rebuilding your a.box")
+    ok, why, _ = rebuild(box, old, new, log, relaunch=not args.no_relaunch)
+    if not ok:
+        git(box.repo, "reset", "-q", "--keep", old)
+        sc.refresh_stack_shas(box)
+        rebuild(box, new, old, log, relaunch=not args.no_relaunch)
+        save_record(box, {**rec, "status": "failed"})
+    return ok, why
+
+
+def update(box, args):
+    with box.lock():
+        box.ready_for_change()
+        newest = box.core_main(fetch=True)
+        to = rev(box.repo, args.to) if args.to and sc.SHA_RE.match(args.to) else (None if args.to else newest)
+        if not to or not contains(box.repo, newest, to):
+            raise Refused("not_core", f"{args.to} isn't on core's main. Nothing was changed.")
+        main = box.main()
+        core = merge_base(box.repo, newest, main)
+        result = {"previousMainSha": main, "newMainSha": main, "coreSha": to, "previousCoreSha": core, "conflicts": [], "log": None}
+        if contains(box.repo, main, to):
+            return {"status": "adopted", **result, "coreSha": core, "message": f"You already have core {to[:10]}.", "restartPending": restart_pending(box)}
+        ready_file, failed_file = box.state / "ready.json", box.state / "failed.json"
+        key = {"to": to, "main": main, "settings": sc.settings_hash(box)}
+        if args.auto:
+            if box.core_remote()[0] != "origin":
+                raise Refused("not_origin", "This box follows its own origin, not core.")
+            if (read_json(box.settings / "store.json") or {}).get("token"):
+                raise Refused("store_updates", "The store brings this box its core updates.")
+            if rev(box.repo, HELD) == to:
+                raise Refused("held", "You undid this core.")
+            if {**key, "settings": None} == {**(read_json(failed_file) or {}).get("key", {}), "settings": None}:
+                raise Refused("failed_before", "This core didn't go into your main before, and neither changed since.")
+        log = box.state / "logs" / f"update-{to[:10]}.log"
+        result["log"] = str(log)
+        sc.ensure_identity(box.repo)
+
+        def failed(status, why, message, **more):
+            write_json(failed_file, {"key": key, "status": status, "why": why, "at": now()})
+            if args.auto:
+                sc.post_note(box, "A core update is waiting for you", message, "core-update")
+            return {"status": status, **result, **more, "message": message}
+        ready = read_json(ready_file) or {}
+        if ready.get("key") == key and rev(box.repo, ready["tip"]):
+            say("Already built and checked")
+            tip = ready["tip"]
+            in_the_way(box, main, tip)
+        else:
+            say(f"Putting core {to[:10]} and your commits together in a worktree")
+            wt = worktree(box)
+            tip, conflicts = combine(box, wt, main, to)
+            if conflicts:
+                first = conflicts[0]
+                return failed("conflict", "conflict", f"Core changed the same lines as you in {', '.join(c['path'] for c in conflicts[:4])}"
+                              + (f" (your commit “{first['title']}”)" if first.get("title") else "") + ". Nothing was changed. To settle it: "
+                              f"git merge {to[:10]} in {box.repo}, fix those files, commit, then bin/install.", conflicts=conflicts)
+            in_the_way(box, main, tip)
+            bad, why = build_and_check(box, wt, log)
+            if bad:
+                return failed(bad, why, f"With your commits on it, core {to[:10]} " + ("doesn't build" if bad == "build_failed" else "opens with problems")
+                              + f": {why}. Nothing was changed. Details: {log}")
+            tip = keep_lockfile(wt)
+            git(box.repo, "update-ref", "refs/core/ready", tip)
+            write_json(ready_file, {"key": key, "tip": tip, "at": now()})
+        result["newMainSha"] = tip
+        if args.no_adopt:
+            return {"status": "ready", **result, "worktree": str(sc.stack_worktree(box)), "message": f"Core {to[:10]} is built and checked. Run "
+                    "bin/core update again to put it in."}
+        if box.main() != main:
+            raise Refused("moved", "Your main moved meanwhile. Nothing was changed; run it again.")
+        rec = {"id": f"{now().replace(':', '').replace('+0000', '')}-{to[:7]}", "previousMainSha": main, "newMainSha": tip, "coreSha": to,
+               "previousCoreSha": core, "at": now()}
+        ok, why = move_main(box, rec, main, tip, log, args)
+        ready_file.unlink(missing_ok=True)
+        if not ok:
+            return failed("build_failed", why, f"The rebuild in your checkout failed ({why}), so your main is back where it was. Details: {log}", newMainSha=main)
+        save_record(box, {**rec, "status": "adopted"})
+        failed_file.unlink(missing_ok=True)
+        git(box.repo, "update-ref", "-d", HELD)
+        git(box.repo, "update-ref", "-d", "refs/core/ready")
+        pending = restart_pending(box)
+        return {"status": "adopted", **result, "restartPending": pending,
+                "message": f"You're on core {to[:10]}." + (" a.box restarts on it once you've been away from its window for a minute." if pending else "")
+                + f" To go back: bin/core undo --to {main[:10]}"}
+
+
+def undo(box, args):
+    with box.lock():
+        box.ready_for_change()
+        rows = [r for r in records(box) if r.get("status") == "adopted" and (not args.to or (len(args.to) >= 7 and r["previousMainSha"].startswith(args.to)))]
+        if not rows:
+            raise Refused("no_update", f"No core update here started from {args.to}." if args.to else "There's no core update to undo.")
+        rec, main = rows[-1], box.main()
+        old, new = rec["previousMainSha"], rec["newMainSha"]
+        later = [r for r in records(box) if r.get("status") == "adopted" and r["at"] >= rec["at"] and r["id"] != rec["id"]]
+        if later:
+            raise Refused("not_last", f"Core {later[-1]['coreSha'][:10]} went in after it. Undo that one first: bin/core undo")
+        if not contains(box.repo, main, new):
+            raise Refused("moved", "Your main was changed since in a way this can't take back by itself. Nothing was changed; your main from before "
+                          f"that update is {old[:10]}.")
+        log = box.state / "logs" / f"undo-{rec['coreSha'][:10]}.log"
+        result = {"previousMainSha": main, "newMainSha": main, "coreSha": rec["coreSha"], "conflicts": [], "log": str(log)}
+        target, after = old, git(box.repo, "rev-list", "--reverse", "--topo-order", f"{new}..{main}").split()
+        if after:
+            say(f"Keeping the {plural(len(after), 'commit')} you made since")
+            sc.ensure_identity(box.repo)
+            wt = worktree(box)
+            git(wt, "checkout", "-q", "--detach", old)
+            for sha in after:
+                left = pick(box, wt, sha)
+                if left:
+                    return {"status": "conflict", **result, "conflicts": left, "message": f"Your later commit “{left[0].get('title', sha[:10])}” needs the core you "
+                            f"want to undo ({', '.join(c['path'] for c in left[:4])}). Nothing was changed."}
+            target = rev(wt, "HEAD")
+            in_the_way(box, main, target)
+            bad, why = build_and_check(box, wt, log)
+            if bad:
+                return {"status": bad, **result, "message": f"Your later commits don't work on the core from before: {why}. Nothing was changed."}
+        in_the_way(box, main, target)
+        ok, why = move_main(box, {**rec, "id": rec["id"] + "-undo"}, main, target, log, args)
+        if not ok:
+            return {"status": "build_failed", **result, "message": f"The rebuild failed ({why}), so your main is where it was. Details: {log}"}
+        write_json(box.state / "updates.json", [{**r, "status": "undone", "undoneAt": now()} if r["id"] == rec["id"] else r for r in records(box)
+                                                if r["id"] != rec["id"] + "-undo"])
+        git(box.repo, "update-ref", HELD, rec["coreSha"])
+        return {"status": "undone", **result, "newMainSha": target, "restartPending": restart_pending(box),
+                "message": f"Your main is back on core {(rec.get('previousCoreSha') or old)[:10]}" + (", with your later commits on it" if after else "")
+                + ". a.box won't take that core again by itself."}
+
+
+# ---------------------------------------------------------------- split, defaults
+
+def split(box, args):
+    base, head = rev(box.repo, args.base), rev(box.repo, args.head)
+    if not base or not head:
+        raise Refused("no_commit", f"There is no commit {args.head if base else args.base} in {box.repo}.")
+    start = merge_base(box.repo, base, head)
+    if not start:
+        raise Refused("no_history", "Those commits share no history.")
+    text = shown(box.repo, head, "core-paths.txt") or manifest_text()
+
+    def files(*a):
+        return [p for p in git(box.repo, "diff-tree", "-r", "-z", "--root", "--no-commit-id", "--name-only", "--no-renames", *a).split("\0") if p]
+    now_changed = files(start, head)
+    commits = [(sha, files(sha)) for sha in git(box.repo, "rev-list", "--reverse", "--no-merges", f"{start}..{head}").split()]
+    kinds = classify({p for _, f in commits for p in f} | set(now_changed), text)
+    out = {"base": start, "head": head, "core": group(), "extensions": {}, "packages": {}, "settings": group(), "generated": group(), "other": group(),
+           "mixedCommits": []}
+
+    def into(p):
+        kind, name = kinds[p]
+        if kind in ("extension", "package"):
+            return out[kind + "s"].setdefault(name, group())
+        return out["settings" if kind in ("settings", "script") else "other" if kind == "yours" else kind]
+    for p in now_changed:
+        into(p)["paths"].append(p)
+    for sha, paths in commits:
+        touched = {}
+        for p in paths:
+            g = into(p)
+            if sha not in g["commits"]:
+                g["commits"].append(sha)
+            kind, name = kinds[p]
+            touched.setdefault(f"{kind}:{name}" if kind in ("extension", "package") else {"script": "settings", "yours": "other"}.get(kind, kind), []).append(p)
+        real = {k: v for k, v in touched.items() if k != "generated"}
+        if len(real) > 1:
+            out["mixedCommits"].append({"sha": sha, "title": git(box.repo, "log", "-1", "--format=%s", sha), "parts": real})
+    return out
+
+
+def group():
+    return {"paths": [], "commits": []}
+
+
+def say_split(s):
+    rows = [("Core", s["core"]), *((f"Extension {n}", g) for n, g in s["extensions"].items()), *((f"Package {n}", g) for n, g in s["packages"].items()),
+            ("Settings and scripts", s["settings"]), ("Written by bin/ext", s["generated"]), ("Other", s["other"])]
+    out = [f"{name}: {plural(len(g['paths']), 'file')} in {plural(len(g['commits']), 'commit')}" for name, g in rows if g["paths"] or g["commits"]]
+    out += [f"Mixed: {m['sha'][:10]} {m['title']} ({', '.join(m['parts'])})" for m in s["mixedCommits"]]
+    return "\n".join(out) or "Those commits change nothing."
+
+
+def defaults(box, args):
+    import abxcfg
+    return abxcfg.app_defaults(box.repo, args.layers or box.layers())
+
+
+# ---------------------------------------------------------------- the command line
+
+def options():
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--repo", default=argparse.SUPPRESS)
+    common.add_argument("--settings-dir", default=argparse.SUPPRESS)
+    common.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    ap = argparse.ArgumentParser(prog="core", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, parents=[common])
+    sub = ap.add_subparsers(dest="cmd", required=True, metavar="COMMAND")
+
+    def command(name, **kw):
+        return sub.add_parser(name, parents=[common], **kw)
+    command("status").add_argument("--fetch", action="store_true", help="ask the core repo first")
+    for name in ("update", "undo"):
+        p = command(name)
+        p.add_argument("--to", metavar="SHA")
+        p.add_argument("--no-relaunch", action="store_true", help="rebuild, but leave the running a.box and its daemon alone")
+        p.add_argument("--no-rebuild", action="store_true", help=argparse.SUPPRESS)  # a.box's updater builds what changed itself
+        if name == "update":
+            p.add_argument("--no-adopt", action="store_true", help="build and check it, and stop there")
+            p.add_argument("--auto", action="store_true", help=argparse.SUPPRESS)  # run by a.box: never tries the same thing twice
+    p = command("split")
+    p.add_argument("--base", required=True)
+    p.add_argument("--head", required=True)
+    command("defaults").add_argument("layers", nargs="*")
+    import core_move
+    core_move.options(command("move", description=core_move.__doc__, formatter_class=argparse.RawDescriptionHelpFormatter), common)
+    return ap
+
+
+def main(argv=None):
+    args = options().parse_args(argv)
+    as_json = getattr(args, "json", False)
+    repo = getattr(args, "repo", None) or BIN.parent
+    settings = getattr(args, "settings_dir", None) or os.environ.get("AGENT_BOX_SETTINGS_DIR") or sc.DEFAULT_SETTINGS
+    try:
+        if args.cmd == "move":
+            import core_move
+            out = core_move.run(args, repo, settings)
+        else:
+            out = {"status": status, "update": update, "undo": undo, "split": split, "defaults": defaults}[args.cmd](Box(repo, settings), args)
+    except Refused as e:
+        out = {"status": "refused", "error": e.code, "message": str(e), **e.more}
+    except GitError as e:
+        out = {"status": "failed", "error": "git", "message": f"{e}"}
+    if as_json or args.cmd == "defaults":
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+    elif args.cmd == "status" and "coreSha" in out:
+        print(say_status(out))
+    elif args.cmd == "split" and "core" in out:
+        print(say_split(out))
+    else:
+        print(out.get("text") or out.get("message"))
+    said = out.get("status") if isinstance(out, dict) and args.cmd != "defaults" else None
+    return 2 if said == "refused" else 1 if said in ("failed", "conflict", "conflicts", "build_failed", "check_failed") else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
