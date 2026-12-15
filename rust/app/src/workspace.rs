@@ -366,6 +366,8 @@ pub struct Workspace {
     pub(crate) motion: std::rc::Rc<std::cell::RefCell<crate::ui::motion::MotionStore>>,
     pub(crate) pending_motion: bool,
     pub(crate) designer: crate::designer::Designer,
+    /** Which agent the designer and the store are connected to (agent.rs). */
+    pub(crate) agents: crate::agent::Connected,
     /** The latest press: the innermost node with a handler under it, when, and where; and the node the
     latest single press (the first half of any double) landed on. */
     pub(crate) press: Option<(String, std::time::Instant, Point<Pixels>)>,
@@ -374,7 +376,7 @@ pub struct Workspace {
     pub(crate) first_press: Option<String>,
     /** The designer's conversations, as the history list last read them. */
     pub(crate) designer_sessions: Vec<Value>,
-    designer_tx: flume::Sender<crate::designer::Out>,
+    designer_tx: flume::Sender<crate::designer::Said>,
     problems_written: String,
     pub(crate) render_generation: u64,
     pub(crate) scroll_handles: HashMap<String, ScrollHandle>,
@@ -700,8 +702,11 @@ impl Workspace {
         });
         let (designer_tx, designer_rx) = flume::unbounded();
         let designer_listen = cx.spawn(async move |this, cx| {
-            while let Ok(out) = designer_rx.recv_async().await {
-                if this.update(cx, |ws, cx| ws.on_designer(out, cx)).is_err() {
+            if this.update(cx, |ws, cx| ws.refresh_agent(cx)).is_err() {
+                return;
+            }
+            while let Ok(said) = designer_rx.recv_async().await {
+                if this.update(cx, |ws, cx| ws.on_designer(said, cx)).is_err() {
                     break;
                 }
             }
@@ -719,7 +724,7 @@ impl Workspace {
         #[cfg(not(target_os = "macos"))]
         let clicks: Option<Task<()>> = None;
         let mut transcripts: HashMap<String, Transcript> = HashMap::new();
-        transcripts.entry(crate::designer::CHAT_ID.into()).or_default().append(0, &crate::designer::past_entries());
+        transcripts.entry(crate::designer::CHAT_ID.into()).or_default().append(0, &crate::designer::setup().past_entries());
         let mut user_state = load_state();
         // A fresh install opens the setup guide (the Setup component); the palette's "Set up a.box" reopens it.
         if fresh && settings.components.contains_key("Setup") && !user_state.contains_key("setup_step") {
@@ -797,6 +802,7 @@ impl Workspace {
             motion: Default::default(),
             pending_motion: false,
             designer: Default::default(),
+            agents: Default::default(),
             designer_sessions: vec![],
             press: None,
             motion_off: 0,
@@ -1638,63 +1644,74 @@ impl Workspace {
         store.easing = crate::ui::motion::Easing::parse(m.get("move").and_then(|x| x.get("easing")).and_then(Value::as_str)).with_spring(m.get("move").and_then(|x| x.get("spring")));
     }
 
-    fn on_designer(&mut self, out: crate::designer::Out, cx: &mut Context<Self>) {
-        use crate::designer::{Out, CHAT_ID};
-        let t = self.transcripts.entry(CHAT_ID.into()).or_default();
-        match out {
-            Out::Entry(e) => {
-                let from = t.lines;
-                t.append(from, &[e]);
-            }
-            Out::Done { error } => {
-                self.designer.working = false;
+    fn on_designer(&mut self, said: crate::designer::Said, cx: &mut Context<Self>) {
+        use crate::designer::Out;
+        match self.designer.receive(&crate::designer::setup(), said) {
+            Some(Out::Entry(e)) => self.designer_entry(e),
+            Some(Out::Done { error }) => {
                 self.pending_events.push(("designer.finished".into(), Map::new()));
                 if let Some(text) = error {
-                    let from = t.lines;
-                    t.append(from, &[json!({"type": "system", "level": "error", "content": text})]);
+                    self.designer_entry(json!({"type": "system", "level": "error", "content": text}));
                 }
             }
-            Out::Exited => self.designer.reset_process(),
+            _ => {}
         }
         cx.notify();
     }
 
-    pub(crate) fn designer_send(&mut self, text: String, cx: &mut Context<Self>) {
-        use crate::designer::CHAT_ID;
-        crate::designer::snapshot();
-        let t = self.transcripts.entry(CHAT_ID.into()).or_default();
+    fn designer_entry(&mut self, e: Value) {
+        let t = self.transcripts.entry(crate::designer::CHAT_ID.into()).or_default();
         let from = t.lines;
-        t.append(from, &[json!({"type": "user", "message": {"role": "user", "content": text}})]);
-        if let Err(e) = self.designer.send(&text, self.designer_tx.clone()) {
-            let t = self.transcripts.entry(CHAT_ID.into()).or_default();
-            let from = t.lines;
-            t.append(from, &[json!({"type": "system", "level": "error", "content": e})]);
+        t.append(from, &[e]);
+    }
+
+    /** Asks the designer for a change. With no agent connected nothing starts: the panel asks for one, with the message
+    back in its box. */
+    pub(crate) fn designer_send(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(agent) = self.designer_agent_now(cx) else { return self.ask_for_agent(&text, window, cx) };
+        crate::designer::snapshot();
+        self.designer_entry(json!({"type": "user", "message": {"role": "user", "content": text}}));
+        if let Err(e) = self.designer.send(&crate::designer::setup(), &agent, &text, self.designer_tx.clone()) {
+            self.designer_entry(json!({"type": "system", "level": "error", "content": e}));
         }
-        self.jump_to_latest(CHAT_ID);
+        self.jump_to_latest(crate::designer::CHAT_ID);
         cx.notify();
+    }
+
+    /** The designer's agent is another one now (or none). */
+    pub(crate) fn designer_agent(&mut self, agent: Option<crate::agent::Agent>, cx: &mut Context<Self>) {
+        self.designer.set_agent(&crate::designer::setup(), agent.as_ref());
+        self.designer_show(cx);
     }
 
     pub(crate) fn designer_reset(&mut self, cx: &mut Context<Self>) {
-        self.designer.reset();
-        self.transcripts.remove(crate::designer::CHAT_ID);
-        self.lists.remove(crate::designer::CHAT_ID);
-        self.designer_sessions = crate::designer::sessions();
-        self.ctx_rev += 1;
-        cx.notify();
+        self.designer.reset(&crate::designer::setup());
+        self.designer_show(cx);
     }
 
     /** Switch the designer panel to an earlier conversation (`designer.open`). */
     pub(crate) fn designer_open(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.designer.working || crate::designer::current().as_deref() == Some(id) {
+        let s = crate::designer::setup();
+        if self.designer.working || s.current().as_deref() == Some(id) {
             return;
         }
-        self.designer.switch_to(id);
+        self.designer.switch_to(&s, id);
+        self.designer_show(cx);
+    }
+
+    /** Shows the current conversation, from its file. */
+    fn designer_show(&mut self, cx: &mut Context<Self>) {
         let mut t = Transcript::default();
-        t.append(0, &crate::designer::past_entries());
+        t.append(0, &crate::designer::setup().past_entries());
         self.transcripts.insert(crate::designer::CHAT_ID.into(), t);
         // The panel's rows were laid out for the other conversation; a new list lays these out from scratch.
         self.lists.remove(crate::designer::CHAT_ID);
-        self.designer_sessions = crate::designer::sessions();
+        self.designer_history(cx);
+    }
+
+    /** Rereads the conversations held with the connected kind of agent: only that kind can go on with them. */
+    pub(crate) fn designer_history(&mut self, cx: &mut Context<Self>) {
+        self.designer_sessions = self.agents.designer.as_ref().map(|a| crate::designer::setup().sessions(&a.kind)).unwrap_or_default();
         self.ctx_rev += 1;
         cx.notify();
     }
@@ -1854,6 +1871,7 @@ impl Workspace {
                 crate::transcript::set_options(&self.settings.chat);
                 set_upload_options(&self.settings);
                 crate::designer::configure(&self.settings.designer, &self.path_env());
+                self.refresh_agent(cx);
                 self.configure_usage();
                 self.menu_sig = 0;
                 self.shown_rev = u64::MAX;
@@ -3425,6 +3443,7 @@ impl Workspace {
             "now": now,
             "usage": usage,
             "system": self.system_json(now),
+            "connected_agent": self.agents.json(),
             "designer": {
                 "working": self.designer.working,
                 "attachments": self.attachments_json(crate::designer::CHAT_ID),
@@ -5215,6 +5234,10 @@ impl Workspace {
 
     fn send_composer_mode(&mut self, id: &str, force_queue: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(state) = self.composers.get(id).cloned() else { return };
+        if id == crate::designer::CHAT_ID && self.designer_agent_now(cx).is_none() {
+            // What was typed, its quotes and its files stay in the box until there is an agent to send it to.
+            return self.ask_for_agent("", window, cx);
+        }
         let typed = state.read(cx).value().trim().to_string();
         let Some(paths) = self.take_attachments(id) else {
             self.send_when_ready.insert(id.to_string());
@@ -5242,7 +5265,7 @@ impl Workspace {
         let busy = matches!(chat_state, Some("working" | "waiting")) || has_queued;
         let queue = self.settings.chat.get("queue").and_then(Value::as_bool) != Some(false);
         if id == crate::designer::CHAT_ID {
-            self.designer_send(text, cx);
+            self.designer_send(text, window, cx);
         } else if force_queue || (busy && queue && !can_steer) {
             self.queued.entry(id.to_string()).or_default().push(text);
             self.ctx_rev += 1;

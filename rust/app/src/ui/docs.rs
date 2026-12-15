@@ -27,7 +27,7 @@ full at the end of this file. Change anything by overriding it in your settings 
   are written to `problems.txt` next to the settings file (it says `No problems.` when all is well).
   Agents: read it after each save.
 - The designer (the palette button at the top left, ⌘⇧D) is a chat with an agent that edits this file
-  while you watch. Each request first snapshots the file into `history/`; `settings.undo` restores.
+  while you watch. It is the agent you connect: the first time, the panel lists the ones on this machine. Each request first snapshots the file into `history/`; `settings.undo` restores.
 - Scripts and agents can drive the app: write an action (or a list of actions) to `run.json` next to
   the settings file, or to `run.d/<id>.json` (any number at once, run oldest first); the app runs each
   once and deletes the file. A request in `run.d` (or `{"id": "...", "action": ..., "read": jq}` in
@@ -103,7 +103,9 @@ Those of core and of `abox-classic` together: a section a box has no layer for d
 | `input` | `press_dedupe_ms` (50): how long one press counts as the same press for every node under it. `mods_hold_ms` (200): how long the same modifier keys stay down, with no other key pressed, before `.app.mods.held` turns on (⌘ held for jump hints, ⌃ held for a switcher). |
 | `scripts_options` | `context_cache_ms`, `min_timer_ms`, `keep_data` (true: `.data` survives a script reload). |
 | `setup` | The setup guide a fresh install opens with (components `Setup`, state `setup_step`): `command` (null: `bin/setup` in `app.source_dir`), `welcome`, `tools` (the CLIs it checks for), `tour` (its stops: `{id, title, text}`). "Set up a.box…" in the palette reopens it. |
-| `settings_agent` | `command`: the `settings.agent` run (`{dir}`, `{claude}`, `$REQUEST`; null: the built-in one). |
+| `agent` | The agent you connected, `{kind: claude \| codex \| command, name, command: [program, ..args]}`. Absent or null: none, and there is no default. The designer, `settings.agent` and the store use it. The designer's panel, the palette and `bin/agent connect` write it; only your settings file counts (a layer or a store listing can't set it). |
+| `designer` | `command`: an agent of its own, shaped like `agent` (null: the connected one). `prompt` (null: the built-in one), `add_dirs` (folders it may read besides this one). For Claude Code: `tools`, `permission_mode`, `sessions_dir`, `extra_args`, `hooks`. Codex runs in its own sandbox instead: it changes this folder only, reads this and `add_dirs`, and has no internet. A `command` gets its instructions and your messages as Claude Code's stream-json on stdin and answers the same way on stdout; nothing limits it. `claude` (a path) is from before agents were connected and still counts while nothing else is set. |
+| `settings_agent` | `command`: the `settings.agent` run (`{dir}`, `{agent}` the connected agent's command, `$REQUEST`; null: the built-in one, for any agent). An older one with `{claude}` runs only while Claude Code is connected. |
 
 ## Logo
 
@@ -276,6 +278,7 @@ Examples:
 | `.chats[]` | every chat: `{id, name, kind, agent, host, status, dir, branch, rc_url, alive, state, waiting_on, last_activity, age_text, active, tmux, skip_permissions}`. `state` is idle, working, waiting, or stopped; `host` is box or mac; `agent` is the CLI it runs (a key of `.agents`); `activity` is a short line on what a working agent is doing now ("Reading settings.jsonc", "Thinking", "Writing"), empty otherwise (filled for chats whose transcript is open); `status_line` is the agent's own working line read from its pane, `{verb, since, tokens, changed_at, notes}` or null (`changed_at`: when the token count last moved); `orchestrator` is whether it leads its section (`chat.orchestrator`); `model_used` is the model its newest reply came from (else the `model` it was started with, else null: the agent's default); `skip_permissions` is whether the chat skips tool permission prompts. |
 | `.agents` | settings `daemon.agents`: each agent CLI a chat can run (`{name, icon, color, ...}` by key, e.g. `.agents[.c.agent].icon`) |
 | `.designer` | `{working, activity, has_messages}` for the designer chat |
+| `.connected_agent` | `{known, designer, store, found, busy, error}`: the agent the designer and the store are connected to (`{kind, name, command, slot_override}`, or null: none; `known` is false until the app has looked), the ones on this machine (`found`, null until `agent.find` ran: `[{kind, name, command, version, signed_in, limits}]`), what is running (find, connect, disconnect) and what went wrong |
 | `.selected.worktree` | the selected worktree (or null) |
 | `.selected.chat` | its active chat (or null) |
 | `.selected.chats` | all chats in the selected worktree |
