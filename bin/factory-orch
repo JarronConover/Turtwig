@@ -33,6 +33,8 @@ ORCH_LOG_DIR = Path.home() / ".local/state/redo/factory-orch"
 # A pass is killed after PASS_SECS, so a wake that waited longer than that is not behind a healthy pass.
 PASS_SECS = 600
 LOCK_WAIT_SECS = 2 * PASS_SECS
+# While this file exists nothing starts an agent by itself; --force runs one pass TJ asked for.
+PAUSE_FILE = Path.home() / ".local/state/redo/factory-paused"
 
 
 def load_json(path, default=None):
@@ -142,6 +144,10 @@ def cmd_wake(args, steer=None):
 
     if getattr(args, "dry_run", False):
         print(json.dumps({"ok": True, "feature": args.feature, "orch_chat_id": cid, "orch_state": orch_state, "prompt": prompt}))
+        return 0
+
+    if PAUSE_FILE.exists() and not getattr(args, "force", False):
+        print(json.dumps({"ok": False, "paused": True, "feature": args.feature, "reason": reason}))
         return 0
 
     ts = time.strftime("%H:%M")
@@ -337,12 +343,14 @@ def main():
     wk.add_argument("feature")
     wk.add_argument("--reason", default="event wake")
     wk.add_argument("--dry-run", action="store_true")
+    wk.add_argument("--force", action="store_true", help="run even while paused")
 
     st = sub.add_parser("steer")
     st.add_argument("feature")
     st.add_argument("instruction")
     st.add_argument("--reason", default="Main Session steering")
     st.add_argument("--dry-run", action="store_true")
+    st.add_argument("--force", action="store_true", help="run even while paused")
 
     op = sub.add_parser("open")
     op.add_argument("feature")

@@ -38,6 +38,7 @@ LEDGER_DIR = Path.home() / ".local/state/redo/ship-feature"
 HANDOFFS_DIR = Path.home() / ".local/state/redo/handoffs"
 CH_STATE_DIR = Path.home() / ".local/state/redo/cursor-handoff"
 REVIEWS_DIR = Path.home() / ".factory/reviews"
+PAUSE_FILE = Path.home() / ".local/state/redo/factory-paused"
 STATE_FILE = Path.home() / ".local/state/redo/factory-ingest/state.json"
 
 TICKET_RE = re.compile(r"^[A-Z][A-Z0-9]*-\d+$")
@@ -614,7 +615,7 @@ def self_heal_exception(err_text, state, key=None):
         "`~/agent-box/bin/factory set-reload --pending --note '<summary>'` instead of restarting a.box."
     )
     claude = subprocess.run(["which", "claude"], capture_output=True, text=True).stdout.strip()
-    if claude:
+    if claude and not PAUSE_FILE.exists():
         subprocess.Popen([claude, "-p", "--permission-mode", "bypassPermissions", prompt],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 

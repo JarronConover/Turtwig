@@ -29,6 +29,7 @@ CLAIM_TTL_SECS = 7200
 CLAIM_RENEW_SECS = 600
 FACTORY_BIN = BIN_DIR / "factory"
 ORCH_BIN = BIN_DIR / "factory-orch"
+PAUSE_FILE = Path.home() / ".local/state/redo/factory-paused"
 LOG_DIR = Path.home() / ".local/state/redo/factory-workers"
 
 
@@ -58,6 +59,10 @@ def host_tag():
 
 def cmd_launch(args):
     """Spawn `_run` fully detached (`start_new_session=True`) and return immediately."""
+    if PAUSE_FILE.exists() and not args.force:
+        print(json.dumps({"ok": False, "paused": True, "leg": args.leg,
+                          "error": "Background work is paused by TJ. Don't launch or retry; end your pass."}))
+        return 1
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     ts = time.strftime("%Y%m%d-%H%M%S")
     log_path = LOG_DIR / f"{args.leg}-{args.kind}-{ts}.log"
@@ -206,6 +211,7 @@ def main():
     sub = ap.add_subparsers(dest="sub", required=True)
 
     la = sub.add_parser("launch")
+    la.add_argument("--force", action="store_true", help="launch even while paused")
     la.add_argument("--feature", required=True)
     la.add_argument("--leg", required=True)
     la.add_argument("--title")
