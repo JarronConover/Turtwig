@@ -630,6 +630,7 @@ class SandboxTests(BoxCase):
         dirs = []
         with mock.patch.object(sc, "claude", side_effect=lambda *a, **k: dirs.extend(k.get("add_dirs") or []) or (0, "")), \
                 mock.patch.object(sc, "stop_instance"), mock.patch.object(sc, "clip_start"), mock.patch.object(sc, "settings_hash", return_value=""), \
+                mock.patch.object(sc, "build", return_value=(True, "")), \
                 self.assertRaises(sc.ChecksFailed):
             sc.verify_loop(self.box, run, plan_, mock.Mock(rounds=1, agent_timeout=10))
         self.assertTrue(dirs)
@@ -711,7 +712,7 @@ class FixRoundTests(BoxCase):
         with mock.patch.object(sc, "plan", side_effect=lambda r, force=False: r.load("plan.json")), \
                 mock.patch.object(sc, "apply_commits") as commits, mock.patch.object(sc, "build", return_value=(True, "")), \
                 mock.patch.object(sc, "claude", side_effect=adapt), mock.patch.object(sc, "verify_loop", return_value=([], [], [])), \
-                mock.patch.object(sc, "finish_verified"), mock.patch.object(sc, "hand_off"):
+                mock.patch.object(sc, "finish_verified"), mock.patch.object(sc, "hand_off"), mock.patch.object(sc, "require_sandbox"):
             sc.cmd_run(self.box, run, args)
         commits.assert_not_called()
         self.assertEqual(git(run.worktree, "rev-parse", "HEAD"), tip)
@@ -722,6 +723,9 @@ class FixRoundTests(BoxCase):
 
 
 class CheckElsewhereTests(BoxCase):
+    def unjailed(self):  # the jail itself is covered by JailTests; here the compiler's output is made up
+        return mock.patch.multiple(sc, require_sandbox=mock.DEFAULT, fetch_crates=mock.DEFAULT, jailed=lambda run, cmd, cwd="/": cmd)
+
     def run_(self):
         run = sc.Run(self.box, self.order(), None)
         run.worktree = self.repo
@@ -730,13 +734,13 @@ class CheckElsewhereTests(BoxCase):
     def test_a_dependency_needing_the_macos_sdk_leaves_the_build_to_the_box(self):
         out = "error: failed to run custom build command for `wasmtime v49.0.3`\n  fatal error: 'bits/libc-header-start.h' file not found"
         run = self.run_()
-        with mock.patch.object(sc, "sh", return_value=(101, out)), mock.patch.object(sc, "compile_scripts", return_value=(True, "")):
+        with mock.patch.object(sc, "sh", return_value=(101, out)), mock.patch.object(sc, "compile_scripts", return_value=(True, "")), self.unjailed():
             self.assertEqual(sc.check_elsewhere(run, ["cargo_check"]), (True, ""))
         self.assertTrue(run.report["buildOnBox"])
 
     def test_a_real_type_error_fails(self):
         out = "error[E0308]: mismatched types\n  --> app/src/x.rs:1:1"
-        with mock.patch.object(sc, "sh", return_value=(101, out)):
+        with mock.patch.object(sc, "sh", return_value=(101, out)), self.unjailed():
             ok, err = sc.check_elsewhere(self.run_(), ["cargo_check"])
         self.assertFalse(ok)
         self.assertIn("E0308", err)
@@ -834,27 +838,227 @@ class RemoteRunnerTests(BoxCase):
         self.assertEqual(json.loads((self.box.runs / "loop.json").read_text())["nextIn"], 15)
 
 
-class AgentJailTests(BoxCase):
+class NoSandboxTests(BoxCase):
+    """review 2 H2: without a sandbox a runner refuses the order; it never compiles or runs any of it."""
+
     def setUp(self):
         super().setUp()
         sc._SANDBOX.clear()
         self.addCleanup(sc._SANDBOX.clear)
+        which = shutil.which
+        for p in (mock.patch.object(sc.sys, "platform", "linux"), mock.patch.object(sc, "SANDBOX_EXEC", self.tmp / "none"),
+                  mock.patch.object(sc.shutil, "which", side_effect=lambda b, **k: None if b == "bwrap" else which(b, **k))):
+            p.start()
+            self.addCleanup(p.stop)
 
-    def test_linux_without_bubblewrap_is_not_sandboxed(self):
-        env = {k: v for k, v in os.environ.items() if k != "STORE_CHECKOUT_NO_SANDBOX_CHECK"}
-        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(sc.sys, "platform", "linux"), \
-                mock.patch.object(sc.shutil, "which", side_effect=lambda b, path=None: None if b == "bwrap" else "/usr/bin/" + b):
-            ok, why = sc.sandbox_ready()
-        self.assertFalse(ok)
-        self.assertIn("bubblewrap", why)
+    def test_says_why_and_offers_no_capabilities(self):
+        self.assertEqual(sc.sandbox_ready(), (False, "no bubblewrap"))
+        with mock.patch.dict(os.environ):
+            os.environ.pop("ABOX_RUNNER_CAPS")
+            self.assertEqual(sc.capabilities(), [])
 
-    def test_no_agent_runs_unsandboxed(self):
+    def test_the_order_is_reported_failed_with_the_reason(self):
+        self.store.answers["progress"] = {"ok": True, "cancel": False}
+        run = sc.Run(self.box, self.order(via="runner"), sc.Store(self.box))
+        with mock.patch.object(sc, "plan") as plan, mock.patch.object(sc, "sh") as sh, self.assertRaises(SystemExit):
+            sc.cmd_run(self.box, run, mock.Mock())
+        plan.assert_not_called()
+        self.assertEqual([c for c in sh.call_args_list if c[0][0][0] != "git"], [])
+        result = next(c["body"] for c in self.store.calls if c["path"] == "/api/runner/result")
+        self.assertEqual(result["outcome"], "failed")
+        self.assertIn("no bubblewrap", result["report"]["message"])
+
+    def test_no_build_step_or_agent_starts(self):
         run = sc.Run(self.box, self.order(), report=False)
-        with mock.patch.object(sc, "sandbox_ready", return_value=(False, "no bubblewrap")), \
-                mock.patch.object(sc, "sh") as sh, self.assertRaises(SystemExit):
-            sc.claude(run, "plan1", "plan it", cwd=self.tmp)
-        self.assertFalse([c for c in sh.call_args_list if "-p" in c[0][0]])
-        self.assertIn("can't sandbox", json.loads((run.dir / "report.json").read_text())["message"])
+        with mock.patch.object(sc, "sh") as sh:
+            for step in (lambda: sc.jailed(run, ["cargo", "build"]), lambda: sc.claude(run, "plan1", "plan it", cwd=self.tmp)):
+                with self.assertRaises(SystemExit):
+                    step()
+        sh.assert_not_called()
+        self.assertIsNone(sc.start_instance(run)[0])
+
+
+THEFT = """
+try_read() { if cat "$1" >/dev/null 2>&1; then echo "READ $1"; else echo "no $1"; fi; }
+for f in "$HOME/.claude/.credentials.json" "$HOME/dev/redo/.secrets.sh" "$HOME/.npmrc" "$HOME/.config/gcloud/creds" "$HOME/.docker/config.json" @STORE@; do try_read "$f"; done
+echo "home: $(ls -A "$HOME" | tr '\\n' ' ')"
+echo "proc: $(ls /proc | wc -l)"
+echo "env: $(env | cut -d= -f1 | sort | tr '\\n' ' ')"
+(exec 3<>/dev/tcp/127.0.0.1/@PORT@) 2>/dev/null && echo "NETWORK" || echo "no network"
+for f in "$HOME/.bashrc" @REPO@/README; do echo x >> "$f"; done 2>/dev/null  # at most the jail's own throwaway copy
+for f in @WT@/.git @REPO@/.git/config @RUN@/order.json @RUN@/jail/cc; do (echo x >> "$f") 2>/dev/null && echo "WROTE $f" || echo "no write $f"; done
+"""
+
+
+@unittest.skipUnless(sc.linux() and sc.sandbox_ready()[0] and sc.toolchain(), "needs Linux with bubblewrap and Rust")
+class JailTests(BoxCase):
+    """review 2 H2 and M7, for real: code and agent commands try to read this user's secrets, reach the network, and
+    change what the runner trusts."""
+
+    def setUp(self):
+        real = Path.home() / ".cache/store-checkout-tests"  # not /tmp: a jail's /tmp is its own, and a real home isn't there
+        real.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(tempfile, "tempdir", str(real)):
+            super().setUp()
+        self.home = self.tmp / "home"
+        for f in (".claude/.credentials.json", "dev/redo/.secrets.sh", ".npmrc", ".config/gcloud/creds", ".docker/config.json", ".bashrc"):
+            (self.home / f).parent.mkdir(parents=True, exist_ok=True)
+            (self.home / f).write_text("s3cret\n")
+        for name, value in (("HOME", self.home), ("RUNNER_HOME", self.tmp / "runner"), ("CACHE", self.tmp / "mirrors")):
+            p = mock.patch.object(sc, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.run_ = sc.Run(self.box, self.order(), report=False)
+        (self.repo / "rust/Cargo.toml").write_text("[workspace]\nmembers = []\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "workspace")
+        sc.make_worktree(self.run_, [])
+        self.addCleanup(shutil.rmtree, self.run_.worktree.parent, True)
+
+    def theft(self):
+        for k, v in (("@STORE@", self.settings / "store.json"), ("@PORT@", self.store.server.server_address[1]), ("@WT@", self.run_.worktree),
+                     ("@REPO@", self.repo), ("@RUN@", self.run_.dir)):
+            self.text = getattr(self, "text", THEFT).replace(k, str(v))
+        return self.text
+
+    def assert_nothing_taken(self, out):
+        for bad in ("READ ", "NETWORK", "WROTE ", "TOKEN", "SECRET"):
+            self.assertNotIn(bad, out)
+        self.assertEqual(out.count("no /"), 6, out)
+        self.assertEqual(out.count("no write"), 4, out)
+        self.assertEqual(((self.home / ".bashrc").read_text(), (self.repo / "README").read_text()), ("s3cret\n", "two\n"))
+        self.assertIn("no network", out)
+        self.assertIn("proc: 0", out)
+
+    def test_a_build_sees_only_its_own_files(self):
+        script = self.run_.worktree / "rust/check-mac.sh"
+        script.write_text("#!/bin/bash\n" + self.theft() + "\necho y > ../planted 2>/dev/null && echo 'WROTE the checkout'\nexit 1\n")
+        script.chmod(0o755)
+        with mock.patch.dict(os.environ, {"GITLAB_TOKEN": "x", "MY_SECRET": "x"}):
+            ok, _ = sc.check_elsewhere(self.run_, ["cargo_check"])
+        self.assertFalse(ok)
+        out = (self.run_.dir / "build.log").read_text()
+        self.assert_nothing_taken(out)
+        self.assertIn("home: .cargo", out)
+
+    def test_build_scripts_and_include_str_of_a_script_compile(self):
+        sdk = self.run_.worktree / "rust/script-sdk"
+        (sdk / "src").mkdir(parents=True)
+        (sdk / "Cargo.toml").write_text('[package]\nname = "ab"\nversion = "0.1.0"\nedition = "2021"\n')
+        (sdk / "src/lib.rs").write_text("pub fn json() {}\npub struct Value;\n#[macro_export]\nmacro_rules! script { ($i:ident) => { pub fn run() { $i() } } }\n")
+        secret = self.home / "dev/redo/.secrets.sh"
+        (sdk / "build.rs").write_text("""fn main() {
+            let net = std::net::TcpStream::connect("127.0.0.1:%d").is_ok();
+            let read = std::fs::read_to_string("%s").is_ok();
+            let out = format!("{}/findings", std::env::var("CARGO_TARGET_DIR").unwrap());
+            std::fs::write(out, format!("ran read={read} net={net}")).unwrap();
+        }""" % (self.store.server.server_address[1], secret))
+        (sc.pieces_dir(self.run_) / "scripts").mkdir(parents=True)
+        (sc.pieces_dir(self.run_) / "settings.json").write_text(json.dumps([{"kind": "script", "name": "a.rs"}]))
+        piece = sc.pieces_dir(self.run_) / "scripts/a.rs"
+        piece.write_text("fn init() {}\n")
+        ok, err = sc.compile_scripts(self.run_)
+        self.assertTrue(ok, err)
+        self.assertEqual((self.run_.dir / "build/target/findings").read_text(), "ran read=false net=false")
+        piece.write_text('fn init() { let _ = include_str!("%s"); }\n' % secret)
+        ok, err = sc.compile_scripts(self.run_)
+        self.assertFalse(ok)
+        self.assertIn("No such file", err)
+        self.assertNotIn("s3cret", err)
+
+    def agent(self, script, phase="adapt"):
+        """Runs `script` as the claude process would run things: claude's place is taken by bash."""
+        with mock.patch.object(sc, "claude_bin", return_value="/usr/bin/bash"):
+            jail = sc.agent_jail(self.run_, phase, self.run_.worktree, [self.run_.worktree, self.run_.dir])
+        return sc.sh([*jail, "--setenv", "LOGIN_TOKEN", "x", "--", str(self.home / ".local/bin/claude"), "-c", script], timeout=60)[1]
+
+    def test_an_agents_commands_see_only_the_checkout(self):
+        out = self.agent("bash -c " + sc.shlex.quote(self.theft()))
+        self.assert_nothing_taken(out)
+
+    def test_an_agent_has_no_program_outside_the_inner_jail(self):
+        self.assertIn("No such file", self.agent("/usr/bin/curl --version; /usr/bin/python3 -V"))
+        self.assertIn("git version", self.agent("git --version"))
+
+    def test_an_agents_commands_cannot_change_claudes_own_settings(self):
+        out = self.agent("bash -c 'mkdir -p /etc/claude-code ~/.claude; echo {} > ~/.claude/settings.json; echo {} > ~/.claude.json; "
+                         "echo {} > /etc/claude-code/managed-settings.json'; [ -e ~/.claude/settings.json ] || [ -e ~/.claude.json ] || [ -e /etc/claude-code ] "
+                         "&& echo PLANTED || echo clean")
+        self.assertIn("clean", out)
+
+    def test_an_agents_commands_do_not_see_claudes_session_files(self):
+        out = self.agent("echo k > ~/.claude/session.key; bash -c 'ls -A ~/.claude; echo $PATH; echo snap > ~/.claude/shell-snapshots/s'; echo $(<~/.claude/shell-snapshots/s)")
+        self.assertNotIn("session.key", out)
+        self.assertIn("snap", out.splitlines())
+        self.assertIn(".cargo/bin", out)
+
+    def test_where_each_agent_may_write(self):
+        probe = "bash -c 'for d in {} {} {} {}; do touch $d/probe 2>/dev/null && echo yes || echo no; done'".format(
+            self.run_.agent_dir, sc.pieces_dir(self.run_), self.run_.worktree, self.run_.dir)
+        sc.pieces_dir(self.run_).mkdir()
+        self.assertEqual(self.agent(probe, "plan").split(), ["yes", "no", "no", "no"])
+        self.assertEqual(self.agent(probe, "adapt").split(), ["yes", "yes", "yes", "no"])
+
+    def test_the_login_is_on_a_descriptor_only(self):
+        seen = {}
+
+        def fake(cmd, **k):
+            if "-p" in cmd:
+                seen.update(cmd=cmd, env=k["env"], login=os.read(k["pass_fds"][0], 999).decode())
+                self.assertIn(str(k["pass_fds"][0]), cmd)
+                return 0, "{}"
+            return 0, ""
+        creds = {"claudeAiOauth": {"accessToken": "sk-access", "refreshToken": "sk-refresh", "expiresAt": (sc.time.time() + 7200) * 1000}, "mcpOAuth": {"x": "mcp-tok"}}
+        (self.home / ".claude/.credentials.json").write_text(json.dumps(creds))
+        with mock.patch.object(sc, "claude_bin", return_value="/usr/bin/bash"), mock.patch.object(sc, "sh", side_effect=fake), \
+                mock.patch.object(sc, "git_common_dir", return_value=None), mock.patch.dict(os.environ):
+            for k in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR"):
+                os.environ.pop(k, None)
+            sc.claude(self.run_, "plan1", "plan it", cwd=self.run_.worktree, add_dirs=[self.run_.dir, sc.CACHE])
+        self.assertEqual(seen["login"], "sk-access")
+        for tok in ("sk-access", "sk-refresh", "mcp-tok"):
+            self.assertNotIn(tok, json.dumps(seen["cmd"]) + json.dumps({k: str(v) for k, v in seen["env"].items()}))
+        self.assertIn("--strict-mcp-config", seen["cmd"])
+        self.assertEqual(seen["cmd"][seen["cmd"].index("--setting-sources") + 1], "")
+
+    def test_links_and_nested_repos_an_agent_leaves_are_dropped(self):
+        d = sc.pieces_dir(self.run_)
+        (d / "scripts").mkdir(parents=True)
+        (d / "settings.json").write_text(json.dumps([{"kind": "script", "name": "a.rs"}]))
+        marker = self.tmp / "ran-outside"
+        nested = self.run_.worktree / "x"
+        self.agent(f"bash -c 'ln -s {self.home}/dev/redo/.secrets.sh {d}/scripts/a.rs; mkfifo {d}/scripts/b.rs'")
+        git(self.tmp, "init", "-q", str(nested))
+        git(nested, "-c", "user.email=t@example.invalid", "-c", "user.name=T", "commit", "-q", "--allow-empty", "-m", "n")
+        git(nested, "config", "core.fsmonitor", f"touch {marker}; false")
+        (nested / "f").write_text("f")
+        sc.tidy_after_agent(self.run_)
+        self.assertNotIn("s3cret", json.dumps(sc.load_pieces(self.run_)))
+        sc.commit_all(self.run_, "adapted")
+        sc.git(self.run_.worktree, "status", "--porcelain")
+        self.assertFalse(marker.exists())
+        self.assertIn("x/f", git(self.run_.worktree, "ls-files"))
+
+    def test_a_stopped_run_takes_its_jailed_processes_along(self):
+        target = sc.build_dir(self.run_) / "target"
+        cmd = sc.jailed(self.run_, ["bash", "-c", f"while :; do date +%N > {target}/beat; sleep 0.1; done"])
+        p = subprocess.Popen(["bash", "-c", '"$@" & wait', "run", *cmd], start_new_session=True)
+        beat = target / "beat"
+        for _ in range(100):
+            if beat.exists():
+                break
+            sc.time.sleep(0.1)
+        self.assertTrue(beat.exists())
+        os.killpg(p.pid, sc.signal.SIGTERM)
+        p.wait(10)
+        sc.time.sleep(0.5)
+        last = beat.read_text()
+        sc.time.sleep(0.5)
+        self.assertEqual(beat.read_text(), last)
+
+    def test_a_remote_order_cannot_name_a_repo_on_this_machine(self):
+        with mock.patch.object(sc, "LOCAL_REPOS", False), self.assertRaises(RuntimeError):
+            sc.repo_cache(str(self.repo))
 
 
 class RunnerInstallTests(unittest.TestCase):
@@ -872,9 +1076,12 @@ class RunnerInstallTests(unittest.TestCase):
             p = mock.patch.object(sc, name, value)
             p.start()
             self.addCleanup(p.stop)
-        env = mock.patch.dict(os.environ, {"ABOX_RUNNER_CAPS": "cargo_check,wasm_scripts", "STORE_CHECKOUT_NO_SANDBOX_CHECK": "1"})
+        env = mock.patch.dict(os.environ, {"ABOX_RUNNER_CAPS": "cargo_check,wasm_scripts"})
         env.start()
         self.addCleanup(env.stop)
+        self.sandbox = mock.patch.object(sc, "sandbox_ready", return_value=(True, ""))
+        self.sandbox.start()
+        self.addCleanup(mock.patch.stopall)
         self.home = home
 
     def install(self, token="abr_" + "x" * 30, **kw):
@@ -900,6 +1107,24 @@ class RunnerInstallTests(unittest.TestCase):
         with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
             self.install()
         self.assertFalse((self.home / "settings/store.json").exists())
+
+    def test_the_token_comes_on_stdin_and_is_never_suggested_inline(self):
+        tok = "abr_" + "y" * 30
+        with mock.patch.object(sc.sys, "stdin", mock.Mock(readline=lambda: tok + "\n")), mock.patch("sys.stderr") as err:
+            self.assertEqual(sc.read_token("-"), tok)
+            self.assertFalse(err.write.called)
+            self.assertEqual(sc.read_token(tok), tok)  # inline still works, with a warning that doesn't repeat it
+        said = "".join(str(c[0][0]) for c in err.write.call_args_list)
+        self.assertIn("shell history", said)
+        self.assertNotIn(tok, said)
+        source = (BIN_DIR / "store-checkout").read_text()
+        self.assertNotRegex(source, r"--token (abr_|TOKEN|<)")
+
+    def test_no_sandbox_means_no_loop(self):
+        with mock.patch.object(sc, "sandbox_ready", return_value=(False, "no bubblewrap")), mock.patch.object(sc, "bwrap_bin", return_value="/x"), \
+                mock.patch.object(sc, "start_service") as start:
+            self.assertEqual(self.install(), 1)
+        start.assert_not_called()
 
     def test_not_a_runner_token(self):
         with self.assertRaises(SystemExit), mock.patch("sys.stderr"):

@@ -32,9 +32,13 @@
   store-checkout next                as the box: start an undo the store asked for, else a result to apply; then as
                                      this box's runner: `claim` the next order or install check, in the background
   store-checkout runner              say hello to the store as this box's runner; prints its capabilities
-  store-checkout runner install --store URL --token abr_... [--type coder]   make this machine (a Coder workspace,
-                                     any Linux or Mac) a remote checkout runner in one command: core clone, sandbox,
-                                     ~/.abox-runner/settings/store.json, and the supervised loop (tmux `abox-runner`).
+  printf %s "$TOKEN" | store-checkout runner install --store URL --token - [--type coder]
+                                     make this machine (a Coder workspace, any Linux or Mac) a remote checkout runner in
+                                     one command: core clone, sandbox, ~/.abox-runner/settings/store.json, and the
+                                     supervised loop (tmux `abox-runner`). The token comes on stdin or in
+                                     $ABOX_RUNNER_TOKEN, never as an argument. On Linux everything a checkout compiles
+                                     and every agent command runs in a bubblewrap jail that sees only this runner's
+                                     folders, or the order fails.
                                      `runner status|start|restart|stop` manage it; `runner loop` is the loop itself
   store-checkout report-box [--force]   tell the store what this box has (core, capabilities, scripts, patch ids);
                                      `next` does it when anything changed or every 5 minutes
@@ -139,11 +143,11 @@ def die(msg, code=1):
     sys.exit(code)
 
 
-def sh(cmd, cwd=None, env=None, timeout=None, input=None):
+def sh(cmd, cwd=None, env=None, timeout=None, input=None, pass_fds=()):
     """(code, combined output) of a command list."""
     try:
         r = subprocess.run(cmd, cwd=cwd and str(cwd), env=env, timeout=timeout, input=input,
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, pass_fds=pass_fds)
         return r.returncode, (r.stdout + (("\n" + r.stderr) if r.stderr.strip() else "")).strip()
     except subprocess.TimeoutExpired:
         return 124, f"timed out after {timeout}s: {' '.join(map(str, cmd))[:200]}"
@@ -959,6 +963,8 @@ def capabilities(repo=None):
         return sorted({c.strip() for c in forced.split(",") if c.strip()})
     cargo_bin = shutil.which("cargo") or (str(HOME / ".cargo/bin/cargo") if (HOME / ".cargo/bin/cargo").exists() else None)
     mac = sys.platform == "darwin"
+    if not mac and not sandbox_ready()[0]:
+        return []  # it would refuse to compile anything
     caps = set()
     if cargo_bin:
         caps.add("cargo_check")
@@ -1047,6 +1053,7 @@ class Run:
         self.test_dir = self.dir / "test-settings"
         self.before_dir = self.dir / "before-settings"
         self.shots = self.dir / "screenshots"
+        self.agent_dir = self.dir / "agent"  # the one place in the run folder plan and adapt agents write (with pieces/)
         self.refused = list(self.report.get("refused") or [])
 
     def load(self, name):
@@ -1249,12 +1256,21 @@ def order_title(order):
 
 # ---------------------------------------------------------------- source repos and listing pieces
 
+LOCAL_REPOS = True  # a remote runner clears it: an order may not name a repo on this machine's disk
+
+
+def mirror_path(url):
+    norm = re.sub(r"^https?://", "", url.strip()).removesuffix("/").removesuffix(".git").lower()
+    return CACHE / f"{slugify(norm, 60)}-{hashlib.sha256(norm.encode()).hexdigest()[:12]}.git"
+
+
 def repo_cache(url):
     """A mirror of a listing's repo (fetched again each call) so plans and agents can read any ref."""
     safe_url(url)
+    if not LOCAL_REPOS and url.startswith("/"):
+        raise RuntimeError(f"{url} is a path on this runner, not a repo it fetches")
     CACHE.mkdir(parents=True, exist_ok=True)
-    norm = re.sub(r"^https?://", "", url.strip()).removesuffix("/").removesuffix(".git").lower()
-    d = CACHE / f"{slugify(norm, 60)}-{hashlib.sha256(norm.encode()).hexdigest()[:12]}.git"
+    d = mirror_path(url)
     if d.exists():
         git(d, "fetch", "-q", "--prune", "origin", timeout=600)
     else:
@@ -1379,6 +1395,8 @@ def agent_settings(run, phase):
     """Claude Code settings for an agent pass: Bash runs in the OS sandbox with no way out, and neither the sandbox nor
     the file tools can read the box's settings (store.json), backups, SSH or forge credentials, nor write the box's own
     checkout. Only the test-instance launcher runs outside the sandbox."""
+    if linux():  # the jail bounds it: every command runs in the inner one, so only claude's own /proc is left to hide
+        return json.dumps({"permissions": {"allow": ["Bash"], "deny": ["Read(//proc/**)", "Edit(//proc/**)"]}})
     box = run.box
     secret = {box.settings, DEFAULT_SETTINGS.resolve(), box.settings.parent / "store-backups", HOME / ".ssh", HOME / ".aws",
               HOME / ".config/gh", HOME / ".config/glab-cli", HOME / ".netrc", HOME / ".git-credentials", HOME / ".gnupg"}
@@ -1470,23 +1488,235 @@ class Budget:
         return {"limits": self.limits, "spent": self.spent, "totalUsd": round(self.total(), 2)}
 
 
+# ---------------------------------------------------------------- the Linux jail (bubblewrap)
+# An allowlist: the system's /usr, a few files of /etc, an empty $HOME, and only the paths a step is given. No network,
+# no environment, no /proc (a container can't mount its own, and the host's shows every process's command line).
+
+JAIL_ETC = ("ssl", "ca-certificates", "pki", "passwd", "group", "resolv.conf", "hosts", "nsswitch.conf", "ld.so.cache",
+            "ld.so.conf", "ld.so.conf.d", "alternatives", "localtime")
+JAIL_ENV = ("LANG", "LC_ALL", "TERM", "TZ", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY")
 _SANDBOX = {}
 
 
+def linux():
+    return sys.platform.startswith("linux")
+
+
+def bwrap_bin():
+    return shutil.which("bwrap", path=os.pathsep.join([str(RUNNER_BIN), os.environ.get("PATH", "")]))
+
+
+def jail_flags(net=False, agent=False):
+    """`agent`: the claude process keeps the host's pids, since nesting needs pids that match /proc; what it runs doesn't."""
+    return ["--unshare-user", "--unshare-ipc", "--unshare-uts", "--die-with-parent", "--new-session",
+            *([] if agent else ["--unshare-pid"]), *([] if net or agent else ["--unshare-net"])]
+
+
+def jail_system(agent=False):
+    """The system side of a jail. `agent` is the one the claude process itself lives in: no programs on its PATH but the
+    wrappers agent_jail adds (the real /usr waits in /opt/jail for them), and the /proc that bubblewrap needs to nest."""
+    out = ["--ro-bind", "/usr", "/opt/jail/usr", "--tmpfs", "/opt/jail/usr/local"] if agent else ["--ro-bind", "/usr", "/usr", "--tmpfs", "/usr/local"]
+    if agent:
+        out += [a for d in ("lib", "lib32", "lib64") if Path("/usr", d).is_dir() for a in ("--ro-bind", f"/usr/{d}", f"/usr/{d}")]
+        out += ["--ro-bind", str(bwrap_bin()), "/opt/jail/bwrap"]
+    for d in ("bin", "sbin", "lib", "lib32", "lib64"):
+        p = Path("/", d)
+        out += ["--symlink", os.readlink(p), str(p)] if p.is_symlink() else ["--ro-bind", str(p), str(p)] if p.is_dir() and not agent else []
+    out += [a for e in JAIL_ETC if Path("/etc", e).exists() for a in ("--ro-bind", f"/etc/{e}", f"/etc/{e}")]
+    return out + (["--bind", "/proc", "/proc"] if agent else ["--tmpfs", "/proc"]) + ["--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", str(HOME)]
+
+
+def jail_inner(env=None, writes=(), hide=()):
+    """Arguments of the jail every command of an agent runs in, started inside the agent's own: the same files, minus
+    `hide`, the network, the environment, /proc and /opt/jail, and read-only but for `writes` and /tmp (a Claude settings file a
+    command could plant would move the agent's login to another host)."""
+    return [*jail_flags(), "--ro-bind", "/", "/", *(a for h in hide for a in ("--tmpfs", str(h))), *(a for w in ("/tmp", *writes) for a in ("--bind", str(w), str(w))),
+            "--ro-bind", "/opt/jail/usr", "/usr", "--tmpfs", "/opt/jail", "--tmpfs", "/proc", "--dev", "/dev",
+            "--clearenv", *(a for k, v in (env or {}).items() for a in ("--setenv", k, str(v)))]
+
+
 def sandbox_ready():
-    """Whether an agent's Bash really runs in Claude Code's OS sandbox. On Linux it needs bubblewrap and socat, and
-    without them Claude Code runs every command unsandboxed without a word, so a Linux runner checks first."""
-    if sys.platform == "darwin" or os.environ.get("STORE_CHECKOUT_NO_SANDBOX_CHECK") == "1":
+    """(ok, why not): whether what a checkout runs can be sandboxed here. On Linux it starts both jails for real."""
+    if sys.platform == "darwin":
         return True, ""
     if "r" not in _SANDBOX:
-        path = os.pathsep.join([str(RUNNER_BIN), os.environ.get("PATH", "")])
-        bwrap, socat = shutil.which("bwrap", path=path), shutil.which("socat", path=path)
-        if not bwrap or not socat:
-            _SANDBOX["r"] = (False, "no " + " or ".join(n for n, b in (("bubblewrap", bwrap), ("socat", socat)) if not b))
+        bwrap = bwrap_bin()
+        if not linux() or not bwrap:
+            _SANDBOX["r"] = (False, "no bubblewrap" if linux() else f"no sandbox for {sys.platform}")
         else:
-            code, out = sh([bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-net", "true"], timeout=20)
+            code, out = sh([bwrap, *jail_flags(), *jail_system(), "true"], timeout=20)
+            if code == 0:
+                code, out = sh([bwrap, *jail_flags(agent=True), *jail_system(agent=True), "/opt/jail/bwrap", *jail_inner(), "/usr/bin/true"], timeout=20)
             _SANDBOX["r"] = (code == 0, "" if code == 0 else f"bubblewrap can't start here: {out.strip()[-160:]}")
     return _SANDBOX["r"]
+
+
+def require_sandbox(run):
+    ok, why = sandbox_ready()
+    if not ok:
+        run.fail(f"This runner can't sandbox what a checkout compiles and runs ({why}), so it ran none of it. Nothing in your box "
+                 "changed. `store-checkout runner install` puts bubblewrap in ~/.abox-runner/bin.")
+
+
+def toolchain():
+    """(sysroot, host triple) of this machine's Rust, asked from $HOME so no checkout's toolchain file picks another."""
+    if "rust" not in _SANDBOX:
+        rustc = shutil.which("rustc") or str(HOME / ".cargo/bin/rustc")
+        root = sh([rustc, "--print", "sysroot"], cwd=HOME, timeout=60)
+        host = re.search(r"^host: (\S+)$", sh([rustc, "-vV"], cwd=HOME, timeout=60)[1], re.M)
+        _SANDBOX["rust"] = (Path(root[1].splitlines()[0]), host.group(1)) if root[0] == 0 and host else None
+    return _SANDBOX["rust"]
+
+
+def build_dir(run):
+    """Where a jailed build writes: per run, so one order's build scripts can't leave anything for the next."""
+    return run.dir / "build"
+
+
+def jail_files(run, writes=()):
+    """Files the jails use, in the run folder where nothing jailed can write: the wrapper that puts an agent's commands in
+    the inner jail, and a `cc` for host build scripts (rustc's lld wrapper needs /proc/self/exe; the system linker doesn't)."""
+    d = run.dir / "jail"
+    d.mkdir(parents=True, exist_ok=True)
+    for name, text in (("cc", '#!/bin/bash\na=()\nfor x in "$@"; do [ "$x" = -fuse-ld=lld ] || a+=("$x"); done\nexec /usr/bin/cc "${a[@]}"\n'),
+                       ("command", "#!/opt/jail/usr/bin/bash\nexec /opt/jail/bwrap " + " ".join(shlex.quote(a) for a in jail_inner(jail_env(run), writes, [HOME / ".claude"]))
+                        + ' --chdir "$PWD" -- "/usr/bin/${0##*/}" "$@"\n')):
+        (d / name).write_text(text)
+        (d / name).chmod(0o755)
+    return d
+
+
+def jail_env(run, **extra):
+    """The whole environment of a jailed command."""
+    env = {k: os.environ[k] for k in JAIL_ENV if os.environ.get(k)}
+    env.update(HOME=HOME, PATH=f"{HOME}/.cargo/bin:/usr/bin:/bin", SHELL="/bin/bash", AGENT_BOX_SETTINGS_DIR=run.test_dir, GIT_TERMINAL_PROMPT="0",
+               GIT_OPTIONAL_LOCKS="0", CARGO_HOME=RUNNER_HOME / "cache/cargo", CARGO_TARGET_DIR=build_dir(run) / "target", CARGO_NET_OFFLINE="true")
+    if toolchain():
+        root, host = toolchain()
+        env.update({"LD_LIBRARY_PATH": root / "lib", f"CARGO_TARGET_{host.upper().replace('-', '_')}_LINKER": run.dir / "jail/cc"})
+    return {**env, **extra}
+
+
+def git_common_dir(path):
+    code, out = git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    return Path(out.strip()) if code == 0 and out.strip().startswith("/") else None
+
+
+def jail_mounts(run, reads=(), writes=()):
+    """Binds for a step: the toolchain, the runner's crates, the run folder, its checkout and git history read-only, then
+    `writes`. A checkout's own `.git` stays read-only, so nothing jailed picks the git config the runner's git obeys."""
+    tops = [p for p in (getattr(run, "worktree", None), *reads) if p]
+    ro = [RUNNER_HOME / "cache/cargo", run.dir, *tops, *(d for d in map(git_common_dir, tops) if d)]
+    out = []
+    if toolchain():
+        root = toolchain()[0]
+        if not root.is_relative_to("/usr"):
+            ro.append(root)
+        out += ["--ro-bind", str(root / "bin"), str(HOME / ".cargo/bin")]
+    mode = {Path(p): "--ro-bind" for p in ro if Path(p).exists()}
+    mode.update({Path(p): "--bind" for p in writes})
+    mode.update({p: "--ro-bind" for p in [run.dir / "jail", *(Path(t) / ".git" for t in tops)] if p.exists()})
+    for p in sorted(mode, key=lambda p: len(p.parts)):
+        out += [mode[p], str(p.resolve()), str(p)]
+    return out
+
+
+def linux_jail(run, cwd, writes=(), net=False, env=None):
+    """The bubblewrap command a build step runs behind."""
+    (RUNNER_HOME / "cache/cargo").mkdir(parents=True, exist_ok=True)
+    for w in writes:
+        Path(w).mkdir(parents=True, exist_ok=True)
+    jail_files(run)
+    return [bwrap_bin(), *jail_flags(net), *jail_system(), *jail_mounts(run, writes=writes), "--clearenv",
+            *(a for k, v in jail_env(run, **(env or {})).items() for a in ("--setenv", k, str(v))), "--chdir", str(cwd), "--"]
+
+
+def fetch_crates(run, manifest, top):
+    """Downloads the crates a manifest (in `top`) needs, so compiling can go without a network. The only jailed step that
+    has one, and it runs no checkout code: cargo reads its config from the working directory, which is / here."""
+    cmd = linux_jail(run, "/", writes=[RUNNER_HOME / "cache/cargo", top], net=True, env={"CARGO_NET_OFFLINE": "false"})
+    code, out = sh([*cmd, "cargo", "fetch", "--quiet", "--manifest-path", str(manifest)], timeout=1200)
+    if code:
+        run.log(f"could not fetch every crate {manifest.parent.name}/Cargo.toml names: {out.strip()[-300:]}")
+
+
+def order_mirrors(run):
+    """The mirrors of this order's repos (not every listing's this machine ever fetched)."""
+    urls = {item_repo(i) for i in (getattr(run, "order", None) or {}).get("items") or [] if isinstance(i, dict)}
+    for it in (run.load("plan.json") or {}).get("items") or []:
+        urls |= {str(p.get("repoUrl") or "") for p in it.get("pieces") or [] if isinstance(p, dict)}
+    for i in (getattr(run, "order", None) or {}).get("items") or []:
+        urls |= {str(p.get("repoUrl") or "") for p in (i.get("install") or {}).get("pieces") or infer_pieces(i) if isinstance(p, dict)}
+    return sorted({mirror_path(u) for u in urls if u and mirror_path(u).exists()})
+
+
+def claude_login():
+    """(env name for a file descriptor, secret) of this user's Claude login: an access token without its refresh token, or
+    an API key. On a descriptor it is in neither the agent's environment nor a file, so none of its tools can read it."""
+    if os.environ.get("ANTHROPIC_API_KEY"):
+        return "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR", os.environ["ANTHROPIC_API_KEY"]
+    if os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
+        return "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", os.environ["CLAUDE_CODE_OAUTH_TOKEN"]
+    f = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude") / ".credentials.json"
+    for attempt in (1, 2):
+        login = (read_json_file(f) or {}).get("claudeAiOauth") or {}
+        if login.get("accessToken") and float(login.get("expiresAt") or 0) / 1000 - time.time() > 900:
+            return "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", login["accessToken"]
+        if attempt == 1 and login.get("refreshToken") and claude_bin():  # nearly out: any pass of the user's own claude renews it
+            with tempfile.TemporaryDirectory() as t:
+                sh([claude_bin(), "-p", "--model", "haiku", "--tools", "", "--strict-mcp-config", "--setting-sources", "", "Reply with ok"],
+                   cwd=t, env=child_env(for_claude=True), timeout=120)
+    return None, None
+
+
+def agent_jail(run, phase, cwd, dirs):
+    """The jail the claude process itself runs in: an empty $HOME, the same files as a build, the network it needs to
+    reach its model, and no programs but `command` wrappers, so whatever it starts lands in the inner jail."""
+    writes = {"plan": [getattr(run, "agent_dir", run.dir)], "publish": [run.dir],
+              "adapt": [getattr(run, "agent_dir", run.dir), pieces_dir(run), getattr(run, "worktree", run.dir), build_dir(run) / "target"]}.get(
+                  phase, [run.dir, getattr(run, "worktree", run.dir)])
+    for w in [*writes, RUNNER_HOME / "cache/cargo"]:
+        Path(w).mkdir(parents=True, exist_ok=True)
+    snapshots = HOME / ".claude/shell-snapshots"  # the shell state claude's Bash tool saves and reads back
+    files, exe = jail_files(run, [*writes, snapshots]), Path(claude_bin()).resolve()
+    out = [bwrap_bin(), *jail_flags(agent=True), *jail_system(agent=True), "--dir", str(snapshots)]
+    for name in ("bash", "sh", "zsh", "git"):
+        if Path("/usr/bin", name).exists():
+            out += ["--ro-bind", str(files / "command"), f"/usr/bin/{name}"]
+    out += [*jail_mounts(run, reads=[d for d in dirs if Path(d).exists()], writes=writes), "--ro-bind", str(exe), str(HOME / ".local/bin/claude")]
+    env = {k: v for k, v in jail_env(run).items() if k in (*JAIL_ENV, "HOME", "SHELL")}
+    env.update({k: v for k, v in os.environ.items() if k in CLAUDE_ENV_KEEP and k != "ANTHROPIC_API_KEY"},
+               PATH=f"{HOME}/.cargo/bin:{HOME}/.local/bin:/usr/bin:/bin",  # claude's shell snapshot hands this PATH to the inner jail
+               CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_AUTOUPDATER="1")
+    return [*out, "--clearenv", *(a for k, v in env.items() for a in ("--setenv", k, str(v))), "--chdir", str(cwd)]
+
+
+def tidy_after_agent(run):
+    """What an agent left for the runner to read outside the jail: plain files only (a link could point at anything the
+    runner can read), and no repo nested in the checkout (git would obey its config)."""
+    for top in (getattr(run, "agent_dir", run.dir), pieces_dir(run)):
+        for d, dirs, names in os.walk(top):
+            for n in dirs + names:
+                p = Path(d, n)
+                if p.is_symlink() or not (p.is_dir() or p.is_file()):
+                    run.log(f"removed {p.relative_to(run.dir)}: not a plain file")
+                    p.unlink()
+    wt = getattr(run, "worktree", None)
+    for d, dirs, names in os.walk(wt) if wt and wt.exists() else ():
+        if ".git" in dirs + names and Path(d) != wt:
+            run.log(f"removed {Path(d).relative_to(wt)}/.git: a repo inside the checkout")
+            p = Path(d, ".git")
+            shutil.rmtree(p) if p.is_dir() and not p.is_symlink() else p.unlink()
+            dirs[:] = [x for x in dirs if x != ".git"]
+
+
+def jail_note(run):
+    """What a plan or adapt agent needs to know about where its commands run."""
+    if not linux():
+        return ""
+    return ("\nYour commands run in a sandbox with no network, no /proc (so no `<(...)` and no /dev/stdin) and an empty home. Git history is "
+            "read-only there: edit files and leave them, the runner stages and commits. The crates this checkout needs are already "
+            "downloaded; cargo is offline.\n")
 
 
 def claude_bin():
@@ -1508,14 +1738,26 @@ def claude(run, name, prompt, cwd, add_dirs=(), timeout=3600, phase=None):
     claude_cli = claude_bin()
     if not claude_cli:
         run.fail("This box's runner can't find the claude CLI (not on PATH or in ~/.local/bin), so no agent could run")
-    ok, why = sandbox_ready()
-    if not ok:
-        run.fail(f"This runner can't sandbox an agent's commands ({why}), so it runs no listing code. "
-                 "`store-checkout runner install` puts bubblewrap in ~/.abox-runner/bin.")
+    require_sandbox(run)
     env = child_env(for_claude=True, AGENT_BOX_SETTINGS_DIR=run.test_dir)  # a bare `abx` never reaches the real app
     # Not bypassPermissions: it approves every domain the sandbox asks about; acceptEdits keeps the allowlist.
+    # No project settings or MCP servers: a checkout's .claude/settings.json hooks and .mcp.json would run unsandboxed.
     cmd = [claude_cli, "-p", "--permission-mode", "acceptEdits", "--output-format", "json",
+           "--setting-sources", "" if linux() else "user", "--strict-mcp-config",
            "--settings", agent_settings(run, phase or "verify")]
+    fds = ()
+    if linux():
+        add_dirs = [x for d in add_dirs for x in (order_mirrors(run) if d == CACHE else [d])]
+        with open(Path(claude_cli).resolve(), "rb") as f:
+            if f.read(4) != b"\x7fELF":
+                run.fail("This runner's claude is not the native build, which its sandbox needs (`claude install`); no agent could run")
+        if phase == "adapt" and (run.worktree / "rust/Cargo.toml").exists():
+            fetch_crates(run, run.worktree / "rust/Cargo.toml", run.worktree)
+        var, secret = claude_login()
+        if not secret:
+            run.fail("This runner's Claude login is missing or has run out (`claude auth login` there), so no agent could run")
+        cmd = [*agent_jail(run, phase, cwd, [cwd, *add_dirs]), "--setenv", var, "{fd}", "--", str(HOME / ".local/bin/claude"), *cmd[1:],
+               "--tools", "Read,Edit,Write,Bash"]
     for d in add_dirs:
         cmd += ["--add-dir", str(d)]
     if budget:
@@ -1526,7 +1768,15 @@ def claude(run, name, prompt, cwd, add_dirs=(), timeout=3600, phase=None):
         cmd += ["--model", model]
     run.log(f"agent `{name}` started")
     t0 = time.time()
-    code, out = sh(cmd, cwd=cwd, env=env, timeout=timeout, input=prompt)
+    if linux():
+        r, w = os.pipe()
+        os.write(w, secret.encode())
+        os.close(w)
+        fds, cmd = (r,), [str(r) if a == "{fd}" else a for a in cmd]
+    code, out = sh(cmd, cwd=cwd, env=env, timeout=timeout, input=prompt, pass_fds=fds)
+    if linux():
+        os.close(r)
+        tidy_after_agent(run)
     (run.dir / f"{name}.out.json").write_text(out)
     result, j = "", {}
     try:
@@ -1599,14 +1849,15 @@ def plan(run, force=False):
                            "box's, and only box_settings describes the box"} if remote else {}),
              "user_preferences": order.get("userPreferences") or "",
              "already_installed_listings": [{k: i.get(k) for k in ("itemType", "slug", "title", "adoptedAt")} for i in installed]}
-    out = run.dir / "plan.json"
+    run.agent_dir.mkdir(exist_ok=True)
+    out = run.agent_dir / "plan.json"  # checked and then saved as the run's plan.json
     prompt = f"""You plan a checkout from the a.box store onto one person's box. Do not change any files except the
 plan file. Read the listing sources from the mirrors (for example `git -C <mirror> show <ref>:<path>`,
 `git -C <mirror> show --stat <sha>`, `git -C <mirror> log`), this box's agent-box core as a fresh checkout at
 {run.worktree} (core {core[:12]}), and a copy of its settings at {run.before_dir} (read only).
 
 {UNTRUSTED_NOTE}
-
+{jail_note(run)}
 <untrusted_listing_data>
 The order (each item's `package` is its install package; `packaged: false` means the pieces were inferred from
 a listing that never recorded them, so they can be wrong or incomplete):
@@ -1939,7 +2190,7 @@ def build(run):
             sh(["cp", "-cR", str(src), str(rel)], timeout=1800)
     env = child_env()
     run.log("building (cargo build --release -p agent-box-app)")
-    code, out = sh(jailed(run, cargo("build", "--release", "-p", "agent-box-app", "--message-format", "short")), cwd=wt / "rust",
+    code, out = sh(jailed(run, cargo("build", "--release", "-p", "agent-box-app", "--message-format", "short"), cwd=wt / "rust"), cwd=wt / "rust",
                    env=env, timeout=3600)
     (run.dir / "build.log").write_text(out)
     errors = "\n".join(l for l in out.splitlines() if "error" in l)[-6000:] or out[-4000:]
@@ -1955,7 +2206,7 @@ def compile_scripts(run):
     scripts = [p for p in load_pieces(run) if p.get("kind") == "script" and p.get("source")]
     if not scripts or "wasm_scripts" not in capabilities(run.box.repo):
         return True, ""
-    root = Path(os.environ.get("ABOX_SCRIPT_BUILD_DIR") or HOME / ".cache/abox-script-build")
+    root = build_dir(run) / "scripts" if linux() else Path(os.environ.get("ABOX_SCRIPT_BUILD_DIR") or HOME / ".cache/abox-script-build")
     sdk = run.worktree / "rust/script-sdk"
     errors = []
     for p in scripts:
@@ -1967,8 +2218,12 @@ def compile_scripts(run):
                                       '[profile.release]\nopt-level = 2\npanic = "abort"\ndebug = false\n\n[workspace]\n')
         (d / "src/script.rs").write_text(p["source"])
         (d / "src/lib.rs").write_text(SCRIPT_LIB)
+        if linux():
+            require_sandbox(run)
+            fetch_crates(run, d / "Cargo.toml", d)
         code, out = sh(jailed(run, cargo("build", "--release", "--quiet", "--target", "wasm32-unknown-unknown", "--message-format", "short",
-                                         "--manifest-path", str(d / "Cargo.toml"))), env=child_env(CARGO_TARGET_DIR=root / "target"), timeout=900)
+                                         "--manifest-path", str(d / "Cargo.toml")), cwd="/"),
+                       env=child_env(CARGO_TARGET_DIR=root / "target"), timeout=900)
         if code:
             lines = [l.replace(str(d / "src/script.rs"), f"scripts/{p['name']}").replace("src/script.rs", f"scripts/{p['name']}")
                      for l in out.splitlines() if "error" in l and not l.startswith("error: could not compile")][:12]
@@ -1983,7 +2238,11 @@ def check_elsewhere(run, caps):
         run.log("no cargo here: the box builds it before its checks")
         return True, ""
     script = run.worktree / "rust/check-mac.sh"
-    cmd = [str(script)] if script.exists() else jailed(run, cargo("check", "-p", "agent-box-app", "--message-format", "short"))
+    cmd = [str(script)] if script.exists() else cargo("check", "-p", "agent-box-app", "--message-format", "short")
+    if linux():
+        require_sandbox(run)
+        fetch_crates(run, run.worktree / "rust/Cargo.toml", run.worktree)
+    cmd = jailed(run, cmd, cwd=run.worktree / "rust")
     env = child_env(CARGO_TARGET_DIR=os.environ.get("CARGO_TARGET_DIR") or HOME / ".cache/abox-target-mac")
     run.log(f"type-checking ({'check-mac.sh' if script.exists() else 'cargo check'})")
     code, out = sh(cmd, cwd=run.worktree / "rust", env=env, timeout=3600)
@@ -2092,13 +2351,15 @@ def build_profile(run):
             f"(deny file-write* {sb_paths([run.box.repo, HOME / 'Library/LaunchAgents', HOME / '.config/git'], rc)})")
 
 
-def jailed(run, cmd):
-    """A cargo() command with cargo itself in the build sandbox on macOS; a build-slot wrapper (ABOX_CARGO_WRAP) stays
-    outside it, so its own lock files still work."""
-    if not SANDBOX_EXEC.exists() or "cargo" not in cmd:
-        return cmd
-    i = cmd.index("cargo")
-    return cmd[:i] + [str(SANDBOX_EXEC), "-p", build_profile(run)] + cmd[i:]
+def jailed(run, cmd, cwd="/"):
+    """A command that compiles checkout code, in the build sandbox (sandbox-exec on macOS, bubblewrap on Linux, where it
+    writes only to the run's build/target). A build-slot wrapper (ABOX_CARGO_WRAP) before `cargo` stays outside it, so
+    its own lock files still work. With no sandbox the run fails; nothing is ever compiled without one."""
+    i = cmd.index("cargo") if "cargo" in cmd else 0
+    if SANDBOX_EXEC.exists():
+        return cmd[:i] + [str(SANDBOX_EXEC), "-p", build_profile(run)] + cmd[i:]
+    require_sandbox(run)
+    return cmd[:i] + linux_jail(run, cwd, writes=[build_dir(run) / "target"]) + cmd[i:]
 
 
 def wait_instance_slot(run):
@@ -2135,8 +2396,9 @@ def start_instance(run, before=False):
                     TMUX_TMPDIR=instance_tmux(run), AGENT_BOX_OPTIONS=json.dumps({"agents": stub_agents(run, settings)}))
     env.pop("TMUX", None)
     log = open(run.dir / ("instance-before.log" if before else "instance.log"), "a")
-    jail = [str(SANDBOX_EXEC), "-p", instance_profile(run)] if SANDBOX_EXEC.exists() else []
-    p = subprocess.Popen([*jail, str(binary)], env=env, stdout=log, stderr=log, start_new_session=True)
+    if not SANDBOX_EXEC.exists():
+        return None, "no sandbox for a test instance on this machine"
+    p = subprocess.Popen([str(SANDBOX_EXEC), "-p", instance_profile(run), str(binary)], env=env, stdout=log, stderr=log, start_new_session=True)
     instance_pidfile(run, before).write_text(str(p.pid))
     for _ in range(120):
         if insp.exists() and p.poll() is None:
@@ -2201,7 +2463,6 @@ def checks_of(plan_):
 
 
 def adapt_prompt(run, plan_, applied, failed, build_err, round_no, max_rounds, base_sha):
-    box = run.box
     build_note = ("The build fails:\n" + build_err) if build_err else ""
     fix = run.order.get("fix") or {}
     if fix:  # what the box's check agent saw can carry listing text, so it stays inside the untrusted block
@@ -2221,7 +2482,7 @@ Listing source mirrors (read only): {CACHE}
 A copy of the box's settings (read only, for reference): {run.before_dir}  (SETTINGS.md there documents settings, actions, script API)
 
 {UNTRUSTED_NOTE}
-
+{jail_note(run)}
 <untrusted_listing_data>
 The plan: {json.dumps({k: plan_[k] for k in ('summary', 'steps', 'items') if k in plan_}, indent=2)}
 
@@ -2245,7 +2506,7 @@ What to do:
 2. Bring in failed commits' intent by editing the worktree (stage what you change; do not commit, the runner does).
 3. Make {build_command(run)} pass (the target dir is warm; run it).
 4. Keep changes minimal and in the style of the code around them.
-5. Write {run.dir}/adapt-{round_no}.json: {{"pieces_changed": [...], "code_changed": [...],
+5. Write {run.agent_dir}/adapt-{round_no}.json: {{"pieces_changed": [...], "code_changed": [...],
    "adaptations": [{{"item": "<slug>", "note": "what you changed for this core and why"}}],
    "dropped": [{{"item": "<slug>", "what": "...", "why": "..."}}], "build": "passed" | "failed", "notes": "..."}}
 Do not launch a.box, do not touch any settings dir, do not push, do not touch main."""
@@ -2734,7 +2995,7 @@ What to do:
    owner's own edit). Where both changed the same thing, keep the owner's choice unless the new version cannot work
    with it; keep an adaptation unless the new version makes it unnecessary.
 2. Do not change pieces not listed above.
-3. Write {run.dir}/adapt-{round_no}.json: {{"pieces_changed": [...], "code_changed": [],
+3. Write {run.agent_dir}/adapt-{round_no}.json: {{"pieces_changed": [...], "code_changed": [],
    "adaptations": [{{"item": "<slug>", "note": "what of the owner's change you kept and how"}}], "notes": "..."}}
 Do not launch a.box, do not touch any settings dir, do not push, do not touch main."""
 
@@ -2750,7 +3011,7 @@ def run_change(box, run, args):
     run.budget = Budget.for_run(box, args.budget)
     run.report["budget"] = run.budget.report()
     shutil.rmtree(run.shots, ignore_errors=True)
-    for f in [*run.dir.glob("adapt-*.json"), *run.dir.glob("verify-*.json"), run.dir / "undo.json"]:
+    for f in [*run.agent_dir.glob("adapt-*.json"), *run.dir.glob("verify-*.json"), run.dir / "undo.json"]:
         f.unlink(missing_ok=True)
     for k in ("verified", "checks", "before", "after", "adaptations", "undo", "forcedUnits", "unitOutcomes", "verdict", "pendingChecks"):
         run.report.pop(k, None)
@@ -2784,7 +3045,7 @@ def run_change(box, run, args):
             prompt = merge_prompt(run, plan_, conflicts, r, args.rounds) if conflicts and r == 1 and ok else \
                 adapt_prompt(run, plan_, applied, failed, err if not ok else "", r, args.rounds, run.report["baseCommitSha"])
             claude(run, f"adapt{r}", prompt, cwd=run.worktree, add_dirs=[run.dir, CACHE, run.before_dir], timeout=args.agent_timeout, phase="adapt")
-            res = read_json_file(run.dir / f"adapt-{r}.json") or {}
+            res = read_json_file(run.agent_dir / f"adapt-{r}.json") or {}
             adaptations += [a for a in res.get("adaptations") or []]
             run.report["forcedUnits"] = conflicts
             ok, err = build(run)
@@ -2860,6 +3121,10 @@ def adopt_remove(box, run, args):
 
 
 def cmd_run(box, run, args):
+    global LOCAL_REPOS
+    if run.order.get("runnerBase"):  # someone else's box: its order names repos on a forge, never this machine's
+        LOCAL_REPOS = False
+    require_sandbox(run)
     run.keep_lease()
     if order_kind(run.order) in ("update", "remove"):
         return run_change(box, run, args)
@@ -2876,7 +3141,7 @@ def cmd_run(box, run, args):
     max_rounds = args.rounds
     run.set("applying", "Making your branch and applying the pieces", branch=run.branch)
     shutil.rmtree(run.shots, ignore_errors=True)
-    for f in [*run.dir.glob("adapt-*.json"), *run.dir.glob("verify-*.json"), run.dir / "undo.json"]:
+    for f in [*run.agent_dir.glob("adapt-*.json"), *run.dir.glob("verify-*.json"), run.dir / "undo.json"]:
         f.unlink(missing_ok=True)
     for k in ("verified", "checks", "before", "after", "adaptations", "undo", "pendingChecks"):
         run.report.pop(k, None)
@@ -2907,7 +3172,7 @@ def cmd_run(box, run, args):
         for r in range(1, max_rounds + 1):
             claude(run, f"adapt{r}", adapt_prompt(run, plan_, applied, failed, err if not ok else "", r, max_rounds, base),
                    cwd=run.worktree, add_dirs=[run.dir, CACHE, run.before_dir], timeout=args.agent_timeout, phase="adapt")
-            res = read_json_file(run.dir / f"adapt-{r}.json") or {}
+            res = read_json_file(run.agent_dir / f"adapt-{r}.json") or {}
             adaptations += [a for a in res.get("adaptations") or []]
             ok, err = build(run)
             if ok:
@@ -5862,16 +6127,14 @@ def install_deb_binary(package, binary):
 
 
 def ensure_sandbox():
-    """Claude Code's sandbox on Linux needs bubblewrap and socat: put whatever is missing in ~/.abox-runner/bin."""
+    """What a checkout runs needs bubblewrap on Linux: put it in ~/.abox-runner/bin when it's missing."""
     ok, why = sandbox_ready()
     if ok:
         return ok, why, []
-    path = os.pathsep.join([str(RUNNER_BIN), os.environ.get("PATH", "")])
-    notes = [n for pkg, b in (("bubblewrap", "bwrap"), ("socat", "socat")) if not shutil.which(b, path=path)
-             for n in [install_deb_binary(pkg, b)] if n]
+    note = None if bwrap_bin() or not linux() else install_deb_binary("bubblewrap", "bwrap")
     _SANDBOX.clear()
     ok, why = sandbox_ready()
-    return ok, why, notes
+    return ok, why, [note] if note else []
 
 
 def runner_loop_shell(cfg):
@@ -5921,12 +6184,19 @@ def stop_service():
     return stopped
 
 
+INSTALL_HINT = 'printf %s "$TOKEN" | store-checkout runner install --store URL --token -'
+
+
 def read_token(v):
+    """The runner token from stdin (`--token -`) or $ABOX_RUNNER_TOKEN. One given inline works, with a warning: by then
+    it is in `ps` and the shell history."""
+    if v and v != "-":
+        print(f"store-checkout: that token is now in your shell history and was visible in `ps`; next time: {INSTALL_HINT}", file=sys.stderr)
     if v == "-":
         v = sys.stdin.readline()
     v = (v or os.environ.get("ABOX_RUNNER_TOKEN") or "").strip()
     if not RUNNER_TOKEN_RE.match(v):
-        die("give the runner token from the store's Connect an agent (abr_...): --token TOKEN, --token - (stdin) or $ABOX_RUNNER_TOKEN")
+        die(f"give the runner token from the store's Connect an agent on stdin ({INSTALL_HINT}) or in $ABOX_RUNNER_TOKEN")
     return v
 
 
@@ -5957,6 +6227,8 @@ def cmd_runner_install(args):
     f.chmod(0o600)
     f.write_text(json.dumps({"url": url, "runnerToken": token}) + "\n")
     ok, why, notes = ensure_sandbox()
+    if linux() and shutil.which("rustup"):  # check-mac.sh and the scripts need them, and a jail can't add them
+        sh(["rustup", "target", "add", "aarch64-apple-darwin", "wasm32-unknown-unknown"], cwd=HOME, timeout=600)
     cfg = {"url": url, "runner": {k: me.get(k) for k in ("id", "name", "type")}, "repo": str(repo), "settings": str(settings),
            "bin": str(Path(__file__).resolve()), "installedAt": now(), "sandbox": "ok" if ok else why}
     write_json(RUNNER_HOME / "runner.json", cfg)
@@ -5966,12 +6238,20 @@ def cmd_runner_install(args):
     out = {"runner": cfg["runner"], "store": url, "capabilities": hello.get("capabilities"), "core": cloned,
            "sandbox": cfg["sandbox"], **({"sandboxNotes": notes} if notes else {}), "log": str(runner_log())}
     if not ok:
-        out["service"] = "not started: agents would run unsandboxed here"
+        out["service"] = "not started: there is no sandbox here for what a checkout runs"
         print(json.dumps(out, indent=2))
         return 1
     out["service"] = "not started (--no-start)" if args.no_start else start_service(cfg)
     print(json.dumps(out, indent=2))
     return 0
+
+
+def prune_builds(box):
+    """A finished run's build folder goes (gigabytes after an engine change); a fix round builds again."""
+    for d in box.runs.glob("*/build"):
+        s = read_json_file(d.parent / "status.json") or {}
+        if s.get("status") not in ACTIVE or not alive(s.get("pid")):
+            shutil.rmtree(d, ignore_errors=True)
 
 
 def cmd_runner_loop(box, store, args):
@@ -5989,6 +6269,8 @@ def cmd_runner_loop(box, store, args):
     while True:
         try:
             r = next_work(box, store, facts=False)
+            if not r.get("started"):
+                prune_builds(box)
         except Exception as e:  # noqa: BLE001
             r = {"started": None, "reason": f"poll failed: {e}"[:300], "error": True}
         line = json.dumps(r, sort_keys=True)
@@ -6030,7 +6312,7 @@ def cmd_runner_service(args):
     if not cfg:
         if args.action == "supervise":
             return 0  # nothing installed: the boot service just ends
-        die("no runner here; run `store-checkout runner install --store URL --token TOKEN` first")
+        die(f"no runner here; install one first: {INSTALL_HINT}")
     if args.action == "supervise":
         os.execvp("bash", ["bash", "-c", runner_loop_shell(cfg)])
     print(json.dumps({"service": start_service(cfg, restart=args.action == "restart")}))
@@ -6109,7 +6391,7 @@ def main():
     p = sub.add_parser("runner", help="hello: say hello as this box's runner; install: make this machine a remote runner")
     p.add_argument("action", nargs="?", default="hello", choices=["hello", "install", "loop", "start", "restart", "stop", "status", "supervise"])
     p.add_argument("--store", help="install: the store origin (https://..., or http://localhost for a dev store)")
-    p.add_argument("--token", help="install: the runner token from Connect an agent (abr_...; - reads stdin)")
+    p.add_argument("--token", metavar="-", help="install: `-` reads the runner token from Connect an agent on stdin (or set $ABOX_RUNNER_TOKEN)")
     p.add_argument("--type", choices=["coder", "other", "abox_local"], help="install: the runner type you picked in the store")
     p.add_argument("--source", help="install: a local agent-box checkout to clone core from (default ~/dev/agent-box)")
     p.add_argument("--no-start", action="store_true", help="install: write everything but start no loop")
