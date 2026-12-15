@@ -7426,7 +7426,7 @@ fi
 changed=$(git diff --name-only "$old" HEAD)
 what=""
 if printf '%s\n' "$changed" | grep -q '^rust/daemon/\|^rust/protocol/\|^rust/ext\|^packages/[^/]*/package.json'; then
-  bin/ext cargo build --release -q -p agent-boxd >/dev/null 2>&1 && pkill -f '[a]gent-boxd run' && what="$what daemon"
+  bin/ext cargo build --release -q -p agent-boxd >/dev/null 2>&1 && bin/ext end-daemon && what="$what daemon"
 fi
 if printf '%s\n' "$changed" | grep -q '^rust/app/src/\|^rust/app/Cargo\|^rust/protocol/\|^rust/Cargo\|^rust/app/bundle\|^rust/ext\|^packages/[^/]*/package.json'; then
   (cd rust/app && ./bundle.sh) >/dev/null 2>&1 && what="$what app"

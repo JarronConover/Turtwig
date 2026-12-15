@@ -6264,7 +6264,7 @@ def rebuild(run, old, new, relaunch):
             return False, out, what
         what.append("daemon")
         if relaunch:
-            sh(["pkill", "-f", "[a]gent-boxd run"])
+            sh([str(Path(__file__).resolve().parent / "ext"), "end-daemon"], env=env)
     if app:
         cmd = [str(box.repo / "rust/app/bundle.sh")] if relaunch else boxed_cargo(box, "build", "--release", "-p", "agent-box-app")
         code, out = sh(cmd, cwd=box.repo / ("rust" if not relaunch else "."), env=env, timeout=3600)
