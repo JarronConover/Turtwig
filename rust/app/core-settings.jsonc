@@ -536,17 +536,6 @@
           ]
         },
         {
-          "if": ".data.store_view.note",
-          "id": "store-note",
-          "type": "row",
-          "style": { "shrink": 0, "gap": 10, "align": "center", "padding": [8, 24], "background": "@pill", "border_top": 1, "border_bottom": 1, "border_color": "@line", "font_size": 12.5 },
-          "children": [
-            { "type": "icon", "props": { "name": "info", "size": 14, "color": "@text_muted" } },
-            { "type": "text", "props": { "text": "{{ .data.store_view.note }}" }, "style": { "grow": 1, "width": 0, "min_width": 0 } },
-            { "type": "Pill", "id": "store-note-retry", "props": { "text": "Try again", "do": "store.retry" } }
-          ]
-        },
-        {
           "if": ".data.store_view.text",
           "id": "store-says",
           "type": "column",
@@ -581,8 +570,26 @@
                 }
               ]
             },
-            { "type": "box", "style": { "height": 32 } }
+            { "type": "box", "style": { "height": 40 } }
           ]
+        },
+        {
+          // Over the page, so nothing in it moves from under the pointer.
+          "if": ".data.store_view.note",
+          "type": "row",
+          "style": { "position": "absolute", "left": 24, "right": 24, "bottom": 20, "justify": "center" },
+          "children": [{
+            "id": "store-note",
+            "type": "row",
+            "occlude": true,
+            "style": { "max_width": 640, "min_width": 0, "gap": 10, "align": "center", "padding": [8, 10, 8, 14], "radius": 12, "background": "@pill", "border": 1, "border_color": "@line", "shadow": "lg", "font_size": 13, "line_height": 1.45 },
+            "children": [
+              { "type": "icon", "props": { "name": "info", "size": 15, "color": "@text_muted" } },
+              { "type": "text", "props": { "text": "{{ .data.store_view.note }}" }, "style": { "shrink": 1, "min_width": 0 } },
+              { "if": ".data.store_view.again", "type": "Pill", "id": "store-note-retry", "props": { "text": "Try again", "do": "store.retry" } },
+              { "type": "IconButton", "id": "store-note-close", "props": { "icon": "x", "tooltip": "Dismiss", "do": "store.note.close" } }
+            ]
+          }]
         }
       ]
     },

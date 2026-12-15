@@ -6,7 +6,7 @@ turns what came into rows this app's `StoreView` component draws (core-settings.
 the way back and what was typed, and does the three things a page may ask for: open another one, send something to the
 store, open an https link. Closed, it is suspended: no process, no memory, nothing on `.data`.
 
-`.data.store_view` {open, busy, back, title, at, text, why, note}, `.data.store_screen` (the rows), `.data.store_pics`
+`.data.store_view` {open, busy, back, title, at, text, why, note, again, list}, `.data.store_screen` (the rows), `.data.store_pics`
 {name: file}, `.data.store_now` {fields: {id: text}, sending}. */
 
 use std::cell::RefCell;
@@ -151,7 +151,7 @@ fn helper(line: &str) {
 fn trouble(why: &str, text: &str) {
     let shown = st(|s| s.here.is_some() && s.view["text"].is_null());
     let whole = !shown || matches!(why, "refused" | "not_connected");
-    show(if whole { json!({ "busy": false, "note": null, "why": why, "text": text }) } else { json!({ "busy": false, "note": text }) });
+    show(if whole { json!({ "busy": false, "note": null, "why": why, "text": text }) } else { json!({ "busy": false, "note": text, "again": why != "said" }) });
 }
 
 fn heard(v: Value) {
@@ -204,7 +204,7 @@ fn take(v: Value) {
             return show(json!({ "busy": false, "why": code, "text": text }));
         }
         if why == Why::Again && code != "refused" && code != "not_connected" {
-            return show(json!({ "busy": false, "note": format!("{text} This is what the store sent before.") }));
+            return show(json!({ "busy": false, "note": format!("{text} This is what the store sent before."), "again": true }));
         }
         return trouble(code, text);
     }
@@ -334,6 +334,7 @@ fn init() {
         Some(here) => ask(Why::Again, here, json!({})),
         None => start(),
     });
+    ab::action_lite("store.note.close", |_| show(json!({ "note": null })));
     ab::action_lite("store.back", |_| match st(|s| s.trail.last().cloned()) {
         Some(p) => ask(Why::Back, p, json!({})),
         None => close(),

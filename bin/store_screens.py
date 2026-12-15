@@ -549,6 +549,8 @@ class Screen:
         loose = inside in ("row", "loose")
         to = "loose" if loose or any(self.read(k)[0] == "spacer" for k in kids) else "row"
         size = {"shrink": 1, "max_width": "100%"} if loose else fill(inside)
+        if sum(self.read(k)[0] == "button" for k in kids) > 1 and p.get("gap") == 1:
+            p = {**p, "gap": 2}  # buttons keep the same distance everywhere
         return self.box(p, kids, width * 0.6, {"direction": "row", "align": "center", "wrap": True, **size}, gap=2, to=to)
 
     def grid(self, p, kids, _node, inside, width):
