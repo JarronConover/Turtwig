@@ -422,7 +422,7 @@
                   "type": "row", "style": { "gap": 6, "align": "center" },
                   "children": [
                     { "type": "text", "props": { "text": "{{ .a.name }}" }, "style": { "font_size": 13, "font_weight": "semibold" } },
-                    { "type": "text", "props": { "text": "{{ [.a.version, (if .a.signed_in == true then \"signed in\" elif .a.signed_in == false then \"not signed in\" else null end)] | map(select(. != null)) | join(\" · \") }}" }, "style": { "font_size": 12, "color": "@text_faint", "shrink": 0 } }
+                    { "type": "text", "props": { "text": "{{ [.a.version, (if .a.signed_in then \"signed in\" else null end)] | map(select(. != null)) | join(\" · \") }}" }, "style": { "font_size": 12, "color": "@text_faint", "shrink": 0 } }
                   ]
                 },
                 { "type": "text", "props": { "text": "{{ .a.command | join(\" \") }}" }, "style": { "font_size": 11.5, "color": "@text_faint", "font_family": "@font_mono", "truncate": true } },
