@@ -8453,7 +8453,6 @@ def start_install_check(box, c):
 
 # ---------------------------------------------------------------- connecting to the store, and the live link
 
-STORE_PROD = "https://abox.redo.builders"
 STORE_NAME = "ade"
 CONNECT_CODE_RE = re.compile(r"^abxc_[A-Za-z0-9_-]{20,128}$")
 USER_CODE_RE = re.compile(r"^[A-Za-z]{4}-?[A-Za-z]{4}$")
@@ -8589,6 +8588,17 @@ def rotate_token(box, origin):
     return cur.get("token") if (cur.get("url") or "").rstrip("/") == origin else None
 
 
+def settings_store(box):
+    """`store.url`, the store to connect to when none is connected: the person's own, else as this a.box ships."""
+    url = owner_setting(box, "url")
+    if url is None:
+        import abxcfg  # noqa: PLC0415
+        url = (abxcfg.app_defaults(layers=abxcfg.box_layers(box.settings)).get("store") or {}).get("url")
+    if not url:
+        raise Refused("Set store.url to your store's address")
+    return url
+
+
 def cmd_connect(box, args):
     """Connect this box to a store; prints one JSON line per step ({confirm}, {device}, {connected} or {error})."""
     def out(obj):
@@ -8616,7 +8626,7 @@ def cmd_connect(box, args):
                 raise Refused(connect_error(st, r))
             out(finish_connect(box, origin, r))
             return 0
-        origin = store_origin(args.store or current_store(box).get("url") or STORE_PROD)
+        origin = store_origin(args.store or current_store(box).get("url") or settings_store(box))
         if args.code:
             code = re.sub(r"[\s-]", "", args.code).upper()
             if not USER_CODE_RE.match(code):
@@ -9343,7 +9353,7 @@ def main():
     p.add_argument("--link", help="an abox://store/connect link (prints {confirm} first; --yes connects)")
     p.add_argument("--yes", action="store_true")
     p.add_argument("--code", help="the code the store page shows (ABCD-EFGH)")
-    p.add_argument("--store", help=f"store origin for --code and the device code (default: the current one, else {STORE_PROD})")
+    p.add_argument("--store", help="store origin for --code and the device code (default: the connected one, else settings `store.url`)")
     sub.add_parser("disconnect", help="forget this box's store token (store.json)")
     sub.add_parser("listen", help="hold the store's live stream open and claim work the moment it arrives").add_argument(
         "--no-keepalive", action="store_true", help="keep running without a.box refreshing store-checkouts/link-keepalive")

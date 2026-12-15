@@ -24,7 +24,7 @@ ALLOWED = {
     "rust/app/old-defaults.json": None,
     "rust/app/src/first_start.rs": ["`tj/…`", 'json!("tj/")'],
     # Where core comes from, and the repo forks came from before it had its own.
-    "bin/store-checkout": ['STORE_PROD = "https://abox.redo.builders"', "git@gitlab.com:redo/redoapp/internal/ade/core.git"],
+    "bin/store-checkout": ["git@gitlab.com:redo/redoapp/internal/ade/core.git"],
     "bin/corelib.py": ["https://gitlab.com/redo/redoapp/internal/ade/core.git"],
     "bin/store_core.py": ['PROJECT = "redo/redoapp/internal/ade/core"'],
     "bin/core_move.py": ["tj15/a"],
