@@ -555,7 +555,7 @@ mod tests {
     here. If you only moved things, something got lost: `cargo test -- --ignored classic_is_the_old_a_box` says what. */
     #[test]
     fn core_and_classic_are_together_what_they_were() {
-        const PINNED: u64 = 0xa34d5e05af694200;
+        const PINNED: u64 = 0xacc7925fd0300aba;
         let now = canonical(&classic()).bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
         assert_eq!(now, PINNED, "core + abox-classic changed. Meant to change a default? Set PINNED to {now:#x}. Only moved one? Something was lost.");
     }

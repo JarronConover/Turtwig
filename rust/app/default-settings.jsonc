@@ -395,7 +395,7 @@
             { "type": "text", "props": { "text": "{{ if .connected_agent.designer then \"Change the agent\" else \"Connect an agent\" end }}" }, "style": { "font_size": 15, "font_weight": "semibold" } },
             {
               "type": "text",
-              "props": { "text": "{{ if .connected_agent.designer then .connected_agent.designer.name + \" is connected.\" else \"The designer needs an agent to work with. Pick the one you use; nothing runs until you do.\" end }} The store uses the same one." },
+              "props": { "text": "{{ if .connected_agent.designer then .connected_agent.designer.name + \" is connected.\" else \"The designer needs an agent to work with. Pick the one you use; nothing runs until you do.\" end }}{{ if .connected_agent.designer.slot_override then \" The store has a choice of its own.\" else \" The store uses the same one.\" end }}" },
               "style": { "font_size": 12.5, "color": "@text_muted" }
             }
           ]
