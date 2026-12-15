@@ -1,7 +1,9 @@
 // The UI context is one large json! literal.
 #![recursion_limit = "256"]
 
+mod agent;
 mod behavior;
+mod codex;
 mod completions;
 mod designer;
 mod diff;

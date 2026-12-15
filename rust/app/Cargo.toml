@@ -30,6 +30,7 @@ smallvec = "1"
 resvg = "0.46"
 notify = "6"
 flume = "0.11"
+libc = "0.2"
 jaq-core = "3.1"
 jaq-std = "3.0"
 jaq-json = { version = "2.0", features = ["serde"] }
