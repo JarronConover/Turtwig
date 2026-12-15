@@ -363,6 +363,11 @@ pub fn write_reference() {
     for (c, d) in crate::script::CALLS {
         md.push_str(&format!("| `{c}` | {d} |\n"));
     }
+    md.push_str("\n## Script performance\n\nA script that calls `ab::lean()` in `init` gets `Value::Null` for every handler's ctx and reads parts with `ab::ctx(\"state.x\")`; `ab::action_lite` / `ab::on_lite` do the same per handler. Deliveries then never copy the whole context (megabytes in a busy box) into wasm. `ab::on` events reach only scripts that listen. `ab::light_state(\"myapp_\")` declares state keys only templates read, so writing one (typing into a field bound to it) lays it over the context instead of rebuilding it. `script.suspend` frees a hidden app's memory; its next action, or `script.resume`, starts it again.\n");
+    md.push_str("\n## Capabilities\n\nWhat this core can do, in the store's `requires.coreCapabilities` vocabulary (inspect.json `capabilities`). A listing requires these names, never another listing.\n\n| capability | means |\n| --- | --- |\n");
+    for (c, d) in crate::ui::inspect::CAPABILITIES {
+        md.push_str(&format!("| `{c}` | {d} |\n"));
+    }
     md.push_str("\n## Theme tokens in the defaults\n\n");
     if let Some(Value::Object(t)) = defaults.get("theme") {
         for (k, v) in t {

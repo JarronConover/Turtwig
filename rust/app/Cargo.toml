@@ -23,7 +23,7 @@ base64 = "0.22"
 flate2 = "1"
 chrono = "0.4"
 imagesize = "0.13"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 smallvec = "1"
 resvg = "0.46"
 notify = "6"

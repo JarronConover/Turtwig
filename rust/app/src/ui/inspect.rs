@@ -285,6 +285,7 @@ impl Workspace {
             "ui": crate::ui::drive::inspect(self, window, cx),
             "layout": layout.into_iter().map(|(k, b)| json!({"id": k, "x": b[0], "y": b[1], "w": b[2], "h": b[3]})).collect::<Vec<_>>(),
             "scripts": self.scripts_json(),
+            "capabilities": capabilities(),
         })
     }
 
@@ -400,4 +401,28 @@ fn window_number() -> Option<i64> {
 /** Unix seconds; agents compare it with `at` in inspect.json. */
 fn chrono_like_now() -> String {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0).to_string()
+}
+
+/** What this core can do, in the store's `requires.coreCapabilities` vocabulary: a listing requires these names,
+never another listing. A box reports them in `report_box`. Names are never renamed or dropped without keeping
+the old one too. */
+pub const CAPABILITIES: &[(&str, &str)] = &[
+    ("context:overlay", "state and script data are laid over the context: a write rebuilds only its own map"),
+    ("context:light_state", "state keys declared light (`ab::light_state`, settings `perf.light_state_prefixes`) skip context rebuilds"),
+    ("script:listen", "`ab::on` events reach only the scripts that listen"),
+    ("script:lite", "`ab::lean`, `ab::action_lite`, `ab::on_lite`: deliveries that never parse the whole context"),
+    ("script:suspend", "`script.suspend` / `script.resume`: a script's memory freed and given back"),
+    ("node:events", "`on.link` on markdown, `on.reach_start` on virtual lists, `on.focus`/`on.blur` on inputs, input `props.change_ms`"),
+    ("node:image_http", "`image` nodes load http(s) `src`"),
+    ("node:resize_collapse", "`resize_handle` `props.collapse`"),
+    ("ui:focus", "`ui.focus {id, select?}` on inputs, textareas and focusable nodes, `start*end` ids"),
+    ("ui:mods", "`.event.mods` on clicks, `.app.mods` with `held`, `ui.click {mods}`, `menu_on: click` menus via ui.click"),
+    ("theme:light", "`theme.light` token overrides while the appearance is light; `.app.appearance`"),
+    ("notify:actions", "`notify {text, title?, kind?, actions?}` and `notify.dismiss`"),
+    ("perf:frame_hist", "inspect `perf.frame_hist`, `frame_ms_sum`, `slow_log`"),
+];
+
+/** The names in `CAPABILITIES`. */
+pub(crate) fn capabilities() -> Vec<&'static str> {
+    CAPABILITIES.iter().map(|(n, _)| *n).collect()
 }
