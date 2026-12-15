@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["protocol", "daemon", "app", "script-sdk", "ext-api", "exts"]
+members = ["protocol", "daemon", "app", "script-sdk", "ext-api", "exts", "ext/*"]
 
 [workspace.package]
 edition = "2021"
