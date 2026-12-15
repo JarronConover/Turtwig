@@ -9,6 +9,9 @@ connected, and ask for one until then. Only this script reads and writes that ch
                                                  designer differ from Claude Code's)
   agent connected --slot designer|store --json   {kind, name, command, slot_override}; exit 3 and
                                                  {"error": "no_agent", "message": "Connect an agent"} when there is none
+  agent check --slot store --json                whether the store's agent works and can answer on its website, limited to the
+                                                 store's tools: {kind, name, works, checkedAt, turns, why}, or null without one.
+                                                 A new version is tried first, for a few seconds and without a model
   agent connect KIND [--slot S]                  connect Claude Code (claude) or Codex (codex), where it is installed
   agent connect --command 'CMD' [--name N] [--slot S]   or any command, once it answers --version
                                                  (--check: only see that it answers, and write nothing)
@@ -270,6 +273,16 @@ def disconnect(slot=None):
     return bool(gone)
 
 
+def check():
+    """What store-checkout found out about the store's agent; it also sends this to the store."""
+    here = Path(__file__).resolve().parent
+    r = subprocess.run([sys.executable, str(here / "store-checkout"), "--repo", str(here.parent), "designer-agent"], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    try:
+        return json.loads(r.stdout.splitlines()[-1])
+    except (ValueError, IndexError):
+        raise Problem("failed", "The agent couldn't be checked") from None
+
+
 def keep():
     """A box from before agents were connected ran Claude Code by itself. If it was used, and the program is still here,
     that agent is now the connected one. Never replaces a choice, and a box with no sign of use is asked instead."""
@@ -297,9 +310,11 @@ def keep():
 def main(argv):
     p = argparse.ArgumentParser(prog="agent", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="do", required=True)
-    for name in ("find", "connected", "connect", "disconnect", "keep"):
+    for name in ("find", "connected", "check", "connect", "disconnect", "keep"):
         s = sub.add_parser(name)
         s.add_argument("--json", action="store_true")
+        if name == "check":
+            s.add_argument("--slot", choices=["store"], required=True)
         if name in ("connected", "connect", "disconnect"):
             s.add_argument("--slot", choices=list(SLOTS), required=name == "connected")
         if name == "connect":
@@ -320,6 +335,9 @@ def main(argv):
             if not out:
                 raise NO_AGENT
             line = said(out)
+        elif a.do == "check":
+            out = check()
+            line = "Connect an agent" if not out else f"{out['name']} can answer on the store's website" if out["turns"] and out["works"] is not False else out["why"]
         elif a.do == "connect":
             out = connect(a.kind, a.command, a.name, a.slot, a.check)
             line = f"{said(out)} answers" if a.check else f"Connected {said(out)}"
