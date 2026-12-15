@@ -3995,6 +3995,17 @@ class PackageFilesTests(CombinedCase):
         row = sc.index_row({"kind": "settings_patch", "entries": [{"id": f"e{i}"} for i in range(250)] + [{"id": "n" * 500}]}, "/x")
         self.assertEqual((len(row["parts"]), row["more_parts_in_the_file"]), (200, 51))
 
+    def test_a_script_named_and_rewritten_is_refused(self):
+        """review 6a P3: both went to one file, and the later one won"""
+        mine = {"kind": "script", "name": "big.rs", "source": "// changed"}
+        for both in (("piece:1", mine), (mine, "script:big.rs")):
+            run, p, prompts = self.planned(self.big(), self.item(*both), self.item(mine))
+            self.assertIn("it brings script:big.rs of sticky more than once", prompts[1])
+            self.assertEqual(p["items"][0]["pieces"], [mine])
+            shutil.rmtree(run.dir)
+        run, p, prompts = self.planned(self.big(), self.item("piece:1", "script:big.rs"))  # named twice is one piece
+        self.assertEqual(p["items"][0]["pieces"], [self.pieces[0]])
+
     def test_a_planted_link_is_not_written_through(self):
         run = sc.Run(self.box, self.big(), report=False)
         (self.tmp / "elsewhere").mkdir()

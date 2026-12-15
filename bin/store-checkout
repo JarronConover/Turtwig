@@ -2614,6 +2614,10 @@ def settle_plan(run, p, core=None, last=False):
         if unknown:
             wrong.append(f"{', '.join(json.dumps(x[:80]) for x in unknown[:5])}{f' and {len(unknown) - 5} more' if len(unknown) > 5 else ''} "
                          f"{'names' if len(unknown) == 1 else 'name'} no piece of {src.get('slug')}")
+        mine, theirs = (collections.Counter(r for p in ps if isinstance(p, dict) and p.get("kind") == "script" for r in piece_refs([p])) for ps in (named, listed))
+        twice = [r for r, n in mine.items() if n > max(1, theirs[r])]
+        if twice:
+            wrong.append(f"it brings {some(twice, 5)} of {src.get('slug')} more than once: name it, or write out what you changed, not both")
         lost = unaccounted(listed, named, it.get("dropped")) if (src.get("install") or {}).get("pieces") and (named or not note) else []
         if lost and not last:
             wrong.append(f"it says nothing of {some(lost, 60)} of {src.get('slug')}; what doesn't go in has to be named in `dropped`")
