@@ -95,13 +95,14 @@ impl Remote {
         let pending: Pending = Arc::default();
         let errors: ErrLines = Arc::default();
         let mirrors = Mirrors::new();
+        let acks = out_tx.clone();
         let remote = Remote { out: out_tx, pending: pending.clone(), next_id: Arc::new(AtomicU64::new(1)), errors: errors.clone(), mirrors: mirrors.clone() };
         let flag = alive.clone();
         std::thread::spawn(move || loop {
             if !flag.load(Ordering::Relaxed) {
                 break;
             }
-            let err = session(&spec, &path, &out_rx, &mirrors, &in_tx, &pending, &flag, &errors);
+            let err = session(&spec, &path, &out_rx, &acks, &mirrors, &in_tx, &pending, &flag, &errors);
             // Release lock BEFORE notifying waiters (deadlock-free I/O rule).
             let drained: Vec<_> = lock_or_recover(&pending).drain().collect();
             for (_, waiter) in drained {
@@ -199,6 +200,7 @@ fn session(
     spec: &crate::behavior::HostSpec,
     path: &str,
     out_rx: &flume::Receiver<String>,
+    acks: &flume::Sender<String>,
     mirrors: &Mirrors,
     in_tx: &flume::Sender<Incoming>,
     pending: &Pending,
@@ -321,7 +323,12 @@ fn session(
             Ok(0) => break anyhow!("connection closed"),
             Ok(n) => {
                 count_traffic(&spec.ssh_host, &line, n);
-                match serde_json::from_str::<ServerMessage>(&line) {
+                let msg = serde_json::from_str::<ServerMessage>(&line);
+                if let Ok(ServerMessage::Event(Event::HostExecOffer { req_id })) = &msg {
+                    // From this thread, not the UI's: the daemon asks another app when this one is slow to answer.
+                    let _ = acks.send(encode(&Request { id: 0, call: Call::HostExecAck { req_id: req_id.clone() } }));
+                }
+                match msg {
                     Ok(m) if !answered => {
                         answered = true;
                         let _ = in_tx.send(Incoming::Connected);
