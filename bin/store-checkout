@@ -48,6 +48,7 @@ never). A run's files live in `<settings dir>/../store-checkouts/<short id>/`.
 """
 import argparse
 import base64
+import collections
 import copy
 import difflib
 import fcntl
@@ -3745,10 +3746,18 @@ def settings_pieces(old_text, new_text, dropped, personal=False):
     except ValueError as e:
         raise Refused(f"settings.jsonc does not parse ({e})") from e
     pieces = []
-    old_patch = {entry_id(e) or json.dumps(e, sort_keys=True): e for e in old.get("patch") or [] if isinstance(e, dict)}
-    entries = [e for e in new.get("patch") or [] if isinstance(e, dict)
-               and old_patch.get(entry_id(e) or json.dumps(e, sort_keys=True)) != e]
-    gone = set(old_patch) - {entry_id(e) or json.dumps(e, sort_keys=True) for e in new.get("patch") or [] if isinstance(e, dict)}
+    def key(e):
+        return json.dumps(e, sort_keys=True)
+    old_entries = [e for e in old.get("patch") or [] if isinstance(e, dict)]
+    left = collections.Counter(key(e) for e in old_entries)  # entries may share an id (several `set`s on one node)
+    entries = []
+    for e in (e for e in new.get("patch") or [] if isinstance(e, dict)):
+        if left[key(e)] > 0:
+            left[key(e)] -= 1
+        else:
+            entries.append(e)
+    new_ids = {entry_id(e) or key(e) for e in new.get("patch") or [] if isinstance(e, dict)}
+    gone = {entry_id(e) or key(e) for e in old_entries} - new_ids
     if gone:
         dropped.append({"what": f"{len(gone)} removed patch entr{'y' if len(gone) == 1 else 'ies'}", "why": "a listing only adds to a box's settings"})
     if entries:
@@ -3846,6 +3855,95 @@ def package_changes(box, src, base, pub):
     stat = git(src["repo"], "diff", "--stat", base, *([] if src.get("dir") else [src["tip"]]), "--")[1]
     return {"pieces": pieces, "dropped": dropped, "engineFiles": engine_files, "sidePaths": sorted(side_paths),
             "commits": [s for s, _ in engine], "unpushed": unpushed, "remote": remote, "diff": diff, "diffStat": stat[-3000:]}
+
+
+AGENT_NAME_RE = re.compile(r"^(claude|gemini|codex|copilot|cursor|devin|openai|chatgpt|anthropic)"
+                           r"( (code|agent|ai|cli|bot|assistant|opus|sonnet|haiku|fable|pro|flash|\d)\b.*)?$"
+                           r"|\[bot\]$|-bot$|^(dependabot|renovate|github-actions)\b", re.I)
+AGENT_EMAIL_RE = re.compile(r"anthropic\.com$|openai\.com$|cursor\.(com|sh)$|^cursoragent@|\[bot\]|-bot@|dependabot|renovate"
+                            r"|github-actions|copilot|devin-ai|cognition", re.I)
+COAUTHOR_RE = re.compile(r"^\s*co-authored-by:\s*(.+?)\s*<([^>]*)>\s*$", re.I | re.M)
+
+
+def is_agent(name, email=""):
+    """Agents are never credited (design.md "Who counts"); names alone only when they are an agent's name, so a person
+    called Claude or Devin still counts."""
+    return bool(AGENT_NAME_RE.search((name or "").strip()) or AGENT_EMAIL_RE.search((email or "").strip()))
+
+
+def contributors(repo, base, tip, paths):
+    """People who made `base..tip` (limited to `paths`), for publish-contract §5: commit authors and Co-authored-by
+    trailers, agents dropped; an agent's commit credits its human committer instead (the store adds the publisher)."""
+    if not base or not tip or base == tip:
+        return []
+    code, out = git(repo, "log", "--no-merges", "--format=%x1e%an%x00%ae%x00%cn%x00%ce%x00%B", f"{base}..{tip}", "--",
+                    *(paths or ["."]))
+    if code:
+        return []
+    people = {}
+
+    def add(name, email, role):
+        name, email = clean_text(name, 120), (email or "").strip().lower()
+        if not name or is_agent(name, email):
+            return False
+        p = people.setdefault(email or name.lower(), {"name": name, **({"email": email} if email else {}), "role": role, "commits": 0})
+        p["commits"] += 1
+        if role == "author":
+            p["role"] = "author"
+        return True
+
+    for rec in out.split("\x1e")[1:]:
+        parts = rec.split("\x00", 4)
+        if len(parts) < 5:
+            continue
+        an, ae, cn, ce, body = parts
+        if not add(an, ae, "author"):
+            add(cn, ce, "author")  # an agent wrote it: the human who committed it gets the credit
+        for name, email in COAUTHOR_RE.findall(body):
+            if (email or "").strip().lower() != (ae or "").strip().lower():
+                add(name, email, "co-author")
+    return sorted(people.values(), key=lambda p: (p["role"] != "author", -p["commits"], p["name"].lower()))[:50]
+
+
+def fork_point(box, src):
+    """(listing item, branch tip) of a store checkout this source was branched from, else (None, None): a feature
+    built on someone's listing is a fork of it, and only the commits after that tip are this publisher's."""
+    for f in box.runs.glob("*/status.json"):
+        s = read_json_file(f) or {}
+        br, items = s.get("branch"), [i for i in s.get("items") or [] if i.get("slug")]
+        if s.get("status") != "adopted" or not br or len(items) != 1 or s.get("partOf"):
+            continue
+        tip = git(src["repo"], "rev-parse", "--verify", "-q", f"{br}^{{commit}}")[1].strip()
+        if SHA_RE.match(tip) and tip != src["tip"] and git(src["repo"], "merge-base", "--is-ancestor", tip, src["tip"])[0] == 0 \
+                and git(src["repo"], "merge-base", "--is-ancestor", tip, box.core_sha())[0] != 0:
+            return items[0], tip
+    return None, None
+
+
+def parse_fork_of(value):
+    """--fork-of: `feature/slug[@rev]` (also fork/, engine_update/) or a repo URL with an optional #branch."""
+    if not value:
+        return None
+    m = re.match(r"^(fork|feature|engine_update)/([a-z0-9][a-z0-9-]*[a-z0-9])(?:@([0-9a-f]{6,64}))?$", value)
+    if m:
+        return {"itemType": m.group(1), "slug": m.group(2), **({"revision": m.group(3)} if m.group(3) else {})}
+    url, _, branch = value.partition("#")
+    return {"repoUrl": safe_url(url), **({"branch": branch} if branch else {})}
+
+
+def credit_line(people, forked=None):
+    """"Made by A and B", or "Forked from X by A; changes by B" (names only, never emails)."""
+    def names(ps, n=3):
+        ns = [p.get("name") for p in ps if p.get("name")]
+        if len(ns) > n:
+            return ", ".join(ns[:n]) + f" and {len(ns) - n} more"
+        return " and ".join([", ".join(ns[:-1]), ns[-1]]) if len(ns) > 1 else (ns[0] if ns else "")
+    mine = names(people)
+    if forked:
+        by = names(forked.get("people") or [])
+        head = f"Forked from {forked.get('title') or forked.get('slug') or forked.get('repoUrl')}" + (f" by {by}" if by else "")
+        return head + (f"; changes by {mine}" if mine else "")
+    return f"Made by {mine}" if mine else ""
 
 
 def piece_text(pieces):
@@ -4048,7 +4146,7 @@ def cmd_publish(box, store, args):
     except OSError:
         die(f"{src['branch']} is already being published (see {pub.dir}/run.log)")
     for f in pub.dir.glob("*.json"):
-        if f.name not in ("status.json",):
+        if f.name not in ("status.json", "check-cache.json"):
             f.unlink(missing_ok=True)
     pub.store_url = store.url or None
     if not store.ok and not args.dry_run:
@@ -4071,6 +4169,18 @@ def cmd_publish(box, store, args):
     pub.save("package.json", {k: pkg[k] for k in ("pieces", "dropped", "engineFiles", "sidePaths", "commits", "remote", "diffStat")}
              | {"requires": requires, "missing": missing, "base": base, "tip": src["tip"], "branch": src["branch"]})
     (pub.dir / "change.diff").write_text(pkg["diff"][:400000])
+    fork_of_title = None
+    try:
+        fork_of, since = parse_fork_of(args.fork_of), base
+    except Refused as e:
+        pub.fail(f"--fork-of: {e}. Nothing was published.")
+    if src.get("kind") != "settings" and not fork_of:
+        item_from, fork_tip = fork_point(box, src)
+        if item_from:
+            fork_of, since = {k: item_from[k] for k in ("itemType", "slug", "revision") if item_from.get(k)}, fork_tip
+            fork_of_title = item_from.get("title")
+    people = [] if src.get("kind") == "settings" else contributors(src["repo"], since, src["tip"], pkg["sidePaths"] + pkg["engineFiles"])
+    pub.save("credits.json", {"contributors": people, "forkOf": fork_of, "since": since})
     pub.budget = Budget.for_run(box, args.budget)
     out = pub.dir / "draft.json"
     pub.set("drafting", "Writing the listing from the code")
@@ -4099,9 +4209,18 @@ def cmd_publish(box, store, args):
         pub.set("drafted", f"Drafted {draft['title']}; not checked or published (--dry-run)")
         print(json.dumps({"listing": {**item, **draft, "install": {"pieces": pkg["pieces"]}}, "dir": str(pub.dir)}, indent=2, ensure_ascii=False))
         return 0
-    wait_turn(box, pub)
-    pub.set("verifying", f"Checking {draft['title']} on core in a test instance")
-    rep = publish_check(box, pub, item, pkg["pieces"], draft["behaviorChecks"], args, written_on=base)
+    check_key = hashlib.sha256(json.dumps([pkg["pieces"], box.core_sha()], sort_keys=True).encode()).hexdigest()
+    cached = pub.load("check-cache.json") or {}
+    if cached.get("key") == check_key and all(Path(s).is_file() for c in cached["report"].get("checks") or [] for s in c.get("screenshots") or []):
+        rep = cached["report"]  # the same pieces already passed on this same core: its checks still hold
+        draft["behaviorChecks"] = cached["behaviorChecks"]
+        pub.log(f"reusing the check that passed on core {box.core_sha()[:12]} for these same pieces")
+    else:
+        wait_turn(box, pub)
+        pub.set("verifying", f"Checking {draft['title']} on core in a test instance")
+        rep = publish_check(box, pub, item, pkg["pieces"], draft["behaviorChecks"], args, written_on=base)
+        if rep.get("verified") and rep.get("status") != "failed":
+            pub.save("check-cache.json", {"key": check_key, "report": rep, "behaviorChecks": draft["behaviorChecks"]})
     checks = rep.get("checks") or []
     if not rep.get("verified") or rep.get("status") == "failed":
         bad = "; ".join(f"{c.get('id')}: {c.get('note')}" for c in checks if not c.get("passed"))[:600]
@@ -4143,7 +4262,8 @@ def cmd_publish(box, store, args):
                "description": draft["description"], **({"kind": draft["kind"], "aisle": draft["aisle"]} if item_type == "feature" else {}),
                "source": {"repoUrl": item["repoUrl"] or origin_url(src) or "local", "branch": item["ref"],
                           **({"commitShas": pkg["commits"][:50]} if pkg["commits"] else {}), "paths": (pkg["sidePaths"] + pkg["engineFiles"])[:100]},
-               "install": install, "mediaIds": media_ids[:20]}
+               "install": install, "mediaIds": media_ids[:20],
+               **({"contributors": people} if people else {}), **({"forkOf": fork_of} if fork_of else {})}
     check = {"coreSha": core, "status": "passed",
              "checks": [{"id": str(c.get("id"))[:80], "passed": bool(c.get("passed")), "note": clean_text(c.get("note"), 2000),
                          **({"mediaId": check_media[c.get("id")]} if c.get("id") in check_media else {})} for c in checks]}
@@ -4171,15 +4291,19 @@ def cmd_publish(box, store, args):
     book[publish_key(src)] = {"itemType": item_type, "slug": slug, "revision": revision, "at": now(), "tip": src["tip"]}
     write_json(box.runs / "published.json", book)
     url = got.get("url") or f"{store.url}/l/{item_type}/{slug}"
+    credits = got.get("credits") or resp.get("credits") or {}
+    line = credit_line(credits.get("people") or people or [{"name": git(src["repo"], "config", "user.name")[1].strip()}],
+                       credits.get("forkedFrom") or ({"title": fork_of_title or fork_of.get("slug") or fork_of.get("repoUrl")} if fork_of else None))
+    credit = f" {line}." if line else ""
     if resp.get("action") == "drafted":  # the store fills the listing out; the person confirms it there once
         confirm = resp.get("confirmUrl") or url
-        pub.set("ready", f"{got.get('title') or draft['title']} passed on core {core[:12]}; confirm it in the store to list it",
-                url=confirm, revision=revision)
+        pub.set("ready", f"{got.get('title') or draft['title']} passed on core {core[:12]}; confirm it in the store to list it.{credit}",
+                url=confirm, revision=revision, credits=line or None)
         print(json.dumps({"drafted": slug, "itemType": item_type, "confirmUrl": confirm, "revision": revision}, indent=2))
         return 0
     verb = ("is in the store" if resp.get("action") != "updated" else
             "is updated in the store" if resp.get("revisionChanged", True) else "was already in the store as is")
-    pub.set("published", f"{draft['title']} {verb}, checked on core {core[:12]}", url=url, revision=revision)
+    pub.set("published", f"{draft['title']} {verb}, checked on core {core[:12]}.{credit}", url=url, revision=revision, credits=line or None)
     print(json.dumps({"published": slug, "itemType": item_type, "url": url, "revision": revision, "action": resp.get("action")}, indent=2))
     return 0
 
@@ -4866,6 +4990,8 @@ def main():
                    help="publish what you tried in a.box's settings dir (default: --settings-dir) since --since")
     p.add_argument("--since", help="with --settings: the history snapshot (file or its ms stamp) to compare with "
                    "(default: the start of your latest design session)")
+    p.add_argument("--fork-of", metavar="TYPE/SLUG[@REV] | REPO_URL[#BRANCH]",
+                   help="credit it as a fork of this listing or repo (default: the store checkout it was branched from)")
     p.add_argument("--publish-now", action="store_true", help="list it at once instead of sending the store a draft to confirm")
     p.add_argument("--title")
     p.add_argument("--slug", help="the listing's slug (default: the one this branch was published as, else from the title)")
