@@ -2653,7 +2653,7 @@ def instance_profile(run):
     only what a build does plus the box's own build, and writes only to the run's scratch folders. Scripts may call the
     internet (`http`), but nothing on this Mac: no local port, and no socket but its own daemon's and tmux's."""
     writes = instance_writes(run)
-    reads = [*checkout_reads(run), BIN, *(r / "rust/target/release" for r in (run.box.repo, DEFAULT_REPO)), target_dir(run) / "release", HOME / "Library/Fonts"]
+    reads = [*checkout_reads(run), BIN, *(r / d for r in (run.box.repo, DEFAULT_REPO) for d in ("bin", "rust")), target_dir(run) / "release", HOME / "Library/Fonts"]
     sockets = " ".join(f"(remote unix-socket {r})" for r in (sb_paths([w]) for w in writes))
     return (f"(version 1)(allow default)(deny network-outbound (remote ip \"localhost:*\") (remote unix-socket))"
             f"(allow network-outbound {sockets} (remote unix-socket (literal \"/private/var/run/mDNSResponder\")))"
