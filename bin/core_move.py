@@ -12,6 +12,8 @@
 --from is the fork's checkout (default: this one). A fork without bin/core is moved from a fresh core checkout:
 `~/dev/abox-core/bin/core move plan --from ~/dev/agent-box`. Chats, transcripts and the daemon's database are never touched.
 """
+import contextlib
+import fcntl
 import os
 import re
 import shutil
@@ -55,7 +57,23 @@ def options(p, common):
 
 def run(args, repo, settings):
     os.environ["GIT_OPTIONAL_LOCKS"] = "0"  # looking at a checkout never writes its index
-    return {"plan": plan, "apply": apply, "try": try_out, "adopt": adopt, "undo": undo}[args.step](args, Path(repo).expanduser().resolve(), settings)
+    repo = Path(repo).expanduser().resolve()
+    if args.step == "plan":  # only looks
+        return plan(args, repo, settings)
+    with one_step(Box(repo, settings).state):
+        return {"apply": apply, "try": try_out, "adopt": adopt, "undo": undo}[args.step](args, repo, settings)
+
+
+@contextlib.contextmanager
+def one_step(state):
+    """One step of a move at a time: two would write the same checkout and state.json."""
+    state.mkdir(parents=True, exist_ok=True)
+    with open(state / "move.lock", "a") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise Refused("busy", "Another step of this move is still running. Try again when it's done.") from None
+        yield
 
 
 # ---------------------------------------------------------------- the fork
