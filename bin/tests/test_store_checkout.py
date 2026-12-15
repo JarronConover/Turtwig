@@ -325,10 +325,11 @@ class ApplyTests(BoxCase):
     def args(self):
         return mock.Mock(budget=[], rounds=3, no_relaunch=True, force=False)
 
-    def result(self, base=None, pending=("pins",), pieces=None, bundle=None):
+    def result(self, base=None, pending=("pins",), pieces=None, bundle=None, checks=None, platform="linux", defs=None):
         return {"baseCoreSha": base or self.base, **({"bundleId": bundle} if bundle else {}),
                 "pieces": pieces if pieces is not None else [{"kind": "script", "name": "sticky.rs", "source": "fn init() {}\n"}],
-                "verified": {"platform": "linux", "checks": [{"id": "compiles", "passed": True}], "pending": list(pending)}}
+                "verified": {"platform": platform, "checks": checks if checks is not None else [{"id": "compiles", "passed": True}],
+                             "pending": list(pending), **({"checkDefs": defs} if defs is not None else {})}}
 
     def last_report(self):
         return [c["body"] for c in self.store.calls if c["body"] and c["body"].get("action") == "report_checkout"][-1]
@@ -402,7 +403,7 @@ class ApplyTests(BoxCase):
         bundle = self.tmp / "r.bundle"
         git(src, "bundle", "create", str(bundle), "store/checkout-x", f"^{self.base}")
         self.store.files[f"/api/box/bundle/{BUNDLE_ID}"] = bundle.read_bytes()
-        run = self.apply_run(self.result(pending=(), bundle=BUNDLE_ID))
+        run = self.apply_run(self.result(pending=(), bundle=BUNDLE_ID, platform="macos", checks=[{"id": "pins", "passed": True}]))
         with mock.patch.object(sc, "build", return_value=(True, "")), mock.patch.object(sc, "smoke", return_value=[]), \
                 mock.patch.object(sc, "cmd_adopt") as adopt:
             sc.cmd_apply(self.box, run, self.args())
@@ -429,6 +430,295 @@ class ApplyTests(BoxCase):
             sc.cmd_apply(self.box, run, self.args())
         adopt.assert_not_called()
         self.assertIn("not built on the core", self.last_report()["report"]["message"])
+
+
+class RemoteCheckTests(ApplyTests):
+    """review 2 H1/L3: the box works out what a remote result still needs; it never takes the runner's word for it."""
+
+    def apply_with(self, result, verify=None):
+        self.store.answers.update({"report_checkout": {"order": {}}, "request_fix": {"status": "queued", "fixRound": 1}})
+        run = self.apply_run(result)
+        seen = {}
+
+        def fake_verify(b, r, p, a):
+            seen["checks"] = p["items"][0]["checks"]
+            return [{"item": "sticky", "id": c["id"], "passed": True, "note": "ok"} for c in p["items"][0]["checks"]], [], []
+        with mock.patch.object(sc, "build", return_value=(True, "")) as build, mock.patch.object(sc, "smoke", return_value=[]), \
+                mock.patch.object(sc, "verify_loop", side_effect=verify or fake_verify), mock.patch.object(sc, "stop_instance"), \
+                mock.patch.object(sc, "cmd_adopt") as adopt:
+            try:
+                sc.cmd_apply(self.box, run, self.args())
+            except SystemExit:
+                pass
+        return run, seen, adopt, build
+
+    def fix_request(self):
+        return next((c["body"] for c in self.store.calls if c["body"] and c["body"].get("action") == "request_fix"), None)
+
+    def test_a_listing_check_the_runner_never_reported_is_run_here(self):
+        run, seen, adopt, _ = self.apply_with(self.result(pending=(), platform="macos"))
+        self.assertEqual([c["id"] for c in seen["checks"]], ["pins"])
+        adopt.assert_called_once()
+
+    def test_a_screenshot_check_passed_off_macos_is_run_again(self):
+        run, seen, adopt, _ = self.apply_with(self.result(pending=(), checks=[{"id": "pins", "passed": True}]))
+        self.assertEqual([c["id"] for c in seen["checks"]], ["pins"])
+        self.assertEqual([c["id"] for c in run.report["checks"]], ["pins"])  # the box's own run, not the runner's claim
+
+    def test_every_check_passed_on_macos_needs_only_the_start_check(self):
+        run, seen, adopt, build = self.apply_with(self.result(pending=(), platform="macos", checks=[{"id": "pins", "passed": True}]))
+        self.assertNotIn("checks", seen)
+        build.assert_called_once()
+        adopt.assert_called_once()
+
+    def test_a_failed_runner_check_is_never_adopted(self):
+        run, seen, adopt, build = self.apply_with(self.result(pending=(), platform="macos", checks=[
+            {"id": "pins", "passed": True}, {"id": "compiles", "passed": False, "note": "E0308"}]))
+        adopt.assert_not_called()
+        build.assert_not_called()
+        fix = self.fix_request()
+        self.assertEqual([(c["id"], c["passed"]) for c in fix["checks"]], [("compiles", False)])
+        self.assertIn("E0308", fix["checks"][0]["note"])
+
+    def test_a_pending_check_nobody_defined_counts_as_failed(self):
+        run, seen, adopt, _ = self.apply_with(self.result(pending=("only-latest",), platform="macos", checks=[{"id": "pins", "passed": True}]))
+        adopt.assert_not_called()
+        self.assertEqual(self.fix_request()["checks"][0]["id"], "only-latest")
+        self.assertIn("No definition", self.fix_request()["checks"][0]["note"])
+
+    def test_listing_definitions_win_and_check_defs_fill_the_rest(self):
+        defs = [{"id": "pins", "title": "Pins", "expect": "Anything at all", "screenshot": False},
+                {"id": "only-latest", "title": "Latest", "setup": "Send two", "expect": "Only the latest shows", "screenshot": True}]
+        run, seen, adopt, _ = self.apply_with(self.result(pending=("pins", "only-latest"), defs=defs))
+        by_id = {c["id"]: c for c in seen["checks"]}
+        self.assertEqual(by_id["pins"]["expect"], "The bar pins the prompt")
+        self.assertTrue(by_id["pins"]["screenshot"])
+        self.assertEqual(by_id["only-latest"]["expect"], "Only the latest shows")
+        adopt.assert_called_once()
+
+    def test_a_malformed_check_id_is_refused(self):
+        run, seen, adopt, build = self.apply_with(self.result(pending=("../../x",)))
+        adopt.assert_not_called()
+        build.assert_not_called()
+        self.assertIsNone(self.fix_request())
+        self.assertEqual(self.last_report()["status"], "failed")
+        self.assertIn("check this box refuses", self.last_report()["report"]["message"])
+
+    def test_nothing_proven_is_refused(self):
+        self.store.answers["report_checkout"] = {"order": {}}
+        order = self.order(via="apply")
+        order["items"][0]["install"]["behaviorChecks"] = []
+        run = sc.Run(self.box, order, sc.Store(self.box))
+        run.save("apply.json", {"order": order, "result": self.result(pending=(), checks=[]), "runner": {"name": "R"}})
+        with mock.patch.object(sc, "stop_instance"), mock.patch.object(sc, "cmd_adopt") as adopt, self.assertRaises(SystemExit):
+            sc.cmd_apply(self.box, run, self.args())
+        adopt.assert_not_called()
+        self.assertIn("nothing proves it works", self.last_report()["report"]["message"])
+
+    def test_the_apply_claim_is_kept_while_the_box_checks(self):
+        """review 2 M1: a long build or check keeps re-reporting `verifying`, so the store never lets go of the claim."""
+        def slow_verify(b, r, p, a):
+            import time
+            time.sleep(0.5)
+            return [{"item": "sticky", "id": "pins", "passed": True, "note": "ok"}], [], []
+        with mock.patch.object(sc, "LEASE_BEAT", 0.1):
+            run, seen, adopt, _ = self.apply_with(self.result(), verify=slow_verify)
+        beats = [c["body"] for c in self.store.calls if c["body"] and c["body"].get("action") == "report_checkout"
+                 and c["body"]["status"] == "verifying"]
+        self.assertGreaterEqual(len(beats), 3)
+        adopt.assert_called_once()
+
+
+class RuleTests(unittest.TestCase):
+    """review 2 M6/L3: the box refuses exactly what the store refuses (runner-contract.md "Review 2 changes")."""
+
+    def test_settings_denylist_matches_the_review_table(self):
+        refused = {"setup": {"command": "x"}, "app": {"theme_command": "x"}, "daemon": {"agents": {}}, "state": {"a": 1},
+                   "connection": {"ssh_options": "-o ProxyCommand=x"}, "settings_agent": {"command": "x"},
+                   "local": {"daemon": "x"}, "hosts": {"m": {}}, "designer": {"claude": "x"}, "store": {}, "patch": [],
+                   "scripts": {}, "keys": [], "commands": []}
+        for k, v in refused.items():
+            with self.subTest(key=k):
+                self.assertTrue(sc.refused_settings({k: v}))
+                with self.assertRaises(sc.Refused):
+                    sc.check_piece({"kind": "settings_merge", "value": {k: v}})
+        self.assertEqual(sc.refused_settings({"app": {"auto_update": False, "restart_command": "x", "theme": "dark"}}),
+                         ["app.auto_update", "app.restart_command"])
+        for ok in ({"app": {"theme": "dark"}}, {"designer": {"model": "x"}}, {"window": {"x": 1}}, {"setup": {"done": True}}):
+            self.assertEqual(sc.refused_settings(ok), [])
+
+    def test_script_names_follow_the_store(self):
+        for name in ("sticky.rs", "sticky.v2.rs", "_x.rs", "a-b_c.rs", "a" * 117 + ".rs"):
+            self.assertEqual(sc.safe_script(name), name)
+        for name in ("-x.rs", ".x.rs", "..rs", "../x.rs", "x.txt", "a b.rs", "a" * 118 + ".rs", "x/y.rs"):
+            with self.subTest(name=name), self.assertRaises(sc.Refused):
+                sc.safe_script(name)
+
+    def test_check_ids(self):
+        self.assertEqual(sc.safe_check_id("pins-after_scroll2"), "pins-after_scroll2")
+        for bad in ("Pins", "-x", "a b", "../x", "x" * 81, None, 3):
+            with self.subTest(bad=bad), self.assertRaises(sc.Refused):
+                sc.safe_check_id(bad)
+        self.assertEqual([c["id"] for c in sc.plan_checks([{"id": "Pins After Scroll", "expect": "x"}, {"id": "pins-after-scroll", "expect": "y"},
+                                                           {"id": "ok", "expect": ""}, {"id": "../..", "expect": "z"}])],
+                         ["pins-after-scroll"])
+        self.assertEqual(sc.result_checks([{"id": "../x", "passed": True}, {"id": "ok", "passed": True}]), [{"id": "ok", "passed": True}])
+
+    def test_the_store_contract_lists_the_same_rules(self):
+        f = Path(os.environ.get("ABOX_STORE_CONTRACT") or Path.home() / "dev/redotech-internal-tools-worktrees/abox-store-runners/packages/abox-store-contract/src/index.ts")
+        text = f.read_text() if f.exists() else ""
+        if "REFUSED_SETTINGS_KEYS" not in text:
+            self.skipTest("the store contract does not export the shared rules yet (runner-contract.md Review 2 changes)")
+        import re
+        def array(name):
+            m = re.search(name + r"\s*=\s*\[(.*?)\]", text, re.S)
+            return [x for x in re.findall(r"'([^']*)'", m.group(1))] if m else None
+        self.assertEqual(sorted(array("REFUSED_SETTINGS_KEYS")), sorted(sc.REFUSED_SETTINGS_KEYS))
+        self.assertEqual(sorted(array("REFUSED_SETTINGS_PATHS")), sorted(".".join(p) for p in sc.REFUSED_SETTINGS_PATHS))
+        self.assertIn("[A-Za-z0-9_][A-Za-z0-9_.-]*\\.rs$", text)
+
+
+class SandboxTests(BoxCase):
+    """review 2 H2: what the box builds of a remote result runs sandboxed, without credentials, and can't push."""
+
+    def test_the_build_runs_cargo_in_the_build_sandbox_without_credentials(self):
+        fake = self.tmp / "sandbox-exec"
+        fake.write_text("")
+        run = sc.Run(self.box, self.order(), None)
+        sc.make_worktree(run, [])
+        self.addCleanup(lambda: subprocess.run(["git", "-C", str(self.repo), "worktree", "remove", "--force", str(run.worktree)], capture_output=True))
+        (run.worktree / "rust/app/lib.rs").write_text("// changed\n")  # an engine change: a real build
+        with mock.patch.object(sc, "SANDBOX_EXEC", fake), mock.patch.object(sc, "sh", return_value=(0, "")) as sh, \
+                mock.patch.dict(os.environ, {"ABOX_RUNNER_TOKEN": "abr_x", "GITLAB_TOKEN": "glpat", "SSH_AUTH_SOCK": "/s", "ABOX_CARGO_WRAP": ""}):
+            self.assertEqual(sc.build(run), (True, ""))
+        cmd, env = sh.call_args_list[-1][0][0], sh.call_args_list[-1][1]["env"]
+        self.assertEqual(cmd[:2], [str(fake), "-p"])
+        self.assertEqual(cmd[3:5], ["cargo", "build"])
+        profile = cmd[2]
+        for secret in (self.settings, self.settings.parent / "store-backups", Path.home() / ".ssh"):
+            self.assertIn(json.dumps(str(secret.resolve())), profile)
+        self.assertIn(f'(deny file-write* (subpath {json.dumps(str(self.repo.resolve()))})', profile)
+        self.assertIn(".zshrc", profile)
+        for k in ("ABOX_RUNNER_TOKEN", "GITLAB_TOKEN", "SSH_AUTH_SOCK"):
+            self.assertNotIn(k, env)
+
+    def test_a_build_slot_wrapper_stays_outside_the_sandbox(self):
+        fake = self.tmp / "sandbox-exec"
+        fake.write_text("")
+        run = sc.Run(self.box, self.order(), None)
+        with mock.patch.object(sc, "SANDBOX_EXEC", fake):
+            cmd = sc.jailed(run, ["/w/cargo-slot", "cargo", "build"])
+        self.assertEqual(cmd[0], "/w/cargo-slot")
+        self.assertEqual(cmd[1:3], [str(fake), "-p"])
+        self.assertEqual(cmd[4:], ["cargo", "build"])
+
+    def test_every_remote_of_a_checkout_worktree_cannot_push(self):
+        git(self.repo, "remote", "add", "origin", "https://example.invalid/a.git")
+        git(self.repo, "remote", "add", "mirror", "git@example.invalid:a.git")
+        run = sc.Run(self.box, self.order(), None)
+        sc.make_worktree(run, [])
+        self.addCleanup(lambda: subprocess.run(["git", "-C", str(self.repo), "worktree", "remove", "--force", str(run.worktree)], capture_output=True))
+        for r in ("origin", "mirror"):
+            self.assertEqual(git(run.worktree, "remote", "get-url", "--push", r), "no-push://store-checkout-worktrees-never-push")
+            self.assertNotIn("no-push", git(self.repo, "remote", "get-url", "--push", r))  # the box's own checkout is as it was
+
+    def test_check_agents_never_get_the_real_settings_dir(self):
+        run = sc.Run(self.box, self.order(), None)
+        run.check_only, run.budget = True, sc.Budget.for_run(self.box)
+        sc.Run.sargs = lambda self: ""
+        plan_ = {"summary": "s", "items": [{"slug": "sticky", "checks": [{"id": "pins", "expect": "x", "screenshot": False}]}]}
+        dirs = []
+        with mock.patch.object(sc, "claude", side_effect=lambda *a, **k: dirs.extend(k.get("add_dirs") or []) or (0, "")), \
+                mock.patch.object(sc, "stop_instance"), mock.patch.object(sc, "clip_start"), mock.patch.object(sc, "settings_hash", return_value=""), \
+                self.assertRaises(sc.ChecksFailed):
+            sc.verify_loop(self.box, run, plan_, mock.Mock(rounds=1, agent_timeout=10))
+        self.assertTrue(dirs)
+        for d in dirs:
+            self.assertFalse(Path(d).resolve() == self.settings.resolve() or self.settings.resolve() in Path(d).resolve().parents, d)
+
+
+class LeaseTests(BoxCase):
+    def test_a_lost_lease_stops_the_run_mid_pass(self):
+        """review 2 L1: any 409 from `progress` while an agent pass runs stops the run, not only a cancel."""
+        self.store.answers["progress"] = (409, {"error": "This checkout is not being worked on by this runner (it is queued)"})
+        run = sc.Run(self.box, self.order(via="runner"), sc.Store(self.box))
+        run.report["status"] = "adapting"
+        stopped = threading.Event()
+        with mock.patch.object(sc, "LEASE_BEAT", 0.05), \
+                mock.patch.object(sc.Run, "stop_from_beat", side_effect=lambda st, msg: stopped.set() or setattr(run, "stopped", st)):
+            run.keep_lease()
+            self.assertTrue(stopped.wait(5))
+        self.assertEqual(run.stopped, "skipped")
+
+    def test_an_order_being_applied_is_not_started_twice(self):
+        """review 2 M1: a claim that lapsed and came back never starts a second apply on the same run."""
+        run = sc.Run(self.box, self.order(via="apply"), None)
+        run.save("status.json", {"status": "verifying", "pid": os.getpid()})
+        with mock.patch.object(sc, "spawn_run") as spawn:
+            self.assertIsNone(sc.start_apply(self.box, sc.Store(self.box), {"order": self.order(), "result": {}}))
+        spawn.assert_not_called()
+
+
+class FixRoundTests(BoxCase):
+    """review 2 M2: a fix round starts from the runner's last result, not from the listing."""
+
+    def last_round(self):
+        run = sc.Run(self.box, self.order(via="runner"), sc.Store(self.box))
+        plan_ = {"summary": "s", "items": [{"slug": "sticky", "pieces": [{"kind": "script", "name": "sticky.rs", "source": "// listing\n"}],
+                                            "checks": [{"id": "pins", "expect": "x", "screenshot": True}]}]}
+        run.save("plan.json", plan_)
+        sc.make_worktree(run, [])
+        self.addCleanup(lambda: subprocess.run(["git", "-C", str(self.repo), "worktree", "remove", "--force", str(run.worktree)], capture_output=True))
+        (run.worktree / "rust/app/lib.rs").write_text("// adapted last round\n")
+        git(run.worktree, "commit", "-q", "-am", "adapted")
+        tip = git(run.worktree, "rev-parse", "HEAD")
+        (run.dir / "pieces.final.json").write_text(json.dumps([{"kind": "script", "name": "sticky.rs", "source": "// adapted\n", "item": "sticky"}]))
+        run.report.update(baseCommitSha=git(self.repo, "rev-parse", "main"), resultSent=True, bundleId=BUNDLE_ID, status="apply_ready",
+                          verified=True, pendingChecks=["pins"])
+        run.save("report.json", run.report)
+        run.save("status.json", {"status": "apply_ready"})
+        return tip
+
+    def test_a_fix_claim_keeps_the_run_and_reports_to_the_runner_again(self):
+        self.last_round()
+        self.store.answers.update({"undo_requested": {"order": None}, "next_apply": {"order": None}, "progress": {"ok": True, "cancel": False},
+                                   "hello": {"runner": {"id": "r1"}}, "claim": {"order": self.order(), "kind": "fix", "previous": {
+                                       "round": 1, "maxRounds": 2, "message": "m", "result": {"pieces": [{"kind": "script", "name": "sticky.rs", "source": "// adapted\n"}]},
+                                       "failures": [{"id": "pins", "passed": False, "note": "no bar"}, {"id": "Bad Id", "passed": False}]}}})
+        with mock.patch.object(sc, "spawn_run", return_value=1):
+            sc.next_work(self.box, sc.Store(self.box), facts=False)
+        d = self.box.runs / ORDER_ID[:8]
+        self.assertTrue((d / "plan.json").exists())  # not archived
+        self.assertEqual(json.loads((d / "previous-result.json").read_text())["pieces"][0]["source"], "// adapted\n")
+        rep = json.loads((d / "report.json").read_text())
+        self.assertNotIn("resultSent", rep)
+        self.assertEqual(rep["status"], "claimed")
+        self.assertEqual([f["id"] for f in json.loads((d / "order.json").read_text())["fix"]["failures"]], ["pins"])
+        self.assertIn("runner/progress", self.store.ops())
+
+    def test_the_fix_run_adapts_the_last_result(self):
+        tip = self.last_round()
+        self.store.answers.update({"progress": {"ok": True, "cancel": False}})
+        sc.keep_for_fix(self.box, {"id": ORDER_ID})
+        order = self.order(via="runner", fix={"round": 1, "maxRounds": 2, "failures": [{"id": "pins", "passed": False, "note": "no bar"}]})
+        run = sc.Run(self.box, order, sc.Store(self.box))
+        prompts = []
+
+        def adapt(r, name, prompt, **k):
+            prompts.append(prompt)
+            return 0, ""
+        args = mock.Mock(replan=False, budget=[], rounds=1, agent_timeout=10, with_branch=[], force=False)
+        with mock.patch.object(sc, "plan", side_effect=lambda r, force=False: r.load("plan.json")), \
+                mock.patch.object(sc, "apply_commits") as commits, mock.patch.object(sc, "build", return_value=(True, "")), \
+                mock.patch.object(sc, "claude", side_effect=adapt), mock.patch.object(sc, "verify_loop", return_value=([], [], [])), \
+                mock.patch.object(sc, "finish_verified"), mock.patch.object(sc, "hand_off"):
+            sc.cmd_run(self.box, run, args)
+        commits.assert_not_called()
+        self.assertEqual(git(run.worktree, "rev-parse", "HEAD"), tip)
+        self.assertEqual((sc.pieces_dir(run) / "scripts/sticky.rs").read_text(), "// adapted\n")
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("no bar", prompts[0])
+        self.assertIn("your last result as it was", prompts[0])
 
 
 class CheckElsewhereTests(BoxCase):

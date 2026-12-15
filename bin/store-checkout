@@ -726,12 +726,15 @@ def apply_ops(target, ops, label, changes, old_labels=()):
 # ---------------------------------------------------------------- what the store sends, checked before use
 
 SHA_RE = re.compile(r"^[0-9a-f]{7,64}$")
-SCRIPT_RE = re.compile(r"^[A-Za-z0-9_-]+\.rs$")
+# One rule set with the store (abox-store-contract; runner-contract.md "Review 2 changes"): script names, check ids,
+# and the settings a listing may never set (they run commands on their own, reach the store, a host or the daemon).
+SCRIPT_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,116}\.rs$")  # 120 at most
+CHECK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,79}$")
+REFUSED_SETTINGS_KEYS = ("patch", "state", "scripts", "keys", "commands", "store", "daemon", "connection", "settings_agent",
+                         "local", "hosts")
+REFUSED_SETTINGS_PATHS = (("setup", "command"), ("app", "auto_update"), ("designer", "claude"))  # and every app.*_command
 URL_RE = re.compile(r"^(https://[^\s]+|ssh://[^\s]+|git@[\w.-]+:[^\s]+|/[^\s]*)$")
 CONTROL_RE = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")
-# Settings a listing may never set: they run commands, reach the store or the daemon, or set the agents' budget.
-FORBIDDEN_SETTINGS = (("app", "restart_command"), ("app", "auto_update"), ("store",), ("connection",), ("daemon", "repos"))
-USER_LISTS = ("patch", "scripts", "keys", "commands")  # a merge would replace the user's whole list
 
 
 class Refused(ValueError):
@@ -772,17 +775,21 @@ def safe_url(v):
     return v
 
 
-def forbidden_setting(value):
-    """The first forbidden settings path a merge value would set (`app.restart_command`), or None."""
-    for path in FORBIDDEN_SETTINGS:
-        v = value
-        for k in path:
-            if not isinstance(v, dict) or k not in v:
-                break
-            v = v[k]
-        else:
-            return ".".join(path)
-    return None
+def refused_settings(value):
+    """Every settings path a merge value would set that a listing may not (`app.restart_command`, `connection`)."""
+    out = []
+    for k, inner in (value.items() if isinstance(value, dict) else ()):
+        if k in REFUSED_SETTINGS_KEYS:
+            out.append(k)
+        elif isinstance(inner, dict):
+            out += [f"{k}.{kk}" for kk in inner if (k, kk) in REFUSED_SETTINGS_PATHS or (k == "app" and str(kk).endswith("_command"))]
+    return out
+
+
+def safe_check_id(v):
+    if not isinstance(v, str) or not CHECK_ID_RE.match(v):
+        raise Refused(f"{str(v)[:80]!r} is not a check id (lowercase letters, digits, - and _)")
+    return v
 
 
 def check_piece(p):
@@ -817,12 +824,10 @@ def check_piece(p):
         if not isinstance(p.get("value"), dict):
             raise Refused(f"a {kind} piece needs an object value")
         if kind == "settings_merge":
-            bad = forbidden_setting(p["value"])
+            bad = refused_settings(p["value"])
             if bad:
-                raise Refused(f"a listing may not set `{bad}`")
-            lists = [k for k in p["value"] if k in USER_LISTS]
-            if lists:
-                raise Refused(f"a merge would replace your whole `{lists[0]}` list (use settings_patch)")
+                raise Refused(f"a listing may not set {', '.join(f'`{b}`' for b in bad[:5])} (patch entries go in "
+                              "settings_patch, state in state_defaults)")
     else:
         raise Refused(f"unknown piece kind {str(kind)[:40]!r}")
     return p
@@ -1115,35 +1120,43 @@ class Run:
             self.log(f"could not report to the store: {e}")
 
     def keep_lease(self):
-        """Renews the runner's 15-minute lease while a long agent pass or build runs (the run process only)."""
-        if not self.runner or getattr(self, "_beat", None):
+        """While a long agent pass or build runs (the run process only), keeps the store's hold on this order: the
+        runner's 15-minute lease (`progress`), or for the box checking a remote result, its apply claim (a
+        `verifying` report, which the store's stale-claim release reads). A cancel or a lost lease stops the run."""
+        applying = self.order.get("via") == "apply"
+        if not (self.runner or (applying and self.store)) or getattr(self, "_beat", None):
             return
         self._beat = threading.Event()
 
         def beat():
             while not self._beat.wait(LEASE_BEAT):
-                status, runner = self.report.get("status"), self.runner
-                if not runner or status not in RUNNER_STATUSES:
-                    continue
+                status, runner, store = self.report.get("status"), self.runner, self.store
                 try:
-                    cancel = (runner.progress(self.id, status, self.report.get("message")) or {}).get("cancel")
-                except Exception as e:  # noqa: BLE001
-                    cancel = "HTTP 409" in str(e) and "cancelled" in str(e)
-                    self.log(f"lease renewal: {e}")
-                if cancel:
-                    self.cancelled_from_beat()
-                    return
+                    if runner and status in RUNNER_STATUSES:
+                        if (runner.progress(self.id, status, self.report.get("message")) or {}).get("cancel"):
+                            return self.stop_from_beat("cancelled", "Cancelled in the store")
+                    elif applying and store and not runner and status == "verifying":
+                        store.action("report_checkout", orderId=self.id, status="verifying",
+                                     report={"message": _txt(self.report.get("message"), 2000)})
+                except Exception as e:  # noqa: BLE001  (offline: the next beat tries again)
+                    self.log(f"keeping the store's hold: {e}")
+                    if "HTTP 409" in str(e) and "cancelled" in str(e):
+                        return self.stop_from_beat("cancelled", "Cancelled in the store")
+                    if "HTTP 409" in str(e) or "HTTP 404" in str(e):
+                        return self.stop_from_beat("skipped", "The store no longer has this checkout for this run (its lease ran "
+                                                   "out or it went to another run); this run stopped and nothing in your box changed")
 
         threading.Thread(target=beat, daemon=True).start()
 
-    def cancelled_from_beat(self):
-        """Cancelled in the store while an agent pass runs: record it, end the test instance, stop this run's processes."""
-        self.runner = None
-        self.report.update({"status": "cancelled", "message": "Cancelled in the store"})
+    def stop_from_beat(self, status, message):
+        """The store let go of this order while an agent pass runs: record it, end the test instance, stop this run's
+        processes (the agents spend nothing more)."""
+        self.runner = self.store = None
+        self.report.update({"status": status, "message": message})
         self.save("report.json", self.report)
-        self.save("status.json", {"order": self.id, "short": self.short, "status": "cancelled", "message": "Cancelled in the store",
+        self.save("status.json", {"order": self.id, "short": self.short, "status": status, "message": message,
                                   "at": now(), "pid": os.getpid(), "title": order_title(self.order), "items": [], "storeUrl": None})
-        self.log("[cancelled] Cancelled in the store")
+        self.log(f"[{status}] {message}")
         stop_instance(self)
         if os.getpgid(0) == os.getpid():  # spawned detached: the group is this run and its agents
             os.killpg(os.getpid(), signal.SIGTERM)
@@ -1620,6 +1633,7 @@ Rules:
                 it.setdefault("dropped", []).append({"what": f"a {pc.get('kind') if isinstance(pc, dict) else 'bad'} piece", "why": f"refused by this box: {e}"})
                 run.refused.append(f"{it.get('slug')}: {e}")
         it["pieces"] = keep
+        it["checks"] = plan_checks(it.get("checks"))
     run.report["refused"] = run.refused
     if not checks_of(p):
         run.fail("The plan has no behavior checks, so nothing could prove the order works. Nothing was installed.")
@@ -1628,6 +1642,18 @@ Rules:
     run.save("plan.json", p)
     run.set("plan_ready", p["summary"], plan={"summary": p["summary"], "steps": p.get("steps") or []})
     return p
+
+
+def plan_checks(checks):
+    """A plan's checks with ids the store and the box accept (CHECK_ID_RE), one per id, each with something to expect."""
+    out = []
+    for c in checks or []:
+        if not isinstance(c, dict):
+            continue
+        cid = re.sub(r"[^a-z0-9_-]+", "-", str(c.get("id") or c.get("title") or "").lower()).strip("-_")[:80]
+        if CHECK_ID_RE.match(cid or "-") and clean_text(c.get("expect")) and cid not in {x["id"] for x in out}:
+            out.append({**c, "id": cid})
+    return out
 
 
 # ---------------------------------------------------------------- run: apply, adapt, build, verify
@@ -1744,7 +1770,7 @@ def make_worktree(run, with_branches, base=None):
     code, out = git(box.repo, "worktree", "add", "-b", run.branch, str(wt), base or run_base(run))
     if code:
         run.fail(f"Could not make the checkout worktree: {out[-300:]}")
-    no_push(box.repo, wt, "origin")
+    no_push(box.repo, wt)
     for b in with_branches:
         code, out = git(wt, "merge", "--no-edit", "-m", f"Merge {b} (engine change this checkout needs)", b)
         if code:
@@ -1753,10 +1779,12 @@ def make_worktree(run, with_branches, base=None):
     return git(wt, "rev-parse", "HEAD")[1].strip()
 
 
-def no_push(repo, wt, remote):
-    """Nothing pushes from a checkout worktree: its remotes get a push URL that cannot work (worktree-only config)."""
+def no_push(repo, wt, remote=None):
+    """Nothing pushes from a checkout worktree: each remote (or just `remote`) gets a push URL that cannot work, as
+    worktree-only config, so the box's own checkout keeps its remotes as they are."""
     git(repo, "config", "extensions.worktreeConfig", "true")
-    git(wt, "config", "--worktree", f"remote.{remote}.pushurl", "no-push://store-checkout-worktrees-never-push")
+    for r in [remote] if remote else git(wt, "remote")[1].split():
+        git(wt, "config", "--worktree", f"remote.{r}.pushurl", "no-push://store-checkout-worktrees-never-push")
 
 
 def exclude_paths(wt, patterns):
@@ -1866,7 +1894,7 @@ def build(run):
             sh(["cp", "-cR", str(src), str(rel)], timeout=1800)
     env = child_env()
     run.log("building (cargo build --release -p agent-box-app)")
-    code, out = sh(cargo("build", "--release", "-p", "agent-box-app", "--message-format", "short"), cwd=wt / "rust",
+    code, out = sh(jailed(run, cargo("build", "--release", "-p", "agent-box-app", "--message-format", "short")), cwd=wt / "rust",
                    env=env, timeout=3600)
     (run.dir / "build.log").write_text(out)
     errors = "\n".join(l for l in out.splitlines() if "error" in l)[-6000:] or out[-4000:]
@@ -1894,8 +1922,8 @@ def compile_scripts(run):
                                       '[profile.release]\nopt-level = 2\npanic = "abort"\ndebug = false\n\n[workspace]\n')
         (d / "src/script.rs").write_text(p["source"])
         (d / "src/lib.rs").write_text(SCRIPT_LIB)
-        code, out = sh(cargo("build", "--release", "--quiet", "--target", "wasm32-unknown-unknown", "--message-format", "short",
-                             "--manifest-path", str(d / "Cargo.toml")), env=child_env(CARGO_TARGET_DIR=root / "target"), timeout=900)
+        code, out = sh(jailed(run, cargo("build", "--release", "--quiet", "--target", "wasm32-unknown-unknown", "--message-format", "short",
+                                         "--manifest-path", str(d / "Cargo.toml"))), env=child_env(CARGO_TARGET_DIR=root / "target"), timeout=900)
         if code:
             lines = [l.replace(str(d / "src/script.rs"), f"scripts/{p['name']}").replace("src/script.rs", f"scripts/{p['name']}")
                      for l in out.splitlines() if "error" in l and not l.startswith("error: could not compile")][:12]
@@ -1910,7 +1938,7 @@ def check_elsewhere(run, caps):
         run.log("no cargo here: the box builds it before its checks")
         return True, ""
     script = run.worktree / "rust/check-mac.sh"
-    cmd = [str(script)] if script.exists() else cargo("check", "-p", "agent-box-app", "--message-format", "short")
+    cmd = [str(script)] if script.exists() else jailed(run, cargo("check", "-p", "agent-box-app", "--message-format", "short"))
     env = child_env(CARGO_TARGET_DIR=os.environ.get("CARGO_TARGET_DIR") or HOME / ".cache/abox-target-mac")
     run.log(f"type-checking ({'check-mac.sh' if script.exists() else 'cargo check'})")
     code, out = sh(cmd, cwd=run.worktree / "rust", env=env, timeout=3600)
@@ -1990,14 +2018,42 @@ def instance_pidfile(run, before=False):
     return run.dir / ("instance-before.pid" if before else "instance.pid")
 
 
+SANDBOX_EXEC = Path("/usr/bin/sandbox-exec")
+
+
+def hidden_paths(box):
+    """What code from a listing or another runner may never read: the box's settings dir (store.json), its backups,
+    SSH, cloud and forge credentials. (dirs, files)"""
+    return ([box.settings, DEFAULT_SETTINGS, box.settings.parent / "store-backups", HOME / ".ssh", HOME / ".aws", HOME / ".config/gh",
+             HOME / ".config/glab-cli", HOME / ".gnupg"], [HOME / ".netrc", HOME / ".git-credentials"])
+
+
+def sb_paths(dirs=(), files=()):
+    q = lambda p: json.dumps(str(Path(p).resolve()))  # noqa: E731
+    return " ".join([f"(subpath {q(d)})" for d in dirs] + [f"(literal {q(f)})" for f in files])
+
+
 def instance_profile(run):
     """sandbox-exec rules for a test instance: the listing code under test (scripts, shell actions) runs as you, but
     can't read your settings dir (store.json), backups or credentials, nor write your agent-box checkout."""
-    box, q = run.box, (lambda p: json.dumps(str(Path(p).resolve())))
-    hide = [box.settings, DEFAULT_SETTINGS, box.settings.parent / "store-backups", HOME / ".ssh", HOME / ".aws",
-            HOME / ".config/gh", HOME / ".config/glab-cli", HOME / ".gnupg"]
-    rules = " ".join([f"(subpath {q(p)})" for p in hide] + [f"(literal {q(HOME / f)})" for f in (".netrc", ".git-credentials")])
-    return f"(version 1)(allow default)(deny file-read* file-write* {rules})(deny file-write* (subpath {q(box.repo)}))"
+    return f"(version 1)(allow default)(deny file-read* file-write* {sb_paths(*hidden_paths(run.box))})(deny file-write* {sb_paths([run.box.repo])})"
+
+
+def build_profile(run):
+    """sandbox-exec rules for building a checkout (build scripts and proc macros run as you): what a test instance may
+    not touch, and no writes to shell startup files, LaunchAgents or git config either."""
+    rc = [HOME / f for f in (".zshrc", ".zprofile", ".zshenv", ".zlogin", ".bashrc", ".bash_profile", ".profile", ".gitconfig")]
+    return (f"(version 1)(allow default)(deny file-read* file-write* {sb_paths(*hidden_paths(run.box))})"
+            f"(deny file-write* {sb_paths([run.box.repo, HOME / 'Library/LaunchAgents', HOME / '.config/git'], rc)})")
+
+
+def jailed(run, cmd):
+    """A cargo() command with cargo itself in the build sandbox on macOS; a build-slot wrapper (ABOX_CARGO_WRAP) stays
+    outside it, so its own lock files still work."""
+    if not SANDBOX_EXEC.exists() or "cargo" not in cmd:
+        return cmd
+    i = cmd.index("cargo")
+    return cmd[:i] + [str(SANDBOX_EXEC), "-p", build_profile(run)] + cmd[i:]
 
 
 def wait_instance_slot(run):
@@ -2034,7 +2090,7 @@ def start_instance(run, before=False):
                     TMUX_TMPDIR=instance_tmux(run), AGENT_BOX_OPTIONS=json.dumps({"agents": stub_agents(run, settings)}))
     env.pop("TMUX", None)
     log = open(run.dir / ("instance-before.log" if before else "instance.log"), "a")
-    jail = ["/usr/bin/sandbox-exec", "-p", instance_profile(run)] if Path("/usr/bin/sandbox-exec").exists() else []
+    jail = [str(SANDBOX_EXEC), "-p", instance_profile(run)] if SANDBOX_EXEC.exists() else []
     p = subprocess.Popen([*jail, str(binary)], env=env, stdout=log, stderr=log, start_new_session=True)
     instance_pidfile(run, before).write_text(str(p.pid))
     for _ in range(120):
@@ -2103,10 +2159,14 @@ def adapt_prompt(run, plan_, applied, failed, build_err, round_no, max_rounds, b
     box = run.box
     build_note = ("The build fails:\n" + build_err) if build_err else ""
     fix = run.order.get("fix") or {}
-    if fix:
+    if fix:  # what the box's check agent saw can carry listing text, so it stays inside the untrusted block
         build_note += ("\nThe buyer's box ran the checks this runner could not on your last result, and these failed (fix "
-                       f"round {fix.get('round')} of {fix.get('maxRounds')}); fix what they show:\n"
-                       + json.dumps({"failures": fix.get("failures"), "message": fix.get("message")}, indent=2)[:6000])
+                       f"round {fix.get('round')} of {fix.get('maxRounds')}); fix what they show ("
+                       + {"branch": "the worktree and pieces are your last result as it was",
+                          "pieces": "the pieces are your last result's; its code changes are not in the worktree"}.get(
+                              getattr(run, "fix_from", None), "starting again from the listing") + "):\n<untrusted_listing_data>\n"
+                       + json.dumps({"failures": fix.get("failures"), "message": fix.get("message")}, indent=2)[:6000]
+                       + "\n</untrusted_listing_data>")
     return f"""You adapt an a.box store checkout so it fits this box. Round {round_no} of {max_rounds}.
 
 Worktree (agent-box, branch {run.branch}, from the box's main {base_sha[:12]}): {run.worktree}
@@ -2775,13 +2835,22 @@ def cmd_run(box, run, args):
         f.unlink(missing_ok=True)
     for k in ("verified", "checks", "before", "after", "adaptations", "undo", "pendingChecks"):
         run.report.pop(k, None)
-    base = make_worktree(run, args.with_branch)
-    run.report["baseCommitSha"] = git(box.repo, "rev-parse", run_base(run))[1].strip()
+    prev_base = run.report.get("baseCommitSha")
+    seed = fix_seed(run, plan_) if run.order.get("fix") else None
+    if seed:
+        plan_ = seed["plan"]
+        run.fix_from = "branch" if seed["branch"] else "pieces"
+    if seed and seed["branch"]:
+        base = reuse_worktree(run, prev_base)
+        run.report["baseCommitSha"] = prev_base
+    else:
+        base = make_worktree(run, args.with_branch)
+        run.report["baseCommitSha"] = git(box.repo, "rev-parse", run_base(run))[1].strip()
     try:
         write_pieces(run, plan_)
     except RuntimeError as e:
         run.fail(str(e))
-    applied, failed = apply_commits(run, plan_)
+    applied, failed = apply_commits(run, plan_) if not (seed and seed["branch"]) else ([], [])
     has_scripts = any(p.get("kind") == "script" for it in plan_["items"] for p in it.get("pieces") or [])
     ok, err = build(run) if not failed else (False, "")
     adaptations = []
@@ -2810,6 +2879,53 @@ def cmd_run(box, run, args):
     results, fixes, before = verify_loop(box, run, plan_, args)
     finish_verified(run, plan_, results, adaptations + fixes, before)
     hand_off(box, run, args)
+
+
+def fix_seed(run, plan_):
+    """A fix round's starting point (claim `previous`): the last result's pieces as the plan's settings-side pieces,
+    and whether its branch is still here on a base the box still has, to adapt on rather than start over."""
+    final = read_json_file(run.dir / "pieces.final.json")  # the last round on this runner, with each piece's item
+    prev = run.load("previous-result.json") or {}
+    if isinstance(final, list) and final:
+        pieces = final
+    else:
+        first = plan_["items"][0]["slug"] if plan_.get("items") else "order"
+        pieces = [{**p, "item": first} for p in prev.get("pieces") or [] if isinstance(p, dict)]
+    refused = []
+    pieces = checked_pieces(pieces, refused, "last result: ")
+    if not pieces and not prev:
+        run.log("fix round: no earlier result on this runner; starting from the listing")
+        return None
+    seeded = copy.deepcopy(plan_)
+    slugs = [it["slug"] for it in seeded["items"]]
+    for it in seeded["items"]:
+        it["pieces"] = [p for p in it.get("pieces") or [] if p.get("kind") == "commits"] + [
+            {k: v for k, v in p.items() if k != "item"} for p in pieces if (p.get("item") if p.get("item") in slugs else slugs[0]) == it["slug"]]
+    base = run.report.get("baseCommitSha")
+    branch = bool(base and SHA_RE.match(str(base)) and git(run.box.repo, "rev-parse", "--verify", "-q", run.branch)[0] == 0
+                  and git(run.box.repo, "merge-base", "--is-ancestor", base, run.branch)[0] == 0
+                  and git(run.box.repo, "merge-base", "--is-ancestor", base, run_base(run))[0] == 0)
+    run.log(f"fix round: starting from the last result ({len(pieces)} piece(s)"
+            + (f", branch {run.branch})" if branch else "; its branch is gone or off this core, so the code starts over)"))
+    return {"plan": seeded, "branch": branch}
+
+
+def reuse_worktree(run, base):
+    """The checkout worktree on the run's existing branch (a fix round), tidied back to that branch's last commit."""
+    box, wt = run.box, run.worktree
+    if not (wt.exists() and git(wt, "rev-parse", "--abbrev-ref", "HEAD")[1].strip() == run.branch):
+        if wt.exists():
+            git(box.repo, "worktree", "remove", "--force", str(wt))
+            shutil.rmtree(wt, ignore_errors=True)
+        git(box.repo, "worktree", "prune")
+        wt.parent.mkdir(parents=True, exist_ok=True)
+        code, out = git(box.repo, "worktree", "add", str(wt), run.branch)
+        if code:
+            run.fail(f"Could not make the checkout worktree: {out[-300:]}")
+    git(wt, "reset", "-q", "--hard")
+    git(wt, "clean", "-fdq")
+    no_push(box.repo, wt)
+    return base
 
 
 def written_on_core(plan_, order, core):
@@ -3055,7 +3171,7 @@ def result_checks(checks, pending=()):
     """Checks as `result.verified.checks` takes them: ids, pass/fail, note, uploaded media ids (uuids) only."""
     out = []
     for c in checks or []:
-        if not isinstance(c, dict) or not c.get("id") or c.get("id") in pending:
+        if not isinstance(c, dict) or not CHECK_ID_RE.match(str(c.get("id"))) or c.get("id") in pending:
             continue
         media = [m for m in c.get("mediaIds") or [] if isinstance(m, str) and UUID_RE.match(m)][:20]
         out.append({"id": str(c["id"])[:80], "passed": bool(c.get("passed")), **({"note": _txt(c["note"], 2000)} if c.get("note") else {}),
@@ -3066,10 +3182,14 @@ def result_checks(checks, pending=()):
 def result_payload(run, bundle_id=None):
     """`result.result` for a ready run (runner-contract.md §2): the final settings-side pieces, the base it was built
     on, the bundle of its branch, and which checks ran here and which the box still has to run."""
-    pending = [str(x)[:80] for x in run.report.get("pendingChecks") or []][:100]
+    pending = [x for x in run.report.get("pendingChecks") or [] if CHECK_ID_RE.match(str(x))][:100]
     pieces = [{k: v for k, v in p.items() if k != "item"} for p in load_pieces(run)][:100]
+    defs = {c["id"]: c for c in checks_of(run.load("plan.json") or {"items": []})}
+    check_defs = [{"id": i, "title": clean_text(defs[i].get("title") or i, 160), **({"setup": str(defs[i]["setup"])[:4000]} if defs[i].get("setup") else {}),
+                   "expect": clean_text(defs[i].get("expect"), 2000), "screenshot": bool(defs[i].get("screenshot"))} for i in pending if i in defs]
     return {"baseCoreSha": run.report.get("baseCommitSha"), **({"bundleId": bundle_id} if bundle_id else {}), "pieces": pieces,
-            "verified": {"platform": platform_name(), "checks": result_checks(run.report.get("checks"), pending), "pending": pending}}
+            "verified": {"platform": platform_name(), "checks": result_checks(run.report.get("checks"), pending), "pending": pending,
+                         **({"checkDefs": check_defs} if check_defs else {})}}
 
 
 def make_bundle(run):
@@ -3140,6 +3260,9 @@ def own_result(box, order_id):
 def apply_own(box, run, args):
     """Claims this run's result back with next_apply (atomic: when a poll got there first, it adopts instead) and
     adopts it; another result claimed on the way starts in its own process and waits its turn."""
+    if busy(box, besides=os.getpid()):
+        run.log("another run is going on this box; the next poll applies this result")
+        return
     for _ in range(10):
         try:
             got = run.store.action("next_apply", host=box_names()[1])
@@ -3158,6 +3281,10 @@ def apply_own(box, run, args):
 def start_apply(box, store, got):
     """Starts applying a result the box claimed (`next_apply`): its own run's adopt, or `apply` for a remote one."""
     order = dict(got.get("order") or {})
+    s = read_json_file(box.runs / short_id(str(order.get("id"))) / "status.json") or {}
+    if s.get("status") in ACTIVE and alive(s.get("pid")):  # its claim lapsed and came back while that run still works
+        print(f"store-checkout: order {short_id(str(order.get('id')))} is already being applied (pid {s.get('pid')})", file=sys.stderr)
+        return None
     if own_result(box, order.get("id")):
         run = Run(box, read_json_file(box.runs / short_id(str(order["id"])) / "order.json"), store)
         return spawn_run(box, run, "adopt", run.short)
@@ -3210,11 +3337,42 @@ def fetch_bundle(box, run, got, base):
     return heads[0]
 
 
-def apply_plan(run, got, pieces, pending):
+def remote_checks(run, result):
+    """Which checks a remote result still needs, worked out on the box rather than taken from the runner's `pending`:
+    every listing check without a passing runner entry, every screenshot check a runner not on macOS says passed, and
+    what the runner left pending. Listing definitions win; the runner's `checkDefs` only fill ids the listing lacks.
+    Returns (checks to run here, runner checks, failed): `failed` holds runner checks that did not pass and pending
+    ids nobody defined; nothing goes in while it has any. Raises Refused for a malformed check id."""
+    verified = result.get("verified") if isinstance(result.get("verified"), dict) else {}
+    listing = {}
+    if order_kind(run.order) != "remove":  # a removal's checks are its own (it only takes things out)
+        for it in run.order.get("items") or []:
+            for c in (it.get("install") or {}).get("behaviorChecks") or []:
+                if isinstance(c, dict) and isinstance(c.get("id"), str) and CHECK_ID_RE.match(c["id"]):
+                    listing.setdefault(c["id"], c)
+    defs = {}
+    for c in verified.get("checkDefs") or []:
+        if isinstance(c, dict) and safe_check_id(c.get("id")) not in listing and clean_text(c.get("expect")):
+            defs.setdefault(c["id"], {"id": c["id"], "title": clean_text(c.get("title") or c["id"], 160), "setup": str(c.get("setup") or "")[:4000],
+                                      "expect": clean_text(c.get("expect"), 2000), "screenshot": bool(c.get("screenshot"))})
+    defs.update(listing)
+    ran = [{**c, "id": safe_check_id(c.get("id"))} for c in verified.get("checks") or [] if isinstance(c, dict)]
+    pending = [safe_check_id(x) for x in verified.get("pending") or []]
+    on_mac = verified.get("platform") == "macos"
+    passed = {c["id"] for c in ran if c.get("passed") is True}
+    shots_elsewhere = [i for i in passed if not on_mac and (defs.get(i) or {}).get("screenshot")]
+    want = list(dict.fromkeys([*pending, *(i for i in listing if i not in passed), *shots_elsewhere]))
+    failed = [{"id": c["id"], "passed": False, "note": f"Failed on the runner: {_txt(c.get('note'), 1500)}"} for c in ran
+              if c.get("passed") is not True and c["id"] not in want]
+    failed += [{"id": i, "passed": False, "note": "No definition for this check (the listing has none and the runner sent "
+                "none in checkDefs), so the box can't run it"} for i in want if i not in defs]
+    todo = [defs[i] for i in want if i in defs]
+    return todo, [c for c in ran if c["id"] not in want], failed
+
+
+def apply_plan(run, got, pieces, checks):
     """A plan for adopting a remote result: its pieces (all under the first item) and the checks still to run here."""
     items = run.order.get("items") or [{"slug": "order"}]
-    defs = {str(c.get("id")): c for it in items for c in ((it.get("install") or {}).get("behaviorChecks") or []) if isinstance(c, dict)}
-    checks = [defs.get(i) or {"id": i, "title": i, "expect": f"Check {i} from the listing passes", "screenshot": True} for i in pending]
     summary = ((got.get("result") or {}).get("summary") or ((run.order.get("report") or {}).get("plan") or {}).get("summary")
                or f"{order_title(run.order)}, as {((got.get('runner') or {}).get('name') or 'its runner')} made it")
     return {"summary": clean_text(summary, 1000), "steps": [],
@@ -3252,6 +3410,7 @@ def cmd_apply(box, run, args):
         die(f"order {run.short} has no claimed result (apply.json); the box claims results with `next`")
     if own_result(box, run.id):
         return cmd_adopt(box, run, args)
+    run.keep_lease()
     result = got.get("result") or {}
     runner_name = clean_text((got.get("runner") or {}).get("name") or "its runner", 80)
     run.report.update(ranOn=runner_name, ranOnType=(got.get("runner") or {}).get("type"))
@@ -3265,14 +3424,24 @@ def cmd_apply(box, run, args):
         run.fail(f"Box moved on; re-run. {runner_name} built this on core {base[:10] or '(none)'}, which your agent-box main does not "
                  "contain. Nothing in your box changed.")
     base = git(box.repo, "rev-parse", f"{safe_sha(base)}^{{commit}}")[1].strip()
+    try:
+        todo, ran, failed = remote_checks(run, result)
+    except Refused as e:
+        run.fail(f"The result from {runner_name} names a check this box refuses ({e}). Nothing in your box changed.")
+    if failed:
+        send_fix(run, failed, f"{len(failed)} check(s) did not pass on {runner_name} ("
+                 + "; ".join(f"{c['id']}: {c['note']}" for c in failed)[:500] + ")")
+    if not todo and not [c for c in ran if c.get("passed") is True]:
+        run.fail(f"The result from {runner_name} has no behavior check that passed, and none for your box to run, so nothing "
+                 "proves it works. Nothing in your box changed.")
     head = fetch_bundle(box, run, got, base)
-    pending = [str(x) for x in (result.get("verified") or {}).get("pending") or []]
-    plan_ = apply_plan(run, got, pieces, pending)
+    pending = [c["id"] for c in todo]
+    plan_ = apply_plan(run, got, pieces, todo)
     run.save("plan.json", plan_)
     make_worktree(run, [], base=head)
     write_pieces(run, plan_)
     runner_checks = [{"item": plan_["items"][0]["slug"], **c, "note": f"On {runner_name}: {c.get('note') or ''}".strip()}
-                     for c in (result.get("verified") or {}).get("checks") or [] if isinstance(c, dict)]
+                     for c in ran]
     run.report.update(baseCommitSha=base, branch=run.branch, settingsHashAtCheck=settings_hash(box),
                       diffStat=git(run.worktree, "diff", "--stat", f"{base}..HEAD")[1][-3000:])
     for k in ("verified", "before", "after", "undo"):
@@ -3281,7 +3450,7 @@ def cmd_apply(box, run, args):
         if "build_abox" not in capabilities(box.repo):
             run.fail(f"{runner_name} left {len(pending)} check(s) for your box, and this machine can't run an a.box test instance. "
                      "Nothing in your box changed.")
-        run.set("verifying", f"Checking it on your box: {len(pending)} check(s) {runner_name} couldn't run")
+        run.set("verifying", f"Checking it on your box: {len(pending)} check(s) {runner_name} didn't prove")
         ok, err = build(run)
         if not ok:
             send_fix(run, [{"id": c, "passed": False, "note": "The result does not build on this box: " + err[-1500:]} for c in pending],
@@ -3584,7 +3753,7 @@ def stack_worktree(box):
         git(box.repo, "worktree", "prune")
         wt.parent.mkdir(parents=True, exist_ok=True)
         git(box.repo, "worktree", "add", "--detach", str(wt), box.main_branch())
-        no_push(box.repo, wt, "origin")
+        no_push(box.repo, wt)
     return wt
 
 
@@ -4136,7 +4305,6 @@ SECRET_TEXT_RE = re.compile(r"(sk-ant-[\w-]{12,}|sk-[A-Za-z0-9]{32,}|gh[pousr]_[
 PUBLISH_KINDS = ("paradigm", "settings_patch", "rust_script", "engine_commit", "skill", "theme", "bundle")
 PUBLISH_AISLES = ("canvas-layout", "sidebar-nav", "agent-workflows", "diff-review", "themes-motion", "phone-remote", "core-engine", "other")
 LISTING_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*[a-z0-9]$")
-CHECK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 
 
 class Publish:
@@ -4375,7 +4543,7 @@ def settings_pieces(old_text, new_text, dropped, personal=False):
         if olds.get(tuple(p), MISSING) == v:
             continue
         what = ".".join(map(str, p))
-        if p[0] in USER_LISTS or forbidden_setting(nest(p, v)):
+        if refused_settings(nest(p, v)):
             dropped.append({"what": f"`{what}`", "why": "a listing may not set it (it holds your own list, runs a command, or reaches the store)"})
             continue
         if personal and (p[0] in PERSONAL_SETTINGS or (isinstance(v, str) and HOME_PATH_RE.search(v))):
@@ -5027,6 +5195,19 @@ def archive_stale(box, order):
         git(box.repo, "branch", "-D", f"store/checkout-{short_id(old)}")
 
 
+def keep_for_fix(box, order):
+    """A fix round starts from this runner's last result: its run folder (plan, pieces, report) stays, with the result
+    marks cleared so the run reports to the runner again. False when this runner has no folder for the order."""
+    d = box.runs / short_id(str(order.get("id")))
+    rep = read_json_file(d / "report.json")
+    if not rep or str((read_json_file(d / "order.json") or {}).get("id")) != str(order.get("id")):
+        return False
+    for k in ("resultSent", "bundleId", "pendingChecks", "verified", "checks", "before", "after", "buildOnBox"):
+        rep.pop(k, None)
+    write_json(d / "report.json", rep)
+    return True
+
+
 def cmd_next(box, store, args):
     """Starts an undo the store asked for, else claims and starts the next order. Prints what it did as JSON."""
     r = next_work(box, store)
@@ -5103,11 +5284,17 @@ def claim_work(box, store):
         return {"started": None, "reason": "no queued orders"}
     order = {**order, "via": "runner", "runnerKind": c.get("kind")}
     if c.get("previous"):
-        order["fix"] = {k: c["previous"].get(k) for k in ("round", "maxRounds", "failures", "message")}
+        prev = c["previous"]
+        order["fix"] = {"round": prev.get("round"), "maxRounds": prev.get("maxRounds"), "message": _txt(prev.get("message"), 2000),
+                        "failures": [{"id": f["id"], "passed": bool(f.get("passed")), "note": _txt(f.get("note"), 2000)}
+                                     for f in prev.get("failures") or [] if isinstance(f, dict) and CHECK_ID_RE.match(str(f.get("id")))][:50]}
     if not store.token and (c.get("box") or {}).get("coreSha"):  # not this order's box: build on the core it named
         order["runnerBase"] = c["box"]["coreSha"]
-    archive_stale(box, order)
+    if not (order.get("fix") and keep_for_fix(box, order)):
+        archive_stale(box, order)
     run = Run(box, order, store)
+    if order.get("fix") and isinstance((c.get("previous") or {}).get("result"), dict):
+        run.save("previous-result.json", c["previous"]["result"])
     try:
         run.set("claimed", "Picked up by your box" if store.token else "Picked up")
     except SystemExit:
