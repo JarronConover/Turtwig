@@ -3619,12 +3619,14 @@ def cmd_run(box, run, args):
     changed = revision_mismatch(run.order)
     if changed:
         run.fail("Changed since you added it to your cart: " + "; ".join(changed) + ". Nothing was installed; check out again to get the new version.")
-    reuse_plan = run.load("plan.json") and not args.replan
+    # A listing the box found unproven needs a plan that has a check for it; the old one would come back the same.
+    unproven = any(f.get("id") == "proof" for f in (run.order.get("fix") or {}).get("failures") or [])
+    reuse_plan = run.load("plan.json") and not args.replan and not unproven
     prior = (run.report.get("budget") or {}).get("spent") or {}
     run.budget = Budget.for_run(box, args.budget, spent={"plan": prior["plan"]} if reuse_plan and prior.get("plan") else None)
     run.report["budget"] = run.budget.report()
     direct = None if (reuse_plan or args.replan or order_kind(run.order) == "install_check") else direct_plan(run)
-    plan_ = direct or plan(run, force=args.replan)
+    plan_ = direct or plan(run, force=args.replan or unproven)
     max_rounds = args.rounds
     run.set("applying", "Making your branch and applying the pieces", branch=run.branch)
     clean_build_folders(run)

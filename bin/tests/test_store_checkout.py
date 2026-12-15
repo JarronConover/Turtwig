@@ -1396,6 +1396,18 @@ class FixRoundTests(BoxCase):
         self.assertIn("your last result as it was", prompts[0])
 
 
+    def test_a_listing_the_box_found_unproven_is_planned_again(self):
+        for failed, again in (("pins", False), ("proof", True)):
+            with self.subTest(failed):
+                self.last_round()
+                order = self.order(via="runner", fix={"round": 1, "maxRounds": 2, "failures": [{"id": failed, "passed": False}]})
+                run = sc.Run(self.box, order, None)
+                with mock.patch.object(sc, "plan", side_effect=SystemExit) as plan, mock.patch.object(sc, "direct_plan", return_value=None), \
+                        mock.patch.object(sc, "require_sandbox"), self.assertRaises(SystemExit):
+                    sc.cmd_run(self.box, run, mock.Mock(replan=False, budget=[], rounds=1, force=True))
+                self.assertEqual(plan.call_args[1]["force"], again)
+
+
 class CheckElsewhereTests(BoxCase):
     def unjailed(self):  # the jail itself is covered by JailTests; here the compiler's output is made up
         return mock.patch.multiple(sc, require_sandbox=mock.DEFAULT, fetch_crates=mock.DEFAULT, jailed=lambda run, cmd, cwd="/", target=None: cmd)
