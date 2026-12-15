@@ -3355,6 +3355,9 @@ class DisplayTests(CombinedCase):
         shutil.rmtree(sc.order_builds(run))
         self.assertIn("today's settings", sc.reverify(run))
         self.assertEqual(self.started, ["the old build"])
+        with mock.patch.object(sc.os, "getpid", return_value=1 << 30):  # and another run that ends leaves it alone
+            sc.prune_builds(self.box)
+        self.assertTrue(sc.build_binary(run).exists())
 
     def test_the_recheck_before_it_goes_in_is_on_todays_main(self):
         run = self.on_the_boxs_build("runner")

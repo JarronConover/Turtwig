@@ -2571,17 +2571,23 @@ def seed_release(run, rel):
             return
 
 
+def mark_builds(run):
+    """Says whose an order's build folder is and who works in it, for prune_builds: from the moment it is there."""
+    mine, new = order_builds(run), builds_dir() / f".new-{os.getpid()}"
+    at = mine if mine.exists() else new
+    at.mkdir(parents=True, exist_ok=True)
+    (at / "run").write_text(str(run.dir))
+    (at / "pid").write_text(str(os.getpid()))
+    if at == new:
+        os.replace(new, mine)
+
+
 def clean_build_folders(run):
     """Before a run does anything: nothing an earlier run of this order built, so it can't stand in for this run's, and no
     build folders of finished runs."""
     (run.dir / "built-engine").unlink(missing_ok=True)
-    mine, new = order_builds(run), builds_dir() / f".new-{os.getpid()}"
-    for d in (mine, new):
-        shutil.rmtree(d, ignore_errors=True)
-    new.mkdir(parents=True)
-    (new / "run").write_text(str(run.dir))  # says whose it is and who works in it, for prune_builds
-    (new / "pid").write_text(str(os.getpid()))
-    os.replace(new, mine)
+    shutil.rmtree(order_builds(run), ignore_errors=True)
+    mark_builds(run)
     if run.order.get("via") == "apply":
         (target_dir(run) / "release/agent-box").unlink(missing_ok=True)
     else:
@@ -2640,6 +2646,8 @@ def use_box_build(run):
 def build(run):
     """build_engine, keeping which engine code the last good build was of."""
     (run.dir / "built-engine").unlink(missing_ok=True)
+    if not (order_builds(run) / "run").exists():  # deleted since the run that made it ended
+        mark_builds(run)
     state = engine_state(run)
     ok, err = build_engine(run)
     if ok:
