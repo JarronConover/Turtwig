@@ -288,6 +288,37 @@ class Environment(Config):
                 self.assertEqual((state / "settings/store.json").read_text(), f"token of {at}")
             self.assertIn("connect to the store again", err.getvalue())
 
+    def test_a_tracked_store_json_stays_while_a_merge_or_rebase_is_open(self):
+        """review 5 S6: the commit that takes it out would end the merge with only this machine's files."""
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull), mock.patch.object(sys, "stderr", io.StringIO()):
+            def git(*a, code=0):
+                r = subprocess.run(["git", "-C", d, "-c", "user.name=T", "-c", "user.email=t@example.invalid", *a], capture_output=True, text=True)
+                self.assertEqual(r.returncode, code, r.stderr)
+                return r.stdout.strip()
+
+            def commit(**files):
+                for name, text in files.items():
+                    (Path(d) / name).write_text(text)
+                git("add", "-A")
+                git("commit", "-q", "-m", "x")
+            git("init", "-q", "-b", "state")
+            (Path(d) / "settings").mkdir()
+            (Path(d) / "settings/store.json").write_text("tokens")
+            commit(note="base")
+            git("checkout", "-q", "-b", "theirs")
+            commit(note="theirs", other="from the other machine")
+            git("checkout", "-q", "state")
+            commit(note="mine")
+            for begin, end in ((("merge", "theirs"), ("merge", "--abort")), (("rebase", "theirs"), ("rebase", "--abort"))):
+                with self.subTest(begin[0]):
+                    git(*begin, code=1)
+                    before = git("rev-parse", "HEAD"), git("status", "--porcelain")
+                    abxcfg.ignore_store_files(d)
+                    self.assertEqual((git("rev-parse", "HEAD"), git("status", "--porcelain")), before)
+                    git(*end)
+            abxcfg.ignore_store_files(d)
+            self.assertNotIn("store.json", git("ls-tree", "-r", "--name-only", "HEAD"))
+
 
 if __name__ == "__main__":
     unittest.main()

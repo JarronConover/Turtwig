@@ -464,6 +464,9 @@ def untrack(repo, path):
         return subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, env={**os.environ, **env})
     if not git("ls-files", "--", path).stdout.strip() and not git("ls-tree", "HEAD", "--", path).stdout.strip():
         return
+    gitdir = Path(git("rev-parse", "--absolute-git-dir").stdout.strip())
+    if any((gitdir / n).exists() for n in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply")):
+        return  # a commit now would end it with only this machine's files: the next run takes the file out
     git("rm", "-q", "--cached", "--ignore-unmatch", "--", path)
     if not git("ls-tree", "HEAD", "--", path).stdout.strip():
         return  # it was only staged
