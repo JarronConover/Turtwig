@@ -875,7 +875,7 @@ impl Workspace {
                 el = el.on_click(cx.listener(move |ws, e: &ClickEvent, window, cx| {
                     if !has_double || e.click_count() < 2 {
                         let a = at_event(ws, &c, &late_click, e.modifiers());
-                        ws.run_pressed(&a, window, cx);
+                        ws.run_action(&a, window, cx);
                         cx.stop_propagation();
                     }
                 }));
@@ -898,10 +898,10 @@ impl Workspace {
             el = el.track_focus(h).on_key_down(cx.listener(move |ws, e: &KeyDownEvent, window, cx| {
                 let pressed = crate::pressed_key(&e.keystroke);
                 if let Some((_, a)) = keys.iter().find(|(k, _)| crate::key_matches(k, &pressed)) {
-                    ws.run_pressed(a, window, cx);
+                    ws.run_action(a, window, cx);
                     cx.stop_propagation();
                 } else if let (Some(c), "enter" | "space") = (&keyboard_click, pressed.as_str()) {
-                    ws.run_pressed(c, window, cx);
+                    ws.run_action(c, window, cx);
                     cx.stop_propagation();
                 } else if pressed == "tab" || pressed == "shift-tab" {
                     if pressed == "tab" { window.focus_next(cx) } else { window.focus_prev(cx) }

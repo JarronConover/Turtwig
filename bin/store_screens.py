@@ -181,8 +181,8 @@ PRESS_LOCK = threading.Lock()
 
 
 def pressed(settings, now=None):
-    """Ids of the screens' buttons a person pressed on this machine, newest last: with them the store hands out the work
-    that came from one (store-contract.md 11.5). An older id than PRESS_DAYS counts for nothing."""
+    """Ids of the buttons pressed in this machine's own view, newest last. The store hands out what came of one only to a
+    call that names its id, so a stolen token orders nothing. An older id than PRESS_DAYS counts for nothing."""
     try:
         got = json.loads((Path(settings) / "store-presses.json").read_text())
         since = (now or time.time()) - PRESS_DAYS * 86400
@@ -192,7 +192,7 @@ def pressed(settings, now=None):
 
 
 def press(settings):
-    """A new id, on disk before anyone hears of it."""
+    """A new id, on disk before anyone hears of it. When it can't be written there is none, and nothing is sent."""
     f, new = Path(settings) / "store-presses.json", str(uuid.uuid4())
     with PRESS_LOCK:
         try:
@@ -200,9 +200,12 @@ def press(settings):
         except (OSError, ValueError, TypeError, IndexError):
             was = []
         tmp = f.with_name(f".store-presses.{os.getpid()}")
-        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as out:
-            json.dump([*was, [int(time.time()), new]][-PRESSES:], out)
-        tmp.replace(f)
+        try:
+            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as out:
+                json.dump([*was, [int(time.time()), new]][-PRESSES:], out)
+            tmp.replace(f)
+        except OSError as e:
+            raise Failed("said", f"Nothing was sent: a.box couldn't write to its settings folder ({e.strerror}).") from e
     return new
 
 

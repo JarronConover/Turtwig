@@ -223,6 +223,31 @@ class Screens(unittest.TestCase):
         got = [(body.get("action") or op, body.get("pressed")) for op, body, _ in self.store.calls]
         self.assertEqual(got, [("next_order", pressed), ("next_apply", pressed), ("undo_requested", pressed), ("order_status", None), ("claim", pressed)])
 
+    def test_nothing_is_sent_when_the_press_cannot_be_written_down(self):
+        (self.dir / "store-presses.json").mkdir()  # a file can't take its place
+        got = self.ask("few", event="get", press=True)
+        self.assertEqual((got["ok"], got["text"].split(":")[0]), (False, "Nothing was sent"))
+        self.assertEqual(self.store.calls, [])
+
+    def test_what_the_token_orders_from_another_machine_is_never_picked_up_here(self):
+        sc = SourceFileLoader("store_checkout_elsewhere", str(Path(ss.__file__).with_name("store-checkout"))).load_module()
+        tokens = json.dumps({"url": self.store.url, "token": screen_store.TOKEN, "runnerToken": screen_store.TOKEN})
+        elsewhere = self.dir / "elsewhere"
+        elsewhere.mkdir()
+        for d in (self.dir, elsewhere):
+            (d / "store.json").write_text(tokens)
+
+        def picked_up(settings):
+            store = sc.Store(types.SimpleNamespace(settings=settings))
+            got = [store.runner().claim(), *[store.action(a) for a in ("next_order", "next_apply", "undo_requested")]]
+            return [(g["order"] or {}).get("id") for g in got]
+        self.assertTrue(ss.serve(self.client, elsewhere, {"screen": "few", "event": "get", "press": True})[0]["ok"])
+        self.client.call(self.store.url, screen_store.TOKEN, "screen_event", {"screen": "", "event": "get", "press": "made-up"})
+        self.assertEqual(len(self.store.orders), 2)
+        self.assertEqual(picked_up(self.dir), [None] * 4)
+        self.assertTrue(self.ask("few", event="get", press=True)["ok"])
+        self.assertEqual(picked_up(self.dir), ["o-3"] * 4, "only what was pressed here")
+
     def test_only_a_still_picture_of_the_asked_size_is_kept(self):
         said = []
         pics = ss.Pictures(self.client, self.dir, said.append)

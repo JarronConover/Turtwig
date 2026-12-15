@@ -150,7 +150,7 @@ Then show it with a patch: `{ "insert": { "type": "text", "props": { "text": "{{
 
 | `ab::` | does |
 | --- | --- |
-| `action(name, \|args, ctx\| ..)` | define an action. `args.by_hand` is true only when a real mouse button or key in the window ran it: not `ui.click` or another drive action, a script, `abx do`, a timer or a link. The app sets it and drops any other |
+| `action(name, \|args, ctx\| ..)` | define an action |
 | `on(event, \|payload, ctx\| ..)` / `emit(event, payload)` | handle / raise events (`start` fires on every (re)load; `model` on every host update; every event in Events too, its fields as the payload) |
 | `run(action)` | run any action (`json!({"do": ..})` or `json!("name")`) |
 | `context()` / `state()` / `set(key, value)` | read the context and UI state; set state (what `set` and `data` change shows in `context()` at once) |

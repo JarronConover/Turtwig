@@ -603,8 +603,7 @@ impl Workspace {
             if let Some((action, ctx)) = ws.input_submits.get(&submit_id).cloned() {
                 let c = with(&ctx, vec![("input".into(), to_val(&Value::String(text)))]);
                 let resolved = ws.exprs.resolve_action(&action, &c);
-                // Enter by hand stays by hand; either way it runs after the edit before it.
-                if super::by_hand::real() { &mut ws.pending_pressed } else { &mut ws.pending_actions }.push(resolved);
+                ws.pending_actions.push(resolved);
                 // Leave the field so it shows the saved value again.
                 ws.focus_root(window, cx);
                 cx.notify();

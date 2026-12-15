@@ -310,23 +310,13 @@ impl Workspace {
         );
     }
 
-    /** Runs what a click or key was bound to: by hand when that click or key was a real one (see ui::by_hand). */
-    pub(crate) fn run_pressed(&mut self, action: &Value, window: &mut Window, cx: &mut Context<Self>) {
-        super::by_hand::mark(super::by_hand::real());
-        self.run_action(action, window, cx);
-        super::by_hand::mark(false);
-    }
-
     pub(crate) fn run_action(&mut self, action: &Value, window: &mut Window, cx: &mut Context<Self>) {
         match action {
             Value::Null => {}
             Value::Array(list) => {
-                let by_hand = super::by_hand::take();
                 for a in list {
-                    super::by_hand::mark(by_hand);
                     self.run_action(a, window, cx);
                 }
-                super::by_hand::mark(false);
             }
             Value::String(name) => {
                 self.log_action(action);
@@ -342,7 +332,6 @@ impl Workspace {
     }
 
     fn dispatch(&mut self, name: &str, a: &serde_json::Map<String, Value>, window: &mut Window, cx: &mut Context<Self>) {
-        let by_hand = super::by_hand::take();
         let s = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_string).filter(|x| !x.is_empty());
         let chat = || s("chat").or_else(|| self.current_chat().map(|c| c.id.clone()));
         // Most actions may change anything the context shows, so it's rebuilt after them. These say themselves what
@@ -2080,7 +2069,7 @@ impl Workspace {
                 }
             }
             other if self.scripts.as_ref().is_some_and(|sc| sc.has_action(other)) => {
-                let msg = crate::script::action_message(other, &super::by_hand::args(a, by_hand));
+                let msg = crate::script::action_message(other, a);
                 self.script_deliver(msg, window, cx);
                 rebuild = false;
             }
@@ -2092,7 +2081,7 @@ impl Workspace {
             other if self.ext_action(other, a, abox_ext::Caller::App, window, cx) => rebuild = false,
             // A script still building may register it: keep it for that script rather than drop it.
             other if self.scripts.as_ref().is_some_and(|sc| !sc.building.is_empty()) => {
-                let msg = crate::script::action_message(other, &super::by_hand::args(a, by_hand));
+                let msg = crate::script::action_message(other, a);
                 if let Some(sc) = self.scripts.as_mut() {
                     sc.hold(msg);
                 }

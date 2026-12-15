@@ -381,8 +381,6 @@ pub struct Workspace {
     pub(crate) scroll_handles: HashMap<String, ScrollHandle>,
     pub(crate) drag: Option<Drag>,
     pub(crate) pending_actions: Vec<Value>,
-    /** What a real Enter in a field runs (see ui::by_hand), after `pending_actions`. */
-    pub(crate) pending_pressed: Vec<Value>,
     pub(crate) pending_select: Option<String>,
     /** A chat being switched to another agent (`chat.switch_model`): the chat that replaces it takes its tab. */
     pub(crate) pending_replace: Option<String>,
@@ -842,7 +840,6 @@ impl Workspace {
             scroll_handles: HashMap::new(),
             drag: None,
             pending_actions: vec![],
-            pending_pressed: vec![],
             pending_select: None,
             pending_replace: None,
             opened: HashSet::new(),
@@ -1221,7 +1218,7 @@ impl Workspace {
         if std::mem::take(&mut self.window_dirty) {
             self.apply_window_settings(window, cx);
         }
-        let idle = |ws: &Self| ws.pending_script.is_empty() && ws.pending_events.is_empty() && ws.pending_actions.is_empty() && ws.pending_pressed.is_empty() && ws.pending_requests.is_empty();
+        let idle = |ws: &Self| ws.pending_script.is_empty() && ws.pending_events.is_empty() && ws.pending_actions.is_empty() && ws.pending_requests.is_empty();
         if idle(self) {
             return;
         }
@@ -1243,11 +1240,6 @@ impl Workspace {
             }
             for a in std::mem::take(&mut self.pending_actions) {
                 self.run_action(&a, window, cx);
-            }
-            for a in std::mem::take(&mut self.pending_pressed) {
-                crate::ui::by_hand::mark(true);
-                self.run_action(&a, window, cx);
-                crate::ui::by_hand::mark(false);
             }
         }
         // `abx state` reads inspect.json right after asking for it: written now, not on its schedule.
@@ -6754,22 +6746,17 @@ impl Render for Workspace {
             .bg(bg)
             .text_color(fg)
             .font_family(font)
-            .capture_key_down(|_, _, _| {
-                note_input();
-                crate::ui::by_hand::input();
-            })
+            .capture_key_down(|_, _, _| note_input())
             .capture_key_down(cx.listener(Self::handle_keys))
             .child(input_watch())
             .on_modifiers_changed(cx.listener(|ws, e: &ModifiersChangedEvent, window, cx| ws.set_mods(crate::ui::render::mods_of(e.modifiers), window, cx)))
             // A click's handlers can change what a built-in shows (a collapsed file, an expanded step)
             // without anything a region's fingerprint reads: the frame after one draws every region.
             .capture_any_mouse_down(cx.listener(|ws, _, window, _| {
-                crate::ui::by_hand::input();
                 ws.refresh_regions = true;
                 crate::ext::keyboard_taken(window);
             }))
             .capture_any_mouse_up(cx.listener(|ws, e: &MouseUpEvent, _, cx| {
-                crate::ui::by_hand::input();
                 ws.refresh_regions = true;
                 if e.button == MouseButton::Left {
                     ws.end_drag(cx);

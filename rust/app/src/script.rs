@@ -1139,14 +1139,13 @@ fn init() {
         assert_eq!(data(&out, "store_view").unwrap()["list"], first_list, "the same page keeps its scroll");
         assert_eq!(data(&s.deliver(page(&one["seq"], "", "for a"), wide.clone()), "store_screen"), None, "overtaken");
 
-        // A button is off until its answer; a second press meanwhile does nothing, and only a real one is a press.
-        let out = s.deliver(act("store.screen.do", json!({"act": "get", "by_hand": true})), wide.clone());
+        // A button is off until its answer; a second press meanwhile does nothing. A button's event gets an id (`press`), what's typed doesn't.
+        let out = s.deliver(act("store.screen.do", json!({"act": "get"})), wide.clone());
         let get = asked(&out)[0].clone();
         assert_eq!((&get["event"], &get["press"], &data(&out, "store_now").unwrap()["sending"]), (&json!("get"), &json!(true), &json!("get")));
-        assert!(asked(&s.deliver(act("store.screen.do", json!({"act": "get", "by_hand": true})), wide.clone())).is_empty());
+        assert!(asked(&s.deliver(act("store.screen.do", json!({"act": "get"})), wide.clone())).is_empty());
         let out = s.deliver(says(json!({"seq": get["seq"], "ok": false, "why": "said", "text": "You have this one already."})), wide.clone());
         assert_eq!((&data(&out, "store_now").unwrap()["sending"], &data(&out, "store_view").unwrap()["note"]), (&json!(null), &json!("You have this one already.")));
-        assert_eq!(asked(&s.deliver(act("store.screen.do", json!({"act": "get"})), wide.clone()))[0]["press"], false);
 
         // Another page goes on top, and Back finds the first as it was left.
         let next = asked(&s.deliver(act("store.screen.do", json!({"act": "next"})), wide.clone()))[0].clone();

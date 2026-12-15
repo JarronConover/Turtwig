@@ -122,7 +122,7 @@ class Store:
 
     def __init__(self, port=0, tall=0.625, files=None, first=""):
         self.calls, self.paths, self.streams, self.made, self.tall, self.files, self.slow, self.opened = [], [], [], {}, tall, files, threading.Event(), 0
-        self.first = first
+        self.first, self.orders = first, []
         me = self
 
         class H(http.server.BaseHTTPRequestHandler):
@@ -200,6 +200,9 @@ class Store:
         if op == "screen_event":
             return self.event(body)
         if op != "screen":
+            if op == "claim" or body.get("action") in ("next_order", "next_apply", "undo_requested"):
+                # What came from a screen goes only to a call that names the id it was sent with.
+                return {"order": next((o for o in self.orders if o["press"] in body.get("pressed", [])), None)}
             return {"ok": True}
         if self.files:
             f = Path(self.files) / f"{body['screen'] or 'start'}.json"
@@ -221,6 +224,8 @@ class Store:
     def event(self, body):
         if body["event"] == "get" and not body.get("press"):
             return {"error": "Press Get in a.box or on the website.", "code": "PRESS_NEEDED"}, 403
+        if body["event"] == "get":
+            self.orders.append({"id": f"o-{len(self.orders) + 1}", "press": body["press"]})
         if body["event"] == "refuse":
             return {"error": "You have this one already."}, 409
         if body["event"] == "find":

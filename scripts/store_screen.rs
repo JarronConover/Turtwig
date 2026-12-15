@@ -286,7 +286,7 @@ fn do_link(a: &Value) {
 }
 
 /** What a click, a key or typing does: one of the open screen's checked actions, by its name in `acts`. */
-fn act(name: &str, by_hand: bool, button: bool) {
+fn act(name: &str, button: bool) {
     let a = st(|s| s.acts[name].clone());
     if a.get("link").is_some() {
         return do_link(&a);
@@ -299,8 +299,8 @@ fn act(name: &str, by_hand: bool, button: bool) {
         return;
     }
     let fields: Value = st(|s| s.fields.iter().filter_map(|(id, f)| Some((f["id"].as_str()?.to_string(), json!(s.typed.get(id)?)))).collect::<ab::serde_json::Map<_, _>>()).into();
-    // `press` says a person did this: the app marks real clicks and keys, and nothing else can (docs: by_hand).
-    ask(Why::Sent, here, json!({ "event": send["event"], "data": send["data"], "fields": fields, "press": by_hand }));
+    // `press`: the helper writes an id down on this machine and sends it along, so only this box picks up what comes of it.
+    ask(Why::Sent, here, json!({ "event": send["event"], "data": send["data"], "fields": fields, "press": button }));
     if button {
         st(|s| s.sending = Some((s.seq, name.to_string())));
         show_fields();
@@ -339,9 +339,9 @@ fn init() {
         Some(p) => ask(Why::Back, p, json!({})),
         None => close(),
     });
-    ab::action_lite("store.screen.do", |a| act(a["act"].as_str().unwrap_or(""), a["by_hand"] == true, true));
+    ab::action_lite("store.screen.do", |a| act(a["act"].as_str().unwrap_or(""), true));
     ab::action_lite("store.screen.type", |a| {
-        let (id, text, by_hand) = (a["id"].as_str().unwrap_or("").to_string(), a["text"].as_str().unwrap_or("").to_string(), a["by_hand"] == true);
+        let (id, text) = (a["id"].as_str().unwrap_or("").to_string(), a["text"].as_str().unwrap_or("").to_string());
         let Some(f) = st(|s| s.fields.get(&id).cloned()) else { return };
         if let Some(o) = f["options"].as_array() {
             if !o.contains(&json!(text)) {
@@ -351,7 +351,7 @@ fn init() {
         st(|s| s.typed.insert(id, text));
         show_fields();
         if a["enter"] == true || f["live"] == true {
-            act(f["act"].as_str().unwrap_or(""), by_hand, false);
+            act(f["act"].as_str().unwrap_or(""), false);
         }
     });
     ab::action_lite("store.screen.link", |a| helper(&json!({ "link": a["url"] }).to_string()));

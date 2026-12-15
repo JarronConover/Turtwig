@@ -1,7 +1,6 @@
 pub mod actions;
 pub mod anim;
 pub mod attach_view;
-pub mod by_hand;
 pub mod diff_view;
 pub mod drive;
 pub mod docs;
