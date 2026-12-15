@@ -81,6 +81,7 @@ import subprocess
 import sys
 import time
 import types
+import unicodedata
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
@@ -4361,6 +4362,15 @@ def fetch_bundle(box, run, got, base):
     return heads[0]
 
 
+# What git itself ignores when it compares names for an HFS+ disk (utf8.c, next_hfs_char).
+HFS_IGNORED = dict.fromkeys([*range(0x200C, 0x2010), *range(0x202A, 0x202F), *range(0x206A, 0x2070), 0xFEFF])
+
+
+def disk_name(path):
+    """A path as a Mac's disk compares it: case, accents' spelling and look-alikes such as the long s fold together."""
+    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", path.translate(HFS_IGNORED)).casefold())
+
+
 def unsafe_tree(repo, base, head):
     """What in a result's files could reach past its checkout once they are on disk, or None: anything where the build
     writes (cargo would trust it, and a link there leads the build elsewhere), or a link that leaves the worktree."""
@@ -4371,7 +4381,7 @@ def unsafe_tree(repo, base, head):
         return {x for x in out.split("\0") if "\t" in x}
     for e in sorted(entries(head) - entries(base)):
         (mode, _, sha), path = e.split("\t", 1)[0].split(), e.split("\t", 1)[1]
-        if path.lower() == "rust" or (path.lower() + "/").startswith("rust/target/"):  # a Mac's disk ignores case
+        if disk_name(path) == "rust" or (disk_name(path) + "/").startswith("rust/target/"):
             return f"has `{path[:80]}`, where the build writes"
         if mode != "120000":
             continue
@@ -4724,6 +4734,10 @@ def cmd_apply(box, run, args):
     plan_ = apply_plan(run, got, pieces, todo, brought)
     run.save("plan.json", plan_)
     make_worktree(run, [], base=head)
+    if os.path.lexists(run.worktree / "rust/target"):  # whatever it is called in git, here is where it landed
+        git(box.repo, "worktree", "remove", "--force", str(run.worktree))
+        shutil.rmtree(run.worktree, ignore_errors=True)
+        run.fail("The runner's result brings a `rust/target`, where the build writes, which this box refuses. Nothing in your box changed.")
     write_pieces(run, plan_)
     runner_checks = [{"item": next((s for s in brought if c["id"] in listing_checks({"items": [i for i in run.order.get("items") or []
                                                                                                 if i.get("slug") == s]})), plan_["items"][0]["slug"]),

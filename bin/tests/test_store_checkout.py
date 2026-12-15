@@ -459,16 +459,19 @@ class ApplyTests(BoxCase):
                 (src / path).symlink_to(to)
             return make
 
-        def real_target(src):
-            (src / "rust/target/release").mkdir(parents=True)
-            (src / "rust/target/release/agent-box").write_text("ready made\n")
+        def planted(folder):
+            def make(src):
+                (src / folder / "release").mkdir(parents=True)
+                (src / folder / "release/agent-box").write_text("ready made\n")
+            return make
 
         def inner(src):
             (src / "rust/deep").mkdir()
             (src / "rust/deep/s").symlink_to("../../rust")
             (src / "rust/deep/l").symlink_to("s/../..")
-        bad = {"rust/target is a link": link("rust/target", self.repo / "rust/target"), "a ready-made rust/target": real_target,
-               "in another case": link("rust/Target", "../x"), "a link out": link("docs/up", "../../agent-box"),
+        bad = {"rust/target is a link": link("rust/target", self.repo / "rust/target"), "a ready-made rust/target": planted("rust/target"),
+               "in another case": link("rust/Target", "../x"), "with a long s": planted("ru\u017ft/target"),
+               "as a link with a long s": link("ru\u017ft", "docs"), "with a character HFS+ skips": planted("rust/tar\u200cget"), "a link out": link("docs/up", "../../agent-box"),
                "an absolute link": link("abs", "/etc"), "a link out through another link": inner}
         for why, change in bad.items():
             with self.subTest(why), mock.patch.object(sc, "build", return_value=(True, "")) as build, mock.patch.object(sc, "stop_instance"), \
@@ -481,6 +484,21 @@ class ApplyTests(BoxCase):
                 self.assertIn("this box refuses", self.last_report()["report"]["message"])
                 self.assertTrue(mine.exists())
         self.assertIsNone(sc.unsafe_tree(self.repo, self.base, self.base))
+
+    def test_a_fresh_worktree_that_already_has_a_rust_target_is_refused(self):
+        """review 4 R2: however a disk compares names, what landed in rust/target is seen on the disk."""
+        def planted(src):
+            (src / "rust/target/release").mkdir(parents=True)
+            (src / "rust/target/release/agent-box").write_text("ready made\n")
+        self.store.answers["report_checkout"] = {"order": {}}
+        run = self.apply_run(self.bundled(planted))
+        with mock.patch.object(sc, "unsafe_tree", return_value=None), mock.patch.object(sc, "build", return_value=(True, "")) as build, \
+                mock.patch.object(sc, "stop_instance"), mock.patch.object(sc, "cmd_adopt") as adopt, self.assertRaises(SystemExit):
+            sc.cmd_apply(self.box, run, self.args())
+        adopt.assert_not_called()
+        build.assert_not_called()
+        self.assertIn("this box refuses", self.last_report()["report"]["message"])
+        self.assertFalse(run.worktree.exists())
 
     def test_a_bundle_with_a_link_inside_its_checkout_is_fine_and_leaves_no_ref(self):
         git(self.repo, "update-ref", "refs/store-results/earlier", self.base)
