@@ -78,9 +78,10 @@ fn short_date(ts: f64) -> String {
 fn rank(o: &Value) -> u8 {
     match s(o, "state") {
         "yours" => 0,
-        "active" => 1,
-        "todo" => 2,
-        _ => 3,
+        "broken" => 1,
+        "active" => 2,
+        "todo" => 3,
+        _ => 4,
     }
 }
 
@@ -171,6 +172,74 @@ fn named_line(l: &Value, n: &str) -> String {
     }
 }
 
+fn canceled(l: &Value) -> bool {
+    s(l, "phase") == "queued" && s(l, "detail").to_lowercase().contains("cancel")
+}
+
+/** How long something may be broken before it counts as nobody's: retries usually start well within it. */
+const BROKEN_AFTER_SECS: f64 = 1800.0;
+
+/** A sub-quest that broke and that nobody picked up. */
+fn abandoned(l: &Value, now: f64) -> bool {
+    s(l, "phase") == "drift" && s(l, "claim_owner").is_empty() && now - l["phase_since"].as_f64().unwrap_or(now) > BROKEN_AFTER_SECS
+}
+
+/** A quest's progress bar: how full, one state that sets its color, and the words beside it. The fill comes
+from bin/quest-brief, which keeps it from slipping back; a quest split off another averages its own parts. */
+fn bar(card: &Value, legs: &[&Value], objs: &[Value], paused: bool, completed: bool, yours: bool, broken: bool) -> Value {
+    let parts: Vec<&&Value> = legs.iter().filter(|l| !canceled(l)).collect();
+    let total = parts.len();
+    let done = parts.iter().filter(|l| SHIPPED.contains(&s(l, "phase"))).count();
+    let p = &card["progress"];
+    let own: Vec<f64> = parts.iter().filter_map(|l| p["parts"][s(l, "id")].as_f64()).collect();
+    let whole = p["parts"].as_object().is_some_and(|m| m.len() == total);
+    let fill = match p["value"].as_f64() {
+        _ if completed => 1.0,
+        Some(v) if whole => v.min(0.97),
+        _ if total > 0 && own.len() == total => (own.iter().sum::<f64>() / total as f64).min(0.97),
+        _ => (done as f64 / total.max(1) as f64).min(0.97),
+    };
+    let has = |state: &str| objs.iter().any(|o| s(o, "state") == state);
+    let (state, label) = if paused {
+        ("paused", "Paused")
+    } else if completed {
+        ("done", "Done and live")
+    } else if yours || has("yours") {
+        ("yours", "Needs you")
+    } else if broken {
+        ("broken", "Broken")
+    } else if has("active") {
+        ("active", "Being worked on")
+    } else if done > 0 || (total == 0 && !objs.is_empty()) {
+        ("todo", "Nothing running")
+    } else {
+        ("todo", "Not started")
+    };
+    let mut count = if total > 1 { format!("{done} of {total} done") } else { String::new() };
+    let added = p["added"].as_u64().unwrap_or(0);
+    if added > 0 && whole && !count.is_empty() && !completed {
+        count.push_str(&format!(", {added} just added"));
+    }
+    json!({ "state": state, "label": label, "count": count, "width": format!("{}%", (fill * 100.0).round()) })
+}
+
+/** A done or next item as its title and description. Older journals hold plain sentences, which get no title. */
+fn item(v: &Value) -> Option<Value> {
+    let (title, text) = match v {
+        Value::String(one) => ("", one.trim()),
+        v => (s(v, "title").trim(), s(v, "text").trim()),
+    };
+    match (title, text) {
+        ("", "") => None,
+        (only, "") => Some(json!({ "title": "", "text": only })),
+        _ => Some(json!({ "title": title, "text": text })),
+    }
+}
+
+fn untitled(text: String) -> Value {
+    json!({ "title": "", "text": text })
+}
+
 /** A sub-quest of a quest TJ paused: nothing moves, so only what waits for him still stands out. */
 fn pause(o: &mut Value, l: &Value, has_need: bool) {
     let phase = s(l, "phase");
@@ -205,8 +274,8 @@ change, else sentences built from phases. `log` merges its plain entries with a 
 struct Journal {
     status: String,
     yours: bool,
-    next: Vec<String>,
-    done: Vec<String>,
+    next: Vec<Value>,
+    done: Vec<Value>,
     log: Vec<(f64, String)>,
 }
 
@@ -214,12 +283,12 @@ fn journal(f: Option<&Value>, q: &Value, legs: &[&Value], objs: &[Value], names:
     let at = q["at"].as_f64();
     let fresh = legs.iter().all(|l| at.map_or(true, |a| l["phase_since"].as_f64().unwrap_or(0.0) <= a + 5.0));
     let text = |k: &str| q[k].as_str().map(str::trim).filter(|x| !x.is_empty()).map(str::to_string);
-    let list = |k: &str| -> Option<Vec<String>> {
+    let list = |k: &str| -> Option<Vec<Value>> {
         let given = match &q[k] {
             Value::String(one) => vec![json!(one)],
             v => v.as_array()?.clone(),
         };
-        let v: Vec<String> = given.iter().filter_map(Value::as_str).map(str::to_string).filter(|x| !x.trim().is_empty()).collect();
+        let v: Vec<Value> = given.iter().filter_map(item).collect();
         (!v.is_empty()).then_some(v)
     };
     let yours_leg = |l: &&&Value| YOURS.contains(&s(l, "phase"));
@@ -233,7 +302,7 @@ fn journal(f: Option<&Value>, q: &Value, legs: &[&Value], objs: &[Value], names:
         "awaiting_approval" | "deploying" => 5,
         _ => 4,
     };
-    let mut by: Vec<&Value> = legs.to_vec();
+    let mut by: Vec<&Value> = legs.iter().filter(|l| !canceled(l)).copied().collect();
     by.sort_by_key(|l| rank(l));
     let (status, yours) = match (fresh, text("status")) {
         _ if paused.is_some() => {
@@ -260,7 +329,7 @@ fn journal(f: Option<&Value>, q: &Value, legs: &[&Value], objs: &[Value], names:
     };
     let next = match (fresh, list("next")) {
         (true, Some(v)) => v,
-        _ if paused.is_some() => paused.filter(|v| !v.is_empty()).unwrap_or_else(|| vec!["It picks up where it left off when you unpause it.".to_string()]),
+        _ if paused.is_some() => paused.filter(|v| !v.is_empty()).unwrap_or_else(|| vec!["It picks up where it left off when you unpause it.".to_string()]).into_iter().map(untitled).collect(),
         _ => {
             let mut v: Vec<String> = by.iter().filter(|l| !SHIPPED.contains(&s(l, "phase")) && s(l, "phase") != "queued").take(3).map(|l| named_line(l, &names(l))).collect();
             if let Some(l) = by.iter().find(|l| s(l, "phase") == "queued" && !s(l, "detail").to_lowercase().contains("cancel")) {
@@ -269,7 +338,7 @@ fn journal(f: Option<&Value>, q: &Value, legs: &[&Value], objs: &[Value], names:
                 }
             }
             v.retain(|x| *x != status);
-            v
+            v.into_iter().map(untitled).collect()
         }
     };
     let done = list("done").unwrap_or_else(|| {
@@ -295,7 +364,7 @@ fn journal(f: Option<&Value>, q: &Value, legs: &[&Value], objs: &[Value], names:
         if n > 5 {
             out.push(format!("And {} more finished pieces.", n - 5));
         }
-        out
+        out.into_iter().map(untitled).collect()
     });
     let mut log: Vec<(f64, String)> = q["log"]
         .as_array()
@@ -363,6 +432,10 @@ fn quest(id: &str, name: &str, main_id: &str, legs: &[&Value], c: &Ctx, branched
             if let Some(t) = fq["subs"][s(l, "id")].as_str().filter(|t| fresh && !t.trim().is_empty()) {
                 o["line"] = json!(t);
             }
+            if !paused && abandoned(l, c.now) && s(&o, "state") == "active" {
+                o["state"] = json!("broken");
+                o["line"] = json!("Something broke, and nobody is on it yet.");
+            }
             if paused {
                 pause(&mut o, l, c.need_legs.iter().any(|n| n == s(l, "id")));
             }
@@ -378,13 +451,19 @@ fn quest(id: &str, name: &str, main_id: &str, legs: &[&Value], c: &Ctx, branched
     }
     objs.sort_by_key(rank);
     let total = objs.len();
-    let completed = total > 0 && objs.iter().all(|o| s(o, "state") == "done");
+    let done = objs.iter().filter(|o| s(o, "state") == "done").count();
+    let dropped = legs.iter().filter(|l| canceled(l)).count();
+    let completed = done > 0 && done + dropped == total;
     let asks = (paused && !completed).then(|| paused_asks(legs, c.need_legs, &names));
     let j = journal(f, &fq, legs, &objs, &names, total, asks);
-    let mut next_list = j.next;
-    if next_list.is_empty() {
-        next_list.push(if completed { "Nothing left. Every piece is finished." } else if total == 0 { "Still being planned." } else if j.yours { j.status.as_str() } else { "Pick up a sub-quest below." }.to_string());
+    let broken = objs.iter().any(|o| s(o, "state") == "broken");
+    let bar = bar(card, legs, &objs, paused, completed, j.yours, broken);
+    let on_it = |t: &str| if broken { t.replace("We're looking into it.", "Nobody is on it yet.") } else { t.to_string() };
+    let mut next_items: Vec<Value> = j.next.iter().map(|x| json!({ "title": s(x, "title"), "text": on_it(s(x, "text")) })).collect();
+    if next_items.is_empty() {
+        next_items.push(untitled(if completed { "Nothing left. Every piece is finished." } else if total == 0 { "Still being planned." } else if j.yours { j.status.as_str() } else { "Pick up a sub-quest below." }.to_string()));
     }
+    let texts = |v: &[Value]| -> Vec<String> { v.iter().map(|x| s(x, "text").to_string()).collect() };
     let mut days: Vec<Value> = vec![];
     for e in &j.log {
         let d = day_label(e.0, c.now);
@@ -411,11 +490,15 @@ fn quest(id: &str, name: &str, main_id: &str, legs: &[&Value], c: &Ctx, branched
         "completed": completed,
         "total": total,
         "what": what.unwrap_or(summary),
-        "status": j.status,
+        "status": on_it(&j.status),
         "status_you": j.yours,
+        "bar": bar,
+        "subtitle": Some(s(card, "subtitle")).filter(|x| !x.is_empty() && branched_from.is_none()),
         "has_done": !j.done.is_empty(),
-        "done_list": j.done,
-        "next_list": next_list,
+        "done_list": texts(&j.done),
+        "next_list": texts(&next_items),
+        "done_items": j.done,
+        "next_items": next_items,
         "has_log": !j.log.is_empty(),
         "log_days": days,
         "has_reward": !reward.is_empty(),
@@ -609,6 +692,7 @@ fn work_quests(ctx: &Value, c: &Ctx, branches: &Value, quests: &mut Vec<Value>, 
         if chats.is_empty() {
             over["status"] = json!("No chat yet.");
             over["next_list"] = json!(["Open its chat to get going."]);
+            over["next_items"] = json!([untitled("Open its chat to get going.".to_string())]);
         }
         push_group(quests, s(w, "id"), &name, &[], subs, over, c, branches);
     }
