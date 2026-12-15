@@ -1616,7 +1616,8 @@ Rules:
   Use the behavior the listing and the user describe, not just what the source code does today.
 - When a user note leaves part of an item out, the listing's checks about that part go in `skipped` with the reason,
   not in `checks`. Only for a part whose pieces you dropped because of the note: a check you can't run here, or one
-  about a piece you kept, stays in `checks`. Without a note nothing is skipped.
+  about a piece you kept, stays in `checks`. A check's `covers` lists the pieces it proves: skip it only when you
+  dropped every one of them. Without a note nothing is skipped.
 - Do not invent pieces the item does not need.
 - `already_installed_listings` are in this box from earlier orders. Leave out pieces they already brought
   (the same script, patch entry or commit), and say so in `dropped`."""
@@ -1671,21 +1672,22 @@ def noted(order, item):
 
 def settle_skips(run, it):
     """A plan item's `skipped`: the listing's own checks, under a buyer's note, each with a reason. One skipped with no
-    note goes back into the item's checks."""
+    note, or whose `covers` names a piece the plan keeps, goes back into the item's checks."""
     src = next((i for i in run.order.get("items") or [] if i.get("slug") == it.get("slug")), {})
     listing = {c["id"]: c for c in plan_checks((src.get("install") or {}).get("behaviorChecks"))}
-    skipped, seen = [], {c["id"] for c in it["checks"]}
+    skipped, seen, kept = [], {c["id"] for c in it["checks"]}, named_units(it.get("pieces"))
     for s in it.get("skipped") or []:
         cid = s.get("id") if isinstance(s, dict) else None
         if not isinstance(cid, str) or cid not in listing or cid in seen:
             continue
         seen.add(cid)
-        if noted(run.order, src):
+        hit = covered(listing[cid], kept)[0]
+        if noted(run.order, src) and not hit:
             skipped.append({"id": cid, "title": clean_text(listing[cid].get("title") or cid, 160),
                             "reason": clean_text(s.get("reason"), 300) or "Left out by the note"})
         else:
             it["checks"].append(listing[cid])
-            run.log(f"check {cid} stays: no note leaves it out")
+            run.log(f"check {cid} stays: " + (f"it covers {hit}, which the plan keeps" if hit else "no note leaves it out"))
     it["skipped"] = skipped
 
 
@@ -3427,11 +3429,65 @@ def named_units(pieces):
     return out
 
 
+def piece_refs(pieces):
+    """Each named piece as a check's `covers` calls it (runner-contract.md; the store's `pieceRefs`)."""
+    out = []
+    for p in pieces or []:
+        kind = p.get("kind")
+        if kind == "script" and p.get("name"):
+            out.append(f"script:{p['name']}")
+        elif kind == "settings_patch":
+            out += [f"patch:{i}" for i in map(entry_id, p.get("entries") or []) if i and isinstance(i, str)]
+        elif kind in ("settings_merge", "state_defaults"):
+            out += [f"{'setting' if kind == 'settings_merge' else 'state'}:{'.'.join(map(str, path))}"
+                    for path, _ in flatten_leaves(p.get("value") or {})]
+        elif kind == "commits":
+            out += [f"commit:{str(s).lower()}" for s in p.get("commitShas") or []]
+    return out
+
+
+def ref_names(ref, piece):
+    """Whether a `covers` reference names a piece: itself, a setting or state path above it, or a commit's short sha."""
+    if ref.startswith("commit:"):
+        a, b = ref.lower(), piece.lower()
+        return bool(re.fullmatch(r"commit:[0-9a-f]{7,64}", a)) and (b.startswith(a) or (b.startswith("commit:") and a.startswith(b)))
+    return ref == piece or (ref.startswith(("setting:", "state:")) and piece.startswith(ref + "."))
+
+
+def covers_of(check):
+    """A check's `covers`, or [] when it has none this box can read (the box then goes by its text)."""
+    refs = check.get("covers")
+    return refs if isinstance(refs, list) and all(isinstance(r, str) and r for r in refs) else []
+
+
+def known_covers(check, pieces):
+    """The check with `covers` kept only when every reference names one of these pieces: the store refuses others, and
+    half a list could let a skip through for a piece that is in."""
+    have = piece_refs(pieces)
+    refs = list(dict.fromkeys(r.strip() for r in covers_of(check)))
+    good = refs and len(refs) <= 50 and all(len(r) <= 400 and any(ref_names(r, p) for p in have) for r in refs)
+    return {**{k: v for k, v in check.items() if k != "covers"}, **({"covers": refs} if good else {})}
+
+
+def covered(check, have, listed=()):
+    """(a reference in the check's `covers` that is among the units `have`, whether all of `covers` names units of
+    `listed`). A bundle's commits can't be told apart, so any commit reference counts as in once commits are."""
+    def names(ref, unit):
+        kind, _, rest = unit.partition(":")
+        if kind in ("settings_merge", "state_defaults"):
+            path = f"{'setting' if kind == 'settings_merge' else 'state'}:{'.'.join(map(str, json.loads(rest)))}"
+            return ref_names(ref, path) or ref.startswith(path + ".")
+        return ref.startswith("commit:") if unit == "commits" else ref == unit
+    refs = covers_of(check)
+    return (next((r for r in refs if any(names(r, u) for u in have)), None),
+            bool(refs) and all(any(names(r, u) for u in listed) for r in refs))
+
+
 def skip_refusal(order, result, cid):
     """Why the box runs a listing check the runner skipped, or None when the skip holds. Judged on the box's copy of
-    the order: the buyer wrote a note, and the check is about a part that is not in the result. Checks name no piece,
-    so a partly kept item's check must name a piece that was left out and none that is in; when the box can't tell,
-    the check runs."""
+    the order: the buyer wrote a note, and the check is about a part that is not in the result. Its `covers` says
+    which part. A check without one (or naming a piece this order's package lacks) goes by its text: for a partly kept
+    item it must name a piece that was left out and none that is in. When the box can't tell, the check runs."""
     have = named_units([*(result.get("pieces") or []), *([{"kind": "commits"}] if result.get("bundleId") else [])])
     units = []
     for it in order.get("items") or []:
@@ -3448,8 +3504,13 @@ def skip_refusal(order, result, cid):
         inside, left = [u for u in named if u in have], [u for u in named if u not in have]
         if not left:
             return "every piece of its listing is in the result"
+        hit, known_all = covered(c, have, named)
+        if hit:
+            return f"it covers `{hit[:80]}`, which is in the result"
         if renamed:
             return f"the result has a piece the order does not ({renamed[0][:80]}), which could be the part it is about"
+        if known_all:
+            continue
         text = plain_words(cid, c.get("title"), c.get("setup"), c.get("expect"))
         hits = [u for u in inside if named[u] and plain_words(named[u]) in text]
         if hits:
@@ -4915,7 +4976,8 @@ Write JSON to {out}:
   "requiresNotes": "anything a buyer's box needs that the capability list does not say, or \\"\\"",
   "behaviorChecks": [{{"id": "kebab-id", "title": "...", "setup": "steps an agent runs with `abx` against a test
       instance of a.box with this installed (abx state, abx layout, abx do <action>, abx click, abx shot)",
-      "expect": "what a person must see or what state must hold", "screenshot": true}}],
+      "expect": "what a person must see or what state must hold", "screenshot": true,
+      "covers": ["the pieces it proves"]}}],
   "whatsNew": "one line: what this version changes, for people who already have it (max 120 chars)"}}
 
 Rules:
@@ -4924,6 +4986,9 @@ Rules:
 - Sentence case, plain words, no exclamation marks, no emoji.
 - One to four behavior checks that prove what a person gets. Every visible change gets a screenshot check. A
   check must pass on a fresh test instance with no chats; its setup makes what it needs (never send a message).
+- `covers`: a buyer who takes only part of this skips a check only when they leave out everything it covers, so list
+  each piece the check needs to pass. Leave `covers` out for a check of the whole thing. Names to pick from:
+  {json.dumps(piece_refs(pkg['pieces']))[:6000]}
 {('- The person titled it: ' + json.dumps(args.title) + '. Use that title.') if args.title else ''}"""
 
 
@@ -4952,7 +5017,9 @@ def clean_draft(d, pieces, requires, args):
         if not CHECK_ID_RE.match(cid or "-") or not clean_text(c.get("expect")) or cid in {x["id"] for x in checks}:
             continue
         checks.append({"id": cid, "title": clean_text(c.get("title") or cid, 160), "setup": str(c.get("setup") or "")[:4000],
-                       "expect": clean_text(c.get("expect"), 2000), "screenshot": bool(c.get("screenshot"))})
+                       "expect": clean_text(c.get("expect"), 2000), "screenshot": bool(c.get("screenshot")),
+                       "covers": c.get("covers")})
+    checks = [known_covers(c, pieces) for c in checks]
     if not checks:
         raise Refused("the listing agent wrote no behavior checks, so nothing could prove it works")
     only = {p["kind"] for p in pieces}
@@ -5160,7 +5227,8 @@ def cmd_publish(box, store, args):
         except Exception as e:  # noqa: BLE001
             pub.log(f"could not upload the clip: {e}")
     core = rep.get("baseCommitSha") or box.core_sha()
-    install = {"pieces": pieces, "requires": draft["requires"], "behaviorChecks": draft["behaviorChecks"],
+    install = {"pieces": pieces, "requires": draft["requires"],
+               "behaviorChecks": [known_covers(c, pieces) for c in draft["behaviorChecks"]],  # the check may have renamed a piece
                "behaviorSummary": draft["behaviorSummary"], **({"whatsNew": draft["whatsNew"]} if draft["whatsNew"] else {})}
     extra = ([f"Needed adapting on core {core[:12]}: " + " ".join(code_adapted)] if code_adapted else []) + (
         [f"Leaves out {len(pkg['unpushed'])} engine commit(s) on {src['branch']} that are not pushed anywhere buyers can fetch; "
