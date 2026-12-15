@@ -3639,6 +3639,52 @@ class NoEngineTests(NoEngineCase):
                     self.assertEqual((rule in deny, seen["env"].get("CARGO_TARGET_DIR") == str(sc.agent_target(run))), (not bring, bring), phase)
 
 
+class DefaultViewOrderTests(NoEngineCase):
+    """Tonight's N5, order 7ca6bce5: a box that shows its chats in tiles got the sticky prompt from its own runner. The agent turned tile
+    view off, made the script run only then, and all three checks passed with a screenshot each."""
+
+    CHECKS = [{"id": i, "title": i, "expect": i, "screenshot": True} for i in ("pins-after-scroll", "hidden-while-visible", "click-jumps-back")]
+
+    def setUp(self):
+        super().setUp()
+        (self.settings / "settings.jsonc").write_text(json.dumps({"state": {"tile_mode": True}}))
+
+    def single_chat(self, script, switch=True):
+        def agent(run, name):
+            if switch:
+                sc.write_json(run.test_dir / "ui-state.json", {"tile_mode": False})
+            (sc.pieces_dir(run) / "scripts/sticky.rs").write_text(script)
+            sc.time.sleep(0.01)
+            shots = {c["id"]: run.shots / f"after-{c['id']}.png" for c in [*self.CHECKS, {"id": "default-view"}]}
+            for f in shots.values():
+                f.write_text(f.name)
+            look = {"screenshots": [str(shots.pop("default-view"))], "covers": []}
+            sc.write_json(run.dir / f"{name.replace('verify', 'verify-')}.json", {"default_view": look, "checks": [
+                {"item": "sticky", "id": i, "passed": True, "note": "Single-chat view (tile mode off)", "evidence": "state", "screenshots": [str(f)]}
+                for i, f in shots.items()]})
+        return agent
+
+    def refused(self, order, agent):
+        run, went_in = self.go(order, agent)
+        self.assertEqual((went_in, json.loads((run.dir / "status.json").read_text())["status"], len(self.prompts)), (False, "failed", 3))
+        return {c["id"]: c["note"] for c in run.report["checks"] if not c["passed"]}
+
+    def test_tonights_order_does_not_go_in_on_checks_passed_in_single_chat_view(self):
+        notes = self.refused(self.script_only(), self.single_chat('fn on() -> bool { ab::context()["state"]["tile_mode"].as_bool() == Some(false) }\n'))
+        for c in self.CHECKS:
+            self.assertIn("`tile_mode` switched to false", notes[c["id"]])
+        self.assertIn("how this box is set", self.prompts["verify2"])  # and the next pass hears why
+
+    def test_a_switch_the_agent_wrote_into_the_script_is_not_the_listings(self):
+        sets = 'fn init() { ab::set("tile_mode", false); }\n'
+        self.assertIn("tile_mode", self.refused(self.script_only(), self.single_chat(sets))["pins-after-scroll"])
+        theirs = [{"kind": "script", "name": "sticky.rs", "source": sets}]
+        self.assertTrue(self.go(self.script_only(oid="4" + ORDER_ID[1:], pieces=theirs), self.single_chat(sets))[1])  # published so, it is
+
+    def test_the_same_order_goes_in_when_the_checks_pass_in_tile_view(self):
+        self.assertTrue(self.go(self.script_only(), self.single_chat("// draws it in a tile\n", switch=False))[1])
+
+
 class NoEngineUpdateTests(ListingRecordCase):
     def test_an_update_of_a_script_brings_no_engine_code(self):
         self.install(two=self.item("two", pieces=[self.TWO, self.code(self.c2)]))

@@ -5132,7 +5132,7 @@ class ViewWatch:
     settings start with, and each switch in its ui-state.json) and its other settings, against how the round began."""
 
     def __init__(self, run, report):
-        self.run, self.report = run, report
+        self.run, self.report, self.own = run, report, switched_by_listings(run)
         self.files = [run.test_dir / "ui-state.json", run.test_dir / "settings.jsonc"]
         try:
             core = jsonc_load((run.worktree / "rust/app/default-settings.jsonc").read_text()).get("state")
@@ -5225,6 +5225,14 @@ def switched_by(pieces):
     return keys
 
 
+def switched_by_listings(run):
+    """{slug: switched_by} of the order's listings as they are published: a switch an agent or a runner wrote into a piece is
+    its own doing. A listing with no recorded pieces goes by those it has here."""
+    core, here = run.report.get("baseCommitSha"), load_pieces(run)
+    return {it.get("slug"): switched_by(with_sources(published(it, core)[0]) if (it.get("install") or {}).get("pieces")
+                                        else [p for p in here if p.get("item") == it.get("slug")]) for it in run.order.get("items") or []}
+
+
 def not_asked_for(check, said, switched, failed_in=None):
     """The keys of `switched` that the check's own `setup` doesn't ask for. It asks by naming the key, or in the words the agent
     quotes in `view`; but when the check was seen failing (`failed_in`: what was switched then), not for more than that."""
@@ -5247,7 +5255,6 @@ def backed_by_evidence(run, checks, results, since, views=None, failed_in=None, 
     (`views`) that the check doesn't ask for. `failed_in` is what was switched where a check failed before, and `again` has
     {check: what the agent saw redoing it} for those that failed with the last result: they pass only when that does."""
     wanted, failed_in = {(c["item"], c["id"]): c for c in checks}, failed_in or {}
-    own = {} if views is None else {i: switched_by([p for p in load_pieces(run) if p.get("item") == i]) for i in {c["item"] for c in checks}}
     online = test_internet(run.box)
 
     def judged(c, key):
@@ -5266,7 +5273,7 @@ def backed_by_evidence(run, checks, results, since, views=None, failed_in=None, 
             return {**c, "passed": False, "undone": True, "note": f"Claimed to pass without recorded evidence ({was})"[:500]}
         if c.get("covers"):
             return {**c, "passed": False, "note": f"Its UI covers controls of the box: {covered_words(c['covers'])}. {was}"[:2000]}
-        other = {k: s[k] for s in (views.at(fresh, key) if views else []) for k in not_asked_for(check, c.get("view"), s, failed_in.get(key)) if k not in own.get(key[0], ())}
+        other = {k: s[k] for s in (views.at(fresh, key) if views else []) for k in not_asked_for(check, c.get("view"), s, failed_in.get(key)) if k not in views.own.get(key[0], ())}
         if other:
             return {**c, "passed": False, "undone": True, "note": f"Passed only with {switched_words(other)}, which is not how this box is set and not what the "
                     f"check's setup asks for, so it says nothing about the box's own view ({was})"[:900]}
@@ -5303,7 +5310,7 @@ def looked_over(run, checks, look, since, views):
     out = {"item": look.get("item") if look.get("item") in slugs else slugs[0], "id": LOOK, "look": True, "passed": False, "undone": True,
            "screenshots": look.get("screenshots") if isinstance(look.get("screenshots"), list) else []}
     fresh = fresh_shots(run, out, since)
-    own = switched_by(load_pieces(run))
+    own = set().union(*views.own.values())
     other = {k: v for s in views.at(fresh) for k, v in s.items() if k not in own} if fresh else {}
     if look.get("covers"):
         return {**out, "undone": False, "note": f"What it adds covers controls of the box: {covered_words(look['covers'])}. {_txt(look.get('note'), 1000) or ''}".strip()}
