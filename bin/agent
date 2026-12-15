@@ -4,8 +4,9 @@ connected, and ask for one until then. Only this script reads and writes that ch
 `agent` {kind, name, command: [...]} for both, or `designer.command` / `store.agent_command` (the same shape) for one.
 
   agent find --json                              the agents on this machine: [{kind, name, command, version, signed_in, limits}]
-                                                 (signed_in null: can't tell without asking the agent itself;
-                                                 limits: how its safety limits in the designer differ from Claude Code's)
+                                                 (signed_in true, or null: no login found here, which
+                                                 isn't a no; limits: how its safety limits in the
+                                                 designer differ from Claude Code's)
   agent connected --slot designer|store --json   {kind, name, command, slot_override}; exit 3 and
                                                  {"error": "no_agent", "message": "Connect an agent"} when there is none
   agent connect KIND [--slot S]                  connect Claude Code (claude) or Codex (codex), where it is installed
@@ -197,27 +198,20 @@ def read_json(path):
 
 
 def signed_in(kind):
-    """From what the agent keeps on disk; nothing is run, and only yes, no or can't tell (None) ever leaves here."""
+    """True when the agent's own files or this environment hold a login, else None: never False. Finding nothing proves
+    nothing: the login can be in the system's keychain, in a variable only the person's shell sets, or with another
+    provider. Nothing is run, and no more than this answer leaves here."""
     env, home = os.environ, Path.home()
     if kind == "claude":
         conf = Path(env["CLAUDE_CONFIG_DIR"]) if env.get("CLAUDE_CONFIG_DIR") else None
-        folder = conf or home / ".claude"
-        if env.get("ANTHROPIC_API_KEY") or env.get("CLAUDE_CODE_OAUTH_TOKEN") or (read_json(folder / ".credentials.json").get("claudeAiOauth") or {}).get("accessToken"):
-            return True
-        if read_json((conf or home) / ".claude.json").get("oauthAccount"):
-            return True
-        own = read_json(folder / "settings.json")
-        other = {**(own.get("env") if isinstance(own.get("env"), dict) else {}), **env}
-        elsewhere = own.get("apiKeyHelper") or any(k in other for k in ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"))
-        return None if elsewhere else False
-    if kind == "codex":
-        folder = Path(env.get("CODEX_HOME") or home / ".codex")
-        auth = read_json(folder / "auth.json")
-        if env.get("CODEX_API_KEY") or auth.get("OPENAI_API_KEY") or auth.get("tokens"):
-            return True
-        # Its login can be in the system's keychain, or with another provider.
-        return None if auth or re.search(r"^\s*(cli_auth_credentials_store|model_provider)\b", read_text(folder / "config.toml"), re.M) else False
-    return None
+        login = read_json((conf or home / ".claude") / ".credentials.json").get("claudeAiOauth")
+        # On a Mac the login itself is in the keychain, and .claude.json says whose it is.
+        there = env.get("ANTHROPIC_API_KEY") or env.get("CLAUDE_CODE_OAUTH_TOKEN") or (isinstance(login, dict) and login.get("accessToken")) \
+            or read_json((conf or home) / ".claude.json").get("oauthAccount")
+    else:
+        auth = read_json(Path(env.get("CODEX_HOME") or home / ".codex") / "auth.json")
+        there = env.get("CODEX_API_KEY") or auth.get("OPENAI_API_KEY") or auth.get("tokens")
+    return True if there else None
 
 
 def find(kinds=("claude", "codex")):

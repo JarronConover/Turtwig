@@ -63,19 +63,22 @@ class Agent(unittest.TestCase):
         (self.home / ".claude.json").write_text('{"oauthAccount": {"emailAddress": "someone@example.com"}}')
         out = self.ok("find")
         self.assertEqual([(x["kind"], x["name"], x["command"], x["version"], x["signed_in"]) for x in out],
-                         [("claude", "Claude Code", [a], "2.1.0", True), ("codex", "Codex", [b], "0.156.1", False)])
+                         [("claude", "Claude Code", [a], "2.1.0", True), ("codex", "Codex", [b], "0.156.1", None)])
         self.assertNotIn("someone", json.dumps(out))
         self.assertIsNone(out[0]["limits"])
         self.assertIn("sandbox", out[1]["limits"])
 
-    def test_sign_in_is_unknown_when_only_the_agent_could_say(self):
+    def test_no_login_found_is_never_called_signed_out(self):
         self.claude()
         self.program(".local/bin/codex", "codex-cli 0.156.1")
+        says = lambda **env: [x["signed_in"] for x in self.ok("find", **env)]  # noqa: E731
+        self.assertEqual(says(), [None, None])
+        self.assertEqual(says(ANTHROPIC_API_KEY="k", CODEX_API_KEY="k"), [True, True])
         (self.home / ".claude").mkdir()
-        (self.home / ".claude/settings.json").write_text('{"apiKeyHelper": "~/key"}')
+        (self.home / ".claude/.credentials.json").write_text('{"mcpOAuth": {}, "claudeAiOauth": {"accessToken": "t"}}')
         (self.home / ".codex").mkdir()
-        (self.home / ".codex/config.toml").write_text('cli_auth_credentials_store = "keyring"\n')
-        self.assertEqual([x["signed_in"] for x in self.ok("find")], [None, None])
+        (self.home / ".codex/auth.json").write_text('{"OPENAI_API_KEY": null, "tokens": {"access_token": "t"}}')
+        self.assertEqual(says(), [True, True])
 
     def test_connect_writes_one_key_and_keeps_the_file(self):
         self.file.write_text(MINE)
