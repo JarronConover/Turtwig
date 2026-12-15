@@ -5,11 +5,12 @@ edition.workspace = true
 
 [dependencies]
 agent-box-protocol = { path = "../protocol" }
+abox-ext-daemon = { path = "../ext-daemon" }
+abox-exts-daemon = { path = "../exts-daemon" }
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
 rusqlite = { version = "0.40", features = ["bundled"] }
-portable-pty = "0.9"
 base64 = "0.22"
 flate2 = "1"
 sha1_smol = "1"

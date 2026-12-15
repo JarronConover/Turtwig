@@ -120,19 +120,6 @@ pub enum Call {
     ProjectMove { repo: String, index: usize },
     /** `{diff, base, from, truncated}`: unified diff text; `base` "uncommitted" (default) or "branch". */
     WorktreeDiff { path: String, base: Option<String> },
-    /** Attach to a tmux session: a chat's, or the shell of `cwd` when `session` is None. */
-    /** With `cwd`: `name` picks one of the folder's shells (none: the first), and `command` runs in a new
-    one instead of a login shell. */
-    TermOpen {
-        session: Option<String>,
-        cwd: Option<String>,
-        cols: u16,
-        rows: u16,
-        #[serde(default)]
-        name: Option<String>,
-        #[serde(default)]
-        command: Option<String>,
-    },
     /** The app's `daemon` settings for this host's daemon and scripts (timings, limits, parsing); sent on
     connect and whenever settings change. `own` is what that app's user set themselves and `app` names the
     app, so several apps on one daemon merge instead of each replacing the others' (see config.rs). */
@@ -146,9 +133,6 @@ pub enum Call {
         #[serde(default)]
         host_exec: u32,
     },
-    /** Scrolls a terminal's tmux history without tmux mouse mode: positive lines go back (entering copy
-    mode), negative come forward; 0 leaves copy mode. */
-    TermScroll { session: String, lines: i32 },
     /** Token usage of every Claude Code session on this machine (see the daemon's usage.rs). */
     Usage,
     /** CPU, memory and disk on this machine (see the daemon's system.rs); `detail` adds the busiest processes. */
@@ -156,22 +140,9 @@ pub enum Call {
         #[serde(default)]
         detail: bool,
     },
-    /** Ends a terminal's tmux session (closing a terminal tab). */
-    TermKill { session: String },
     /** The Mac app's view of itself for agents on this machine: a file of the settings folder
     (inspect.json, activity.log, problems.txt, snapshot.png), base64. */
     AppFile { name: String, data: String },
-    TermInput { term_id: u64, data: String },
-    /** `claim`: this view is the one being looked at, so it sizes the tmux window (see the daemon's
-    `Term::claim`); daemons from before it ignore it. */
-    TermResize {
-        term_id: u64,
-        cols: u16,
-        rows: u16,
-        #[serde(default)]
-        claim: bool,
-    },
-    TermClose { term_id: u64 },
     /** Past chats, newest first: `{chats: [{id, name, dir, host, agent, kind, branch, last_activity, closed}]}`.
     `ChatStart` reopens any of them. */
     History { limit: Option<usize> },
@@ -254,12 +225,6 @@ pub enum Call {
         chat: Option<String>,
         #[serde(default)]
         all: bool,
-    },
-    /** Terminal shells (tmux sessions `sh-*`), of one folder with `cwd`: `{terms: [{session, name, cwd, attached,
-    created, command}]}`. */
-    TermList {
-        #[serde(default)]
-        cwd: Option<String>,
     },
     /** The branch a worktree targets (its merge request's target, the diff base). */
     WorktreeSetTarget { path: String, branch: String },
@@ -429,6 +394,25 @@ pub struct Response {
 pub enum ServerMessage {
     Response(Response),
     Event(Event),
+    Ext(ExtEvent),
+}
+
+/** A request that isn't core's: a native extension's `ext.NAME.METHOD`, or the name it had when it was core's. The
+same JSON line as a `Request`. */
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtRequest {
+    pub id: u64,
+    pub method: String,
+    #[serde(default)]
+    pub params: Value,
+}
+
+/** An event that isn't core's: `ext.NAME.EVENT`, or an old name. The same JSON line as an `Event`. */
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtEvent {
+    pub event: String,
+    #[serde(default)]
+    pub data: Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -439,9 +423,6 @@ pub enum Event {
     /** A Claude Code hook fired; stored in the daemon's event log as `seq`. */
     Hook(HookEvent),
     Transcript { chat_id: String, from: usize, entries: Vec<Value> },
-    /** Terminal output, base64. */
-    TermOutput { term_id: u64, data: String },
-    TermExit { term_id: u64 },
     /** An action an agent on this machine asked the app to run (its settings folder's run.json). */
     AppAction { action: Value },
     /** Asks an app whether it can take request `req_id`, before the command itself goes to one app only. Sent

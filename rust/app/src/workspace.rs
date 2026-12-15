@@ -1,9 +1,8 @@
-/*! The window's state: the daemon connection, the model, selection, UI state, transcripts, composers,
-and terminals. What it looks like and does comes entirely from settings (see `ui`). */
+/*! The window's state: the daemon connection, the model, selection, UI state, transcripts and
+composers. What it looks like and does comes entirely from settings (see `ui`). */
 
 use crate::remote::{Incoming, Remote, RemoteGuard};
 use crate::settings::{self, parse_color, Settings};
-use crate::terminal::TerminalView;
 use crate::transcript::{Item, Transcript};
 use crate::ui::expr::{to_val, Exprs};
 use crate::ui::render::{value_text, Transition};
@@ -406,8 +405,8 @@ pub struct Workspace {
     spelling: HashMap<String, (Vec<std::ops::Range<usize>>, u64, String)>,
     /** Words "Ignore spelling" took out of the marks until a.box quits. */
     spell_ignored: HashSet<String>,
-    pub(crate) terminals: HashMap<String, Entity<TerminalView>>,
-    term_by_id: HashMap<(String, u64), Entity<TerminalView>>,
+    /** Chats whose own screen a `screen` node opened (`chat_screen`). */
+    screens: HashSet<String>,
     pub(crate) expanded_tools: HashSet<String>,
     pub(crate) thumbs: crate::ui::thumbs::Thumbs,
     /** The image shown full size over the window (`image.view`): what it is (a path or chat:index) and its source. */
@@ -583,7 +582,7 @@ pub struct Workspace {
     layout_val: std::cell::RefCell<Option<(u64, Val)>>,
     pub(crate) notify_count: u64,
     /** Updates made to the workspace when this frame began drawing it: unchanged, a view inside it (a
-    scrolled list, a terminal) asked for the frame, so regions holding built-ins can be reused. */
+    scrolled list, an extension's) asked for the frame, so regions holding built-ins can be reused. */
     pub(crate) updates: u64,
     badge: Option<String>,
     dock_icon: Option<Vec<u8>>,
@@ -850,8 +849,7 @@ impl Workspace {
             transcripts,
             watching: HashMap::new(),
             composers: HashMap::new(),
-            terminals: HashMap::new(),
-            term_by_id: HashMap::new(),
+            screens: HashSet::new(),
             expanded_tools: HashSet::new(),
             thumbs: Default::default(),
             image_view: None,
@@ -992,6 +990,7 @@ impl Workspace {
             }
         }));
         ws.settings_val = ws.settings_context();
+        ws.ext_settings_changed(cx);
         ws.sync_hosts(window, cx);
         ws.configure_motion();
         ws.load_scripts();
@@ -1013,6 +1012,7 @@ impl Workspace {
             self.host_up.remove(&h);
             self.down_since.remove(&h);
             self.models.remove(&h);
+            crate::ext::daemon_lost(&h, cx);
         }
         for spec in specs {
             if self.conns.get(&spec.name).is_some_and(|c| c.spec == spec && c.path == path) {
@@ -1023,12 +1023,11 @@ impl Workspace {
             let name = host.clone();
             let listen = cx.spawn_in(window, async move |this, cx| {
                 while let Ok(msg) = incoming.recv_async().await {
-                    // Terminal output goes straight to its terminal: the workspace only reads which one
-                    // (an update of it would draw it again).
-                    if let Incoming::Event(Event::TermOutput { term_id, data }) = &msg {
-                        let Ok(t) = this.read_with(cx, |ws, _| ws.term_by_id.get(&(name.clone(), *term_id)).cloned()) else { break };
-                        if let Some(t) = t {
-                            let _ = cx.update(|_, cx| t.update(cx, |t, cx| t.output(data, cx)));
+                    // An extension's goes straight to it: an update of the workspace would draw it again, and a
+                    // terminal's output is many a second.
+                    if let Incoming::Ext(e) = &msg {
+                        if cx.update(|_, cx| crate::ext::daemon_event(&name, e, cx)).is_err() {
+                            break;
                         }
                         continue;
                     }
@@ -1039,6 +1038,7 @@ impl Workspace {
             });
             if self.host_up.insert(host.clone(), false) == Some(true) {
                 self.went_down(&host, cx);
+                crate::ext::daemon_lost(&host, cx);
             }
             if !self.models.contains_key(&host) {
                 if let Some((m, at)) = load_cached_model(&host) {
@@ -1348,19 +1348,22 @@ impl Workspace {
                 self.start_shell(job, window, cx, move |ws, result, window, cx| ws.script_deliver(json!({"type": "reply", "id": id, "result": result}), window, cx));
             }
             "box" => {
+                // A method core has no `Call` for is an extension's (or a newer daemon's): the daemon says when it's not.
                 let call = serde_json::from_value::<Call>(json!({"method": m["method"], "params": m["params"]}));
                 let remote = match (m["host"].as_str(), &call) {
                     (Some(h), _) => self.remote_for_host(h),
                     (None, Ok(c)) => self.route(c),
-                    _ => self.remote.clone(),
+                    (None, Err(_)) => m["params"]["cwd"].as_str().map(|p| self.remote_for_host(&self.host_of_path(p))).unwrap_or_else(|| self.remote.clone()),
+                };
+                let answer = match call {
+                    Ok(call) => remote.start_call(call).1,
+                    Err(_) => remote.start_ext_call(m["method"].as_str().unwrap_or(""), m["params"].clone()),
                 };
                 cx.spawn_in(window, async move |this, cx| {
-                    let (result, error) = match call {
-                        Ok(call) => match remote.call(call).await {
-                            Ok(v) => (v, Value::Null),
-                            Err(e) => (Value::Null, Value::String(e.to_string())),
-                        },
-                        Err(e) => (Value::Null, Value::String(format!("unknown box call: {e}"))),
+                    let (result, error) = match answer.recv_async().await {
+                        Ok(Ok(v)) => (v, Value::Null),
+                        Ok(Err(e)) => (Value::Null, Value::String(e.to_string())),
+                        Err(_) => (Value::Null, Value::String("disconnected".into())),
                     };
                     this.update_in(cx, |ws, window, cx| ws.script_deliver(json!({"type": "reply", "id": id, "result": result, "error": error}), window, cx)).ok();
                 })
@@ -1917,10 +1920,7 @@ impl Workspace {
                 self.pending_motion = true;
                 crate::logo::clear_cache();
                 self.update_dock_icon();
-                let ts = self.settings.terminal.clone();
-                for t in self.terminals.values() {
-                    t.update(cx, |t, _| t.apply_settings(&ts));
-                }
+                self.ext_settings_changed(cx);
                 self.pending_script.push(json!({"type": "event", "name": "model", "payload": null}));
                 let up: Vec<String> = self.host_up.iter().filter(|(_, u)| **u).map(|(h, _)| h.clone()).collect();
                 for h in up {
@@ -2264,12 +2264,14 @@ impl Workspace {
     }
 
     fn on_incoming(&mut self, host: &str, msg: Incoming, window: &mut Window, cx: &mut Context<Self>) {
-        // Terminal output isn't in the context, transcripts count by their own revision, and hook events
-        // (many a second while agents work) show in it only for inspecting: none rebuild it.
-        if !matches!(msg, Incoming::Event(Event::TermOutput { .. } | Event::Transcript { .. } | Event::Hook(_))) {
+        // Transcripts count by their own revision, and hook events (many a second while agents work) show in the
+        // context only for inspecting: neither rebuilds it.
+        if !matches!(msg, Incoming::Event(Event::Transcript { .. } | Event::Hook(_))) {
             self.push_rev += 1;
         }
         match msg {
+            // Never gets here (see `sync_hosts`).
+            Incoming::Ext(_) => return,
             Incoming::Connected => {
                 self.host_up.insert(host.to_string(), true);
                 self.down_since.remove(host);
@@ -2299,8 +2301,7 @@ impl Workspace {
                 }
                 self.connected = self.host_up.values().any(|u| *u);
                 self.status = self.tr("reconnecting", "Reconnecting to {host}… ({why})", &[("host", host), ("why", &why)]);
-                self.terminals.retain(|_, t| t.read(cx).host != host);
-                self.term_by_id.retain(|(h, _), _| h != host);
+                crate::ext::daemon_lost(host, cx);
                 // Once per drop, not on every retry while it stays down (`.app.host_errors` says why).
                 if was_up {
                     self.pending_events.push(("host.disconnected".into(), [("host".to_string(), json!(host)), ("why".to_string(), json!(why))].into_iter().collect()));
@@ -2414,12 +2415,6 @@ impl Workspace {
                 for message in new {
                     self.pending_events.push(("chat.message".into(), [("chat".to_string(), chat.clone()), ("message".to_string(), message)].into_iter().collect()));
                 }
-            }
-            Incoming::Event(Event::TermOutput { term_id, data }) => {
-                if let Some(t) = self.term_by_id.get(&(host.to_string(), term_id)).cloned() {
-                    t.update(cx, |t, cx| t.output(&data, cx));
-                }
-                return;
             }
             Incoming::Event(Event::HostExecRequest { req_id, target_host, cmd, cwd, timeout_secs, env }) => {
                 let from_host = host.to_string();
@@ -2929,7 +2924,6 @@ impl Workspace {
             Call::SectionAssign { path, .. } | Call::WorktreeDelete { path } | Call::WorktreeMove { path, .. } | Call::WorktreeLabel { path, .. } | Call::WorktreeRenameBranch { path, .. } | Call::WorktreeDiff { path, .. } => {
                 self.host_of_path(path)
             }
-            Call::TermOpen { cwd: Some(c), .. } => self.host_of_path(c),
             _ => self.default_host(),
         }
     }
@@ -2979,79 +2973,26 @@ impl Workspace {
         self.sub_chats.iter().find(|(_, c)| c.id == id).map(|(_, c)| c)
     }
 
-    /** A worktree's terminal tabs (`state.terms:PATH`): [{id, label, command?}]; the first shell has id "1". */
-    pub(crate) fn term_tabs(&self, path: &str) -> Vec<Value> {
-        match self.state.get(&format!("terms:{path}")).and_then(Value::as_array) {
-            Some(t) if !t.is_empty() => t.clone(),
-            _ => vec![json!({"id": "1", "label": self.tr("terminal", "Terminal", &[])})],
+    /** The live terminal on a chat's own session while its agent shows a screen of its own (`screen`): the terminal
+    extension's node on that session, given the typing when it opens. */
+    pub(crate) fn chat_screen(&mut self, chat: &str, id: &str, props: &Map<String, Value>, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(c) = self.chat(chat).filter(|c| c.screen && c.alive && !c.tmux.is_empty()) else { return vec![] };
+        let mut props = props.clone();
+        for (k, v) in [("session", json!(c.tmux)), ("host", json!(c.host)), ("key", json!(format!("screen:{chat}"))), ("focus", json!(true))] {
+            props.insert(k.into(), v);
         }
-    }
-
-    pub(crate) fn term_active(&self, path: &str) -> String {
-        let tabs = self.term_tabs(path);
-        let want = self.state.get(&format!("term_active:{path}")).and_then(Value::as_str).unwrap_or("1");
-        let has = |id: &str| tabs.iter().any(|t| t["id"].as_str() == Some(id));
-        if has(want) { want.to_string() } else { tabs[0]["id"].as_str().unwrap_or("1").to_string() }
-    }
-
-    /** Where a terminal tab's view is kept: the first shell under the worktree's path, others under PATH#ID. */
-    pub(crate) fn term_key(path: &str, id: &str) -> String {
-        if id == "1" { path.to_string() } else { format!("{path}#{id}") }
-    }
-
-    /** The view for a worktree's active terminal tab, made on first show. */
-    pub(crate) fn active_terminal(&mut self, path: &str, cx: &mut Context<Self>) -> Option<Entity<TerminalView>> {
-        let id = self.term_active(path);
-        let key = Self::term_key(path, &id);
-        if let Some(t) = self.terminals.get(&key) {
-            return Some(t.clone());
-        }
-        let w = self.worktree(path)?.clone();
-        if !self.connected || id == "1" {
-            return None;
-        }
-        let tab = self.term_tabs(path).into_iter().find(|t| t["id"].as_str() == Some(id.as_str()))?;
-        let command = tab.get("command").and_then(Value::as_str).map(str::to_string);
-        // A tab may name its own folder and machine (`terminal.new {cwd, host}`).
-        let host = tab.get("host").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| w.host.clone());
-        let cwd = tab.get("cwd").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| w.path.clone());
-        let (remote, ts) = (self.remote_for_host(&host), self.settings.terminal.clone());
-        let view = cx.new(|cx| TerminalView::shell(remote, host, None, Some(cwd), Some(id.clone()), command, &ts, cx));
-        self.terminals.insert(key, view.clone());
-        Some(view)
-    }
-
-    /** The live terminal on a chat's own session while its agent shows a screen of its own (`screen`), made
-    (and given the typing) when it first shows. */
-    pub(crate) fn chat_screen(&mut self, chat: &str, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<TerminalView>> {
-        let key = format!("screen:{chat}");
-        if let Some(t) = self.terminals.get(&key) {
-            return Some(t.clone());
-        }
-        let c = self.chat(chat).filter(|c| c.screen && c.alive && !c.tmux.is_empty())?.clone();
-        if !self.host_up.get(&c.host).copied().unwrap_or(false) {
-            return None;
-        }
-        let (remote, ts) = (self.remote_for_host(&c.host), self.settings.terminal.clone());
-        let view = cx.new(|cx| TerminalView::shell(remote, c.host.clone(), Some(c.tmux.clone()), None, None, None, &ts, cx));
-        view.read(cx).focus_handle(cx).focus(window, cx);
-        self.terminals.insert(key, view.clone());
-        Some(view)
+        self.screens.insert(chat.to_string());
+        self.ext_node_or_note("terminal", id, &props, window, cx)
     }
 
     /** Detaches the screens of chats back at their input box; one that had the typing hands it to the composer. */
     fn drop_screens(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let done: Vec<String> = self.terminals.keys()
-            .filter(|k| k.strip_prefix("screen:").is_some_and(|id| !self.chat(id).is_some_and(|c| c.screen && c.alive)))
-            .cloned()
-            .collect();
-        for k in done {
-            let Some(t) = self.terminals.remove(&k) else { continue };
-            let focused = t.read(cx).is_focused(window);
-            t.read(cx).kill();
-            if focused {
-                self.focus_area_action("composer", k.strip_prefix("screen:").map(str::to_string), None, window, cx);
-            }
+        let done: Vec<String> = self.screens.iter().filter(|id| !self.chat(id).is_some_and(|c| c.screen && c.alive)).cloned().collect();
+        for chat in done {
+            self.screens.remove(&chat);
+            let then = json!({"do": "focus", "area": "composer", "chat": chat});
+            let args = json!({"key": format!("screen:{chat}"), "then": then});
+            self.ext_action("terminal.detach", args.as_object().unwrap_or(&Map::new()), abox_ext::Caller::App, window, cx);
         }
     }
 
@@ -3177,6 +3118,17 @@ impl Workspace {
             || (has("running_elsewhere") && c.status == "running_elsewhere")
             || (has("paused") && c.paused)
             || self.chat_moving_to(c).is_some()
+    }
+
+    /** The worktrees selected since the app started, newest first. */
+    pub(crate) fn recent_worktrees(&self) -> Vec<String> {
+        let mut seen: Vec<(&String, &std::time::Instant)> = self.worktree_seen.iter().collect();
+        seen.sort_by(|a, b| b.1.cmp(a.1));
+        seen.into_iter().map(|(p, _)| p.clone()).collect()
+    }
+
+    pub(crate) fn host_is_up(&self, host: &str) -> bool {
+        self.host_up.get(host).copied().unwrap_or(false)
     }
 
     pub(crate) fn current_worktree(&self) -> Option<&Worktree> {
@@ -3354,16 +3306,6 @@ impl Workspace {
         let selected_w = self.current_worktree().and_then(|w| worktree_val.get(&(w as *const Worktree))).map(|v| crate::ui::expr::with(v, vec![("section".into(), Val::Null)])).unwrap_or(Val::Null);
         let selected_diff = self.selected.as_deref().map(|p| self.diff_summary(p)).unwrap_or(Value::Null);
         let selected_c = self.current_chat().and_then(|c| chat_vals.get(c.id.as_str()).cloned()).unwrap_or(Val::Null);
-        let terminals: Vec<Value> = self.selected.as_deref().map(|p| {
-            let active = self.term_active(p);
-            self.term_tabs(p).into_iter().map(|mut t| {
-                let on = t["id"].as_str() == Some(active.as_str());
-                if let Value::Object(o) = &mut t {
-                    o.insert("active".into(), Value::Bool(on));
-                }
-                t
-            }).collect()
-        }).unwrap_or_default();
         let background: Vec<Value> = self
             .current_chat()
             .filter(|c| c.alive || c.state == "working" || c.state == "waiting")
@@ -3390,17 +3332,24 @@ impl Workspace {
         let host_errors: Map<String, Value> = self.remotes.iter().map(|(h, r)| (h.clone(), json!(r.stderr()))).filter(|(_, v)| v.as_array().is_some_and(|a| !a.is_empty())).collect();
         let arr = |v: Vec<Val>| Val::Arr(std::rc::Rc::new(v));
         let all_chats: Vec<Val> = self.model.chats.iter().chain(self.sub_chats.iter().map(|(_, c)| c)).filter_map(|c| chat_vals.get(c.id.as_str()).cloned()).collect();
-        let selected = crate::ui::expr::with(
-            &to_val(&json!({"diff": selected_diff, "terminals": terminals, "background": background, "move": self.move_plan(), "transcript": transcript})),
-            vec![("worktree".into(), selected_w), ("chat".into(), selected_c), ("chats".into(), arr(chats_here))],
-        );
-        let shared = vec![
+        // Extensions' values: `selected.NAME`, or a name of their own.
+        let (mut of_selected, mut of_ext) = (vec![], vec![]);
+        for (path, v) in self.ext_context() {
+            match path.strip_prefix("selected.") {
+                Some(name) => of_selected.push((name.to_string(), to_val(&v))),
+                None => of_ext.push((path.to_string(), to_val(&v))),
+            }
+        }
+        of_selected.extend([("worktree".to_string(), selected_w), ("chat".into(), selected_c), ("chats".into(), arr(chats_here))]);
+        let selected = crate::ui::expr::with(&to_val(&json!({"diff": selected_diff, "background": background, "move": self.move_plan(), "transcript": transcript})), of_selected);
+        let mut shared = vec![
             ("projects".to_string(), arr(projects)),
             ("sections".to_string(), arr(sections)),
             ("worktrees".to_string(), arr(worktrees.into_iter().map(|(_, v)| v).collect())),
             ("chats".to_string(), arr(all_chats)),
             ("selected".to_string(), selected),
         ];
+        shared.extend(of_ext);
         let ctx = to_val(&json!({
             "inbox": self.inbox_json(),
             "factory": serde_json::to_value(self.model.factory.as_ref().cloned().unwrap_or_default()).unwrap_or(Value::Null),
@@ -3868,16 +3817,7 @@ impl Workspace {
             self.watch_chat(&chat.id, cx);
             self.ensure_composer(&chat.id, window, cx);
         }
-        // `terminal.open_on_select`: false leaves the terminal until it's shown (a `terminal` node draws it).
-        let eager = self.settings.get("terminal.open_on_select").and_then(Value::as_bool) != Some(false);
-        if eager && !self.terminals.contains_key(&w.path) && self.connected {
-            let remote = self.remote_for_host(&w.host);
-            let ts = self.settings.terminal.clone();
-            let path = w.path.clone();
-            let host = w.host.clone();
-            let view = cx.new(|cx| TerminalView::new(remote, host, None, Some(path.clone()), &ts, cx));
-            self.terminals.insert(w.path.clone(), view);
-        }
+        self.ext_place_selected(window, cx);
     }
 
     /** Remembers a worktree's open tab across restarts (`state.active_tabs`, {path: chat id}, for the
@@ -4524,44 +4464,16 @@ impl Workspace {
         });
     }
 
-    /** Gives typing to the active terminal tab at `path`; false while it isn't made yet. */
-    fn focus_terminal(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(t) = self.terminals.get(&Self::term_key(path, &self.term_active(path))).cloned() else { return false };
-        let h = t.read(cx).focus_handle(cx);
-        h.focus(window, cx);
-        true
-    }
-
-    /** `focus {area, chat?, path?}`: put typing in a chat's composer ("composer", default the selected chat's) or
-    the selected worktree's terminal, or the one at `path` ("terminal"); "none" takes focus off both. */
+    /** `focus {area, chat?, path?}`: put typing in a chat's composer ("composer", default the selected chat's), or in
+    an extension's area ("terminal"); "none" takes focus off them all. */
     pub(crate) fn focus_area_action(&mut self, area: &str, chat: Option<String>, path: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         match area {
-            "terminal" if path.is_some() => {
-                let path = path.unwrap_or_default();
-                if !self.focus_terminal(&path, window, cx) {
-                    // A tab the same action just opened is made when it first draws, in a frame or two.
-                    cx.spawn_in(window, async move |this, cx| {
-                        for _ in 0..20 {
-                            cx.background_executor().timer(Duration::from_millis(25)).await;
-                            if !matches!(this.update_in(cx, |ws, window, cx| ws.focus_terminal(&path, window, cx)), Ok(false)) {
-                                return;
-                            }
-                        }
-                        let _ = this.update(cx, |ws, _| ws.exprs.note(format!("focus: no terminal at {path}")));
-                    })
-                    .detach();
-                }
-            }
-            "terminal" => {
-                let Some(path) = self.selected.clone() else { return };
-                self.sync_selection(window, cx);
-                let id = self.term_active(&path);
-                if let Some(t) = self.terminals.get(&Self::term_key(&path, &id)).cloned() {
-                    let h = t.read(cx).focus_handle(cx);
-                    h.focus(window, cx);
-                }
-            }
+            _ if self.ext_focus(area, path.as_deref(), window, cx) => {}
             "none" => self.focus_root(window, cx),
+            _ if crate::ext::offered(area).is_some() => {
+                let ext = crate::ext::offered(area).unwrap_or(area);
+                self.exprs.note(crate::ext::needs(area, ext));
+            }
             _ => {
                 let Some(id) = chat else { return };
                 self.ensure_composer(&id, window, cx);
@@ -5320,15 +5232,6 @@ impl Workspace {
         cx.notify();
     }
 
-    fn register_terminals(&mut self, cx: &mut Context<Self>) {
-        for t in self.terminals.values() {
-            let t_ref = t.read(cx);
-            if let Some(id) = t_ref.term_id.filter(|id| *id != 0) {
-                self.term_by_id.entry((t_ref.host.clone(), id)).or_insert_with(|| t.clone());
-            }
-        }
-    }
-
     pub(crate) fn push_optimistic(
         &mut self,
         host: String,
@@ -5755,7 +5658,6 @@ impl Workspace {
             "images": self.thumbs.len(),
             "images_kb": self.thumbs.kb(),
             "image_nodes": crate::ui::thumbs::nodes_inspect(),
-            "terminals": self.terminals.len(),
             "regions": self.regions.len(),
             "kept": self.kept.values().map(|k| k.clickables.len() + k.menus.len() + k.tooltips.len() + k.drops.len() + k.hovers.len() + k.keys.len()).sum::<usize>(),
             "motion": {"entries": motion, "bounds": bounds, "tracked": tracked, "owners": owners},
@@ -6551,11 +6453,11 @@ impl Workspace {
         crate::behavior::answer_key(self.settings.get("daemon.agents").unwrap_or(&Value::Null), agent, n)
     }
 
-    /** Where typing goes now: "terminal", "composer", "input" (another text field), or "" (none). */
+    /** Where typing goes now: an extension's area ("terminal"), "composer", "input" (another text field), or "" (none). */
     pub(crate) fn focus_area(&self, window: &mut Window, cx: &mut Context<Self>) -> &'static str {
         use gpui_kit::component::WindowExt as _;
-        if self.terminals.values().any(|t| t.read(cx).is_focused(window)) {
-            "terminal"
+        if let Some(area) = crate::ext::focused(window, cx) {
+            area
         } else if self.composers.values().any(|c| c.read(cx).focus_handle(cx).is_focused(window)) {
             "composer"
         } else if window.has_focused_input(cx) {
@@ -6679,9 +6581,8 @@ impl Render for Workspace {
         crate::ui::anim::set_fps(if self.motion.borrow().enabled { self.settings.motion.get("animation_fps").and_then(Value::as_f64).unwrap_or(60.) } else { 0. });
         crate::ui::anim::clear("");
         self.thumbs.clear("");
-        self.register_terminals(cx);
         let t = std::time::Instant::now();
-        self.note_selection(cx);
+        self.note_selection(window, cx);
         self.flush(window, cx);
         self.track_nav();
         self.save_queue();
@@ -6823,12 +6724,6 @@ impl Render for Workspace {
         let opened = self.perf.borrow().opening.as_ref().map(|o| o.0.clone()).filter(|c| self.transcripts.contains_key(c));
         self.perf.borrow_mut().drew(started.elapsed(), opened);
         self.watch_focus(window, cx);
-        // Terminal keys that run an app action (`terminal.keys`).
-        let queued = crate::terminal::take_actions();
-        if !queued.is_empty() {
-            self.pending_actions.extend(queued);
-            cx.notify();
-        }
         self.ensure_ext_pump(window, cx);
         let (ext_layers, ext_last) = self.ext_layers(window, cx);
         let theme = self.settings.theme.clone();
@@ -7001,28 +6896,11 @@ impl Workspace {
         }
     }
 
-    /** Lets go of the terminals of worktrees not selected lately (all but `terminal.keep_views` of them);
-    their shells keep running, and selecting one attaches to it again. */
-    fn drop_old_terminals(&mut self, cx: &mut Context<Self>) {
-        let keep_n = self.settings.num("terminal.keep_views", 8.) as usize;
-        let mut recent: Vec<(&std::time::Instant, &String)> = self.worktree_seen.iter().map(|(p, t)| (t, p)).collect();
-        recent.sort_by(|a, b| b.0.cmp(a.0));
-        let keep: HashSet<String> = recent.into_iter().take(keep_n).map(|(_, p)| p.clone()).collect();
-        let path_of = |k: &str| k.split_once('#').map_or(k, |(p, _)| p).to_string();
-        let gone: Vec<String> = self.terminals.keys().filter(|k| !k.starts_with("screen:") && !keep.contains(&path_of(k))).cloned().collect();
-        for k in gone {
-            if let Some(t) = self.terminals.remove(&k) {
-                t.read(cx).detach();
-                self.term_by_id.retain(|_, v| v.entity_id() != t.entity_id());
-            }
-        }
-    }
-
     fn last_reply(t: &Transcript) -> Option<String> {
         t.items.iter().rev().find_map(|i| if let Item::Assistant { text } = i { Some(text.clone()) } else { None })
     }
 
-    fn note_selection(&mut self, cx: &mut Context<Self>) {
+    fn note_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = self.selected.clone() else { return };
         let now = (path, self.current_chat().map(|c| c.id.clone()));
         if self.seen_select.as_ref() != Some(&now) {
@@ -7037,7 +6915,7 @@ impl Workspace {
             }
             self.worktree_seen.insert(now.0.clone(), std::time::Instant::now());
             self.drop_old_transcripts(cx);
-            self.drop_old_terminals(cx);
+            self.ext_place_selected(window, cx);
             if !first {
                 self.pending_events.push(("select".into(), [("worktree".to_string(), json!(now.0)), ("chat".to_string(), json!(now.1))].into_iter().collect()));
             }
@@ -7536,10 +7414,10 @@ else
 fi
 changed=$(git diff --name-only "$old" HEAD)
 what=""
-if printf '%s\n' "$changed" | grep -q '^rust/daemon/\|^rust/protocol/'; then
-  (cd rust && cargo build --release -q -p agent-boxd) >/dev/null 2>&1 && pkill -f '[a]gent-boxd run' && what="$what daemon"
+if printf '%s\n' "$changed" | grep -q '^rust/daemon/\|^rust/protocol/\|^rust/ext\|^packages/[^/]*/package.json'; then
+  bin/ext cargo build --release -q -p agent-boxd >/dev/null 2>&1 && pkill -f '[a]gent-boxd run' && what="$what daemon"
 fi
-if printf '%s\n' "$changed" | grep -q '^rust/app/src/\|^rust/app/Cargo\|^rust/protocol/\|^rust/Cargo\|^rust/app/bundle'; then
+if printf '%s\n' "$changed" | grep -q '^rust/app/src/\|^rust/app/Cargo\|^rust/protocol/\|^rust/Cargo\|^rust/app/bundle\|^rust/ext\|^packages/[^/]*/package.json'; then
   (cd rust/app && ./bundle.sh) >/dev/null 2>&1 && what="$what app"
 fi
 echo "updated$what""#;

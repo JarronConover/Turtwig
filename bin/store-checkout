@@ -6172,13 +6172,19 @@ def cmd_apply(box, run, args):
 
 # ---------------------------------------------------------------- adopt, undo
 
-APP_PATHS = ("rust/app/src/", "rust/app/Cargo", "rust/app/bundle", "rust/protocol/", "rust/Cargo", "rust/vendor/")
-DAEMON_PATHS = ("rust/daemon/", "rust/protocol/", "rust/Cargo")
+APP_PATHS = ("rust/app/src/", "rust/app/Cargo", "rust/app/bundle", "rust/protocol/", "rust/Cargo", "rust/vendor/", "rust/ext")
+DAEMON_PATHS = ("rust/daemon/", "rust/protocol/", "rust/Cargo", "rust/ext")
 
 
 def real_box(box):
     """Only the box's own settings dir gets the installed app rebuilt and relaunched; a sandbox only builds."""
     return box.settings == DEFAULT_SETTINGS.resolve()
+
+
+def boxed_cargo(box, *args):
+    """cargo for the app or daemon the box runs: with the extensions its layers need (bin/ext, behind ABOX_CARGO_WRAP too)."""
+    ext = box.repo / "bin/ext"
+    return [str(ext), "cargo", *args] if ext.is_file() and "ext cargo" in ext.read_text() else cargo(*args)
 
 
 def rebuild(run, old, new, relaunch):
@@ -6192,7 +6198,7 @@ def rebuild(run, old, new, relaunch):
     env = {**os.environ, "PATH": f"{HOME}/.cargo/bin:{os.environ.get('PATH', '')}"}
     out_all, what = [], []
     if daemon:
-        code, out = sh(cargo("build", "--release", "-p", "agent-boxd"), cwd=box.repo / "rust", env=env, timeout=3600)
+        code, out = sh(boxed_cargo(box, "build", "--release", "-p", "agent-boxd"), cwd=box.repo / "rust", env=env, timeout=3600)
         out_all.append(out)
         if code:
             return False, out, what
@@ -6200,7 +6206,7 @@ def rebuild(run, old, new, relaunch):
         if relaunch:
             sh(["pkill", "-f", "[a]gent-boxd run"])
     if app:
-        cmd = [str(box.repo / "rust/app/bundle.sh")] if relaunch else cargo("build", "--release", "-p", "agent-box-app")
+        cmd = [str(box.repo / "rust/app/bundle.sh")] if relaunch else boxed_cargo(box, "build", "--release", "-p", "agent-box-app")
         code, out = sh(cmd, cwd=box.repo / ("rust" if not relaunch else "."), env=env, timeout=3600)
         out_all.append(out)
         if code:

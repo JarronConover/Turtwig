@@ -275,6 +275,13 @@ impl Workspace {
         let size = window.viewport_size();
         let perf = self.perf.borrow().summary(self.settings.num("inspect.perf_window_secs", 2.) as f32);
         self.perf.borrow_mut().reset_regions();
+        let mut views = json!({
+            "transcripts": crate::ui::trace_view::inspect(self),
+            "diff": crate::ui::diff_view::inspect(self),
+        });
+        for (name, v) in self.ext_views(cx) {
+            views[name] = v;
+        }
         json!({
             "about": "The running app as of `at`: `context` is what settings expressions see; `layout` is where nodes with ids are (x, y, w, h in points); see SETTINGS.md.",
             "window": {"width": f32::from(size.width), "height": f32::from(size.height), "focused": self.focused, "number": window_number()},
@@ -282,11 +289,7 @@ impl Workspace {
             "internal": self.internal_json(),
             "dialog": self.dialog_json(cx),
             "palette": self.palette_entries().into_iter().map(|(l, _)| l).collect::<Vec<_>>(),
-            "views": {
-                "transcripts": crate::ui::trace_view::inspect(self),
-                "diff": crate::ui::diff_view::inspect(self),
-                "terminals": crate::terminal::inspect(self, cx),
-            },
+            "views": views,
             "transcripts": self.lists.iter().map(|(chat, l)| (chat.clone(), json!({"following": l.state.is_following_tail(), "at_end": l.state.is_scrolled_to_end(), "rows": l.state.item_count(), "top": l.state.logical_scroll_top().item_ix, "top_offset": f32::from(l.state.logical_scroll_top().offset_in_item), "kinds": l.kinds(),
                 "items": self.transcripts.get(chat).map(|t| t.items.len()), "lines": self.transcripts.get(chat).map(|t| t.lines), "start": self.transcripts.get(chat).map(|t| t.start)}))).collect::<serde_json::Map<_, _>>(),
             "drop": self.drop_hint.as_ref().map(|h| json!({"key": h.key, "zone": h.zone, "kind": h.kind})),
@@ -435,7 +438,6 @@ pub const CAPABILITIES: &[(&str, &str)] = &[
     ("notify:actions", "`notify {text, title?, kind?, actions?}` and `notify.dismiss`"),
     ("perf:frame_hist", "inspect `perf.frame_hist`, `frame_ms_sum`, `slow_log`"),
     ("ext:app", "native extensions in the app (`rust/extensions.toml`, `bin/ext`)"),
-    ("terminal:focus_path", "`focus {area: terminal, path}` gives typing to the active terminal tab at that path; without it the call goes to the selected worktree's"),
 ];
 
 /** This box's capabilities: core's, then its extensions'. */

@@ -504,6 +504,7 @@ fn draw(s: Sheet, host: &mut dyn Host) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use abox_ext::{Daemon, Facts, Place};
     // GPUI's glob brings a `test` of its own.
     use std::prelude::v1::test;
 
@@ -514,16 +515,44 @@ mod tests {
         events: Vec<(String, Value)>,
     }
 
-    impl Host for Told {
+    impl Facts for Told {
         fn setting(&self, _: &str) -> Option<Value> {
+            None
+        }
+        fn theme(&self, _: &str) -> Option<Value> {
+            None
+        }
+        fn color(&self, _: &str, _: &str) -> Hsla {
+            Hsla::default()
+        }
+        fn text(&self, _: &str, default: &str, _: &[(&str, &str)]) -> String {
+            default.into()
+        }
+        fn state(&self, _: &str) -> Option<Value> {
             None
         }
         fn note(&self, text: String) {
             self.notes.borrow_mut().push(text);
         }
-        fn color(&self, _: &str, _: &str) -> Hsla {
-            Hsla::default()
+        fn place(&self, _: Option<&str>) -> Option<Place> {
+            None
         }
+        fn recent_places(&self) -> Vec<String> {
+            vec![]
+        }
+        fn online(&self, _: Option<&str>) -> bool {
+            false
+        }
+        fn daemon(&self, _: &str) -> std::rc::Rc<dyn Daemon> {
+            unreachable!("no daemon in this test")
+        }
+    }
+
+    impl Host for Told {
+        fn facts(&self) -> &dyn Facts {
+            self
+        }
+        fn set_state(&mut self, _: &str, _: Value) {}
         fn event(&mut self, name: &str, payload: Value) {
             self.events.push((name.into(), payload));
         }

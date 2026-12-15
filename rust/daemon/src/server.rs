@@ -1,4 +1,4 @@
-use agent_box_protocol::{encode, Call, Event, Model, Request, Response, ServerMessage, PROTOCOL_VERSION};
+use agent_box_protocol::{encode, Call, Event, ExtRequest, Model, Request, Response, ServerMessage, PROTOCOL_VERSION};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -9,7 +9,7 @@ use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use crate::{agents, bridge, config, db, factory, hosts, model, term, util};
+use crate::{agents, bridge, config, db, ext, factory, hosts, model, util};
 
 struct Watch {
     path: PathBuf,
@@ -35,7 +35,6 @@ struct Conn {
     host_exec_struck_at: AtomicU64,
     cursor: AtomicI64,
     watches: Mutex<HashMap<String, Watch>>,
-    terms: Mutex<HashMap<u64, term::Term>>,
     /** Request IDs of completed mutations for this connection, newest last (capped at 64). */
     applied_req_ids: Mutex<VecDeque<u64>>,
     /** True when new `applied_req_ids` were added since the last `Event::Model` sent to this connection. */
@@ -75,7 +74,9 @@ impl Conn {
     }
 }
 
-struct Shared {
+pub(crate) struct Shared {
+    /** The native extensions here (`abox_exts_daemon::EXTS`; a test's own in tests). */
+    exts: ext::Exts,
     conns: Mutex<Vec<Arc<Conn>>>,
     model: Mutex<Option<Model>>,
     states: Mutex<model::ChatStates>,
@@ -83,7 +84,6 @@ struct Shared {
     model_rev: AtomicU64,
     wake: (Mutex<(bool, bool)>, Condvar),
     caches: Arc<model::Caches>,
-    next_term: AtomicU64,
     host_exec_waiters: Mutex<HashMap<String, Sender<bridge::Msg>>>,
     next_host_exec: AtomicU64,
     bridge: bridge::Health,
@@ -97,11 +97,18 @@ impl Shared {
     }
 
     /** Wake `model_loop` right away, skipping `model_debounce_ms` (e.g. interactive menu open/close). */
-    fn poke_now(&self) {
+    pub(crate) fn poke_now(&self) {
         let (m, c) = &self.wake;
         let mut w = lock_or_recover(m);
         *w = (true, true);
         c.notify_all();
+    }
+
+    /** Sends one encoded message to every app following this machine. */
+    pub(crate) fn publish(&self, line: String) {
+        for c in lock_or_recover(&self.conns).iter().filter(|c| c.subscribed.load(Ordering::SeqCst)) {
+            let _ = c.tx.send(line.clone());
+        }
     }
 
     fn apply_event(&self, e: &agent_box_protocol::HookEvent) {
@@ -123,6 +130,7 @@ pub fn run() -> anyhow::Result<()> {
 
     let conn = db::open()?;
     let shared = Arc::new(Shared {
+        exts: abox_exts_daemon::EXTS,
         conns: Mutex::new(vec![]),
         model: Mutex::new(None),
         states: Mutex::new(HashMap::new()),
@@ -130,7 +138,6 @@ pub fn run() -> anyhow::Result<()> {
         model_rev: AtomicU64::new(0),
         wake: (Mutex::new((true, false)), Condvar::new()),
         caches: Arc::new(model::Caches::default()),
-        next_term: AtomicU64::new(1),
         host_exec_waiters: Mutex::new(HashMap::new()),
         next_host_exec: AtomicU64::new(1),
         bridge: bridge::Health::default(),
@@ -624,11 +631,6 @@ fn transcript_loop(shared: &Arc<Shared>) {
     }
 }
 
-/** What a terminal is sent: keys, the scroll that must end before them, its size and its end. */
-fn in_order(call: &Call) -> bool {
-    matches!(call, Call::TermInput { .. } | Call::TermScroll { .. } | Call::TermResize { .. } | Call::TermClose { .. })
-}
-
 fn answer(shared: &Arc<Shared>, conn: &Arc<Conn>, req: Request) {
     let id = req.id;
     let (result, error) = match handle(shared, conn, id, req.call) {
@@ -638,7 +640,7 @@ fn answer(shared: &Arc<Shared>, conn: &Arc<Conn>, req: Request) {
     let _ = conn.tx.send(encode(&ServerMessage::Response(Response { id, result, error })));
 }
 
-fn serve(shared: Arc<Shared>, stream: UnixStream) {
+pub(crate) fn serve(shared: Arc<Shared>, stream: UnixStream) {
     let (tx, rx) = channel::<String>();
     let Ok(mut out) = stream.try_clone() else { return };
     std::thread::spawn(move || {
@@ -657,22 +659,13 @@ fn serve(shared: Arc<Shared>, stream: UnixStream) {
         host_exec_struck_at: AtomicU64::new(0),
         cursor: AtomicI64::new(0),
         watches: Mutex::new(HashMap::new()),
-        terms: Mutex::new(HashMap::new()),
         applied_req_ids: Mutex::new(VecDeque::new()),
         dirty_acks: AtomicBool::new(false),
     });
     shared.conns.lock().unwrap().push(conn.clone());
-    // Each request has a thread of its own, so a slow one holds up no other; a terminal's go one at a time, in the
-    // order they came, or keys typed close together could reach the shell swapped.
-    let (term_tx, term_rx) = channel::<Request>();
-    {
-        let (shared, conn) = (shared.clone(), conn.clone());
-        std::thread::spawn(move || {
-            for req in term_rx {
-                answer(&shared, &conn, req);
-            }
-        });
-    }
+    let mut sessions = ext::Sessions::new(shared.exts, shared.clone(), conn.tx.clone());
+    // Each request has a thread of its own, so a slow one holds up no other; an extension says which of its own go one
+    // at a time, in the order they came (keys typed close together could reach a shell swapped).
     for line in BufReader::new(stream).lines() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
@@ -681,6 +674,10 @@ fn serve(shared: Arc<Shared>, stream: UnixStream) {
         let req: Request = match serde_json::from_str(&line) {
             Ok(r) => r,
             Err(e) => {
+                // Not one of core's: an extension's, maybe.
+                if serde_json::from_str::<ExtRequest>(&line).is_ok_and(|r| sessions.take(r)) {
+                    continue;
+                }
                 let id = serde_json::from_str::<Value>(&line).ok().and_then(|v| v.get("id")?.as_u64()).unwrap_or(0);
                 let _ = conn.tx.send(encode(&ServerMessage::Response(Response {
                     id,
@@ -690,17 +687,11 @@ fn serve(shared: Arc<Shared>, stream: UnixStream) {
                 continue;
             }
         };
-        if in_order(&req.call) {
-            let _ = term_tx.send(req);
-            continue;
-        }
         let (shared, conn) = (shared.clone(), conn.clone());
         std::thread::spawn(move || answer(&shared, &conn, req));
     }
     shared.conns.lock().unwrap().retain(|c| !Arc::ptr_eq(c, &conn));
-    for (_, t) in conn.terms.lock().unwrap().drain() {
-        t.close();
-    }
+    drop(sessions);
 }
 
 /** bin/chat with `args`, waiting up to the option `timeout_key` (else `default` seconds). */
@@ -905,6 +896,8 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, req_id: u64, call: Call) -> Re
             return Ok(json!({
                 "version": PROTOCOL_VERSION, "host": here, "host_id": here, "label": hosts::label(&here),
                 "build": env!("CARGO_PKG_VERSION"), "commit": env!("AGENT_BOXD_COMMIT"),
+                // rust/app/bundle.sh ends a daemon that lacks an extension the new build has.
+                "extensions": shared.exts.iter().map(|e| e.name()).collect::<Vec<_>>(), "pid": std::process::id(),
             }));
         }
         Call::Subscribe { from_seq } => {
@@ -1500,7 +1493,6 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, req_id: u64, call: Call) -> Re
             let text = util::tail(&path, lines.unwrap_or(config::count("log_tail_lines", 200)));
             return Ok(json!({ "name": name, "path": path, "text": text }));
         }
-        Call::TermList { cwd } => return Ok(json!({ "terms": util::shell_sessions(cwd.as_deref()) })),
         Call::SectionMove { id, index } => sc_tool(&["section", "move", &id, "--index", &index.to_string()], None),
         Call::ProjectMove { repo, index } => sc_tool(&["project", "move", &repo, "--index", &index.to_string()], None),
         Call::WorktreeDiff { path, base } => crate::diff::worktree_diff(&path, base.as_deref()),
@@ -1515,22 +1507,6 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, req_id: u64, call: Call) -> Re
             }
             hosts::reload();
             ensure_supervisor();
-            return Ok(json!({}));
-        }
-        Call::TermScroll { session, lines } => {
-            let target = format!("={session}:");
-            let tmux = |args: &[&str]| util::run("tmux", args, &[], None, util::tmux_wait());
-            if lines == 0 {
-                tmux(&["send-keys", "-t", &target, "-X", "cancel"]);
-            } else {
-                let n = lines.unsigned_abs().to_string();
-                if lines > 0 {
-                    tmux(&["copy-mode", "-e", "-t", &target]);
-                    tmux(&["send-keys", "-t", &target, "-X", "-N", &n, "scroll-up"]);
-                } else if tmux(&["display-message", "-p", "-t", &target, "#{pane_in_mode}"]).stdout.trim() == "1" {
-                    tmux(&["send-keys", "-t", &target, "-X", "-N", &n, "scroll-down"]);
-                }
-            }
             return Ok(json!({}));
         }
         Call::Usage => return Ok(crate::usage::scan()),
@@ -1553,58 +1529,6 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, req_id: u64, call: Call) -> Re
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             let tmp = dir.join(format!(".{name}"));
             std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, dir.join(&name))).map_err(|e| e.to_string())?;
-            return Ok(json!({}));
-        }
-        Call::TermKill { session } => {
-            if session.starts_with("sh-") || session.starts_with("stack-") {
-                util::run("tmux", &["kill-session", "-t", &format!("={session}")], &[], None, util::tmux_wait());
-            }
-            return Ok(json!({}));
-        }
-        Call::TermOpen { session, cwd, cols, rows, name, command } => {
-            let session = match (session, cwd) {
-                (Some(s), _) => s,
-                (None, Some(c)) => util::shell_session(&c, name.as_deref(), command.as_deref()),
-                (None, None) => return Err("term_open needs a session or a cwd".into()),
-            };
-            let term_id = shared.next_term.fetch_add(1, Ordering::SeqCst);
-            let t = term::open(term_id, &session, cols.max(2), rows.max(1), conn.tx.clone()).map_err(|e| e.to_string())?;
-            conn.terms.lock().unwrap().insert(term_id, t);
-            return Ok(json!({ "term_id": term_id, "session": session }));
-        }
-        Call::TermInput { term_id, data } => {
-            let is_chat = {
-                let mut terms = conn.terms.lock().unwrap();
-                let t = terms.get_mut(&term_id).ok_or("no such terminal")?;
-                t.input(&data).map_err(|e| e.to_string())?;
-                t.is_chat()
-            };
-            // Esc / Enter / Ctrl-C in a chat's live screen can close the menu or finish a prompt: wake
-            // `model_loop` right away so the app returns to the chat view without waiting on the 2s poll.
-            if is_chat && (data == "\x1b" || data.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0x03))) {
-                let shared = shared.clone();
-                std::thread::spawn(move || {
-                    for ms in [50, 150] {
-                        std::thread::sleep(Duration::from_millis(ms));
-                        shared.poke_now();
-                    }
-                });
-            }
-            return Ok(json!({}));
-        }
-        Call::TermResize { term_id, cols, rows, claim } => {
-            let terms = conn.terms.lock().unwrap();
-            let t = terms.get(&term_id).ok_or("no such terminal")?;
-            t.resize(cols.max(2), rows.max(1)).map_err(|e| e.to_string())?;
-            if claim {
-                t.claim();
-            }
-            return Ok(json!({}));
-        }
-        Call::TermClose { term_id } => {
-            if let Some(t) = conn.terms.lock().unwrap().remove(&term_id) {
-                t.close();
-            }
             return Ok(json!({}));
         }
     };
@@ -1760,35 +1684,14 @@ fn start_detached() -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    /** Keys sent as fast as a person's burst (or a paste) reach the shell in the order they were typed. */
-    #[test]
-    fn typing_reaches_a_terminal_in_order() {
-        let shared = shared();
-        let (mut app, daemon) = UnixStream::pair().unwrap();
-        let server = std::thread::spawn({
-            let shared = shared.clone();
-            move || serve(shared, daemon)
-        });
-        while shared.conns.lock().unwrap().is_empty() {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        let typed = Arc::new(Mutex::new(Vec::new()));
-        let conn = shared.conns.lock().unwrap()[0].clone();
-        conn.terms.lock().unwrap().insert(7, term::Term::recording(typed.clone()));
-        drop(conn);
-        let text: String = (0..2000).map(|i| char::from(b'a' + (i * 7 % 26) as u8)).collect();
-        let lines: String = text.chars().enumerate().map(|(i, c)| encode(&Request { id: i as u64, call: Call::TermInput { term_id: 7, data: c.into() } })).collect();
-        app.write_all(lines.as_bytes()).unwrap();
-        let until = std::time::Instant::now() + Duration::from_secs(60);
-        while typed.lock().unwrap().len() < text.len() && std::time::Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(String::from_utf8(typed.lock().unwrap().clone()).unwrap() == text, "keys arrived out of order");
-        drop(app);
-        server.join().unwrap();
+    /** Makes every connection a subscribed one, without the model `subscribe` would build; how many there are. */
+    pub fn subscribe_all(shared: &Shared) -> usize {
+        let conns = shared.conns.lock().unwrap();
+        conns.iter().for_each(|c| c.subscribed.store(true, Ordering::SeqCst));
+        conns.len()
     }
 
     /** A fake app on `shared`, counting the commands it was sent. `kind`: "silent" drops everything, "legacy"
@@ -1806,7 +1709,6 @@ mod tests {
             host_exec_struck_at: AtomicU64::new(0),
             cursor: AtomicI64::new(0),
             watches: Default::default(),
-            terms: Default::default(),
             applied_req_ids: Default::default(),
             dirty_acks: AtomicBool::new(false),
         });
@@ -1851,7 +1753,13 @@ mod tests {
     }
 
     fn shared() -> std::sync::Arc<super::Shared> {
+        shared_with(&[])
+    }
+
+    /** A daemon's state with these extensions. */
+    pub fn shared_with(exts: ext::Exts) -> std::sync::Arc<super::Shared> {
         std::sync::Arc::new(super::Shared {
+            exts,
             conns: Default::default(),
             model: Default::default(),
             states: Default::default(),
@@ -1859,7 +1767,6 @@ mod tests {
             model_rev: Default::default(),
             wake: Default::default(),
             caches: Default::default(),
-            next_term: Default::default(),
             host_exec_waiters: Default::default(),
             next_host_exec: Default::default(),
             bridge: Default::default(),

@@ -40,7 +40,7 @@ full at the end of this file. Change anything by overriding it in your settings 
   the `app.snapshot` action writes `snapshot.png`. From a shell, `abx` wraps all of this
   (`abx state`, `abx layout`, `abx do`, `abx shot`, `abx log`, `abx problems`).
 - Beyond the context, `inspect.json` has `views` (each transcript's recent items, open steps,
-  background work and attachments; the diff's files; every terminal's screen lines), `internal`
+  background work and attachments; the diff's files; what extensions show, like every terminal's screen lines), `internal`
   (back/forward visits, recent sends, opened and closed chats, subagent tabs, hook events),
   `dialog` (an open text dialog's fields and values: answer it with `dialog.submit`), `palette`
   (its entries: run one with `palette.run`), `clickable` (for `ui.click`, double-clicks and presses
@@ -99,7 +99,6 @@ Those of core and of `abox-classic` together: a section a box has no layer for d
 | `commands` | Command palette entries: `[{"label", "do", "if"}]`. Worktrees are added automatically. |
 | `motion` | How things move: `move` (glide to new positions), `enter` (how new nodes come in), `style` (colors and sizes ease), `enabled`. See Motion. |
 | `chat` | Look of the built-in transcript, composer, and waiting card: style objects per part. |
-| `terminal` | Terminal font, size, padding, colors. |
 | `connection` | The default host's connection: `ssh_host`, `daemon` path, `retry_seconds`, `ssh_options`, `watch_ms`, `env_push_seconds`, `env_push_command` (null: `bin_dir`'s env-push). `local` is this Mac's daemon (`enabled`, `daemon`). |
 | `input` | `press_dedupe_ms` (50): how long one press counts as the same press for every node under it. `mods_hold_ms` (200): how long the same modifier keys stay down, with no other key pressed, before `.app.mods.held` turns on (⌘ held for jump hints, ⌃ held for a switcher). |
 | `scripts_options` | `context_cache_ms`, `min_timer_ms`, `keep_data` (true: `.data` survives a script reload). |
@@ -380,7 +379,8 @@ pub fn write_reference() {
     let _ = std::fs::create_dir_all(&dir);
     let (layers, _) = settings::box_layers();
     let (defaults, _) = crate::layers::defaults(settings::core_value(), &layers);
-    let mut md = String::from(GUIDE);
+    let sections: String = crate::ext::exts().iter().flat_map(|e| e.settings()).map(|(k, d)| format!("| `{k}` | {d} |\n")).collect();
+    let mut md = GUIDE.replace("| `connection` |", &format!("{sections}| `connection` |"));
     md.push_str("\n## Node types\n\n| type | what it is |\n| --- | --- |\n");
     for (t, d) in all_node_types() {
         md.push_str(&format!("| `{t}` | {d} |\n"));
@@ -453,7 +453,7 @@ pub(crate) fn core_names() -> Vec<&'static str> {
 }
 
 fn core_actions() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
-    ACTIONS.iter().chain(crate::ui::trace_view::ACTIONS).chain(crate::ui::quote_view::ACTIONS).chain(crate::ui::diff_view::ACTIONS).chain(crate::terminal::ACTIONS).chain(crate::ui::drive::ACTIONS)
+    ACTIONS.iter().chain(crate::ui::trace_view::ACTIONS).chain(crate::ui::quote_view::ACTIONS).chain(crate::ui::diff_view::ACTIONS).chain(crate::ui::drive::ACTIONS)
 }
 
 fn schema() -> Value {
@@ -463,7 +463,7 @@ fn schema() -> Value {
         .iter()
         .flat_map(|(k, d)| k.split(" / ").map(move |k| (k.to_string(), json!({"description": d}))))
         .collect();
-    json!({
+    let mut schema = json!({
         "$schema": "http://json-schema.org/draft-07/schema#",
         "title": "a.box settings",
         "description": "See SETTINGS.md in this folder.",
@@ -499,7 +499,11 @@ fn schema() -> Value {
             "state": {"type": "object"},
             "keys": {"type": "array", "items": {"type": "object", "properties": {"key": {"type": "string"}, "do": {"$ref": "#/definitions/action"}, "if": {"type": "string"}}}},
             "commands": {"type": "array", "items": {"type": "object", "properties": {"label": {"type": "string"}, "do": {"$ref": "#/definitions/action"}, "if": {"type": "string"}}}},
-            "chat": {"type": "object"}, "terminal": {"type": "object"}, "connection": {"type": "object"}
+            "chat": {"type": "object"}, "connection": {"type": "object"}
         }
-    })
+    });
+    for (section, about) in crate::ext::exts().iter().flat_map(|e| e.settings()) {
+        schema["properties"][section] = json!({"type": "object", "description": about});
+    }
+    schema
 }

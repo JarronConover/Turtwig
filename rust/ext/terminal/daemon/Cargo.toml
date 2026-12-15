@@ -1,0 +1,12 @@
+[package]
+name = "abox-ext-terminal-daemon"
+edition.workspace = true
+version.workspace = true
+description = "The terminal extension's daemon half: PTYs attached to tmux sessions on this machine"
+
+[dependencies]
+abox-ext-daemon = { path = "../../../ext-daemon" }
+base64 = "0.22"
+portable-pty = "0.9"
+serde_json.workspace = true
+sha1_smol = "1"

@@ -20,6 +20,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "abox-ext-daemon"
+version = "0.1.0"
+dependencies = [
+ "agent-box-protocol",
+ "serde_json",
+]
+
+[[package]]
 name = "abox-ext-oauth"
 version = "0.1.0"
 dependencies = [
@@ -33,6 +41,29 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "url",
+]
+
+[[package]]
+name = "abox-ext-terminal"
+version = "0.1.0"
+dependencies = [
+ "abox-ext",
+ "alacritty_terminal",
+ "base64 0.22.1",
+ "gpui-kit",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "abox-ext-terminal-daemon"
+version = "0.1.0"
+dependencies = [
+ "abox-ext-daemon",
+ "base64 0.22.1",
+ "portable-pty",
+ "serde_json",
+ "sha1_smol",
 ]
 
 [[package]]
@@ -58,6 +89,13 @@ name = "abox-exts"
 version = "0.1.0"
 dependencies = [
  "abox-ext",
+]
+
+[[package]]
+name = "abox-exts-daemon"
+version = "0.1.0"
+dependencies = [
+ "abox-ext-daemon",
 ]
 
 [[package]]
@@ -207,7 +245,6 @@ dependencies = [
  "abox-ext",
  "abox-exts",
  "agent-box-protocol",
- "alacritty_terminal",
  "anyhow",
  "base64 0.22.1",
  "block2 0.6.2",
@@ -255,6 +292,8 @@ dependencies = [
 name = "agent-boxd"
 version = "0.1.0"
 dependencies = [
+ "abox-ext-daemon",
+ "abox-exts-daemon",
  "aes-gcm",
  "agent-box-protocol",
  "anyhow",
@@ -263,7 +302,6 @@ dependencies = [
  "hkdf",
  "libc",
  "p256",
- "portable-pty",
  "rand_core 0.6.4",
  "regex",
  "rusqlite",

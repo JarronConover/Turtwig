@@ -248,7 +248,9 @@ mod tests {
     #[test]
     fn the_built_in_classic_layer_is_complete() {
         let l = builtin_classic();
-        assert_eq!(l.problems, Vec::<String>::new());
+        // It says which extension this build lacks; a file it lacks would be a fault.
+        let lacks = |e: &str| !crate::ext::exts().iter().any(|x| x.name() == e);
+        assert_eq!(l.problems, ["terminal"].into_iter().filter(|e| lacks(e)).map(|e| format!("layer `abox-classic` needs the extension `{e}`, which this app was built without")).collect::<Vec<_>>());
         assert_eq!(l.scripts.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["quest_rail.rs", "quest_log.rs"]);
         assert!(!l.about.is_empty());
     }

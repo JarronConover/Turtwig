@@ -1,9 +1,8 @@
 /*! A native terminal: bytes from the box's PTY go through alacritty_terminal's emulator and the grid is
 painted with GPUI text runs. Keystrokes go back as bytes; the PTY follows this view's size. */
 
-use crate::remote::Remote;
-use crate::settings::{parse_color, TerminalSettings};
-use agent_box_protocol::Call;
+use crate::settings::TerminalSettings;
+use abox_ext::{parse_color, Daemon};
 use alacritty_terminal::event::{Event as TermEvent, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point as GridPoint, Side};
@@ -155,11 +154,22 @@ impl EventListener for Copies {
     }
 }
 
+/** What a view shows: a tmux session, or a shell of the folder `cwd` (`name`: one of its others; `command` runs
+instead of a login shell), on machine `host`. */
+#[derive(Default)]
+pub struct Shell {
+    pub host: String,
+    pub session: Option<String>,
+    pub cwd: Option<String>,
+    pub name: Option<String>,
+    pub command: Option<String>,
+}
+
 pub struct TerminalView {
     term: Term<Copies>,
     copies: Copies,
     parser: Processor<StdSyncHandler>,
-    remote: Remote,
+    daemon: Rc<dyn Daemon>,
     /** Which daemon the PTY lives on ("box", "mac"); terminal ids are only unique per daemon. */
     pub host: String,
     pub term_id: Option<u64>,
@@ -177,7 +187,7 @@ pub struct TerminalView {
     size: (u16, u16),
     /** Claimed (`claim`) before the daemon answered the open: claim once it does. */
     claim_on_open: bool,
-    /** The workspace render that last drew this view, and whether its window was active then (`note_shown`). */
+    /** The frame that last drew this view, and whether its window was active then (`note_shown`). */
     shown: (u64, bool),
     focus: FocusHandle,
     font: Font,
@@ -200,12 +210,8 @@ pub struct TerminalView {
 }
 
 impl TerminalView {
-    pub fn new(remote: Remote, host: String, session: Option<String>, cwd: Option<String>, ts: &TerminalSettings, cx: &mut Context<Self>) -> Self {
-        Self::shell(remote, host, session, cwd, None, None, ts, cx)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn shell(remote: Remote, host: String, session: Option<String>, cwd: Option<String>, name: Option<String>, command: Option<String>, ts: &TerminalSettings, cx: &mut Context<Self>) -> Self {
+    pub fn new(daemon: Rc<dyn Daemon>, what: Shell, ts: &TerminalSettings, cx: &mut Context<Self>) -> Self {
+        let Shell { host, session, cwd, name, command } = what;
         let start = ts.extra.get("size").cloned().unwrap_or(Value::Null);
         let dim = |k: &str, d: u64| start.get(k).and_then(Value::as_u64).unwrap_or(d).clamp(2, 1000) as u16;
         let (cols, rows) = (dim("cols", 100), dim("rows", 30));
@@ -217,7 +223,7 @@ impl TerminalView {
             term: Term::new(config, &size, copies.clone()),
             copies,
             parser: Processor::new(),
-            remote,
+            daemon,
             host,
             term_id: None,
             session,
@@ -258,14 +264,8 @@ impl TerminalView {
         self.apply_metrics();
     }
 
-    /** A `terminal` node's `font_size`, `font_family`, `line_height` and `padding` props, over the settings. */
-    pub fn set_overrides(&mut self, props: &Map<String, Value>, theme: &Map<String, Value>, cx: &mut Context<Self>) {
-        let mut o: Map<String, Value> = ["font_size", "font_family", "line_height", "padding"].iter().filter_map(|k| props.get(*k).map(|v| (k.to_string(), v.clone()))).collect();
-        if let Some(Value::String(f)) = o.get("font_family") {
-            if let Some(t) = f.strip_prefix('@').and_then(|t| theme.get(t)).cloned() {
-                o.insert("font_family".into(), t);
-            }
-        }
+    /** Draws with a node's own font and padding (`overrides`) over the settings. */
+    pub fn set_overrides(&mut self, o: Map<String, Value>, cx: &mut Context<Self>) {
         if o != self.overrides {
             self.overrides = o;
             self.apply_metrics();
@@ -353,20 +353,23 @@ impl TerminalView {
     /** Presses a key combo ("enter", "ctrl-c", "alt-left", "up"): `terminal.keys` first, then the usual bytes. */
     pub fn press(&mut self, combo: &str) -> bool {
         let combo = normalize_combo(combo);
-        match self.keys.get(&combo).cloned() {
+        match self.bound(&combo) {
             Some(Value::String(text)) => {
                 self.write(text.as_bytes());
                 return true;
             }
             Some(Value::Object(o)) if key_action(&o).is_some() => {
-                queue_action(key_action(&o).unwrap_or(Value::Null));
+                abox_ext::run_soon(key_action(&o).unwrap_or(Value::Null));
                 return true;
             }
             _ => {}
         }
-        let parts: Vec<&str> = combo.split('-').collect();
-        let Some((key, mods)) = parts.split_last() else { return false };
-        let m = Mods { ctrl: mods.contains(&"ctrl"), alt: mods.contains(&"alt"), shift: mods.contains(&"shift") };
+        let (mods, key) = match combo.strip_suffix('-') {
+            Some(mods) => (mods, "-"),
+            None => combo.rsplit_once('-').unwrap_or(("", &combo)),
+        };
+        let held = |name: &str| mods.split('-').any(|m| m == name);
+        let m = Mods { ctrl: held("ctrl"), alt: held("alt"), shift: held("shift") };
         let ch = (key.chars().count() == 1).then(|| if m.shift { key.to_uppercase() } else { key.to_string() });
         match key_bytes(key, m, ch.as_deref()) {
             Some(b) => {
@@ -491,7 +494,7 @@ impl TerminalView {
             if let Some(session) = tmux_session {
                 if lines > 0 || self.tmux_scrolled.get() {
                     self.tmux_scrolled.set(true);
-                    self.remote.send(Call::TermScroll { session, lines });
+                    self.daemon.send("term_scroll", json!({"session": session, "lines": lines}));
                 }
             }
         } else if to_app {
@@ -518,34 +521,46 @@ impl TerminalView {
             return;
         }
         self.term_id = Some(0);
-        let remote = self.remote.clone();
         let asked = self.size;
-        let call = Call::TermOpen {
-            session: self.session.clone(),
-            cwd: self.cwd.clone(),
-            cols: self.size.0,
-            rows: self.size.1,
-            name: self.name.clone(),
-            command: self.command.clone(),
-        };
+        // The names from before this was an extension: the daemon there may be older (see the daemon half).
+        let answer = self.daemon.call("term_open", json!({
+            "session": self.session, "cwd": self.cwd, "cols": self.size.0, "rows": self.size.1, "name": self.name, "command": self.command,
+        }));
+        let daemon = self.daemon.clone();
         cx.spawn(async move |this, cx| {
-            if let Ok(v) = remote.call(call).await {
-                let id = v["term_id"].as_u64();
-                let session = v["session"].as_str().map(str::to_string);
-                this.update(cx, |t, cx| {
-                    t.term_id = id;
-                    t.opened = session;
-                    // A resize while the open was on its way isn't on the box yet.
-                    let claim = std::mem::take(&mut t.claim_on_open);
-                    if let Some(id) = id.filter(|_| claim || t.size != asked) {
-                        t.remote.send(Call::TermResize { term_id: id, cols: t.size.0, rows: t.size.1, claim });
+            let answer = answer.await;
+            let opened = answer.as_ref().ok().and_then(|v| v["term_id"].as_u64());
+            let shown = this.update(cx, |t, cx| {
+                match answer {
+                    Ok(v) => {
+                        t.term_id = opened;
+                        t.opened = v["session"].as_str().map(str::to_string);
+                        if let Some(id) = opened {
+                            for data in crate::opened(&t.host, id, cx.entity().downgrade()) {
+                                t.output(&data, cx);
+                            }
+                        }
+                        // A resize while the open was on its way isn't on the box yet.
+                        let claim = std::mem::take(&mut t.claim_on_open);
+                        if let Some(id) = opened.filter(|_| claim || t.size != asked) {
+                            t.daemon.send("term_resize", json!({"term_id": id, "cols": t.size.0, "rows": t.size.1, "claim": claim}));
+                        }
                     }
-                    cx.notify();
-                })
-                .ok();
+                    Err(e) => t.say(&why_closed(&t.host, &e)),
+                }
+                cx.notify();
+            });
+            // Closed before it opened.
+            if let (Err(_), Some(id)) = (shown, opened) {
+                daemon.send("term_close", json!({"term_id": id}));
             }
         })
         .detach();
+    }
+
+    /** A line from a.box itself, where the shell's would be. */
+    fn say(&mut self, text: &str) {
+        self.parser.advance(&mut self.term, format!("{text}\r\n").as_bytes());
     }
 
     pub fn is_focused(&self, window: &Window) -> bool {
@@ -555,17 +570,17 @@ impl TerminalView {
     /** Lets go of the terminal but leaves its shell running (its tmux session), to attach to again later. */
     pub fn detach(&self) {
         if let Some(id) = self.term_id.filter(|id| *id != 0) {
-            self.remote.send(Call::TermClose { term_id: id });
+            self.daemon.send("term_close", json!({"term_id": id}));
         }
     }
 
     /** Closes the terminal and ends its shell (a closed terminal tab). */
     pub fn kill(&self) {
         if let Some(id) = self.term_id.filter(|id| *id != 0) {
-            self.remote.send(Call::TermClose { term_id: id });
+            self.daemon.send("term_close", json!({"term_id": id}));
         }
         if let Some(s) = self.opened.clone() {
-            self.remote.send(Call::TermKill { session: s });
+            self.daemon.send("term_kill", json!({"session": s}));
         }
     }
 
@@ -583,12 +598,12 @@ impl TerminalView {
         // Typing while scrolled back in tmux: leave copy mode first, so the keys reach the shell.
         if self.tmux_scrolled.replace(false) {
             if let Some(session) = self.opened.clone() {
-                self.remote.send(Call::TermScroll { session, lines: 0 });
+                self.daemon.send("term_scroll", json!({"session": session, "lines": 0}));
             }
         }
         if let Some(id) = self.term_id.filter(|id| *id != 0) {
             // The daemon writes `data` to the PTY as is.
-            self.remote.send(Call::TermInput { term_id: id, data: String::from_utf8_lossy(bytes).into_owned() });
+            self.daemon.send("term_input", json!({"term_id": id, "data": String::from_utf8_lossy(bytes)}));
         }
     }
 
@@ -599,7 +614,7 @@ impl TerminalView {
         self.size = (cols, rows);
         self.term.resize(Size { cols: cols as usize, rows: rows as usize });
         if let Some(id) = self.term_id.filter(|id| *id != 0) {
-            self.remote.send(Call::TermResize { term_id: id, cols, rows, claim: active && claims_size() });
+            self.daemon.send("term_resize", json!({"term_id": id, "cols": cols, "rows": rows, "claim": active && claims_size()}));
         }
     }
 
@@ -611,18 +626,23 @@ impl TerminalView {
         }
         match self.term_id {
             Some(0) | None => self.claim_on_open = true,
-            Some(id) => self.remote.send(Call::TermResize { term_id: id, cols: self.size.0, rows: self.size.1, claim: true }),
+            Some(id) => self.daemon.send("term_resize", json!({"term_id": id, "cols": self.size.0, "rows": self.size.1, "claim": true})),
         }
     }
 
-    /** Called by each workspace render that draws this view: in the active window, a view that wasn't drawn by
-    the last render (a tab or chat switch) or whose window just became active claims its window's size. */
-    pub fn note_shown(&mut self, generation: u64, active: bool) {
+    /** Called by each frame that draws this view's node: in the active window, a view that wasn't drawn by
+    the last one (a tab or chat switch) or whose window just became active claims its window's size. */
+    pub fn note_shown(&mut self, frame: u64, active: bool) {
         let (last, was_active) = self.shown;
-        if active && (generation > last + 1 || !was_active) {
+        if active && (frame > last + 1 || !was_active) {
             self.claim();
         }
-        self.shown = (generation, active);
+        self.shown = (frame, active);
+    }
+
+    /** What `terminal.keys` has for a key press. */
+    fn bound(&self, combo: &str) -> Option<Value> {
+        self.keys.iter().find(|(k, _)| abox_ext::key_matches(k, combo)).map(|(_, v)| v.clone())
     }
 
     /** Picks up edited `terminal.keys` without reopening the terminal. */
@@ -649,14 +669,14 @@ impl TerminalView {
         combo.push(k.key.as_str());
         let combo = combo.join("-");
         self.blink_epoch = std::time::Instant::now();
-        if self.look.select && combo == self.look.copy_key {
+        if self.look.select && abox_ext::key_matches(&self.look.copy_key, &combo) {
             if let Some(text) = self.selection_text() {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                 cx.stop_propagation();
                 return;
             }
         }
-        match self.keys.get(&combo).cloned() {
+        match self.bound(&combo) {
             Some(Value::String(text)) => {
                 self.write(text.as_bytes());
                 cx.stop_propagation();
@@ -670,8 +690,7 @@ impl TerminalView {
                 return;
             }
             Some(Value::Object(o)) if key_action(&o).is_some() => {
-                queue_action(key_action(&o).unwrap_or(Value::Null));
-                window.refresh();
+                abox_ext::run_soon(key_action(&o).unwrap_or(Value::Null));
                 cx.stop_propagation();
                 return;
             }
@@ -797,6 +816,16 @@ impl TerminalView {
         }
         out
     }
+}
+
+/** A `terminal` node's `font_size`, `font_family`, `line_height` and `padding` props. */
+pub fn overrides(props: &Map<String, Value>, theme: impl Fn(&str) -> Option<Value>) -> Map<String, Value> {
+    let mut o: Map<String, Value> = ["font_size", "font_family", "line_height", "padding"].iter().filter_map(|k| props.get(*k).map(|v| (k.to_string(), v.clone()))).collect();
+    let token = o.get("font_family").and_then(Value::as_str).and_then(|f| f.strip_prefix('@')).and_then(theme);
+    if let Some(t) = token {
+        o.insert("font_family".into(), t);
+    }
+    o
 }
 
 /** How a cell's attributes draw. */
@@ -1068,19 +1097,6 @@ fn key_action(o: &Map<String, Value>) -> Option<Value> {
     o.get("action").cloned().or_else(|| o.contains_key("do").then(|| Value::Object(o.clone())))
 }
 
-thread_local! {
-    static ACTIONS_QUEUED: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(vec![]) };
-}
-
-fn queue_action(a: Value) {
-    ACTIONS_QUEUED.with(|q| q.borrow_mut().push(a));
-}
-
-/** App actions terminal keys asked for since the last call; the workspace runs them. */
-pub(crate) fn take_actions() -> Vec<Value> {
-    ACTIONS_QUEUED.with(|q| std::mem::take(&mut *q.borrow_mut()))
-}
-
 fn modifier_held(m: &Modifiers, name: &str) -> bool {
     match name {
         "none" => true,
@@ -1091,9 +1107,13 @@ fn modifier_held(m: &Modifiers, name: &str) -> bool {
     }
 }
 
-/** "opt+Left" and "Cmd-Backspace" both become "alt-left" / "cmd-backspace", modifiers in a fixed order. */
+/** "opt+Left" and "Cmd-Backspace" both become "alt-left" / "cmd-backspace", modifiers in a fixed order: `terminal.keys`
+takes more spellings than the app's own keys (`abox_ext::key_matches`). */
 fn normalize_combo(combo: &str) -> String {
-    let parts: Vec<String> = combo.to_ascii_lowercase().split(['-', '+']).filter(|p| !p.is_empty()).map(str::to_string).collect();
+    let combo = combo.to_ascii_lowercase();
+    // The last one can be the key itself: `cmd--`, `-`.
+    let own = combo.ends_with(['-', '+']).then(|| combo[combo.len() - 1..].to_string());
+    let parts: Vec<String> = combo.split(['-', '+']).filter(|p| !p.is_empty()).map(str::to_string).chain(own).collect();
     let Some((key, mods)) = parts.split_last() else { return String::new() };
     let has = |names: &[&str]| mods.iter().any(|m| names.contains(&m.as_str()));
     let mut out: Vec<&str> = vec![];
@@ -1106,6 +1126,20 @@ fn normalize_combo(combo: &str) -> String {
     out.join("-")
 }
 
+/** A test instance (on its own `AGENT_BOX_SETTINGS_DIR`, such as an agent's headless window) shares the
+daemon's shells but never takes their size from the main app's views. */
+fn claims_size() -> bool {
+    std::env::var("AGENT_BOX_SETTINGS_DIR").map_or(true, |d| d.is_empty())
+}
+
+/** Why there's no shell here: the daemon's reason, or that it has no terminals at all. */
+fn why_closed(host: &str, error: &str) -> String {
+    if error.starts_with("bad request") {
+        return format!("The a.box on {host} was built without the terminal extension. Update it, or build it with rust/app/bundle.sh.");
+    }
+    format!("This terminal didn't open: {error}")
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1113,6 +1147,9 @@ mod tests {
         assert_eq!(super::normalize_combo("Opt+Left"), "alt-left");
         assert_eq!(super::normalize_combo("cmd-shift-Backspace"), "shift-cmd-backspace");
         assert_eq!(super::normalize_combo("shift-enter"), "shift-enter");
+        assert_eq!(super::normalize_combo("cmd-alt-]"), super::normalize_combo("alt-cmd-]"));
+        assert_eq!(super::normalize_combo("shift-cmd--"), "shift-cmd--");
+        assert_eq!(super::normalize_combo("-"), "-");
     }
 
     #[test]
@@ -1170,102 +1207,4 @@ mod tests {
         assert_eq!(key_action(&o(json!({"action": "palette.open"}))), Some(json!("palette.open")));
         assert_eq!(key_action(&o(json!({"paste": true}))), None);
     }
-}
-
-/** Actions this module handles (named in SETTINGS.md with the rest). */
-pub(crate) const ACTIONS: &[(&str, &str)] = &[
-    ("terminal.type", "{text?, keys?: [\"enter\", \"ctrl-c\", \"up\", ...], path?, id?}: type into the worktree's active terminal tab (or tab `id`); text first, then each key"),
-    ("terminal.scroll", "{lines?, to?: \"bottom\", path?, id?}: scroll a terminal's own history (lines > 0 goes back)"),
-    ("terminal.copy", "{path?, id?}: copy a terminal's selection to the clipboard"),
-    ("terminal.select_text", "{all? | from: {line, column}, to?: {line, column}, copy?, path?, id?}: select a terminal's text (lines as inspect.json's `cursor`: 0 is the screen's top, negative is history); neither clears it; copy also copies it"),
-    ("terminal.paste", "{text?, path?, id?}: paste text (default: the clipboard) into a terminal, bracketed when the program asked for it"),
-];
-
-/** The terminal view for a tab: `path` (default: the selected worktree) and tab `id` (default: its active tab). */
-fn find(ws: &crate::workspace::Workspace, a: &Map<String, Value>) -> Option<Entity<TerminalView>> {
-    let path = a.get("path").and_then(Value::as_str).map(str::to_string).or_else(|| ws.selected.clone())?;
-    let id = a.get("id").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| ws.term_active(&path));
-    ws.terminals.get(&crate::workspace::Workspace::term_key(&path, &id)).cloned()
-}
-
-/** Runs `name` if it's one of this module's actions; false otherwise. */
-pub(crate) fn dispatch(ws: &mut crate::workspace::Workspace, name: &str, a: &Map<String, Value>, _window: &mut Window, cx: &mut Context<crate::workspace::Workspace>) -> bool {
-    if !matches!(name, "terminal.type" | "terminal.scroll" | "terminal.copy" | "terminal.select_text" | "terminal.paste") {
-        return false;
-    }
-    let Some(t) = find(ws, a) else {
-        ws.exprs.note(format!("{name}: no open terminal there"));
-        return true;
-    };
-    match name {
-        "terminal.type" => {
-            let text = a.get("text").and_then(Value::as_str).map(str::to_string);
-            let keys: Vec<String> = match a.get("keys") {
-                Some(Value::Array(k)) => k.iter().filter_map(Value::as_str).map(str::to_string).collect(),
-                Some(Value::String(k)) => vec![k.clone()],
-                _ => vec![],
-            };
-            let bad = t.update(cx, |t, cx| {
-                if let Some(text) = &text {
-                    t.type_text(text);
-                }
-                let bad: Vec<String> = keys.iter().filter(|k| !t.press(k)).cloned().collect();
-                cx.notify();
-                bad
-            });
-            if !bad.is_empty() {
-                ws.exprs.note(format!("terminal.type: unknown keys {bad:?}"));
-            }
-        }
-        "terminal.scroll" => {
-            let bottom = a.get("to").and_then(Value::as_str) == Some("bottom");
-            let lines = a.get("lines").and_then(Value::as_i64).unwrap_or(0) as i32;
-            t.update(cx, |t, cx| {
-                if bottom { t.to_bottom() } else { t.scroll(lines) }
-                cx.notify();
-            });
-        }
-        "terminal.select_text" => {
-            let at = |k: &str| {
-                let p = a.get(k)?;
-                Some((p.get("line").and_then(Value::as_i64).unwrap_or(0) as i32, p.get("column").and_then(Value::as_u64).unwrap_or(0) as usize))
-            };
-            let all = a.get("all").and_then(Value::as_bool) == Some(true);
-            let text = t.update(cx, |t, cx| {
-                t.select_text(all, at("from"), at("to"));
-                cx.notify();
-                t.selection_text()
-            });
-            if let Some(text) = text.filter(|_| a.get("copy").and_then(Value::as_bool) == Some(true)) {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-            }
-        }
-        "terminal.paste" => {
-            let text = a.get("text").and_then(Value::as_str).map(str::to_string).or_else(|| cx.read_from_clipboard().and_then(|c| c.text()));
-            if let Some(text) = text {
-                t.update(cx, |t, cx| {
-                    t.paste(&text);
-                    cx.notify();
-                });
-            }
-        }
-        _ => {
-            if let Some(text) = t.read(cx).selection_text() {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-            }
-        }
-    }
-    true
-}
-
-/** A test instance (on its own `AGENT_BOX_SETTINGS_DIR`, such as an agent's headless window) shares the
-daemon's shells but never takes their size from the main app's views. */
-fn claims_size() -> bool {
-    std::env::var("AGENT_BOX_SETTINGS_DIR").map_or(true, |d| d.is_empty())
-}
-
-/** What inspect.json shows about this module's views: every open terminal, by view key (`PATH` or `PATH#ID`). */
-pub(crate) fn inspect(ws: &crate::workspace::Workspace, cx: &App) -> Value {
-    let n = ws.settings.num("inspect.terminal_lines", 40.).max(0.) as usize;
-    Value::Object(ws.terminals.iter().map(|(k, t)| (k.clone(), t.read(cx).describe(n))).collect())
 }

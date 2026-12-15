@@ -3,7 +3,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
-cargo build --release -p agent-box-app -p agent-boxd
+# With the extensions this box's layers need, so an update never takes one away (bin/ext).
+../bin/ext cargo build --release -p agent-box-app -p agent-boxd
 app="$HOME/Applications/a.box.app"
 # The app was called Agent Box before; the bundle id (and so its notification permission) stays the same.
 rm -rf "$app" "$HOME/Applications/Agent Box.app"
@@ -43,4 +44,6 @@ identity=$(security find-identity -p codesigning 2> /dev/null | awk -F'"' '/Agen
 codesign --force --sign "${identity:--}" --entitlements app/entitlements.plist "$app" > /dev/null 2>&1
 # Registers the abox:// scheme now, so the store's "Connect your box" link opens this app on first click.
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app" > /dev/null 2>&1 || true
+# A daemon an older updater built first, without the extensions the app now expects of it.
+../bin/ext renew-daemon || true
 echo "installed $app"

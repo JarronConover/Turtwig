@@ -62,7 +62,6 @@ pub const NODE_TYPES: &[(&str, &str)] = &[
     ("composer", "The built-in message box for a chat. `props.chat`, `props.placeholder` (a template, re-read whenever the context changes, so it can follow the chat's state; else `chat.placeholder`; Claude's suggested next prompt still shows over it while the chat is idle)."),
     ("screen", "A chat's live terminal while its agent shows a screen of its own (`.chat.screen`, a menu like Claude Code's /artifacts): typing goes to the agent. `props.chat`."),
     ("waiting", "The built-in card for a chat waiting on a permission or question, with its answer buttons. `props.chat`."),
-    ("terminal", "The built-in terminal for a worktree. `props.path` (default the selected worktree). Look: settings `terminal`."),
     ("attachments", "Preview chips for files attached to a chat but not sent yet (spinner while uploading, × to remove). `props.chat` (default the selected chat), `props.size`. Look: settings `chat.attachments`, `chat.attachment`."),
     ("diff", "The built-in diff of a worktree: a file list beside the changes. `props.path` (default the selected worktree), `props.base` (default `state.diff_base`: uncommitted | branch). Click a file to jump, a file header to collapse, a line number to open it in the editor. Look: settings `diff`."),
     ("resize_handle", "A drag handle that sets a numeric state value. `props.state` (key), `props.axis` x|y, `props.min` (80), `props.max` (2000), `props.default` (300, the size while the state is unset), `props.invert` (bool, for handles on the far edge), `props.collapse` (a state key set to false when a drag ends below a quarter of min: a sidebar dragged shut). `on.double_click` works on it (e.g. a state.set back to a size)."),
@@ -485,27 +484,7 @@ impl Workspace {
             }
             "screen" => {
                 let chat = props.get("chat").and_then(Value::as_str).map(str::to_string).or_else(|| self.current_chat().map(|c| c.id.clone()));
-                let term = chat.and_then(|c| self.chat_screen(&c, window, cx));
-                if let Some(t) = &term {
-                    let shown = (self.render_generation, window.is_window_active());
-                    t.update(cx, |t, cx| {
-                        t.set_overrides(&props, &theme, cx);
-                        t.note_shown(shown.0, shown.1);
-                    });
-                }
-                term.map(|t| div().size_full().child(t).into_any_element()).into_iter().collect()
-            }
-            "terminal" => {
-                let path = props.get("path").and_then(Value::as_str).map(str::to_string).or_else(|| self.selected.clone());
-                let term = path.and_then(|p| self.active_terminal(&p, cx));
-                if let Some(t) = &term {
-                    let shown = (self.render_generation, window.is_window_active());
-                    t.update(cx, |t, cx| {
-                        t.set_overrides(&props, &theme, cx);
-                        t.note_shown(shown.0, shown.1);
-                    });
-                }
-                term.map(|t| div().size_full().child(t).into_any_element()).into_iter().collect()
+                chat.map(|c| self.chat_screen(&c, &id, &props, window, cx)).unwrap_or_default()
             }
             "diff" => vec![self.diff_view(&props, window, cx)],
             "attachments" => {
@@ -515,7 +494,7 @@ impl Workspace {
             k if super::widgets::NODE_TYPES.iter().any(|(n, _)| *n == k) => self.render_widget(k, &id, &props, obj, ctx, &st, window, cx),
             "resize_handle" => vec![],
             "scroll" => vec![],
-            other => self.ext_node(other, &id, &props, window, cx).unwrap_or_default(),
+            other => self.ext_node_or_note(other, &id, &props, window, cx),
         };
         let virtual_list = kind == "scroll" && props.get("virtual").and_then(Value::as_bool) == Some(true);
         // "motion": false holds still the whole subtree, so a node that appears (a popover button's copy) doesn't

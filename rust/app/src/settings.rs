@@ -1,6 +1,7 @@
 /*! Settings are the whole app: views, components, theme, state, keys, and commands, as JSON with
 comments, deep-merged over the box's layers and the built-in defaults (which are themselves just settings). */
 
+pub use abox_ext::parse_color;
 use anyhow::{Context as _, Result};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -66,8 +67,6 @@ pub struct Settings {
     /** Look of the built-in diff view. */
     #[serde(default)]
     pub diff: Value,
-    #[serde(default)]
-    pub terminal: TerminalSettings,
     /** Every other top-level section (window, strings, dialogs, palette, mouse, sidebar, daemon, inspect, ...),
     read with `Settings::get("section.key")`. */
     #[serde(flatten)]
@@ -101,30 +100,6 @@ impl Default for Connection {
     fn default() -> Self {
         let ssh_options = ["-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"].map(String::from).to_vec();
         Self { ssh_host: String::new(), ssh_options, env_push_seconds: 0 }
-    }
-}
-
-/** Any of these may be missing: on a box whose layers have no terminal, a person or a template may set just one. */
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
-pub struct TerminalSettings {
-    pub font_family: String,
-    pub font_size: f32,
-    pub line_height: f32,
-    pub padding: [f32; 2],
-    pub foreground: String,
-    pub background: String,
-    /** Key combos (`cmd-backspace`, `alt-left`, `shift-enter`) to the text they send; `{"paste": true}`
-    pastes the clipboard; null leaves the combo to the app. Checked before the terminal's own keys. */
-    pub keys: Map<String, Value>,
-    /** Everything else under `terminal`: palette, cursor, size, scrollback, wheel, select, copy_key. */
-    #[serde(flatten)]
-    pub extra: Map<String, Value>,
-}
-
-impl Default for TerminalSettings {
-    fn default() -> Self {
-        Self { font_family: "Menlo".into(), font_size: 13., line_height: 1.25, padding: [14., 6.], foreground: "#f5f5f7".into(), background: "#1e1e1f".into(), keys: Map::new(), extra: Map::new() }
     }
 }
 
@@ -385,15 +360,6 @@ fn merge_as(base: &mut Value, over: Value, path: &str, layer: bool) {
         }
         (b, o) => *b = o,
     }
-}
-
-pub fn parse_color(hex: &str) -> gpui_kit::Hsla {
-    let h = hex.trim_start_matches('#');
-    let v = u32::from_str_radix(h, 16).unwrap_or(0xff00ff);
-    let (rgb, a) = if h.len() == 8 { (v >> 8, (v & 0xff) as f32 / 255.0) } else { (v, 1.0) };
-    let mut c: gpui_kit::Hsla = gpui_kit::rgb(rgb).into();
-    c.a = a;
-    c
 }
 
 impl Settings {

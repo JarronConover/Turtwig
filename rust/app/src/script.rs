@@ -22,7 +22,7 @@ pub const CALLS: &[(&str, &str)] = &[
     ("fs.watch", "{path}: (via `ab::fs::watch(path, f)`) f(paths) runs when anything under path changes"),
     ("proc.spawn", "(via `ab::spawn(cmd, json!({cwd, env, stdin, shell}), f)`) a process on the Mac whose output streams in line by line to f; the returned handle's `write(data)` and `kill()` reach it"),
     ("proc.write / proc.kill", "{proc, data?}: write to a spawned process's stdin, or end it"),
-    ("inspect", "what inspect.json holds right now (layout, transcripts, terminals, scripts, dialog, ...)"),
+    ("inspect", "what inspect.json holds right now (layout, transcripts, views, scripts, dialog, ...)"),
     ("env", "{name}: an environment variable of the app's process"),
 ];
 
@@ -1010,12 +1010,13 @@ mod tests {
         s.built("todo.rs", Ok(wasm), Ctx::text("{}"));
         // Scripts in the settings folder's scripts/ load too: let their builds land (as failures) first.
         let others: Vec<String> = s.building.clone();
-        let mut ready = s.release_held().0;
+        let (mut ready, mut unowned) = s.release_held();
         for n in others {
             s.built(&n, Err("skipped".into()), Ctx::text("{}"));
         }
-        let (more, unowned) = s.release_held();
+        let (more, none_has) = s.release_held();
         ready.extend(more);
+        unowned.extend(none_has);
         assert_eq!((ready, unowned), (vec![add], vec!["nobody.x".to_string()]));
         assert_eq!(s.release_held(), (vec![], vec![]), "handed over once");
         let _ = std::fs::remove_dir_all(dir);

@@ -7,5 +7,5 @@
     { "file": "scripts/quest_rail.rs", "if": ".settings.factory.quest_rail != false" },
     { "file": "scripts/quest_log.rs", "if": ".settings.quest_journal.enabled == true" }
   ],
-  "extensions": []
+  "extensions": ["terminal"]
 }

@@ -4,6 +4,10 @@ edition.workspace = true
 version.workspace = true
 description = "Sign-in for scripts: `oauth.connect` in a sheet, tokens in the Keychain, `ab::secret`"
 
+# What a.box says is missing when a layout asks for it in a build without this extension (bin/ext writes the list).
+[package.metadata.abox]
+actions = ["oauth.connect", "oauth.cancel", "oauth.disconnect"]
+
 [dependencies]
 abox-ext = { path = "../../ext-api" }
 abox-ext-webview = { path = "../webview" }
