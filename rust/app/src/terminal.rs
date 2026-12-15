@@ -175,6 +175,10 @@ pub struct TerminalView {
     /** Scrolled back into tmux's history (copy mode) by the wheel. */
     tmux_scrolled: Cell<bool>,
     size: (u16, u16),
+    /** Claimed (`claim`) before the daemon answered the open: claim once it does. */
+    claim_on_open: bool,
+    /** The workspace render that last drew this view, and whether its window was active then (`note_shown`). */
+    shown: (u64, bool),
     focus: FocusHandle,
     font: Font,
     font_size: Pixels,
@@ -223,6 +227,8 @@ impl TerminalView {
             opened: None,
             tmux_scrolled: Cell::new(false),
             size: (cols, rows),
+            claim_on_open: false,
+            shown: (0, false),
             focus: cx.focus_handle(),
             font: font(ts.font_family.clone()),
             font_size: px(ts.font_size),
@@ -421,6 +427,7 @@ impl TerminalView {
 
     fn on_mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
+        self.claim();
         if self.look.links && modifier_held(&e.modifiers, &self.look.link_modifier) {
             let (at, _) = self.cell_at(e.position);
             if let Some(link) = self.term.grid()[at].hyperlink() {
@@ -512,6 +519,7 @@ impl TerminalView {
         }
         self.term_id = Some(0);
         let remote = self.remote.clone();
+        let asked = self.size;
         let call = Call::TermOpen {
             session: self.session.clone(),
             cwd: self.cwd.clone(),
@@ -527,6 +535,11 @@ impl TerminalView {
                 this.update(cx, |t, cx| {
                     t.term_id = id;
                     t.opened = session;
+                    // A resize while the open was on its way isn't on the box yet.
+                    let claim = std::mem::take(&mut t.claim_on_open);
+                    if let Some(id) = id.filter(|_| claim || t.size != asked) {
+                        t.remote.send(Call::TermResize { term_id: id, cols: t.size.0, rows: t.size.1, claim });
+                    }
                     cx.notify();
                 })
                 .ok();
@@ -579,15 +592,37 @@ impl TerminalView {
         }
     }
 
-    fn resize(&mut self, cols: u16, rows: u16) {
+    fn resize(&mut self, cols: u16, rows: u16, active: bool) {
         if (cols, rows) == self.size || cols < 2 || rows < 2 {
             return;
         }
         self.size = (cols, rows);
         self.term.resize(Size { cols: cols as usize, rows: rows as usize });
         if let Some(id) = self.term_id.filter(|id| *id != 0) {
-            self.remote.send(Call::TermResize { term_id: id, cols, rows });
+            self.remote.send(Call::TermResize { term_id: id, cols, rows, claim: active && claims_size() });
         }
+    }
+
+    /** Makes this view the one that sizes its tmux window, over another app's view of the same session (a
+    second a.box, a test instance), which would otherwise leave this one a corner of dots. */
+    fn claim(&mut self) {
+        if !claims_size() {
+            return;
+        }
+        match self.term_id {
+            Some(0) | None => self.claim_on_open = true,
+            Some(id) => self.remote.send(Call::TermResize { term_id: id, cols: self.size.0, rows: self.size.1, claim: true }),
+        }
+    }
+
+    /** Called by each workspace render that draws this view: in the active window, a view that wasn't drawn by
+    the last render (a tab or chat switch) or whose window just became active claims its window's size. */
+    pub fn note_shown(&mut self, generation: u64, active: bool) {
+        let (last, was_active) = self.shown;
+        if active && (generation > last + 1 || !was_active) {
+            self.claim();
+        }
+        self.shown = (generation, active);
     }
 
     /** Picks up edited `terminal.keys` without reopening the terminal. */
@@ -870,11 +905,12 @@ impl Render for TerminalView {
             .size_full()
             .child(
                 canvas(
-                    move |bounds, _, cx| {
+                    move |bounds, window, cx| {
                         let cols = ((bounds.size.width - px(pad[0] * 2.0)) / cell_width).floor().max(2.0) as u16;
                         let rows = ((bounds.size.height - px(pad[1] * 2.0)) / line_height).floor().max(2.0) as u16;
+                        let active = window.is_window_active();
                         entity.update(cx, |t, cx| {
-                            t.resize(cols, rows);
+                            t.resize(cols, rows, active);
                             t.open(cx);
                         });
                     },
@@ -1220,6 +1256,12 @@ pub(crate) fn dispatch(ws: &mut crate::workspace::Workspace, name: &str, a: &Map
         }
     }
     true
+}
+
+/** A test instance (on its own `AGENT_BOX_SETTINGS_DIR`, such as an agent's headless window) shares the
+daemon's shells but never takes their size from the main app's views. */
+fn claims_size() -> bool {
+    std::env::var("AGENT_BOX_SETTINGS_DIR").map_or(true, |d| d.is_empty())
 }
 
 /** What inspect.json shows about this module's views: every open terminal, by view key (`PATH` or `PATH#ID`). */
