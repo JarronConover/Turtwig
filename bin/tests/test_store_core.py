@@ -943,6 +943,29 @@ class PollTests(JobCase):
         self.assertEqual((r["started"], r["kind"]), ("core-job", "check"))
         self.assertEqual(json.loads(Path(spawn.call_args[0][0][-1]).read_text())["core"], {"baseSha": self.core0, "headSha": new})
 
+    def test_the_live_link_looks_by_itself_too(self):
+        """With the link up a.box doesn't poll, and no event says that core moved or that this box can do more now."""
+        self.box.runs.mkdir(parents=True, exist_ok=True)
+        at, stream, asked, real = [0], [], [], time.time
+
+        def reader(url, token, q, gen):
+            stream[:] = [q, gen]
+            q.put((gen, "event", ("hello", "{}")))
+            return mock.Mock()
+
+        def work(box, store, facts=True):
+            asked.append(facts)
+            at[0] += 301
+            stream[0].put((stream[1], "ping", None))
+            if len(asked) == 2:
+                (self.settings / "store.json").unlink()
+            return {"started": None}
+        with mock.patch.object(sc, "LinkReader", side_effect=reader), mock.patch.object(sc.signal, "signal"), mock.patch.object(sc.signal, "pthread_sigmask"), \
+                mock.patch.object(sc, "next_work", side_effect=work), mock.patch.object(sc, "report_box"), mock.patch.object(time, "time", lambda: real() + at[0]), \
+                mock.patch("sys.stdout"):
+            sc.cmd_listen(self.box, mock.Mock(no_keepalive=True))
+        self.assertEqual(asked, [False, True])  # an event claims at once; a sweep sends what changed here first
+
     def test_no_one_elses_does(self):
         self.store.answers["core_status"] = {"maintainer": False}
         self.poll()

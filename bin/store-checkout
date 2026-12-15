@@ -8854,7 +8854,8 @@ def cmd_listen(box, args):
         if pending and store is not None and st["state"] != "revoked":
             last_claim = t
             try:
-                r = next_work(box, store, facts=False)
+                # A sweep has no one waiting: it tells the store what changed here since (a restart, glab signed in).
+                r = next_work(box, store, facts=(pending_why or {}).get("event") == "sweep")
             except SystemExit:
                 r = {"started": None, "reason": "stopped"}
             except Exception as e:  # noqa: BLE001
