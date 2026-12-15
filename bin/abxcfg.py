@@ -82,6 +82,7 @@ BOX_BOOT = {
         {"name": "agent-box-gc", "cmd": "{agent_box_dir}/bin/git-gc"},
         # Without it one runaway job OOM-kills the box, so it comes back like the two below.
         {"name": "agent-box-memguard", "restart": True, "cmd": "{agent_box_dir}/bin/memguard"},
+        {"name": "agent-box-diskguard", "restart": True, "cmd": "{agent_box_dir}/bin/disk-guard"},
         # The Quest Rail's deterministic sync: restarted on exit (bin/keepalive) and recreated by `chat supervise`.
         {"name": "agent-box-factory", "restart": True,
          "cmd": "{agent_box_dir}/bin/factory-ingest --loop --webhook-port 8795 2>&1 | tee -a {agent_home}/log/factory-ingest.log"},
