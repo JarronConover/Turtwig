@@ -171,6 +171,35 @@ fn named_line(l: &Value, n: &str) -> String {
     }
 }
 
+/** A sub-quest of a quest TJ paused: nothing moves, so only what waits for him still stands out. */
+fn pause(o: &mut Value, l: &Value, has_need: bool) {
+    let phase = s(l, "phase");
+    let line = match phase {
+        _ if SHIPPED.contains(&phase) => return,
+        _ if has_need => "Paused. It has a question for you.",
+        "queued" => return,
+        _ if YOURS.contains(&phase) => return,
+        "drift" => "Something broke. Paused for now.",
+        _ => "Paused for now.",
+    };
+    o["line"] = json!(line);
+    if !has_need {
+        o["state"] = json!("todo");
+    }
+}
+
+/** What still waits for TJ on a paused quest, a line per sub-quest. */
+fn paused_asks(legs: &[&Value], need_legs: &[String], names: &dyn Fn(&Value) -> String) -> Vec<String> {
+    legs.iter()
+        .filter(|l| !SHIPPED.contains(&s(l, "phase")))
+        .filter_map(|l| match need_legs.iter().filter(|n| *n == s(l, "id")).count() {
+            0 => YOURS.contains(&s(l, "phase")).then(|| named_line(l, &names(l))),
+            1 => Some(format!("You have a question to answer about “{}”.", names(l))),
+            n => Some(format!("You have {n} questions to answer about “{}”.", names(l))),
+        })
+        .collect()
+}
+
 /** A feature's journal: the orchestrator's plain text in `meta.quest` when it is newer than every phase
 change, else sentences built from phases. `log` merges its plain entries with a short line per newer receipt. */
 struct Journal {
@@ -181,7 +210,7 @@ struct Journal {
     log: Vec<(f64, String)>,
 }
 
-fn journal(f: Option<&Value>, q: &Value, legs: &[&Value], objs: &[Value], names: &dyn Fn(&Value) -> String, total: usize) -> Journal {
+fn journal(f: Option<&Value>, q: &Value, legs: &[&Value], objs: &[Value], names: &dyn Fn(&Value) -> String, total: usize, paused: Option<Vec<String>>) -> Journal {
     let at = q["at"].as_f64();
     let fresh = legs.iter().all(|l| at.map_or(true, |a| l["phase_since"].as_f64().unwrap_or(0.0) <= a + 5.0));
     let text = |k: &str| q[k].as_str().map(str::trim).filter(|x| !x.is_empty()).map(str::to_string);
@@ -207,6 +236,10 @@ fn journal(f: Option<&Value>, q: &Value, legs: &[&Value], objs: &[Value], names:
     let mut by: Vec<&Value> = legs.to_vec();
     by.sort_by_key(|l| rank(l));
     let (status, yours) = match (fresh, text("status")) {
+        _ if paused.is_some() => {
+            let running = objs.iter().any(|o| s(o, "state") == "active");
+            (if running { "Paused for now." } else { "Paused for now. Nothing is running." }.to_string(), false)
+        }
         (true, Some(t)) => {
             let y = q["yours"].as_bool().unwrap_or(t.starts_with("You ") || t.starts_with("Waiting for you"));
             (t, y)
@@ -227,6 +260,7 @@ fn journal(f: Option<&Value>, q: &Value, legs: &[&Value], objs: &[Value], names:
     };
     let next = match (fresh, list("next")) {
         (true, Some(v)) => v,
+        _ if paused.is_some() => paused.filter(|v| !v.is_empty()).unwrap_or_else(|| vec!["It picks up where it left off when you unpause it.".to_string()]),
         _ => {
             let mut v: Vec<String> = by.iter().filter(|l| !SHIPPED.contains(&s(l, "phase")) && s(l, "phase") != "queued").take(3).map(|l| named_line(l, &names(l))).collect();
             if let Some(l) = by.iter().find(|l| s(l, "phase") == "queued" && !s(l, "detail").to_lowercase().contains("cancel")) {
@@ -313,6 +347,7 @@ struct Ctx<'a> {
 #[allow(clippy::too_many_arguments)]
 fn quest(id: &str, name: &str, main_id: &str, legs: &[&Value], c: &Ctx, branched_from: Option<&str>, extra: &[Value], over: Value, f: Option<&Value>) -> Value {
     let card = &c.cards[main_id];
+    let paused = card["paused"].as_bool() == Some(true);
     let fq = f.map(|f| f["quest"].clone()).unwrap_or(Value::Null);
     let names = |l: &Value| -> String {
         let lid = s(l, "id");
@@ -328,6 +363,9 @@ fn quest(id: &str, name: &str, main_id: &str, legs: &[&Value], c: &Ctx, branched
             if let Some(t) = fq["subs"][s(l, "id")].as_str().filter(|t| fresh && !t.trim().is_empty()) {
                 o["line"] = json!(t);
             }
+            if paused {
+                pause(&mut o, l, c.need_legs.iter().any(|n| n == s(l, "id")));
+            }
             o
         })
         .collect();
@@ -341,7 +379,8 @@ fn quest(id: &str, name: &str, main_id: &str, legs: &[&Value], c: &Ctx, branched
     objs.sort_by_key(rank);
     let total = objs.len();
     let completed = total > 0 && objs.iter().all(|o| s(o, "state") == "done");
-    let j = journal(f, &fq, legs, &objs, &names, total);
+    let asks = (paused && !completed).then(|| paused_asks(legs, c.need_legs, &names));
+    let j = journal(f, &fq, legs, &objs, &names, total, asks);
     let mut next_list = j.next;
     if next_list.is_empty() {
         next_list.push(if completed { "Nothing left. Every piece is finished." } else if total == 0 { "Still being planned." } else if j.yours { j.status.as_str() } else { "Pick up a sub-quest below." }.to_string());

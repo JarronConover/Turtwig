@@ -447,6 +447,22 @@ class FactoryDetailAndBridgeTests(unittest.TestCase):
 
 
 
+class QuestBriefTests(unittest.TestCase):
+    def test_card_says_paused_only_while_the_quest_is_listed(self):
+        mod = load_script("quest-brief")
+        with tempfile.TemporaryDirectory() as tmp:
+            mod.DESIGNS = mod.LEDGER = Path(tmp)
+            mod.PAUSE_FILE = Path(tmp) / "factory-paused"
+            f = {"id": "ade-store", "name": "ADE Store", "slug": "ade-store"}
+            before = mod.card(f)
+            mod.PAUSE_FILE.write_text("ade-store\na-room\n")
+            paused = mod.card(f)
+            self.assertTrue(paused["paused"])
+            self.assertNotIn("paused", mod.card({**f, "id": "ade"}))
+            self.assertNotEqual(paused["sig"], before["sig"])
+            mod.PAUSE_FILE.write_text("a-room\n")
+            self.assertEqual(mod.card(f), before)
+
 
 if __name__ == "__main__":
     unittest.main()

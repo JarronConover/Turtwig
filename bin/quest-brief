@@ -5,6 +5,7 @@
   reward         only a value someone wrote down: the design's Reward or Impact line, an estimate in its
                  Problem, or the sizing on the ticket
   titles         the short part names the dispatcher keeps
+  paused         true while TJ lists the quest in ~/.local/state/redo/factory-paused
 
 Writes the feature's `quest_card` meta only when it changed. No model calls; factory-ingest runs it each pass.
 
@@ -79,6 +80,14 @@ def describe(title, name):
 
 
 LEDGER = Path.home() / ".local/state/redo/ship-feature"
+PAUSE_FILE = Path.home() / ".local/state/redo/factory-paused"
+
+
+def is_paused(fid):
+    try:
+        return fid in PAUSE_FILE.read_text().split()
+    except OSError:
+        return False
 
 
 def short_titles(fid):
@@ -132,6 +141,8 @@ def card(f):
     summary = " ".join(x for x in [(lead.rstrip(".") + ".") if lead else "", why] if x)
     q = {"what": what, "summary": summary, "reward": {"value": reward, "basis": basis} if reward else None,
          "design": str(p) if p else None, "titles": short_titles(f["id"])}
+    if is_paused(f["id"]):
+        q["paused"] = True
     q["sig"] = hashlib.sha1(json.dumps(q, sort_keys=True).encode()).hexdigest()[:16]
     return q
 
