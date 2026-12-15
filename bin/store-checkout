@@ -1684,8 +1684,9 @@ def claude_login():
 
 
 def agent_jail(run, phase, cwd, dirs):
-    """The jail the claude process itself runs in: an empty $HOME, the same files as a build, the network it needs to
-    reach its model, and no programs but `command` wrappers, so whatever it starts lands in the inner jail."""
+    """(bubblewrap command, environment) for the claude process itself: an empty $HOME, the same files as a build, the
+    network it needs to reach its model, and no programs but `command` wrappers, so whatever it starts lands in the inner
+    jail. The environment isn't on the command line, where `ps` would show a gateway token."""
     writes = {"plan": [getattr(run, "agent_dir", run.dir)], "publish": [run.dir],
               "adapt": [getattr(run, "agent_dir", run.dir), pieces_dir(run), getattr(run, "worktree", run.dir), build_dir(run) / "target"]}.get(
                   phase, [run.dir, getattr(run, "worktree", run.dir)])
@@ -1702,7 +1703,7 @@ def agent_jail(run, phase, cwd, dirs):
     env.update({k: v for k, v in os.environ.items() if k in CLAUDE_ENV_KEEP and k != "ANTHROPIC_API_KEY"},
                PATH=f"{HOME}/.cargo/bin:{HOME}/.local/bin:/usr/bin:/bin",  # claude's shell snapshot hands this PATH to the inner jail
                CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_AUTOUPDATER="1")
-    return [*out, "--clearenv", *(a for k, v in env.items() for a in ("--setenv", k, str(v))), "--chdir", str(cwd)]
+    return [*out, "--chdir", str(cwd)], {k: str(v) for k, v in env.items()}
 
 
 def tidy_after_agent(run):
@@ -1770,7 +1771,8 @@ def claude(run, name, prompt, cwd, add_dirs=(), timeout=3600, phase=None):
         var, secret = claude_login()
         if not secret:
             run.fail("This runner's Claude login is missing or has run out (`claude auth login` there), so no agent could run")
-        cmd = [*agent_jail(run, phase, cwd, [cwd, *add_dirs]), "--setenv", var, "{fd}", "--", str(HOME / ".local/bin/claude"), *cmd[1:],
+        jail, env = agent_jail(run, phase, cwd, [cwd, *add_dirs])
+        cmd = [*jail, "--", str(HOME / ".local/bin/claude"), *cmd[1:],
                "--tools", "Read,Edit,Write,Bash"]
     for d in add_dirs:
         cmd += ["--add-dir", str(d)]
@@ -1786,7 +1788,7 @@ def claude(run, name, prompt, cwd, add_dirs=(), timeout=3600, phase=None):
         r, w = os.pipe()
         os.write(w, secret.encode())
         os.close(w)
-        fds, cmd = (r,), [str(r) if a == "{fd}" else a for a in cmd]
+        fds, env[var] = (r,), str(r)
     code, out = sh(cmd, cwd=cwd, env=env, timeout=timeout, input=prompt, pass_fds=fds)
     if linux():
         os.close(r)

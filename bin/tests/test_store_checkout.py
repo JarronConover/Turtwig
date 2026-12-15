@@ -1184,8 +1184,8 @@ class JailTests(BoxCase):
     def agent(self, script, phase="adapt"):
         """Runs `script` as the claude process would run things: claude's place is taken by bash."""
         with mock.patch.object(sc, "claude_bin", return_value="/usr/bin/bash"):
-            jail = sc.agent_jail(self.run_, phase, self.run_.worktree, [self.run_.worktree, self.run_.dir])
-        return sc.sh([*jail, "--setenv", "LOGIN_TOKEN", "x", "--", str(self.home / ".local/bin/claude"), "-c", script], timeout=60)[1]
+            jail, env = sc.agent_jail(self.run_, phase, self.run_.worktree, [self.run_.worktree, self.run_.dir])
+        return sc.sh([*jail, "--", str(self.home / ".local/bin/claude"), "-c", script], env={**env, "LOGIN_TOKEN": "x"}, timeout=60)[1]
 
     def test_an_agents_commands_see_only_the_checkout(self):
         out = self.agent("bash -c " + sc.shlex.quote(self.theft()))
@@ -1220,7 +1220,7 @@ class JailTests(BoxCase):
         def fake(cmd, **k):
             if "-p" in cmd:
                 seen.update(cmd=cmd, env=k["env"], login=os.read(k["pass_fds"][0], 999).decode())
-                self.assertIn(str(k["pass_fds"][0]), cmd)
+                self.assertEqual(k["env"]["CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR"], str(k["pass_fds"][0]))
                 return 0, "{}"
             return 0, ""
         creds = {"claudeAiOauth": {"accessToken": "sk-access", "refreshToken": "sk-refresh", "expiresAt": (sc.time.time() + 7200) * 1000}, "mcpOAuth": {"x": "mcp-tok"}}
@@ -1229,10 +1229,12 @@ class JailTests(BoxCase):
                 mock.patch.object(sc, "git_common_dir", return_value=None), mock.patch.dict(os.environ):
             for k in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR"):
                 os.environ.pop(k, None)
+            os.environ["ANTHROPIC_AUTH_TOKEN"] = "gateway-tok"
             sc.claude(self.run_, "plan1", "plan it", cwd=self.run_.worktree, add_dirs=[self.run_.dir, sc.CACHE])
         self.assertEqual(seen["login"], "sk-access")
         for tok in ("sk-access", "sk-refresh", "mcp-tok"):
             self.assertNotIn(tok, json.dumps(seen["cmd"]) + json.dumps({k: str(v) for k, v in seen["env"].items()}))
+        self.assertNotIn("gateway-tok", json.dumps(seen["cmd"]))
         self.assertIn("--strict-mcp-config", seen["cmd"])
         self.assertEqual(seen["cmd"][seen["cmd"].index("--setting-sources") + 1], "")
 
