@@ -507,6 +507,7 @@ fn quest(id: &str, name: &str, main_id: &str, legs: &[&Value], c: &Ctx, branched
         "id": id,
         "main_id": main_id,
         "virtual": branched_from.is_some(),
+        "virtual_of": if branched_from.is_some() { main_id } else { "" },
         "leg_id": id.strip_prefix("branch:").unwrap_or(""),
         "raw_name": name,
         "name": fq["title"].as_str().filter(|t| !t.is_empty()).map(str::to_string).unwrap_or_else(|| humanize(name)),
@@ -822,6 +823,9 @@ fn is_quest(q: &Value) -> bool {
 
 thread_local! {
     static SRC: std::cell::RefCell<std::collections::HashMap<String, Value>> = Default::default();
+    static TRAIL: std::cell::RefCell<Trail> = Default::default();
+    /** The chat and the highlighted quest as last published. */
+    static SHOWN: std::cell::RefCell<Option<(String, String)>> = const { std::cell::RefCell::new(None) };
     static SUB_STARTED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -1003,6 +1007,124 @@ fn on_screen(chat: &str, ctx: &Value) -> bool {
     ctx["state"]["tiles"].as_array().is_some_and(|a| a.iter().any(|t| s(t, "chat") == chat && s(t, "tab") == tab))
 }
 
+/** The chat TJ is looking at: the open tab's selected tile, or the one chat showing. */
+fn shown_chat(ctx: &Value) -> &str {
+    if !tiles_on(ctx) {
+        return s(&ctx["selected"]["chat"], "id");
+    }
+    let tab = s(&ctx["state"], "tile_active_tab");
+    let tile = s(&ctx["state"]["tile_selected_by_tab"], tab);
+    ctx["state"]["tiles"].as_array().into_iter().flatten().find(|t| s(t, "id") == tile && s(t, "tab") == tab).map(|t| s(t, "chat")).unwrap_or("")
+}
+
+/** The quest to highlight for a chat: the one it's in. A quest branched off that one shares its chat, so it's the
+one highlighted when its row was clicked (`picked`) or its log is what shows (`log`). */
+fn row_of(chat: &str, of: &Value, links: &Links, quests: &[Value], picked: &str, log: &str, ctx: &Value) -> String {
+    let quest = match s(of, chat) {
+        "*" => return String::new(),
+        "" if chat.is_empty() && !tiles_on(ctx) => links.dirs.get(s(&ctx["selected"]["worktree"], "path")).cloned().unwrap_or_default(),
+        q => q.to_string(),
+    };
+    let shares = |id: &&&str| {
+        let Some(q) = quests.iter().find(|q| s(q, "id") == **id) else { return false };
+        let own = || SRC.with(|m| m.borrow().get(**id).and_then(|src| quest_chat(id, src, ctx)));
+        !quest.is_empty() && (**id == quest || (s(q, "virtual_of") == quest)) || (!chat.is_empty() && own().as_deref() == Some(chat))
+    };
+    [log, picked].iter().find(shares).map(|id| id.to_string()).unwrap_or(quest)
+}
+
+/** A stop in the app's back and forward list (`.app.nav`), with what the quest book and its pane showed there. */
+#[derive(Clone, Default)]
+struct Stop {
+    place: (String, String),
+    seen: bool,
+    row: String,
+    log: String,
+}
+
+#[derive(Default)]
+struct Trail {
+    at: usize,
+    stops: Vec<Stop>,
+}
+
+/** Keeps the trail in step with the app's. Returns the stop when this is a move back or forward to one; the app
+adds a new stop only after it has told scripts about the chat, so one that isn't in its list yet is new. */
+fn arrive(ctx: &Value) -> Option<Stop> {
+    let nav = &ctx["app"]["nav"];
+    let at = nav["at"].as_u64().unwrap_or(0) as usize;
+    let visits: Vec<(String, String)> = nav["visits"].as_array().into_iter().flatten().map(|v| (s(v, "worktree").to_string(), s(v, "chat").to_string())).collect();
+    let here = (s(&ctx["selected"]["worktree"], "path").to_string(), s(&ctx["selected"]["chat"], "id").to_string());
+    let blank = |place: &(String, String)| Stop { place: place.clone(), ..Default::default() };
+    TRAIL.with(|t| {
+        let mut t = t.borrow_mut();
+        let settled = visits.get(at) == Some(&here);
+        if t.stops.is_empty() || (settled && t.stops.len() != visits.len()) {
+            t.stops = if visits.is_empty() { vec![blank(&here)] } else { visits.iter().map(blank).collect() };
+            t.at = at.min(t.stops.len() - 1);
+        }
+        let was = t.at;
+        if t.stops[was].place == here {
+            if settled {
+                t.at = at;
+            }
+            return None;
+        }
+        if at != was && at < t.stops.len() {
+            t.at = at;
+            let stop = t.stops[at].clone();
+            if stop.place == here {
+                return Some(stop).filter(|x| x.seen);
+            }
+            t.stops[at] = blank(&here);
+            return None;
+        }
+        t.stops.truncate(was + 1);
+        t.stops.push(blank(&here));
+        if t.stops.len() > ctx["settings"]["nav"]["max"].as_u64().unwrap_or(200).max(2) as usize {
+            t.stops.remove(0);
+        }
+        t.at = t.stops.len() - 1;
+        None
+    })
+}
+
+/** Remembers what shows at the current stop, for when he comes back to it. */
+fn note_stop(chat: &str, row: &str, ctx: &Value) {
+    if s(&ctx["selected"]["chat"], "id") != chat {
+        return;
+    }
+    TRAIL.with(|t| {
+        let mut t = t.borrow_mut();
+        let at = t.at;
+        if let Some(stop) = t.stops.get_mut(at) {
+            (stop.seen, stop.row, stop.log) = (true, row.to_string(), s(&ctx["state"]["quest_view"], chat).to_string());
+        }
+    });
+}
+
+/** Scrolls the list to a quest's row when it's out of view. One under another tab or in a folded group stays there. */
+fn reveal(row: &str, mains: &[&Value], sides: &[&Value], ctx: &Value) {
+    if ctx["app"]["drag"]["kind"] == "quest" || ctx["state"]["sidebar_open"] == false {
+        return;
+    }
+    let mut at = 0;
+    for (group, quests) in [("main", mains), ("side", sides)] {
+        if quests.is_empty() {
+            continue;
+        }
+        at += 1;
+        if ctx["state"]["quest_collapsed"][group] == true {
+            continue;
+        }
+        if let Some(i) = quests.iter().position(|q| s(q, "id") == row) {
+            ab::run(json!({ "do": "ui.scroll", "id": "quest-list", "row": at + i }));
+            return;
+        }
+        at += quests.len();
+    }
+}
+
 fn default_repo(ctx: &Value) -> String {
     ctx["settings"]["worktree"]["default_repo"].as_str().unwrap_or("redo").to_string()
 }
@@ -1066,9 +1188,27 @@ fn feature_section(fid: &str, ctx: &Value) -> Option<String> {
 }
 
 fn publish(ctx: &Value) {
+    publish_for(ctx, None);
+}
+
+/** Publishes the quest book. `next` is the chat an action is about to show, so its quest is highlighted at once. */
+fn publish_for(ctx: &Value, next: Option<&str>) {
+    publish_at(ctx, next, next.is_none().then(|| arrive(ctx)).flatten());
+}
+
+fn publish_at(ctx: &Value, next: Option<&str>, back: Option<Stop>) {
+    let now;
+    let ctx = match back {
+        Some(stop) => {
+            set_view(&stop.place.1, Some(stop.log.as_str()).filter(|q| !q.is_empty()), ctx);
+            ab::set("questlog_open", stop.row);
+            now = ab::context();
+            &now
+        }
+        None => ctx,
+    };
     let state = &ctx["state"];
     let tracked = ids(&state["quest_tracked"]);
-    let open = s(state, "questlog_open").to_string();
     let branches = state["quest_branches"].clone();
     let features = ctx["factory"]["features"].as_array().cloned().unwrap_or_default();
     let legs = ctx["factory"]["legs"].as_array().cloned().unwrap_or_default();
@@ -1145,9 +1285,20 @@ fn publish(ctx: &Value) {
         _ => "untracked",
     };
     let (mains, sides): (Vec<&Value>, Vec<&Value>) = quests.iter().filter(|q| is_quest(q) && tab_of(q) == tab).partition(|q| q["is_main"].as_bool() == Some(true));
-    let current = quests.iter().find(|q| !open.is_empty() && s(q, "id") == open);
     let views = &state["quest_view"];
-    let (of, strips) = strips(&quests, &links(&quests, &legs, &folded, ctx), ctx);
+    let links = links(&quests, &legs, &folded, ctx);
+    let (of, strips) = strips(&quests, &links, ctx);
+    let chat = next.unwrap_or_else(|| shown_chat(ctx));
+    let row = row_of(chat, &of, &links, &quests, s(state, "questlog_open"), s(views, chat), ctx);
+    if s(state, "questlog_open") != row {
+        ab::set("questlog_open", row.as_str());
+    }
+    let current = quests.iter().find(|q| !row.is_empty() && s(q, "id") == row);
+    let moved = SHOWN.with(|m| m.borrow_mut().replace((chat.to_string(), row.clone()))).is_some_and(|was| was.1 != row);
+    if moved {
+        reveal(&row, &mains, &sides, ctx);
+    }
+    note_stop(chat, &row, ctx);
     let mut pages = json!({});
     let mut showing: Vec<String> = views.as_object().into_iter().flat_map(|m| m.values()).filter_map(Value::as_str).map(str::to_string).collect();
     for q in quests.iter().filter(|q| s(state, "quest_view_next") == s(q, "id")) {
@@ -1211,6 +1362,27 @@ fn init() {
         publish(&ctx);
     });
     ab::on("model", |_, ctx| publish(&ctx));
+    // Back and forward, the palette, History, notifications, shortcuts, a closed tab: whatever changes the chat.
+    ab::on("select", |_, ctx| {
+        let back = arrive(&ctx);
+        // In tiles, its tile is only now coming forward.
+        let chat = Some(s(&ctx["selected"]["chat"], "id")).filter(|c| !c.is_empty()).unwrap_or_else(|| shown_chat(&ctx));
+        // The action that opened it already published it, unless its tab was closed until now.
+        let log = &ctx["data"]["questlog"];
+        let tabs = &log["strips"][s(&log["of"], chat)]["tabs"];
+        let listed = tabs.as_array().is_none_or(|a| a.iter().any(|c| s(c, "id") == chat && c["open"] == true));
+        let row = SHOWN.with(|m| m.borrow().as_ref().filter(|was| was.0 == chat && !chat.is_empty()).map(|was| was.1.clone()));
+        match row.filter(|_| back.is_none() && listed) {
+            Some(row) => note_stop(chat, &row, &ctx),
+            None => publish_at(&ctx, Some(chat), back),
+        }
+    });
+    // A tile, a tile tab, or going between tiles and one chat (tiles.rs). Its `select` follows when the chat changes too.
+    ab::on("tiles.shown", |_, ctx| {
+        if SHOWN.with(|m| m.borrow().as_ref().map(|was| was.0 != shown_chat(&ctx)).unwrap_or(true)) {
+            publish(&ctx);
+        }
+    });
     ab::action("questlog.tab", |args, _| {
         if let Some(t) = args["tab"].as_str() {
             ab::set("questlog_tab", t);
@@ -1241,7 +1413,7 @@ fn init() {
             if tiles_on(&ctx) {
                 ab::run(json!({ "do": "tiles.open", "chat": chat }));
             }
-            publish(&ab::context());
+            publish_for(&ab::context(), Some(chat));
             return;
         }
         let chat = quest_chat(&id, &src, &ctx);
@@ -1279,7 +1451,7 @@ fn init() {
                     "then": [{ "do": "state.set", "key": "quest_view_next", "value": next }, start] }));
             }
         }
-        publish(&ab::context());
+        publish_for(&ab::context(), chat.as_deref());
     });
     // A new chat in the quest, where its main chat works. `quest:` puts it in the quest without making it a main chat.
     ab::action("questlog.new_chat", |args, ctx| {
