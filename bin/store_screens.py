@@ -89,14 +89,13 @@ class Client:
 
     def connect(self, u):
         port = u.port or (443 if u.scheme == "https" else 80)
-        via = urlsplit(urllib.request.getproxies().get(u.scheme) or "")
-        if via.hostname and not urllib.request.proxy_bypass(u.hostname):
-            conn = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
-            conn = conn(via.hostname, via.port or 8080, timeout=SECONDS)
-            conn.set_tunnel(u.hostname, port)
-            return conn
         kind = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
-        return kind(u.hostname, port, timeout=SECONDS)
+        via = urlsplit(urllib.request.getproxies().get(u.scheme) or "")
+        if not via.hostname or urllib.request.proxy_bypass(u.hostname):
+            return kind(u.hostname, port, timeout=SECONDS)
+        conn = kind(via.hostname, via.port or 8080, timeout=SECONDS)
+        conn.set_tunnel(u.hostname, port)
+        return conn
 
     def send(self, url, token, method, path, body=None, limit=MAX_BYTES, again=True):
         """(status, data). Redirects aren't followed: they would carry the token somewhere else. `again`: asking twice is
@@ -639,11 +638,8 @@ class Screen:
         c = [{"t": "icon", "p": {"name": icon, "size": 14, "color": ink}, "s": {"shrink": 0}}] if icon else []
         if label:
             c.append({"t": "text", "p": {"text": label}, "s": {"truncate": True, "min_width": 0}})
-        out = {"t": "button", "s": style, "c": c, "a": a}
-        if a is None:
-            if words(p.get("why"), 300):
-                out["why"] = words(p["why"], 300)
-        return out
+        why = words(p.get("why"), 300) if a is None else ""
+        return {"t": "button", "s": style, "c": c, "a": a, **({"why": why} if why else {})}
 
     def input(self, p, _kids, node, inside, width):
         fid = self.field(node, p)

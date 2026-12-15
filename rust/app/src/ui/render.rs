@@ -1733,6 +1733,16 @@ mod virtual_list_tests {
     }
 
     #[test]
+    fn a_list_off_the_screen_is_let_go() {
+        let placed: std::collections::HashSet<String> = ["sidebar".to_string()].into();
+        let in_region = |owner: &str| ListBuilt { owner: owner.into(), ..built(&context(vec![])) };
+        assert!(in_region("sidebar").on_screen(&placed, 90), "its region may be drawn from its cache for many frames");
+        assert!(!in_region("closed").on_screen(&placed, 2));
+        // The window draws its own lists in every frame.
+        assert!(built(&context(vec![])).on_screen(&placed, 2) && !built(&context(vec![])).on_screen(&placed, 3));
+    }
+
+    #[test]
     fn shared_parts_compare_by_reference() {
         let a = to_val(&json!({"x": [1, 2], "y": "s"}));
         assert!(same_ref(&a, &a.clone()));
