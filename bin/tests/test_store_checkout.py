@@ -529,6 +529,131 @@ class RemoteCheckTests(ApplyTests):
         adopt.assert_called_once()
 
 
+class SkippedCheckTests(BoxCase):
+    """verified.skipped: the buyer's note can leave a part's checks out; the box decides from its own copy of the order."""
+
+    apply_run, args, result, last_report = ApplyTests.apply_run, ApplyTests.args, ApplyTests.result, ApplyTests.last_report
+    apply_with, fix_request = RemoteCheckTests.apply_with, RemoteCheckTests.fix_request
+    NOTE = "Only the sticky prompt"
+    STICKY = {"kind": "script", "name": "sticky_prompt.rs", "source": "fn init() {}\n"}
+    STICKY_PATCH = {"kind": "settings_patch", "entries": [{"insert": {"id": "sticky-prompt"}, "after": "transcript"}]}
+    NUDGE = {"kind": "script", "name": "jr_nudges.rs", "source": "fn init() {}\n"}
+    SKIP = [{"id": "nudges", "reason": "Jr nudges are left out by the note"}]
+
+    def order(self, **kw):
+        checks = [{"id": "pins", "title": "Pins", "expect": "abx layout sticky-prompt returns a node", "screenshot": True},
+                  {"id": "nudges", "title": "Jr nudges idle tiles", "expect": "An idle tile gets a nudge", "screenshot": True}]
+        item = {"itemType": "feature", "slug": "turtwig", "title": "Turtwig",
+                "install": {"pieces": [self.STICKY, self.STICKY_PATCH, self.NUDGE], "behaviorChecks": checks}}
+        return {"id": ORDER_ID, "kind": "install", "items": [{**item, **getattr(self, "item", {})}], **getattr(self, "fields", {}), **kw}
+
+    def partial(self, skipped=None, pieces=None, checks=(), **kw):
+        r = self.result(pending=(), pieces=pieces or [self.STICKY, self.STICKY_PATCH], checks=list(checks), **kw)
+        r["verified"]["skipped"] = self.SKIP if skipped is None else skipped
+        return r
+
+    def ran_here(self, result):
+        run, seen, adopt, _ = self.apply_with(result)
+        return run, [c["id"] for c in seen.get("checks") or []], adopt
+
+    def test_a_partial_order_with_a_note_passes(self):
+        for where in ({"item": {"note": self.NOTE}}, {"fields": {"userPreferences": self.NOTE}}):
+            with self.subTest(where=where), mock.patch.multiple(self, create=True, **where):
+                run, ran, adopt = self.ran_here(self.partial())
+                self.assertEqual(ran, ["pins"])
+                adopt.assert_called_once()
+                self.assertEqual(run.report["skipped"], [{"id": "nudges", "title": "Jr nudges idle tiles", "reason": self.SKIP[0]["reason"]}])
+                self.assertNotIn("nudges", [c["id"] for c in run.report["checks"]])
+                self.assertEqual(self.last_report()["report"]["skipped"][0]["reason"], self.SKIP[0]["reason"])
+
+    def test_a_skip_without_a_note_is_run(self):
+        self.item = {"note": "  "}
+        run, ran, _ = self.ran_here(self.partial())
+        self.assertEqual(ran, ["pins", "nudges"])
+        self.assertEqual(run.report["skipped"], [])
+
+    def test_a_note_on_another_item_does_not_count(self):
+        self.fields = {"items": [*self.order()["items"], {"slug": "other", "note": self.NOTE}]}
+        self.assertEqual(self.ran_here(self.partial())[1], ["pins", "nudges"])
+
+    def test_a_skip_of_an_included_piece_is_run(self):
+        self.item = {"note": self.NOTE}
+        cases = {"its script is in": self.partial(pieces=[self.STICKY, self.NUDGE]),
+                 "nothing is left out": self.partial(pieces=[self.STICKY, self.STICKY_PATCH, self.NUDGE]),
+                 "its script came in renamed": self.partial(pieces=[self.STICKY, {**self.NUDGE, "name": "helper.rs"}])}
+        for why, result in cases.items():
+            with self.subTest(why):
+                self.assertEqual(self.ran_here(result)[1], ["pins", "nudges"])
+
+    def test_a_skip_the_box_cannot_tie_to_a_left_out_piece_is_run(self):
+        self.item = {"note": self.NOTE}
+        order = self.order()
+        order["items"][0]["install"]["behaviorChecks"][1].update(title="Quiet", expect="Nothing else moves")
+        self.item = {"note": self.NOTE, "install": order["items"][0]["install"]}
+        self.assertEqual(self.ran_here(self.partial())[1], ["pins", "nudges"])
+
+    def test_an_item_left_out_whole_needs_no_name(self):
+        order = self.order()
+        self.fields = {"userPreferences": "Leave the theme out", "items": [*order["items"], {"slug": "theme", "install": {
+            "pieces": [{"kind": "settings_merge", "value": {"theme": {"card": "#000"}}}],
+            "behaviorChecks": [{"id": "dark", "title": "Dark", "expect": "Looks dark", "screenshot": True}]}}]}
+        run, ran, adopt = self.ran_here(self.partial(skipped=[{"id": "dark", "reason": "No theme"}], pieces=[self.STICKY, self.STICKY_PATCH, self.NUDGE]))
+        self.assertEqual(ran, ["pins", "nudges"])
+        self.assertEqual([c["id"] for c in run.report["skipped"]], ["dark"])
+
+    def test_every_check_skipped_fails(self):
+        self.item = {"note": "Only the theme"}
+        both = [{"id": "pins", "reason": "no"}, {"id": "nudges", "reason": "no"}]
+        merge = [{"kind": "settings_merge", "value": {"theme": {"card": "#000"}}}]
+        for checks in ([], [{"id": "compiles", "passed": True}]):  # the runner's own check proves nothing of the listing
+            with self.subTest(checks=checks):
+                run, ran, adopt = self.ran_here(self.partial(skipped=both, pieces=merge, checks=checks, platform="macos"))
+                adopt.assert_not_called()
+                self.assertEqual(ran, [])
+                self.assertEqual(self.last_report()["status"], "failed")
+                self.assertIn("leaves out every check", self.last_report()["report"]["message"])
+
+    def test_a_refused_skip_that_fails_tells_the_runner_why(self):
+        def failing(b, r, p, a):
+            raise sc.ChecksFailed([{"id": "pins", "passed": True}, {"id": "nudges", "passed": False, "note": "No nudge"}], ["nudges: No nudge"])
+        self.apply_with(self.partial(), verify=failing)
+        note = self.fix_request()["checks"][1]["note"]
+        self.assertIn("No nudge", note)
+        self.assertIn("the buyer left no note", note)
+
+    def test_the_plan_marks_skips_and_the_result_sends_them(self):
+        self.item = {"note": self.NOTE}
+        run = sc.Run(self.box, self.order(via="runner"), sc.Store(self.box))
+        it = {"slug": "turtwig", "checks": [{"id": "pins", "expect": "x", "screenshot": True}],
+              "skipped": [*self.SKIP, {"id": "pins", "reason": "also a check"}, {"id": "made-up", "reason": "not the listing's"}, "junk"]}
+        sc.settle_skips(run, it)
+        self.assertEqual([c["id"] for c in it["skipped"]], ["nudges"])
+        run.save("plan.json", {"items": [it]})
+        run.report.update(baseCommitSha=self.base, checks=[{"id": "pins", "passed": True}])
+        self.assertEqual(sc.result_payload(run)["verified"]["skipped"], self.SKIP)
+
+    def test_a_planned_skip_without_a_note_becomes_a_check_again(self):
+        run = sc.Run(self.box, self.order(via="runner"), sc.Store(self.box))
+        it = {"slug": "turtwig", "checks": [{"id": "pins", "expect": "x"}], "skipped": list(self.SKIP)}
+        sc.settle_skips(run, it)
+        self.assertEqual(([c["id"] for c in it["checks"]], it["skipped"]), (["pins", "nudges"], []))
+        run.save("plan.json", {"items": [it]})
+        self.assertNotIn("skipped", sc.result_payload(run)["verified"])
+
+    def test_the_buyer_reads_what_was_left_out_and_why(self):
+        run = sc.Run(self.box, self.order(via="apply"), None)
+        run.report["skipped"] = [{"id": "nudges", "title": "Jr nudges idle tiles", "reason": "Jr is left out."}]
+        undo = {"phase": "applied", "previousMainSha": self.base, "mergeCommitSha": self.base}
+        with mock.patch.object(sc, "rebuild", return_value=(True, "", [])):
+            sc.finish_adopt(self.box, run, self.args(), undo, mock.Mock())
+        line = "Not checked, left out by your note: Jr nudges idle tiles (Jr is left out)."
+        self.assertEqual(run.report["verdict"], f"Added Turtwig. {line}")
+        self.assertTrue(run.report["message"].endswith(line))
+        many = [{"title": "t" * 100, "reason": "r" * 100}] * 5
+        self.assertLessEqual(len(sc.skipped_words(many, 240)), 300)
+        self.assertIn("and 4 more", sc.skipped_words(many, 240))
+
+
 class RuleTests(unittest.TestCase):
     """review 2 M6/L3: the box refuses exactly what the store refuses (runner-contract.md "Review 2 changes")."""
 
