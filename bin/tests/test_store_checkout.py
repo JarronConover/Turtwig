@@ -40,6 +40,10 @@ real_login_out, sc.login_out = getattr(sc, "login_out", None), lambda box: None 
 real_connected_agent, sc.connected_agent = sc.connected_agent, lambda box: {"kind": "claude", "name": "Claude Code", "command": ["/bin/true"]}
 
 
+for k in [k for k in os.environ if k.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_"))]:
+    del os.environ[k]  # a commit made here is by the test's own config, not by who runs the tests
+
+
 def git(repo, *args):
     return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout.strip()
 
@@ -3768,7 +3772,7 @@ class DefaultViewOrderTests(NoEngineCase):
     def tiles_by_core(self):
         """Tiles are core's default here, not a setting of the box's, so a listing's `state_defaults` can change it."""
         (self.settings / "settings.jsonc").write_text("{}")
-        (self.repo / "rust/app/default-settings.jsonc").write_text(json.dumps({"state": {"tile_mode": True}}))
+        (self.repo / "rust/app/core-settings.jsonc").write_text(json.dumps({"state": {"tile_mode": True}}))
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-qm", "core's defaults")
 
@@ -5388,7 +5392,7 @@ class NoParentRepoTests(BoxCase):
         self.assertEqual(src.count('["git"'), 1)
 
     def test_publishing_from_a_folder_inside_a_checkout_still_finds_it(self):
-        (self.repo / "rust/app/default-settings.jsonc").write_text("{}\n")
+        (self.repo / "rust/app/core-settings.jsonc").write_text("{}\n")
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "settings")
         src = sc.publish_source(self.box, mock.Mock(branch=None, worktree=str(self.repo / "rust/app")))
@@ -5652,7 +5656,7 @@ class NoInternetTests(CombinedCase):
         run = sc.Run(self.box, order, report=False)
         sc.make_worktree(run, [])
         self.addCleanup(shutil.rmtree, run.worktree, True)
-        (run.worktree / "rust/app/default-settings.jsonc").write_text(json.dumps(self.ONLINE))  # its engine code's defaults
+        (run.worktree / "rust/app/core-settings.jsonc").write_text(json.dumps(self.ONLINE))  # its engine code's defaults
         sc.write_pieces(run, {"items": [{"slug": "sticky", "pieces": order["items"][0]["install"]["pieces"]}]})
         edited = json.loads((sc.pieces_dir(run) / "settings.json").read_text())  # and a piece an agent slips in
         sc.write_json(sc.pieces_dir(run) / "settings.json", [*edited, {"kind": "settings_merge", "item": "sticky", "value": self.ONLINE}])

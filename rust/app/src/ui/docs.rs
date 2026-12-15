@@ -50,7 +50,7 @@ full at the end of this file. Change anything by overriding it in your settings 
   `layout` lists every node with an `id`, moving or not. `.app.notifications`,
   `.app.dialog`, `.app.focus_area` and `.app.palette_open` are in the context itself.
 - Core's defaults and the layers are read live from the source checkout when it exists
-  (`rust/app/default-settings.jsonc`, `packages/<layer>/`), so editing them hot-reloads too; only changes to the app's Rust code need a restart.
+  (`rust/app/core-settings.jsonc`, `packages/<layer>/`), so editing them hot-reloads too; only changes to the app's Rust code need a restart.
 - UI state (selection, toggles, sizes) persists in `ui-state.json` next to the settings file.
 
 ## Layers
