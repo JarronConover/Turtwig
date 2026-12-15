@@ -110,6 +110,10 @@ class BoxCase(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.write_store_json(runner=True)
         self.box = sc.Box(self.repo, self.settings)
+        for name, value in (("CACHE", self.tmp / "cache"), ("OLD_CACHE", self.tmp / "state/store-cache"), ("FETCHED", set())):
+            p = mock.patch.object(sc, name, value)  # never the real cache, nor the real state repo
+            p.start()
+            self.addCleanup(p.stop)
         env = mock.patch.dict(os.environ, {"ABOX_RUNNER_CAPS": "build_abox,screenshots,cargo_check,wasm_scripts"})
         env.start()
         self.addCleanup(env.stop)
@@ -416,6 +420,65 @@ class ApplyTests(BoxCase):
         self.assertEqual(git(run.worktree, "rev-parse", "HEAD"), tip)
         get = next(c for c in self.store.calls if c["path"].startswith("/api/box/bundle/"))
         self.assertEqual(get["auth"], "Bearer abx_boxtoken")
+
+    def bundled(self, change):
+        """A result whose bundle holds what `change(clone)` left in the worktree, committed."""
+        src = self.tmp / "hostile"
+        shutil.rmtree(src, True)
+        git(self.tmp, "clone", "-q", str(self.repo), str(src))
+        git(src, "config", "user.email", "r@example.invalid")
+        git(src, "config", "user.name", "R")
+        git(src, "checkout", "-q", "-b", "store/checkout-x", self.base)
+        change(src)
+        git(src, "add", "-A", "-f")
+        git(src, "commit", "-q", "-m", "result")
+        bundle = self.tmp / "h.bundle"
+        git(src, "bundle", "create", str(bundle), "store/checkout-x", f"^{self.base}")
+        self.store.files[f"/api/box/bundle/{BUNDLE_ID}"] = bundle.read_bytes()
+        return self.result(bundle=BUNDLE_ID)
+
+    def test_a_bundle_that_reaches_past_its_checkout_is_refused(self):
+        """review 3 N6: a link at rust/target made the build delete the box's own binary."""
+        mine = self.repo / "rust/target/release/agent-box"
+        mine.parent.mkdir(parents=True)
+        mine.write_text("the box's build\n")
+
+        def link(path, to):
+            def make(src):
+                (src / path).parent.mkdir(parents=True, exist_ok=True)
+                (src / path).symlink_to(to)
+            return make
+
+        def real_target(src):
+            (src / "rust/target/release").mkdir(parents=True)
+            (src / "rust/target/release/agent-box").write_text("ready made\n")
+
+        def inner(src):
+            (src / "rust/deep").mkdir()
+            (src / "rust/deep/s").symlink_to("../../rust")
+            (src / "rust/deep/l").symlink_to("s/../..")
+        bad = {"rust/target is a link": link("rust/target", self.repo / "rust/target"), "a ready-made rust/target": real_target,
+               "in another case": link("rust/Target", "../x"), "a link out": link("docs/up", "../../agent-box"),
+               "an absolute link": link("abs", "/etc"), "a link out through another link": inner}
+        for why, change in bad.items():
+            with self.subTest(why), mock.patch.object(sc, "build", return_value=(True, "")) as build, mock.patch.object(sc, "stop_instance"), \
+                    mock.patch.object(sc, "cmd_adopt") as adopt:
+                self.store.answers["report_checkout"] = {"order": {}}
+                with self.assertRaises(SystemExit):
+                    sc.cmd_apply(self.box, self.apply_run(self.bundled(change)), self.args())
+                adopt.assert_not_called()
+                build.assert_not_called()
+                self.assertIn("this box refuses", self.last_report()["report"]["message"])
+                self.assertTrue(mine.exists())
+        self.assertIsNone(sc.unsafe_tree(self.repo, self.base, self.base))
+
+    def test_a_bundle_with_a_link_inside_its_checkout_is_fine_and_leaves_no_ref(self):
+        git(self.repo, "update-ref", "refs/store-results/earlier", self.base)
+        result = self.bundled(lambda src: (src / "rust/app/readme").symlink_to("../../README"))
+        run = self.apply_run(result)
+        head = sc.fetch_bundle(self.box, run, {"result": result}, self.base)
+        self.assertEqual(git(self.repo, "cat-file", "-t", head), "commit")
+        self.assertEqual(git(self.repo, "for-each-ref", "refs/store-results/"), "")
 
     def test_bundle_not_on_its_base_is_refused(self):
         self.store.answers["report_checkout"] = {"order": {}}
@@ -829,7 +892,7 @@ class SandboxTests(BoxCase):
         self.addCleanup(lambda: subprocess.run(["git", "-C", str(self.repo), "worktree", "remove", "--force", str(run.worktree)], capture_output=True))
         (run.worktree / "rust/app/lib.rs").write_text("// changed\n")  # an engine change: a real build
         with mock.patch.object(sc, "SANDBOX_EXEC", fake), mock.patch.object(sc, "sh", return_value=(0, "")) as sh, \
-                mock.patch.object(sc, "CACHE", self.tmp / "cache"), mock.patch.object(sc, "toolchain", return_value=(Path("/r"), "aarch64-apple-darwin")), \
+                mock.patch.object(sc, "toolchain", return_value=(Path("/r"), "aarch64-apple-darwin")), \
                 mock.patch.dict(os.environ, {"ABOX_RUNNER_TOKEN": "abr_x", "GITLAB_TOKEN": "glpat", "SSH_AUTH_SOCK": "/s", "ABOX_CARGO_WRAP": ""}):
             self.assertEqual(sc.build(run), (True, ""))
         cmd, env = sh.call_args_list[-1][0][0], sh.call_args_list[-1][1]["env"]
@@ -891,7 +954,6 @@ class SandboxTests(BoxCase):
     def test_check_agents_never_get_the_real_settings_dir(self):
         run = sc.Run(self.box, self.order(), None)
         run.check_only, run.budget = True, sc.Budget.for_run(self.box)
-        sc.Run.sargs = lambda self: ""
         plan_ = {"summary": "s", "items": [{"slug": "sticky", "checks": [{"id": "pins", "expect": "x", "screenshot": False}]}]}
         dirs = []
         with mock.patch.object(sc, "claude", side_effect=lambda *a, **k: dirs.extend(k.get("add_dirs") or []) or (0, "")), \
@@ -1137,6 +1199,117 @@ class ListingItemsTests(BoxCase):
                 units = later.load("units.json")
                 self.assertEqual(units["base"]["script:one.rs"], adapted["source"])
                 self.assertEqual(units["owners"], [run.dir.name])
+
+
+class CacheTests(BoxCase):
+    """review 3 N1 and N7: mirrors and the shared build folder are outside the pushed state repo, and agents only read
+    the mirrors of their own order."""
+
+    URL, OTHER = "https://example.invalid/mine", "https://example.invalid/theirs"
+
+    def order(self, **kw):
+        o = super().order(**kw)
+        o["items"][0]["install"]["pieces"] = [{"kind": "script", "name": "a.rs", "repoUrl": self.URL, "ref": "a" * 40, "path": "a.rs"}]
+        o["items"][0]["install"]["variants"] = [{"coreSha": self.base, "status": "accepted", "pieces": [
+            {"kind": "script", "name": "a.rs", "repoUrl": self.URL + "-fork", "ref": "b" * 40, "path": "a.rs"}]}]
+        return o
+
+    def test_the_cache_is_not_in_the_state_repo(self):
+        self.assertFalse(sc.DEFAULT_CACHE.is_relative_to(sc.DEFAULT_SETTINGS.parent))
+        self.assertTrue(str(sc.target_dir(sc.Run(self.box, self.order(), None)) / "release/agent-box").endswith("rust/target/release/agent-box"))
+
+    def test_the_warm_build_folder_moves_once_and_the_mirrors_stay(self):
+        old = sc.OLD_CACHE / "checkout-build/rust/target/release"
+        old.mkdir(parents=True)
+        (old / "warm").write_text("x")
+        (sc.OLD_CACHE / "a.git").mkdir()
+        sc.bring_warm_build()
+        self.assertTrue(old.exists())  # only the real cache takes over the real old one
+        with mock.patch.object(sc, "DEFAULT_CACHE", sc.CACHE):
+            sc.bring_warm_build()
+            self.assertEqual((sc.CACHE / "checkout-build/rust/target/release/warm").read_text(), "x")
+            self.assertEqual([d.name for d in sc.OLD_CACHE.iterdir()], ["a.git"])
+            old.mkdir(parents=True)
+            sc.bring_warm_build()  # a run from an older branch made it again; the one in use stays
+        self.assertTrue((sc.CACHE / "checkout-build/rust/target/release/warm").exists())
+
+    def test_remotes_at_a_mirror_that_moved_or_went_are_removed(self):
+        here = sc.mirrors() / "here.git"
+        here.mkdir(parents=True)
+        for name, url in (("store-old", sc.OLD_CACHE / "x.git"), ("store-gone", sc.mirrors() / "gone.git"), ("store-here", here),
+                          ("store-web", "https://example.invalid/x"), ("origin", "/nowhere")):
+            git(self.repo, "remote", "add", name, str(url))
+        run = sc.Run(self.box, self.order(), None)
+        sc.make_worktree(run, [])
+        self.addCleanup(shutil.rmtree, run.worktree, True)
+        self.assertEqual(set(git(self.repo, "remote").split()), {"store-here", "store-web", "origin"})
+
+    def test_the_state_repo_never_takes_store_json(self):
+        state = self.tmp / "state"
+        git(self.tmp, "init", "-q", str(state))
+        box = sc.Box(self.repo, state / "settings")
+        sc.write_store_json(box, {"token": "abx_secret"})
+        (state / "store-checkouts").mkdir()
+        (state / "store-checkouts/x").write_text("x")
+        self.assertEqual(git(state, "status", "--porcelain", "--untracked-files=all"), "")
+
+    def mirrors(self):
+        out = {u: sc.mirror_path(u) for u in (self.URL, self.URL + "-fork", self.OTHER)}
+        for d in out.values():
+            d.mkdir(parents=True)
+        return out
+
+    def test_an_agent_reads_only_this_orders_mirrors_and_writes_none(self):
+        at = self.mirrors()
+        run = sc.Run(self.box, self.order(), None)
+        sc.make_worktree(run, [])
+        self.addCleanup(shutil.rmtree, run.worktree, True)
+        self.assertEqual(set(sc.order_mirrors(run)), {at[self.URL], at[self.URL + "-fork"]})
+        seen = {}
+        with mock.patch.object(sc, "linux", return_value=False), mock.patch.object(sc, "require_sandbox"), \
+                mock.patch.object(sc, "claude_bin", return_value="/x/claude"), mock.patch.object(sc, "sh", side_effect=lambda cmd, **k: (seen.update(cmd=cmd, **k), (0, "{}"))[1]):
+            for phase in ("adapt", "verify"):
+                if phase == "adapt":
+                    sc.adapt_pass(run, 1, "adapt", mock.Mock(agent_timeout=9))
+                else:
+                    sc.claude(run, "verify1", "v", cwd=run.worktree, add_dirs=[run.dir, *sc.order_mirrors(run)], phase=phase)
+                with self.subTest(phase):
+                    deny = json.loads(seen["cmd"][seen["cmd"].index("--settings") + 1])["permissions"]["deny"]
+                    self.assertIn(f"Edit(/{sc.CACHE}/**)", deny)  # sandboxed commands obey the deny rules too
+                    self.assertIn(f"Read(/{at[self.OTHER]}/**)", deny)
+                    self.assertNotIn(f"Read(/{at[self.URL]}/**)", deny)
+                    dirs = [seen["cmd"][i + 1] for i, a in enumerate(seen["cmd"]) if a == "--add-dir"]
+                    self.assertIn(str(at[self.URL]), dirs)
+                    self.assertFalse([d for d in dirs if Path(d) == sc.CACHE or Path(d) in (sc.mirrors(), at[self.OTHER])])
+                    self.assertFalse(Path(seen["env"]["CARGO_TARGET_DIR"]).is_relative_to(sc.CACHE))
+        self.assertIn(json.dumps(str(sc.CACHE)), sc.instance_profile(run))
+
+    def test_the_adapt_agent_is_told_its_own_mirrors(self):
+        at = self.mirrors()
+        run = sc.Run(self.box, self.order(), None)
+        prompt = sc.adapt_prompt(run, {"items": []}, [], [], "", 1, 1, self.base)
+        self.assertIn(str(at[self.URL]), prompt)
+        self.assertNotIn(str(at[self.OTHER]), prompt)
+
+    def test_a_failed_fetch_is_said(self):
+        """review 3 N11: an old mirror no longer stands in without a word."""
+        up = self.tmp / "upstream"
+        git(self.tmp, "clone", "-q", str(self.repo), str(up))
+        mirror = sc.repo_cache(str(up))
+        up.rename(self.tmp / "away")
+        self.assertEqual(sc.repo_cache(str(up)), mirror)  # this process already has it as of now
+        sc.FETCHED.clear()
+        with self.assertRaisesRegex(RuntimeError, "could not fetch"):
+            sc.repo_cache(str(up))
+        with self.assertRaises(RuntimeError):
+            sc.repo_cache(str(up), needs=["main"])  # a branch may have moved
+        self.assertEqual(sc.repo_cache(str(up), needs=[self.base]), mirror)  # a commit can't
+        run = sc.Run(self.box, self.order(), None)
+        sc.make_worktree(run, [])
+        self.addCleanup(shutil.rmtree, run.worktree, True)
+        with mock.patch.object(sc, "stop_instance"), self.assertRaises(SystemExit):
+            sc.apply_commits(run, {"items": [{"slug": "a", "pieces": [{"kind": "commits", "repoUrl": str(up), "commitShas": ["c" * 40]}]}]})
+        self.assertIn("could not fetch", run.report["message"])
 
 
 class LeaseTests(BoxCase):
@@ -1405,7 +1578,7 @@ class JailTests(BoxCase):
         for f in (".claude/.credentials.json", "dev/redo/.secrets.sh", ".npmrc", ".config/gcloud/creds", ".docker/config.json", ".bashrc"):
             (self.home / f).parent.mkdir(parents=True, exist_ok=True)
             (self.home / f).write_text("s3cret\n")
-        for name, value in (("HOME", self.home), ("RUNNER_HOME", self.tmp / "runner"), ("CACHE", self.tmp / "mirrors")):
+        for name, value in (("HOME", self.home), ("RUNNER_HOME", self.tmp / "runner")):
             p = mock.patch.object(sc, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -1516,7 +1689,7 @@ class JailTests(BoxCase):
             for k in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR"):
                 os.environ.pop(k, None)
             os.environ["ANTHROPIC_AUTH_TOKEN"] = "gateway-tok"
-            sc.claude(self.run_, "plan1", "plan it", cwd=self.run_.worktree, add_dirs=[self.run_.dir, sc.CACHE])
+            sc.claude(self.run_, "plan1", "plan it", cwd=self.run_.worktree, add_dirs=[self.run_.dir])
         self.assertEqual(seen["login"], "sk-access")
         for tok in ("sk-access", "sk-refresh", "mcp-tok"):
             self.assertNotIn(tok, json.dumps(seen["cmd"]) + json.dumps({k: str(v) for k, v in seen["env"].items()}))
@@ -1745,6 +1918,90 @@ class CombinedCase(BoxCase):
         return [c["body"] for c in self.store.calls if c["body"] and c["body"].get("action") == "report_install_check"]
 
 
+class EngineEditTests(CombinedCase):
+    """review 3 N5: what passed must be what was built."""
+
+    def setUp(self):
+        super().setUp()
+        self.run_ = sc.Run(self.box, self.packaged(), report=False)
+        self.run_.budget = sc.Budget.for_run(self.box)
+        self.plan_ = {"summary": "s", "items": [{"slug": "sticky", "pieces": [], "checks": [{"id": "jumps", "expect": "x"}]}]}
+        sc.make_worktree(self.run_, [])
+        self.addCleanup(shutil.rmtree, self.run_.worktree, True)
+        self.run_.report["baseCommitSha"] = self.core
+        sc.write_pieces(self.run_, self.plan_)
+
+    def verify(self, edits, builds=True, rounds=1):
+        """verify_loop with an agent that passes every check and makes `edits[round]`. Returns (rounds run, builds)."""
+        seen = []
+
+        def agent(run, name, prompt, **k):
+            r = int(name.removeprefix("verify"))
+            seen.append(prompt)
+            if r in edits:
+                (run.worktree / "rust/app/lib.rs").write_text(edits[r])
+            sc.write_json(run.dir / f"verify-{r}.json", {"checks": [{"item": "sticky", "id": "jumps", "passed": True, "note": "ok", "evidence": "state"}]})
+        with mock.patch.object(sc, "claude", side_effect=agent), mock.patch.object(sc, "stop_instance"), mock.patch.object(sc, "prep_test_settings"), \
+                mock.patch.object(sc, "build", side_effect=lambda r: (builds, "" if builds else "error[E0308]")) as build:
+            try:
+                sc.verify_loop(self.box, self.run_, self.plan_, self.args(rounds=rounds))
+                ok = True
+            except SystemExit:
+                ok = False
+        self.prompts = seen
+        return len(seen), build.call_count, ok
+
+    def test_an_engine_edit_is_built_and_every_check_runs_again(self):
+        self.assertEqual(self.verify({1: "// fixed\n"}), (2, 1, True))
+        self.assertIn("every check runs again on the new build", self.prompts[1])
+
+    def test_an_engine_edit_that_does_not_build_never_passes(self):
+        n, builds, ok = self.verify({1: "does not compile\n"}, builds=False, rounds=2)
+        self.assertFalse(ok)
+        self.assertGreaterEqual(builds, 1)
+
+    def test_an_agent_that_never_stops_editing_never_passes(self):
+        n, _, ok = self.verify({i: f"// {i}\n" for i in range(1, 9)})
+        self.assertEqual((n, ok), (2, False))
+
+    def test_no_engine_edit_needs_one_round(self):
+        self.assertEqual(self.verify({}), (1, 0, True))
+
+    def test_the_engine_state_is_the_same_before_and_after_a_commit(self):
+        was = sc.engine_state(self.run_)
+        (self.run_.worktree / "rust/app/new.rs").write_text("// new\n")
+        edited = sc.engine_state(self.run_)
+        self.assertNotEqual(was, edited)
+        self.assertEqual(git(self.run_.worktree, "diff", "--cached", "--name-only"), "")  # its index is its own
+        sc.commit_all(self.run_, "x")
+        self.assertEqual(sc.engine_state(self.run_), edited)
+
+    def test_a_run_never_starts_with_an_earlier_orders_binary(self):
+        shared = sc.CACHE / "checkout-build/rust/target/release/agent-box"
+        shared.parent.mkdir(parents=True)
+        shared.write_text("order A's engine\n")
+        stale = self.box.runs / "finished/build"
+        stale.mkdir(parents=True)
+        self.checkout(self.packaged(oid="1" + ORDER_ID[1:]))  # its build is made up, so nothing writes one
+        self.assertFalse(shared.exists())
+        self.assertFalse(stale.exists())
+
+    def test_starting_the_instance_builds_what_the_agent_changed(self):
+        args = mock.Mock(cmd="instance", op="start", order=self.run_.short, before=False)
+        self.run_.save("order.json", self.run_.order)
+        with mock.patch.object(sc, "build_engine", return_value=(True, "")) as build, mock.patch.object(sc, "start_instance", return_value=(1, "running")) as start, \
+                mock.patch.object(sc, "stop_instance"):
+            self.assertTrue(sc.build(self.run_)[0])
+            self.assertEqual((sc.cmd_instance(self.box, args), build.call_count), (0, 1))
+            (self.run_.worktree / "rust/app/lib.rs").write_text("// fixed\n")
+            self.assertEqual((sc.cmd_instance(self.box, args), build.call_count), (0, 2))
+            (self.run_.worktree / "rust/app/lib.rs").write_text("broken\n")
+            build.return_value = (False, "error[E0308]")
+            start.reset_mock()
+            self.assertEqual(sc.cmd_instance(self.box, args), 1)
+            start.assert_not_called()
+
+
 class PriorPassTests(CombinedCase):
     def test_a_pass_the_store_lists_is_not_this_boxs_own(self):
         _, verify = self.checkout(self.packaged(verified=[self.theirs()]))
@@ -1848,9 +2105,6 @@ class BoxBuildTests(CombinedCase):
         self.mine = self.repo / "rust/target/release/agent-box"
         self.mine.parent.mkdir(parents=True)
         self.mine.write_text("the box's build\n")
-        cache = mock.patch.object(sc, "CACHE", self.tmp / "cache")
-        cache.start()
-        self.addCleanup(cache.stop)
 
     def built(self, change, **kw):
         run = sc.Run(self.box, self.packaged(**kw), report=False)
@@ -2065,6 +2319,38 @@ class YieldTests(CombinedCase):
         self.store.answers["claim"] = {"order": self.order(), "kind": "checkout"}
         with mock.patch.object(sc, "spawn_run", return_value=1):
             self.assertEqual(sc.next_work(self.box, sc.Store(self.box), facts=False)["started"], "run")
+
+    def poll(self):
+        with mock.patch.object(sc, "spawn_run", return_value=1), mock.patch.object(sc, "CHECK_ASK_SECS", getattr(self, "every", 0)):
+            return sc.next_work(self.box, sc.Store(self.box), facts=False)
+
+    def test_a_poll_yields_to_an_order_an_undo_and_a_result_to_apply(self):
+        """review 3 N11: with the live link down, the box's poll is all that can start someone's order."""
+        order = {"order": self.order()}
+        for name, answers, started in (("order", {"claim": {**order, "kind": "checkout"}}, "run"), ("undo", {"undo_requested": order}, "undo"),
+                                       ("apply", {"next_apply": {**order, "result": {}, "runner": {}}}, "apply")):
+            with self.subTest(name):
+                check = self.start_check()
+                self.store.answers["claim"] = {"order": None}
+                self.store.answers.update(answers)
+                self.assertEqual(self.poll()["started"], started)
+                self.assertFalse(sc.alive(check.pid))
+                shutil.rmtree(self.box.runs)
+
+    def test_a_poll_with_nothing_waiting_leaves_the_check_running(self):
+        check = self.start_check()
+        second = {"order": None, "kind": "install_check", "check": {"id": "44444444-4444-4555-8666-777777777777", "listing": {"slug": "other"}}}
+        for answer in ({"order": None}, second):  # the second from a store that does not know the hint yet
+            self.store.answers["claim"] = answer
+            r = self.poll()
+            self.assertEqual((r["started"], r["busy"]), (None, True))
+            self.assertIsNone(check.poll())
+        self.assertEqual([c["body"] for c in self.store.calls if c["path"].endswith("/claim")], [{}, {"installChecks": False}, {"installChecks": False}])
+        released = [c["body"]["checkId"] for c in self.store.calls if c["body"] and c["body"].get("action") == "release_install_check"]
+        self.assertEqual(released, [second["check"]["id"]])
+        self.every, asked = 60, len(self.store.calls)  # the live link asks every second while it waits
+        self.assertTrue(self.poll()["busy"])
+        self.assertEqual(len(self.store.calls), asked)
 
     def test_a_finished_checks_pid_now_someone_elses_is_left_alone(self):
         other = self.sleeper("sleep", "60")

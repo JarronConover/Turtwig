@@ -88,9 +88,11 @@ from pathlib import Path
 
 HOME = Path.home()
 BIN = Path(__file__).resolve().parent
-CACHE = HOME / ".agent-box/state/store-cache"
+# Mirrors, the shared build folder and the clip encoder. Never inside ~/.agent-box/state: that is a git repo a.box pushes.
+CACHE = DEFAULT_CACHE = HOME / ".agent-box/store-cache"
 DEFAULT_REPO = HOME / "dev/agent-box"
 DEFAULT_SETTINGS = HOME / ".agent-box/state/settings"
+OLD_CACHE = DEFAULT_SETTINGS.parent / "store-cache"  # where CACHE was, and what it left behind
 # A remote runner (`store-checkout runner install`): its store.json, core clone, worktrees and a user-local bubblewrap.
 RUNNER_HOME = Path(os.environ.get("ABOX_RUNNER_HOME") or HOME / ".abox-runner")
 RUNNER_BIN = RUNNER_HOME / "bin"
@@ -156,19 +158,21 @@ def sh(cmd, cwd=None, env=None, timeout=None, input=None, pass_fds=()):
         return 127, str(e)
 
 
-# Folders no git started by a child process looks above (Box adds its own): TJ's settings history is a repo at
-# ~/.agent-box/state, right above the mirrors and the run folders.
+# Folders no git started by a child process looks above (Box adds its own): the settings history is a repo at
+# ~/.agent-box/state, right above the run folders.
 GIT_CEILINGS = {DEFAULT_SETTINGS.parent, RUNNER_HOME}
 GIT_REPO_ENV = {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
                 "GIT_NAMESPACE", "GIT_PREFIX"}
 
 
-def git(repo, *args, timeout=600, input=None, walk_up=False):
+def git(repo, *args, timeout=600, input=None, walk_up=False, index=None):
     """git in `repo` itself. A mirror or checkout that lost part of its own .git is an error here, never the repo above
-    it; `walk_up` is for a folder the user names, which may be inside their checkout."""
+    it; `walk_up` is for a folder the user names, which may be inside their checkout. `index` is a throwaway index file."""
     env = {k: v for k, v in os.environ.items() if k not in GIT_REPO_ENV}
     if not walk_up:
         env["GIT_CEILING_DIRECTORIES"] = str(Path(repo).resolve().parent)
+    if index:
+        env["GIT_INDEX_FILE"] = str(index)
     return sh(["git", "-C", str(repo), *args], timeout=timeout, input=input, env=env)
 
 
@@ -1010,8 +1014,8 @@ class Runner:
     def hello(self, caps, host=None):
         return self.api("hello", {"capabilities": caps, "version": RUNNER_VERSION, **({"host": host[:120]} if host else {})})
 
-    def claim(self):
-        return self.api("claim", {})
+    def claim(self, install_checks=True):
+        return self.api("claim", {} if install_checks else {"installChecks": False})
 
     def progress(self, order_id, status, label=None):
         return self.api("progress", {"orderId": order_id, "status": status, **({"label": clean_text(label, 160)} if label else {})})
@@ -1079,6 +1083,10 @@ class Run:
 
     def save(self, name, data):
         write_json(self.dir / name, data)
+
+    def sargs(self):
+        """The arguments a verify agent names this run with (store-checkout-instance)."""
+        return f"--repo {self.box.repo} --settings-dir {self.box.settings} --order {self.short}"
 
     def log(self, msg):
         line = f"{now()} {msg}"
@@ -1279,31 +1287,69 @@ LOCAL_REPOS = True
 def for_someone_elses_box():
     """A remote runner's order may not name a repo on this machine's disk, and its mirrors stay in the runner's folder."""
     global LOCAL_REPOS, CACHE
-    LOCAL_REPOS, CACHE = False, RUNNER_HOME / "cache/mirrors"
+    LOCAL_REPOS, CACHE = False, RUNNER_HOME / "cache"
+
+
+def mirrors():
+    return CACHE / "mirrors"
+
+
+def bring_warm_build():
+    """Moves the shared build folder out of the state repo once, so the first build after the move is not a cold one.
+    The mirrors there are left: git dropped parts of them, and they are fetched again."""
+    old, new = OLD_CACHE / "checkout-build", CACHE / "checkout-build"
+    if CACHE != DEFAULT_CACHE or new.exists() or old.is_symlink() or not old.is_dir():
+        return
+    CACHE.mkdir(parents=True, exist_ok=True)
+    try:
+        os.rename(old, new)
+    except OSError as e:
+        print(f"store-checkout: the old build folder stays at {old} ({e}); the next build starts cold", file=sys.stderr)
+
+
+def drop_stale_remotes(repo):
+    """The `store-*` remotes earlier checkouts left that point at a mirror which moved or is gone."""
+    for line in git(repo, "config", "--get-regexp", r"^remote\.store-.*\.url$")[1].splitlines():
+        key, _, url = line.partition(" ")
+        if url.startswith("/") and (Path(url).is_relative_to(OLD_CACHE) or not Path(url).exists()):
+            git(repo, "remote", "remove", key.removeprefix("remote.").removesuffix(".url"))
 
 
 def mirror_path(url):
     norm = re.sub(r"^https?://", "", url.strip()).removesuffix("/").removesuffix(".git").lower()
-    return CACHE / f"{slugify(norm, 60)}-{hashlib.sha256(norm.encode()).hexdigest()[:12]}.git"
+    return mirrors() / f"{slugify(norm, 60)}-{hashlib.sha256(norm.encode()).hexdigest()[:12]}.git"
 
 
-def repo_cache(url):
-    """A mirror of a listing's repo (fetched again each call) so plans and agents can read any ref."""
+FETCHED = set()  # mirrors this process brought up to date
+
+
+def repo_cache(url, needs=()):
+    """A mirror of a listing's repo (fetched again each call) so plans and agents can read any ref. A fetch that fails is
+    an error, not an older copy used in silence, unless the mirror was fetched earlier in this run or already has the
+    full commits the caller `needs`."""
     safe_url(url)
     if not LOCAL_REPOS and url.startswith("/"):
         raise RuntimeError(f"{url} is a path on this runner, not a repo it fetches")
-    CACHE.mkdir(parents=True, exist_ok=True)
+    mirrors().mkdir(parents=True, exist_ok=True)
     d = mirror_path(url)
     if (d / "HEAD").exists():
         (d / "refs").mkdir(exist_ok=True)  # a mirror that lost this empty folder is no repo
     if d.exists() and git(d, "rev-parse", "--git-dir")[0]:
         shutil.rmtree(d)  # damaged past that: fetch it again
     if d.exists():
-        git(d, "fetch", "-q", "--prune", "origin", timeout=600)
+        code, out = git(d, "fetch", "-q", "--prune", "origin", timeout=600)
+        if code:
+            why = f"could not fetch {url}: {out[-300:]}"
+            have = needs and all(re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", str(x)) and git(d, "cat-file", "-e", f"{x}^{{commit}}")[0] == 0 for x in needs)
+            if not have and d not in FETCHED:
+                raise RuntimeError(why)
+            print(f"{now()} {why}; the copy here has the commits this needs", file=sys.stderr, flush=True)
+            return d
     else:
-        code, out = git(CACHE, "clone", "-q", "--mirror", "--", url, str(d), timeout=900)
+        code, out = git(mirrors(), "clone", "-q", "--mirror", "--", url, str(d), timeout=900)
         if code:
             raise RuntimeError(f"could not fetch {url}: {out[-300:]}")
+    FETCHED.add(d)
     return d
 
 
@@ -1412,7 +1458,7 @@ def child_env(for_claude=False, **extra):
         if k in GIT_REPO_ENV or SECRET_ENV_RE.search(k) and not k.startswith("GIT_CONFIG_"):
             continue
         env[k] = v
-    env.update(GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1", GIT_CEILING_DIRECTORIES=os.pathsep.join(sorted(map(str, {*GIT_CEILINGS, CACHE}))),
+    env.update(GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1", GIT_CEILING_DIRECTORIES=os.pathsep.join(sorted(map(str, {*GIT_CEILINGS, CACHE, mirrors()}))),
                PATH=f"{BIN}:{RUNNER_BIN}:{HOME}/.cargo/bin:{env.get('PATH', '')}")
     env.update({k: str(v) for k, v in extra.items()})
     return env
@@ -1429,6 +1475,10 @@ def agent_settings(run, phase):
               HOME / ".config/gh", HOME / ".config/glab-cli", HOME / ".netrc", HOME / ".git-credentials", HOME / ".gnupg"}
     deny = [f"{tool}(/{p}{tail})" for p in sorted(map(str, secret)) for tool in ("Read", "Edit") for tail in ("", "/**")]
     deny += [f"Edit(/{c}/**)" if c.is_dir() else f"Edit(/{c})" for c in sorted(box.repo.iterdir()) if c.name != ".git"]
+    # Outside the sandbox the runner obeys a mirror's git config and runs what the shared build folder holds.
+    deny += [f"Edit(/{CACHE}/**)", f"Edit(/{OLD_CACHE}/**)", f"Read(/{OLD_CACHE}/**)"]
+    mine = order_mirrors(run)
+    deny += [f"Read(/{d}/**)" for d in (sorted(mirrors().iterdir()) if mirrors().is_dir() else []) if d not in mine]
     if getattr(run, "src", None):  # a publish reads the source checkout, never writes it
         deny += [f"Edit(/{run.src['repo']}/**)"]
     sandbox = {"enabled": True, "autoAllowBashIfSandboxed": True, "allowUnsandboxedCommands": False,
@@ -1681,7 +1731,9 @@ def order_mirrors(run):
     for it in (run.load("plan.json") or {}).get("items") or []:
         urls |= {str(p.get("repoUrl") or "") for p in it.get("pieces") or [] if isinstance(p, dict)}
     for i in (getattr(run, "order", None) or {}).get("items") or []:
-        urls |= {str(p.get("repoUrl") or "") for p in (i.get("install") or {}).get("pieces") or infer_pieces(i) if isinstance(p, dict)}
+        inst = i.get("install") or {}
+        listed = [inst.get("pieces") or infer_pieces(i), i.get("basePieces"), *(v.get("pieces") for v in inst.get("variants") or [] if isinstance(v, dict))]
+        urls |= {str(p.get("repoUrl") or "") for pieces in listed for p in pieces or [] if isinstance(p, dict)}
     return sorted({mirror_path(u) for u in urls if u and mirror_path(u).exists()})
 
 
@@ -1776,7 +1828,7 @@ def claude(run, name, prompt, cwd, add_dirs=(), timeout=3600, phase=None):
         run.fail("This box's runner can't find the claude CLI (not on PATH or in ~/.local/bin), so no agent could run")
     require_sandbox(run)
     env = child_env(for_claude=True, AGENT_BOX_SETTINGS_DIR=run.test_dir,  # a bare `abx` never reaches the real app
-                    **({"CARGO_TARGET_DIR": target_dir(run)} if phase in ("adapt", "verify") else {}))
+                    **({"CARGO_TARGET_DIR": agent_target(run)} if phase in ("adapt", "verify") else {}))
     # Not bypassPermissions: it approves every domain the sandbox asks about; acceptEdits keeps the allowlist.
     # No project settings or MCP servers: a checkout's .claude/settings.json hooks and .mcp.json would run unsandboxed.
     cmd = [claude_cli, "-p", "--permission-mode", "acceptEdits", "--output-format", "json",
@@ -1784,7 +1836,6 @@ def claude(run, name, prompt, cwd, add_dirs=(), timeout=3600, phase=None):
            "--settings", agent_settings(run, phase or "verify")]
     fds = ()
     if linux():
-        add_dirs = [x for d in add_dirs for x in (order_mirrors(run) if d == CACHE else [d])]
         with open(Path(claude_cli).resolve(), "rb") as f:
             if f.read(4) != b"\x7fELF":
                 run.fail("This runner's claude is not the native build, which its sandbox needs (`claude install`); no agent could run")
@@ -2082,7 +2133,7 @@ Rules:
   (the same script, patch entry or commit), and say so in `dropped`."""
     for attempt in (1, 2):
         out.unlink(missing_ok=True)
-        claude(run, f"plan{attempt}", prompt, cwd=run.worktree, add_dirs=[run.dir, CACHE, run.before_dir], timeout=1800, phase="plan")
+        claude(run, f"plan{attempt}", prompt, cwd=run.worktree, add_dirs=[run.dir, *order_mirrors(run), run.before_dir], timeout=1800, phase="plan")
         p = read_json_file(out)
         wrong = settle_plan(run, p) if p and isinstance(p.get("items"), list) and p.get("summary") else [f"there is no valid plan in {out}"]
         if not wrong:
@@ -2094,7 +2145,10 @@ Rules:
     else:
         run.fail(f"The planning agent did not produce a plan that can be proven: {'; '.join(wrong)[:600]}. Nothing was installed.")
     run.report["refused"] = run.refused
-    pin_refs(p, order)
+    try:
+        pin_refs(p, order)
+    except RuntimeError as e:
+        run.fail(f"{e}. Nothing in your box changed.")
     p["coreSha"] = core
     run.save("plan.json", p)
     run.set("plan_ready", p["summary"], plan={"summary": p["summary"], "steps": p.get("steps") or []})
@@ -2219,7 +2273,7 @@ def resolve_source(piece):
     if piece.get("source") is not None:
         return piece["source"]
     check_piece(piece)
-    mirror = repo_cache(piece["repoUrl"])
+    mirror = repo_cache(piece["repoUrl"], needs=[piece.get("ref")])
     code, out = git(mirror, "show", "--end-of-options", f"{piece.get('ref') or 'HEAD'}:{piece['path']}")
     if code:
         raise RuntimeError(f"{piece['path']} is not in {piece['repoUrl']} at {piece.get('ref')}")
@@ -2342,6 +2396,7 @@ def make_worktree(run, with_branches, base=None):
         shutil.rmtree(wt, ignore_errors=True)
     git(box.repo, "worktree", "prune")
     git(box.repo, "branch", "-D", run.branch)
+    drop_stale_remotes(box.repo)
     wt.parent.mkdir(parents=True, exist_ok=True)
     code, out = git(box.repo, "worktree", "add", "-b", run.branch, str(wt), base or run_base(run))
     if code:
@@ -2395,8 +2450,12 @@ def apply_commits(run, plan_):
                 continue
             check_piece(p)
             remote = "store-" + slugify(item["slug"], 40)
+            try:
+                mirror = repo_cache(p["repoUrl"], needs=[*(p.get("dependsOn") or []), *(p.get("commitShas") or [])])
+            except RuntimeError as e:
+                run.fail(f"Could not get the code of {item['slug']}: {e}. Nothing in your box changed.")
             git(wt, "remote", "remove", remote)
-            git(wt, "remote", "add", remote, str(repo_cache(p["repoUrl"])))
+            git(wt, "remote", "add", remote, str(mirror))
             no_push(run.box.repo, wt, remote)
             code, _ = git(wt, "fetch", "-q", "--no-tags", remote, "+refs/heads/*:refs/remotes/" + remote + "/*",
                           "+refs/pull/*/head:refs/remotes/" + remote + "/pull/*")
@@ -2461,6 +2520,41 @@ def target_dir(run):
     return run.worktree / "rust/target" if run.order.get("via") == "apply" else CACHE / "checkout-build/rust/target"
 
 
+def agent_target(run):
+    """Where an agent's own cargo builds go: its run's folder, never the one whose binary the box runs."""
+    return build_dir(run) / "agent/rust/target"
+
+
+def seed_release(run, rel):
+    """Starts a cargo release folder from the warmest one here (a copy-on-write clone on macOS)."""
+    for src in (target_dir(run) / "release", run.box.repo / "rust/target/release", DEFAULT_REPO / "rust/target/release"):
+        if src.is_dir() and not src.is_symlink() and src != rel:
+            rel.parent.mkdir(parents=True, exist_ok=True)
+            sh(["cp", "-cR", str(src), str(rel)], timeout=1800)
+            return
+
+
+def clean_build_folders(run):
+    """Before a run does anything: no binary an earlier order left in the shared build folder, so one can't stand in for
+    this run's, and no build folders of finished runs."""
+    bring_warm_build()
+    (target_dir(run) / "release/agent-box").unlink(missing_ok=True)
+    (run.dir / "built-engine").unlink(missing_ok=True)
+    prune_builds(run.box, keep=run)
+
+
+def engine_state(run):
+    """The checkout's engine code as one id, the same whether it is committed, staged or neither."""
+    index = run.dir / "engine.index"
+    index.unlink(missing_ok=True)
+    for args in (("read-tree", "HEAD"), ("add", "-A", "--", "rust")):
+        if git(run.worktree, *args, index=index)[0]:
+            return None
+    tree = git(run.worktree, "write-tree", index=index)[1].strip()
+    index.unlink(missing_ok=True)
+    return git(run.worktree, "rev-parse", f"{tree}:rust")[1].strip()
+
+
 def build_binary(run):
     """The agent-box binary the test instance runs: the box's own build while the checkout changes no engine code."""
     if (run.dir / "box-build").exists() and not engine_changed(run):
@@ -2479,6 +2573,21 @@ def use_box_build(run):
 
 
 def build(run):
+    """build_engine, keeping which engine code the last good build was of."""
+    (run.dir / "built-engine").unlink(missing_ok=True)
+    state = engine_state(run)
+    ok, err = build_engine(run)
+    if ok:
+        (run.dir / "built-engine").write_text(f"{state}\n")
+    return ok, err
+
+
+def build_is_current(run):
+    f = run.dir / "built-engine"
+    return f.exists() and f.read_text().strip() == str(engine_state(run))
+
+
+def build_engine(run):
     """Builds the checkout where a.box can run; elsewhere type-checks it for macOS and compiles its scripts to wasm.
     A checkout with no engine change against the box's main uses the box's own build."""
     caps = capabilities(run.box.repo)
@@ -2497,10 +2606,7 @@ def build(run):
     if rel.is_symlink():  # an earlier build's doing
         rel.unlink()
     if not rel.exists():
-        src = next((p for p in (run.box.repo / "rust/target/release", DEFAULT_REPO / "rust/target/release") if p.exists()), None)
-        if src:
-            target.mkdir(parents=True, exist_ok=True)
-            sh(["cp", "-cR", str(src), str(rel)], timeout=1800)
+        seed_release(run, rel)
     (rel / "agent-box").unlink(missing_ok=True)  # a build that fails leaves no binary, rather than an earlier order's
     fetch_crates(run, wt / "rust/Cargo.toml", wt)
     env = build_env(run, target)
@@ -2654,9 +2760,10 @@ def sb_paths(dirs=(), files=()):
 
 def instance_profile(run):
     """sandbox-exec rules for a test instance: the listing code under test (scripts, shell actions) runs as you, but
-    can't read your settings dir (store.json), backups or credentials, nor write your agent-box checkout or the box's record of passed checks."""
+    can't read your settings dir (store.json), backups or credentials, nor write your agent-box checkout, the mirrors and
+    shared build folder, or the box's record of passed checks."""
     return (f"(version 1)(allow default)(deny file-read* file-write* {sb_paths(*hidden_paths(run.box))})"
-            f"(deny file-write* {sb_paths([run.box.repo], [passes_file(run.box)])})")
+            f"(deny file-write* {sb_paths([run.box.repo, CACHE], [passes_file(run.box)])})")
 
 
 def build_tmp(run):
@@ -2834,7 +2941,7 @@ def adapt_prompt(run, plan_, applied, failed, build_err, round_no, max_rounds, b
 Worktree (agent-box, branch {run.branch}, from the box's main {base_sha[:12]}): {run.worktree}
 Settings-side pieces (adapt these files; they are what gets installed into the settings dir):
   {pieces_dir(run)}/scripts/*.rs  and  {pieces_dir(run)}/settings.json (patch entries, merges; scripts listed by name)
-Listing source mirrors (read only): {CACHE}
+Listing source mirrors (read only): {", ".join(map(str, order_mirrors(run))) or "none"}
 A copy of the box's settings (read only, for reference): {run.before_dir}  (SETTINGS.md there documents settings, actions, script API)
 
 {UNTRUSTED_NOTE}
@@ -2868,6 +2975,12 @@ What to do:
 Do not launch a.box, do not touch any settings dir, do not push, do not touch main."""
 
 
+def adapt_pass(run, r, prompt, args):
+    if not linux() and not agent_target(run).exists():
+        seed_release(run, agent_target(run) / "release")
+    claude(run, f"adapt{r}", prompt, cwd=run.worktree, add_dirs=[run.dir, *order_mirrors(run), run.before_dir], timeout=args.agent_timeout, phase="adapt")
+
+
 def core_check(run):
     """An install check (a publish's, or the store's queue) proves the pieces on core as it is, so core stays; so does
     the box checking another runner's result."""
@@ -2882,8 +2995,9 @@ def core_rule(run):
     if core_check(run):
         return (f"This is an install check on core: never change anything in {run.worktree} (no Rust, no scripts there). "
                 "Fix only the pieces; a check that needs a core change fails, and you say what it needs.")
-    return (f"If you change Rust code, rebuild with `cargo build --release -p agent-box-app` in {run.worktree}/rust and "
-            "restart the instance.")
+    return ("If you change Rust code, stop the instance and start it again: `start` builds what you changed first (allow it ten "
+            "minutes) and prints the errors when it does not build. Never build the instance's binary yourself. After a Rust "
+            "change the runner has every check run once more on the new build.")
 
 
 def revert_core_changes(run, sha):
@@ -3101,7 +3215,7 @@ def plan_change(run):
         installed = installed_pieces(it, owners)
         source = it.get("basePieces") if kind == "update" else (it.get("install") or {}).get("pieces")
         try:
-            listed = with_sources(checked_pieces(source or [], refused, f"{title}: ")) if source else None
+            listed = with_sources(checked_pieces(source or [], refused, f"{title}: ")) if source and (kind == "update" or installed is None) else None
             base = with_sources(installed) if installed is not None else (listed or [])
         except RuntimeError as e:
             run.fail(f"Could not read what {title} installed: {e}. Nothing in your box changed.")
@@ -3373,6 +3487,7 @@ def run_change(box, run, args):
         run.fail("Changed since it was queued: " + "; ".join(changed) + ". Nothing in your box changed; try again in the store.")
     run.budget = Budget.for_run(box, args.budget)
     run.report["budget"] = run.budget.report()
+    clean_build_folders(run)
     shutil.rmtree(run.shots, ignore_errors=True)
     for f in [*run.agent_dir.glob("adapt-*.json"), *run.dir.glob("verify-*.json"), run.dir / "undo.json", run.dir / "box-build"]:
         f.unlink(missing_ok=True)
@@ -3410,7 +3525,7 @@ def run_change(box, run, args):
         for r in range(1, args.rounds + 1):
             prompt = merge_prompt(run, plan_, conflicts, r, args.rounds) if conflicts and r == 1 and ok else \
                 adapt_prompt(run, plan_, applied, failed, err if not ok else "", r, args.rounds, run.report["baseCommitSha"])
-            claude(run, f"adapt{r}", prompt, cwd=run.worktree, add_dirs=[run.dir, CACHE, run.before_dir], timeout=args.agent_timeout, phase="adapt")
+            adapt_pass(run, r, prompt, args)
             res = read_json_file(run.agent_dir / f"adapt-{r}.json") or {}
             adaptations += [a for a in res.get("adaptations") or []]
             run.report["forcedUnits"] = conflicts
@@ -3422,6 +3537,7 @@ def run_change(box, run, args):
             failed = []
         else:
             run.fail(f"The update does not build after {args.rounds} adaptation rounds. Nothing in your box changed.")
+        shutil.rmtree(build_dir(run) / "agent", ignore_errors=True)
         commit_all(run, f"Adapt store order {run.short} to this box\n\n" + "\n".join(f"- {a.get('item')}: {a.get('note')}" for a in adaptations))
     passed = prior_pass(run, plan_) if kind == "update" and checks_of(plan_) and not adapted and not args.with_branch and goes_in_whole(run) else None
     reused = reuse_checks(box, run, passed) if passed else None
@@ -3511,6 +3627,7 @@ def cmd_run(box, run, args):
     plan_ = direct or plan(run, force=args.replan)
     max_rounds = args.rounds
     run.set("applying", "Making your branch and applying the pieces", branch=run.branch)
+    clean_build_folders(run)
     shutil.rmtree(run.shots, ignore_errors=True)
     for f in [*run.agent_dir.glob("adapt-*.json"), *run.dir.glob("verify-*.json"), run.dir / "undo.json", run.dir / "box-build"]:
         f.unlink(missing_ok=True)
@@ -3563,8 +3680,7 @@ def cmd_run(box, run, args):
         prep_test_settings(run, run.before_dir, with_pieces=False)
         run.agent_dir.mkdir(exist_ok=True)
         for r in range(1, max_rounds + 1):
-            claude(run, f"adapt{r}", adapt_prompt(run, plan_, applied, failed, err if not ok else "", r, max_rounds, base),
-                   cwd=run.worktree, add_dirs=[run.dir, CACHE, run.before_dir], timeout=args.agent_timeout, phase="adapt")
+            adapt_pass(run, r, adapt_prompt(run, plan_, applied, failed, err if not ok else "", r, max_rounds, base), args)
             res = read_json_file(run.agent_dir / f"adapt-{r}.json") or {}
             adaptations += [a for a in res.get("adaptations") or []]
             ok, err = recheck(run)
@@ -3577,6 +3693,7 @@ def cmd_run(box, run, args):
             run.log(f"build still fails after adaptation round {r}")
         else:
             run.fail(f"The checkout does not build after {max_rounds} adaptation rounds: {err.strip().splitlines()[-1][:300] if err.strip() else 'see build.log'}")
+        shutil.rmtree(build_dir(run) / "agent", ignore_errors=True)
         commit_all(run, f"Adapt store order {run.short} to this box\n\n" + "\n".join(f"- {a.get('item')}: {a.get('note')}" for a in adaptations))
 
     reused = reuse_checks(box, run, passed_before) if passed_before and not adapted else None
@@ -3786,10 +3903,12 @@ def verify_loop(box, run, plan_, args):
     clip = clip_start(run)
     pieces_at = pieces_digest(run)
     checked_sha = git(run.worktree, "rev-parse", "HEAD")[1].strip()
-    for r in range(1, max_rounds + 1):
+    engine, built, r = engine_state(run), True, 0
+    while r < max_rounds:
+        r += 1
         round_started = time.time()
         claude(run, f"verify{r}", verify_prompt(run, plan_, r, max_rounds, prior), cwd=run.worktree,
-               add_dirs=[run.dir, CACHE, run.test_dir, run.before_dir], timeout=args.agent_timeout, phase="verify")
+               add_dirs=[run.dir, *order_mirrors(run), run.test_dir, run.before_dir], timeout=args.agent_timeout, phase="verify")
         stop_instance(run)
         res = read_json_file(run.dir / f"verify-{r}.json") or {}
         results = backed_by_evidence(run, checks, res.get("checks") or [], round_started)
@@ -3806,10 +3925,13 @@ def verify_loop(box, run, plan_, args):
         by_id = {(c.get("item"), c.get("id")): c for c in results}
         missing = [c for c in checks if (c["item"], c["id"]) not in by_id]
         bad = [c for c in results if not c.get("passed")]
-        if not missing and not bad and results:
+        changed = engine_state(run) != engine  # what passed, passed on other engine code than would go in
+        if not missing and not bad and results and built and not changed:
             break
         prior = [{"id": c.get("id"), "note": c.get("note")} for c in bad] + [{"id": c["id"], "note": "not checked"} for c in missing]
-        run.log(f"verify round {r}: {len(bad)} failed, {len(missing)} not checked")
+        if changed:
+            prior.append({"id": "engine", "note": "Engine code changed in the last round, after it was built for these checks; every check runs again on the new build"})
+        run.log(f"verify round {r}: {len(bad)} failed, {len(missing)} not checked" + (", engine code changed" if changed else ""))
         if run.check_only and (r == max_rounds or run.budget.over("verify")):
             raise ChecksFailed(results + [{**c, "passed": False, "note": "not checked"} for c in missing],
                                [f"{c.get('id')}: {c.get('note')}" for c in prior])
@@ -3818,10 +3940,13 @@ def verify_loop(box, run, plan_, args):
             run.report["checks"] = report_checks(run, results)
             reasons = "; ".join(f"{c.get('id')}: {c.get('note')}" for c in prior)[:700]
             run.fail(f"Stopped verifying: {run.budget.over('verify')}. Still failing: {reasons}. Nothing in your box changed.")
-        if res.get("needs_rebuild") or git(run.worktree, "status", "--porcelain")[1].strip():
-            ok, err = build(run)
-            if not ok:
+        if changed or not built or res.get("needs_rebuild") or git(run.worktree, "status", "--porcelain")[1].strip():
+            engine = engine_state(run)
+            built, err = build(run)
+            if not built:
                 prior.append({"id": "build", "note": err[-1500:]})
+            elif changed and r == max_rounds == args.rounds and not bad and not missing:
+                max_rounds += 1  # a fix in the last round still gets its one look
     else:
         commit_all(run, f"Fixes from verifying store order {run.short}")
         reasons = "; ".join(f"{c.get('id')}: {c.get('note')}" for c in prior)[:900]
@@ -4124,13 +4249,39 @@ def fetch_bundle(box, run, got, base):
     heads = [l.split()[0] for l in git(box.repo, "bundle", "list-heads", str(f))[1].splitlines() if l.strip()]
     if len(heads) != 1 or not SHA_RE.match(heads[0]):
         run.fail("The runner's result should carry exactly one branch. Nothing in your box changed.")
-    ref = f"refs/store-results/{order_key(run)}"
-    code, out = git(box.repo, "fetch", "-q", "--no-tags", str(f), f"+{heads[0]}:{ref}")
+    for old in git(box.repo, "for-each-ref", "--format=%(refname)", "refs/store-results/")[1].split():  # earlier versions kept one per result
+        git(box.repo, "update-ref", "-d", old)
+    # No ref for it: the checkout's branch holds the commit from here on, and git drops one that goes nowhere.
+    code, out = git(box.repo, "fetch", "-q", "--no-tags", "--no-write-fetch-head", str(f), heads[0])
     if code:
         run.fail(f"Could not read the runner's result: {out[-200:]}. Nothing in your box changed.")
     if git(box.repo, "merge-base", "--is-ancestor", base, heads[0])[0]:
         run.fail("The runner's result is not built on the core it says. Nothing in your box changed.")
+    why = unsafe_tree(box.repo, base, heads[0])
+    if why:
+        run.fail(f"The runner's result {why}, which this box refuses. Nothing in your box changed.")
     return heads[0]
+
+
+def unsafe_tree(repo, base, head):
+    """What in a result's files could reach past its checkout once they are on disk, or None: anything where the build
+    writes (cargo would trust it, and a link there leads the build elsewhere), or a link that leaves the worktree."""
+    def entries(commit):
+        code, out = git(repo, "ls-tree", "-r", "-z", "--full-tree", commit)
+        if code:
+            raise RuntimeError(f"could not list the files of {commit[:12]}: {out[-200:]}")
+        return {x for x in out.split("\0") if "\t" in x}
+    for e in sorted(entries(head) - entries(base)):
+        (mode, _, sha), path = e.split("\t", 1)[0].split(), e.split("\t", 1)[1]
+        if path.lower() == "rust" or (path.lower() + "/").startswith("rust/target/"):  # a Mac's disk ignores case
+            return f"has `{path[:80]}`, where the build writes"
+        if mode != "120000":
+            continue
+        to = git(repo, "cat-file", "blob", sha)[1]
+        ups = re.match(r"(?:\.\.?(?:/+|$))*", to).group(0)
+        if to.startswith("/") or ".." in to[len(ups):].split("/") or ups.split("/").count("..") > path.count("/"):
+            return f"has a link that leaves its checkout (`{path[:80]}`)"
+    return None
 
 
 def listing_checks(order):
@@ -4432,6 +4583,7 @@ def cmd_apply(box, run, args):
     if own_result(box, run.id):
         return cmd_adopt(box, run, args)
     run.keep_lease()
+    clean_build_folders(run)
     result = got.get("result") or {}
     runner_name = clean_text((got.get("runner") or {}).get("name") or "its runner", 80)
     run.report.update(ranOn=runner_name, ranOnType=(got.get("runner") or {}).get("type"))
@@ -4445,7 +4597,10 @@ def cmd_apply(box, run, args):
         run.fail(f"Box moved on; re-run. {runner_name} built this on core {base[:10] or '(none)'}, which your agent-box main does not "
                  "contain. Nothing in your box changed.")
     base = git(box.repo, "rev-parse", f"{safe_sha(base)}^{{commit}}")[1].strip()
-    head = fetch_bundle(box, run, got, base)
+    try:
+        head = fetch_bundle(box, run, got, base)
+    except (RuntimeError, UnicodeDecodeError) as e:  # a file name that is no text
+        run.fail(f"Could not read the runner's result: {e}. Nothing in your box changed.")
     try:
         pieces, brought = settle_items(run.order, result, pieces, branch_commits(box.repo, base, head))
     except Unsettled as e:
@@ -6313,9 +6468,24 @@ def yield_install_check(box, store):
     return s.get("order")
 
 
+CHECK_ASK_SECS = 25  # while an install check runs, how often a poll asks whether someone's order waits
+
+
+def check_to_yield(box):
+    """The install check that is the only run here, when it is time to ask the store whether an order waits; else None."""
+    f = box.runs / "spawned.json"
+    s = read_json_file(f) or {}
+    if s.get("kind") != "install_check" or not alive(s.get("pid")) or busy(box, besides=int(s["pid"])) \
+            or time.time() - float(s.get("askedAt") or 0) < CHECK_ASK_SECS:
+        return None
+    write_json(f, {**s, "askedAt": time.time()})
+    return s
+
+
 def next_work(box, store, facts=True):
     """One claim-and-start. As a box (box token): an undo the store asked for, else a runner's result to apply
     (`next_apply`). Then as this box's runner (runner token): `claim` the next order or install check assigned to it.
+    A running install check gives way to any of them; it is stopped only once there is something to start.
     `facts` sends report_box first (the live link sends it on connect instead, so a nudge claims at once)."""
     if not store.ok:
         return {"started": None, "reason": "no store.json"}
@@ -6331,8 +6501,11 @@ def next_work(box, store, facts=True):
             except Exception as e:  # noqa: BLE001
                 print(f"store-checkout: report_box: {e}", file=sys.stderr)
         reap(box, store)
+        checking = None
         if busy(box):
-            return {"started": None, "reason": "a checkout is already running", "busy": True}
+            checking = check_to_yield(box) if store.token else None
+            if not checking:
+                return {"started": None, "reason": "a checkout is already running", "busy": True}
         if store.token:
             try:
                 req = store.action("undo_requested") or {}
@@ -6340,6 +6513,8 @@ def next_work(box, store, facts=True):
                 req = {}
             order = req.get("order")
             if order:
+                if checking:
+                    yield_install_check(box, store)
                 run = Run(box, order, store)
                 pid = spawn_run(box, run, "undo", run.id, "--order-file", str(run.dir / "order.json"))
                 return {"started": "undo", "order": run.id, "pid": pid}
@@ -6349,13 +6524,17 @@ def next_work(box, store, facts=True):
                 got = {}
                 print(f"store-checkout: next_apply: {e}", file=sys.stderr)
             if got.get("order"):
+                if checking:
+                    yield_install_check(box, store)
                 pid = start_apply(box, store, got)
                 return {"started": "apply", "order": got["order"].get("id"), "pid": pid}
-        return claim_work(box, store)
+        r = claim_work(box, store, checking)
+        return {**r, "busy": True} if checking and not r.get("started") else r
 
 
-def claim_work(box, store):
-    """The runner half of a poll: hello when anything changed, then `claim`; starts the run in the background."""
+def claim_work(box, store, checking=None):
+    """The runner half of a poll: hello when anything changed, then `claim`; starts the run in the background. While an
+    install check runs (`checking`) only an order counts: it stops the check, and another check goes back to the queue."""
     runner = store.runner()
     if not runner:
         return {"started": None, "reason": "this box has no runner token yet; connect it to the store again", "reconnect": True}
@@ -6363,14 +6542,22 @@ def claim_work(box, store):
         return {"started": None, "reason": "a publish on this box is waiting for its turn"}
     try:
         runner_hello(box, runner)
-        c = runner.claim() or {}
+        c = runner.claim(install_checks=not checking) or {}
     except Exception as e:  # noqa: BLE001
         return {"started": None, "reason": str(e)[:300], "error": True}
+    if checking and c.get("kind") == "install_check":
+        try:
+            store.action("release_install_check", checkId=(c.get("check") or {}).get("id"))
+        except Exception as e:  # noqa: BLE001
+            print(f"store-checkout: release_install_check: {e}", file=sys.stderr)
+        return {"started": None, "reason": "an install check is already running"}
     if c.get("kind") == "install_check":
         return start_install_check(box, c)
     order = c.get("order")
     if not order:
         return {"started": None, "reason": "no queued orders"}
+    if checking:
+        yield_install_check(box, store)
     order = {**order, "via": "runner", "runnerKind": c.get("kind")}
     if c.get("previous"):
         prev = c["previous"]
@@ -6499,8 +6686,12 @@ def current_store(box):
 
 
 def write_store_json(box, data):
-    """store.json, mode 600 from the first byte, swapped in whole so a reader never sees half of it."""
+    """store.json, mode 600 from the first byte, swapped in whole so a reader never sees half of it. The settings are
+    often in a git repo a.box commits and pushes: its ignore rules go in first, as store.json holds tokens."""
     box.settings.mkdir(parents=True, exist_ok=True)
+    sys.path.insert(0, str(BIN))
+    import abxcfg
+    abxcfg.ignore_store_files(box.settings.parent, settings=box.settings.name)
     tmp = box.settings / f".store.json.{os.getpid()}"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
@@ -7032,9 +7223,11 @@ def cmd_runner_install(args):
     return 0
 
 
-def prune_builds(box):
+def prune_builds(box, keep=None):
     """A finished run's build folder goes (gigabytes after an engine change); a fix round builds again."""
     for d in box.runs.glob("*/build"):
+        if keep and d.parent == keep.dir:
+            continue
         s = read_json_file(d.parent / "status.json") or {}
         if s.get("status") not in ACTIVE or not alive(s.get("pid")):
             shutil.rmtree(d, ignore_errors=True)
@@ -7201,7 +7394,6 @@ def main():
     if args.cmd == "runner" and args.action in ("start", "restart", "stop", "status", "supervise"):
         return cmd_runner_service(args)
     box = Box(args.repo, args.settings_dir)
-    Run.sargs = lambda self: f"--repo {self.box.repo} --settings-dir {self.box.settings} --order {self.short}"
     if args.cmd in ("instance", "sync-pieces"):
         return cmd_instance(box, args)
     if args.cmd in ("connect", "disconnect", "listen"):
@@ -7225,6 +7417,12 @@ def cmd_instance(box, args):
         stop_instance(run)
         print("stopped")
         return 0
+    if not args.before and not core_check(run) and run.order.get("via") != "apply" and not build_is_current(run):
+        stop_instance(run)
+        ok, err = build(run)
+        if not ok:
+            print(f"The engine code you changed does not build:\n{err}")
+            return 1
     pid, msg = start_instance(run, before=args.before)
     print(msg)
     return 0 if pid else 1
