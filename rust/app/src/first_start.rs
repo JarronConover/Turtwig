@@ -21,7 +21,7 @@ pub struct Start<'a> {
 
 type Step = fn(&Start) -> Result<()>;
 
-const STEPS: &[(&str, Step)] = &[("layers", keep_classic)];
+const STEPS: &[(&str, Step)] = &[("layers", keep_classic), ("agent", keep_agent)];
 
 /** Runs what hasn't run yet; returns what went wrong (it is tried again at the next start or settings change). */
 pub fn run() -> Vec<String> {
@@ -114,6 +114,18 @@ fn add_classic(path: &Path) -> Result<()> {
     std::fs::write(path, out).with_context(|| format!("writing {}", path.display()))
 }
 
+/** A box from before agents were connected ran Claude Code by itself. If it was used and is still here, it is now the
+connected agent; a new box is asked instead. `bin/agent keep` decides, and never replaces a choice. */
+fn keep_agent(s: &Start) -> Result<()> {
+    if !s.existing {
+        return Ok(());
+    }
+    let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin".into());
+    let bin = if cfg!(test) { Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bin") } else { settings::source_dir().join("bin") };
+    let tool = crate::agent::Tool { bin, path, settings: s.dir.to_path_buf() };
+    tool.run(&["keep"]).map(|_| ()).map_err(|(_, message)| anyhow::anyhow!(message))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,7 +151,7 @@ mod tests {
         assert!(text.contains("// my colors") && text.contains("// red"), "{text}");
         assert_eq!(layers_of(&d), Some(json!(["abox-classic"])));
         let b = read(&d);
-        assert_eq!((&b["version"], &b["existing"], &b["steps"]), (&json!(1), &json!(true), &json!(["layers"])));
+        assert_eq!((&b["version"], &b["existing"], &b["steps"]), (&json!(1), &json!(true), &json!(["layers", "agent"])));
         // Taking the layer out later is the person's choice; settings from before layers still mean classic.
         std::fs::write(d.join("settings.jsonc"), "{ \"layers\": [] }").unwrap();
         run_in(&d, STEPS);
@@ -165,6 +177,28 @@ mod tests {
     }
 
     #[test]
+    fn a_box_in_use_keeps_its_agent_and_a_new_one_has_none() {
+        let agent_of = |d: &Path| serde_json_lenient::from_str::<Value>(&std::fs::read_to_string(d.join("settings.jsonc")).unwrap_or("{}".into())).unwrap().get("agent").cloned();
+        for (name, used) in [("agent-used", true), ("agent-new", false)] {
+            let d = folder(name);
+            let program = d.join("claude");
+            if used {
+                std::fs::write(&program, "#!/bin/sh\n").unwrap();
+                std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+                std::fs::write(d.join("settings.jsonc"), format!("{{\n  // mine\n  \"designer\": {{ \"claude\": \"{}\" }}\n}}\n", program.display())).unwrap();
+            }
+            assert_eq!(run_in(&d, STEPS), Vec::<String>::new());
+            let want = used.then(|| json!({"kind": "claude", "name": "Claude Code", "command": [program]}));
+            assert_eq!(agent_of(&d), want);
+            // Disconnected since: it stays so at every later start.
+            std::fs::write(d.join("settings.jsonc"), "{ \"agent\": null }").unwrap();
+            run_in(&d, STEPS);
+            assert_eq!(agent_of(&d), Some(Value::Null));
+            std::fs::remove_dir_all(d).unwrap();
+        }
+    }
+
+    #[test]
     fn layers_already_set_stay_and_a_used_box_without_a_settings_file_gets_one() {
         let d = folder("set");
         std::fs::write(d.join("settings.jsonc"), "{ \"layers\": [] }").unwrap();
@@ -182,7 +216,7 @@ mod tests {
     fn a_file_that_does_not_parse_is_left_alone_and_tried_again() {
         let d = folder("broken");
         std::fs::write(d.join("settings.jsonc"), "{ \"theme\": ").unwrap();
-        assert_eq!(run_in(&d, STEPS).len(), 1);
+        assert_eq!(run_in(&d, STEPS).len(), STEPS.len());
         assert_eq!(std::fs::read_to_string(d.join("settings.jsonc")).unwrap(), "{ \"theme\": ");
         assert!(had_classic_in(&d), "until then the box still runs with what it had");
         std::fs::write(d.join("settings.jsonc"), "{ \"theme\": {} }").unwrap();
@@ -201,7 +235,7 @@ mod tests {
         run_in(&d, STEPS);
         assert_eq!(run_in(&d, &[STEPS[0], ("mark", mark)]), Vec::<String>::new());
         assert_eq!(std::fs::read_to_string(d.join("mark")).unwrap(), "true");
-        assert_eq!(read(&d)["steps"], json!(["layers", "mark"]));
+        assert_eq!(read(&d)["steps"], json!(["layers", "agent", "mark"]));
         std::fs::remove_dir_all(d).unwrap();
     }
 }

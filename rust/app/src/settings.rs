@@ -56,7 +56,8 @@ pub struct Settings {
     /** A sound per event (`chat.finished`, `chat.question`, `chat.waiting`, ...), plus `volume`, `when`, `enabled`. */
     #[serde(default)]
     pub sounds: Value,
-    /** The designer agent: `add_dirs` (folders it may read besides the settings folder), `tools`, `permission_mode`. */
+    /** The designer: `add_dirs` (folders it may read besides the settings folder), `prompt`, and for Claude Code `tools`,
+    `permission_mode`. Which agent it runs on is bin/agent's to say (agent.rs). */
     #[serde(default)]
     pub designer: Value,
     /** The logo (art, colors, tile) drawn by `logo` nodes, the Dock, and the bundle icon; see SETTINGS.md, Logo. */
@@ -603,7 +604,7 @@ mod tests {
     something got lost: `cargo test -- --ignored classic_is_the_old_a_box` says what. */
     #[test]
     fn core_and_classic_are_together_what_they_were() {
-        const PINNED: u64 = 0x74366083706287c8;
+        const PINNED: u64 = 0xbbe1e2a1bf7c713f;
         let now = canonical(&classic()).bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
         assert_eq!(now, PINNED, "core + abox-classic changed. Meant to change a default? Set PINNED to {now:#x}. Only moved one? Something was lost.");
     }
@@ -635,6 +636,10 @@ mod tests {
         }
         let mut changes = vec![];
         differ(&old, &classic(), "", &mut changes);
+        // The connected agent (bin/agent) in place of `designer.claude`: its picker, the header's button, palette entries.
+        let meant = [".components.AgentPicker", ".components.DesignerPanel.children[0].children[0].children", ".components.DesignerPanel.children[0].children[1].children",
+            ".commands", ".designer.claude", ".designer.command", ".store.agent_command"];
+        changes.retain(|c| !meant.contains(&c.split(": ").next().unwrap()));
         assert_eq!(changes, Vec::<String>::new());
     }
 }

@@ -263,6 +263,18 @@
               "children": [
                 { "type": "icon", "props": { "name": "palette", "size": 15, "color": "@accent" } },
                 { "type": "text", "props": { "text": "Designer" }, "style": { "font_size": 13, "font_weight": "semibold" } },
+                {
+                  "if": ".connected_agent.designer",
+                  "id": "designer-agent",
+                  "type": "row",
+                  "tooltip": "The agent it runs on. Click to change or disconnect it",
+                  "style": { "height": 22, "padding": [0, 4, 0, 6], "gap": 3, "align": "center", "radius": 6, "min_width": 0, "font_size": 12, "color": "@text_muted", "cursor": "pointer", "background": "{{ if .state.agent_picker then \"@selection\" else \"transparent\" end }}", "hover": { "background": "@hover" } },
+                  "on": { "click": [{ "do": "state.toggle", "key": "agent_picker" }, "agent.find"] },
+                  "children": [
+                    { "type": "text", "props": { "text": "{{ .connected_agent.designer.name }}" }, "style": { "truncate": true } },
+                    { "type": "icon", "props": { "name": "chevron-down", "size": 12, "color": "@text_faint" } }
+                  ]
+                },
                 { "if": ".designer.working", "type": "spinner", "props": { "size": "xsmall", "color": "@age" } },
                 { "type": "spacer" },
                 { "type": "IconButton", "props": { "icon": "undo-2", "tooltip": "Undo the last change", "do": "settings.undo" } },
@@ -320,7 +332,9 @@
               "type": "column",
               "style": { "grow": 1, "min_height": 0, "background": "@card", "border": 1, "border_color": "@line", "radius": 13, "overflow": "hidden", "position": "relative" },
               "children": [
+                { "if": ".state.agent_picker or ((.connected_agent.designer | not) and (.connected_agent.known or .connected_agent.error != null))", "type": "AgentPicker", "id": "agent-picker" },
                 {
+                  "if": "(.state.agent_picker or ((.connected_agent.designer | not) and (.connected_agent.known or .connected_agent.error != null))) | not",
                   "id": "designer-transcript",
                   "type": "transcript",
                   "props": { "chat": "designer", "empty": "Say what this box should be and watch it happen: a list of what you're working on, a clock and your calendar, a button that runs a script…" },
@@ -366,6 +380,88 @@
           "type": "resize_handle",
           "props": { "state": "designer_width", "axis": "x", "invert": true, "min": 300, "max": 900 },
           "style": { "position": "absolute", "top": 0, "left": -3, "width": 6, "height": "full" }
+        }
+      ]
+    },
+
+    "AgentPicker": {
+      "about": "Connect an agent: the ones found on this machine, or any command. Nothing is connected until you pick one. The designer and the store use it (state.agent_picker opens it again to change it).",
+      "type": "scroll",
+      "style": { "grow": 1, "min_height": 0, "padding": 16, "gap": 12 },
+      "children": [
+        {
+          "type": "column", "style": { "gap": 4 },
+          "children": [
+            { "type": "text", "props": { "text": "{{ if .connected_agent.designer then \"Change the agent\" else \"Connect an agent\" end }}" }, "style": { "font_size": 15, "font_weight": "semibold" } },
+            {
+              "type": "text",
+              "props": { "text": "{{ if .connected_agent.designer then .connected_agent.designer.name + \" is connected.\" else \"The designer needs an agent to work with. Pick the one you use; nothing runs until you do.\" end }}{{ if .connected_agent.designer.slot_override then \" The store has a choice of its own.\" else \" The store uses the same one.\" end }}" },
+              "style": { "font_size": 12.5, "color": "@text_muted" }
+            }
+          ]
+        },
+        {
+          "for": ".connected_agent.found // []", "as": "a", "key": ".a.command | join(\" \")",
+          "id": "agent-{{ .a.command | join(\" \") }}",
+          "type": "row",
+          "tooltip": "{{ .a.command | join(\" \") }}",
+          "style": {
+            "padding": [10, 12], "gap": 10, "align": "center", "radius": 10, "border": 1, "cursor": "pointer",
+            "border_color": "{{ if .a.command == .connected_agent.designer.command then \"@accent\" else \"@line\" end }}",
+            "background": "@pill", "hover": { "background": "@pill_hover" }, "active": { "opacity": 0.75 },
+            "opacity": "{{ if .connected_agent.busy == \"connect\" then 0.5 else 1 end }}"
+          },
+          "on": { "click": { "do": "agent.connect", "command": "{{ .a.command }}", "slot": "{{ if .connected_agent.designer.slot_override then \"designer\" else null end }}" } },
+          "children": [
+            {
+              "type": "column", "style": { "grow": 1, "min_width": 0, "gap": 3 },
+              "children": [
+                {
+                  "type": "row", "style": { "gap": 6, "align": "center" },
+                  "children": [
+                    { "type": "text", "props": { "text": "{{ .a.name }}" }, "style": { "font_size": 13, "font_weight": "semibold" } },
+                    { "type": "text", "props": { "text": "{{ [.a.version, (if .a.signed_in == true then \"signed in\" elif .a.signed_in == false then \"not signed in\" else null end)] | map(select(. != null)) | join(\" · \") }}" }, "style": { "font_size": 12, "color": "@text_faint", "shrink": 0 } }
+                  ]
+                },
+                { "type": "text", "props": { "text": "{{ .a.command | join(\" \") }}" }, "style": { "font_size": 11.5, "color": "@text_faint", "font_family": "@font_mono", "truncate": true } },
+                { "if": ".a.limits", "type": "text", "props": { "text": "{{ .a.limits }}" }, "style": { "font_size": 12, "color": "@text_muted" } }
+              ]
+            },
+            { "type": "text", "props": { "text": "{{ if .a.command == .connected_agent.designer.command then \"Connected\" else \"Connect\" end }}" }, "style": { "font_size": 12.5, "shrink": 0, "color": "{{ if .a.command == .connected_agent.designer.command then \"@text_faint\" else \"@accent\" end }}" } }
+          ]
+        },
+        { "if": ".connected_agent.found == []", "id": "agent-none", "type": "text", "props": { "text": "Claude Code and Codex aren't on this machine, or not in a usual place. Install one and look again, or use another command." }, "style": { "font_size": 12.5, "color": "@text_muted" } },
+        {
+          "if": ".connected_agent.busy",
+          "type": "row", "style": { "gap": 8, "align": "center", "font_size": 12.5, "color": "@text_muted" },
+          "children": [
+            { "type": "spinner", "props": { "size": "xsmall", "color": "@accent" } },
+            { "type": "text", "props": { "text": "{{ if .connected_agent.busy == \"connect\" then \"Checking that it answers…\" elif .connected_agent.busy == \"find\" then \"Looking for agents…\" else \"Disconnecting…\" end }}" } }
+          ]
+        },
+        { "if": ".connected_agent.error", "id": "agent-error", "type": "text", "props": { "text": "{{ .connected_agent.error }}" }, "style": { "font_size": 12.5, "color": "@danger" } },
+        {
+          "if": ".state.agent_other",
+          "type": "column", "style": { "gap": 6 },
+          "children": [
+            {
+              "type": "row", "style": { "gap": 8, "align": "center" },
+              "children": [
+                { "id": "agent-command", "type": "input", "props": { "state": "agent_command", "placeholder": "my-agent --some-flag", "autofocus": true }, "style": { "grow": 1 }, "on": { "submit": { "do": "agent.connect", "command": "{{ .state.agent_command }}", "slot": "{{ if .connected_agent.designer.slot_override then \"designer\" else null end }}" } } },
+                { "type": "Pill", "id": "agent-command-connect", "props": { "text": "Connect", "do": { "do": "agent.connect", "command": "{{ .state.agent_command }}", "slot": "{{ if .connected_agent.designer.slot_override then \"designer\" else null end }}" } } }
+              ]
+            },
+            { "type": "text", "props": { "text": "It has to speak Claude Code's stream-json on stdin and stdout. a.box can't limit what your own command does: it runs with all your access." }, "style": { "font_size": 12, "color": "@text_muted" } }
+          ]
+        },
+        {
+          "type": "row", "style": { "gap": 8, "wrap": true },
+          "children": [
+            { "if": ".state.agent_other | not", "type": "Pill", "id": "agent-other", "props": { "text": "Another command…", "icon": "terminal", "do": { "do": "state.set", "key": "agent_other", "value": true } } },
+            { "type": "Pill", "id": "agent-look", "props": { "text": "Look again", "icon": "refresh-cw", "do": "agent.find" } },
+            { "if": ".connected_agent.designer", "type": "Pill", "id": "agent-disconnect", "props": { "text": "Disconnect", "icon": "unplug", "do": { "do": "agent.disconnect", "slot": "{{ if .connected_agent.designer.slot_override then \"designer\" else null end }}" } } },
+            { "if": ".connected_agent.designer", "type": "Pill", "id": "agent-done", "props": { "text": "Keep it", "do": { "do": "state.set", "key": "agent_picker", "value": false } } }
+          ]
         }
       ]
     },
@@ -465,21 +561,24 @@
   // it can't ask for permissions: add_dirs are the folders it may read besides this one (uploads hold
   // the images you paste or drop into it).
   "designer": {
-    // The designer's instructions (null: the built-in ones) and the claude it runs.
+    // The agent it runs on: null is the one you connected ("agent" in your settings file: {kind, name, command}, which
+    // the panel writes when you pick one). There is no default: until you pick one, it asks.
+    "command": null,
+    // Its instructions (null: the built-in ones).
     "prompt": null,
-    "claude": "~/.local/bin/claude",
     "add_dirs": ["~/.agent-box/uploads", "~/Desktop", "~/Downloads"],
+    // The rest is for Claude Code; Codex gets limits like these from its own sandbox. What it may use,
     "tools": ["Read", "Edit", "Write", "Glob", "Grep"],
     "permission_mode": "acceptEdits",
-    // Where its conversations are kept (null: Claude Code's folder for the settings folder; {slug} is
-    // that folder's name), more arguments for claude, and whether Claude Code's own hooks run for it.
+    // where its conversations are kept (null: Claude Code's folder for the settings folder; {slug} is
+    // that folder's name), more arguments for it, and whether its own hooks run here.
     "sessions_dir": null,
     "extra_args": [],
     "hooks": false
   },
 
-  // `settings.agent`'s one-shot run: {dir} the settings folder, {claude} designer.claude, $REQUEST the
-  // request (null: the built-in command).
+  // `settings.agent`'s one-shot run: {dir} the settings folder, {agent} the connected agent's command,
+  // $REQUEST the request (null: the built-in run, for any agent).
   "settings_agent": { "command": null },
 
   // The machines: what each is called, and its icon.
@@ -520,6 +619,9 @@
   "commands": [
     { "label": "Redesign the app (open the designer)", "do": { "do": "state.set", "key": "designer_open", "value": true } },
     { "label": "Undo the last design change", "do": "settings.undo" },
+    { "label": "Connect an agent…", "if": ".connected_agent.designer | not", "do": [{ "do": "state.set", "key": "designer_open", "value": true }, "agent.find"] },
+    { "label": "Change the agent ({{ .connected_agent.designer.name }})…", "if": ".connected_agent.designer", "do": [{ "do": "state.set", "key": "designer_open", "value": true }, { "do": "state.set", "key": "agent_picker", "value": true }, "agent.find"] },
+    { "label": "Disconnect the agent ({{ .connected_agent.designer.name }})", "if": ".connected_agent.designer", "do": { "do": "agent.disconnect", "slot": "{{ if .connected_agent.designer.slot_override then \"designer\" else null end }}" } },
     { "label": "Settings", "do": "settings.open" },
     { "label": "Settings reference", "do": "settings.docs" },
     { "label": "Reload settings", "do": "settings.reload" },
@@ -845,7 +947,8 @@
   // Only you can set these (a template may not): "test_internet": true lets the test copies a checkout runs in reach the
   // internet. "runner_repos": ["https://..."], in ~/.abox-runner/settings/settings.jsonc on a remote runner, names the
   // private repos it may read with your git login; any order that names one can then read it.
-  "store": { "orders": true },
+  // "agent_command": the agent its orders run on; null is the one you connected.
+  "store": { "orders": true, "agent_command": null },
 
   // Each machine's daemon and scripts (sent to it on connect and when settings change; kept in
   // ~/.agent-box/config.json there for bin/chat and sync-worker).

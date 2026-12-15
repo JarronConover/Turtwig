@@ -817,7 +817,8 @@ impl Workspace {
                 line_style.insert(k, v);
             }
         }
-        let hover = if expandable { line_style.get("hover").and_then(Value::as_object).cloned().unwrap_or_default() } else { line_style.remove("hover"); Map::new() };
+        // Set below, on a line that opens: an element takes one hover style, and a debug build stops on a second.
+        let hover = line_style.remove("hover").and_then(|h| h.as_object().cloned()).unwrap_or_default();
         let fg = line_style.get("color").and_then(|v| style::color(v, theme));
         let look = LineLook::of(&self.settings.chat);
         let icon_el = Icon::empty().path(format!("icons/{icon}.svg")).size(px(look.icon_size)).when_some(fg, |i, c| i.text_color(c));
