@@ -1163,6 +1163,19 @@ class MacSandboxTests(BoxCase):
         out = self.sh(f"echo ok > '{self.target}/a' && echo ok > \"$TMPDIR/b\" && echo ok > /dev/null && cat '{self.target}/a' \"$TMPDIR/b\"")
         self.assertEqual(out, "ok\nok")
 
+    def test_an_order_writes_only_its_own_build_folder(self):
+        """review 4 R4"""
+        mine, other = (sc.Run(self.box, self.order(id=n + ORDER_ID[1:]), report=False) for n in "12")
+        for run in (mine, other):
+            sc.clean_build_folders(run)
+            run.save("status.json", {"status": "verifying", "pid": os.getpid()})
+        target, theirs = sc.target_dir(mine), sc.target_dir(other)
+        self.assertTrue(theirs.is_dir())
+        sh = lambda script: sc.sh(sc.jailed(mine, ["/bin/bash", "-c", script]), cwd="/", env=sc.build_env(mine, target), timeout=60)[1]  # noqa: E731
+        self.assertEqual(sh(f"echo ok > '{target}/a' && cat '{target}/a'"), "ok")
+        for f in (theirs / "a", target.parents[1] / "run", sc.builds_dir() / "x"):
+            self.assertIn("Operation not permitted", sh(f"echo EVIL >> '{f}'"), f)
+
     def test_it_reaches_no_network_or_socket(self):
         port = self.store.server.server_address[1]
         tcp = f"(exec 3<>/dev/tcp/127.0.0.1/{port}) 2>/dev/null && echo REACHED || echo none"
