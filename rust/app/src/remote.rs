@@ -324,8 +324,8 @@ fn session(
             Ok(n) => {
                 count_traffic(&spec.ssh_host, &line, n);
                 let msg = serde_json::from_str::<ServerMessage>(&line);
-                if let Ok(ServerMessage::Event(Event::HostExecRequest { req_id, .. })) = &msg {
-                    // From this thread, not the UI's: the daemon tries another app when this one doesn't ack.
+                if let Ok(ServerMessage::Event(Event::HostExecOffer { req_id })) = &msg {
+                    // From this thread, not the UI's: the daemon asks another app when this one is slow to answer.
                     let _ = acks.send(encode(&Request { id: 0, call: Call::HostExecAck { req_id: req_id.clone() } }));
                 }
                 match msg {

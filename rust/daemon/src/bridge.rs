@@ -13,10 +13,10 @@ pub enum Msg {
 
 /** One app connection that may relay. Times are unix seconds, 0 for never. */
 pub struct Candidate {
-    /** Sends `HostExecAck` as soon as a request arrives (`Configure { host_exec: 1 }`). */
+    /** Answers `HostExecOffer` with `HostExecAck` (`Configure { host_exec: 1 }`). */
     pub acks: bool,
     pub ok_at: u64,
-    /** Last time it took a request and never answered; its next answer clears it. */
+    /** Last time it didn't answer an offer or a request; its next answer clears it. */
     pub struck_at: u64,
 }
 

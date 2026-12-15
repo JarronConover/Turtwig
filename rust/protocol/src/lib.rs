@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
-/** `Configure.host_exec` from an app that sends `Call::HostExecAck`. */
+/** `Configure.host_exec` from an app that answers `Event::HostExecOffer` with `Call::HostExecAck`. */
 pub const HOST_EXEC_ACKS: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,7 +103,7 @@ pub enum Call {
         #[serde(default)]
         env: Option<HashMap<String, String>>,
     },
-    /** An app got `Event::HostExecRequest` `req_id` and is running it; the reply follows. */
+    /** An app can take the offered `req_id` (`Event::HostExecOffer`); the daemon then sends it the request. */
     HostExecAck { req_id: String },
     /** Reply from `a.box.app` carrying the completed result of an `Event::HostExecRequest`. */
     HostExecReply {
@@ -142,7 +142,7 @@ pub enum Call {
         own: Option<Value>,
         #[serde(default)]
         app: Option<String>,
-        /** `HOST_EXEC_ACKS` from an app that acks each `Event::HostExecRequest` on arrival; 0 from older apps. */
+        /** `HOST_EXEC_ACKS` from an app that answers `Event::HostExecOffer`; 0 from older apps. */
         #[serde(default)]
         host_exec: u32,
     },
@@ -444,6 +444,9 @@ pub enum Event {
     TermExit { term_id: u64 },
     /** An action an agent on this machine asked the app to run (its settings folder's run.json). */
     AppAction { action: Value },
+    /** Asks an app whether it can take request `req_id`, before the command itself goes to one app only. Sent
+    only to apps that answer it (`Configure.host_exec`). */
+    HostExecOffer { req_id: String },
     /** Cross-host command execution request relayed through the connected `a.box` app. */
     HostExecRequest {
         req_id: String,
