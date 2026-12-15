@@ -19,6 +19,8 @@ from pathlib import Path
 from unittest import mock
 
 BIN_DIR = Path(__file__).resolve().parent.parent
+for k in ("NAME", "EMAIL"):  # a chat's own, which would author every commit made here
+    os.environ.pop(f"GIT_AUTHOR_{k}", None), os.environ.pop(f"GIT_COMMITTER_{k}", None)
 ORDER_ID = "0f6c1d2e-3a4b-4c5d-8e9f-0a1b2c3d4e5f"
 MEDIA_ID = "11111111-2222-4333-8444-555555555555"
 BUNDLE_ID = "22222222-3333-4444-8555-666666666666"

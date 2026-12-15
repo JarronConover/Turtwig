@@ -20,8 +20,10 @@ import test_store_checkout as base  # noqa: E402
 
 sc, git, ORDER_ID, BUNDLE_ID, MEDIA_ID = base.sc, base.git, base.ORDER_ID, base.BUNDLE_ID, base.MEDIA_ID
 core = sc.store_core
+import abxcfg  # noqa: E402
 CONTRIBUTION = "33333333-4444-4555-8666-777777777777"
 JOB = "44444444-5555-4666-8777-888888888888"
+OLDER = "55555555-6666-4777-8888-999999999999"
 MR = "https://gitlab.com/redo/redoapp/internal/ade/core/-/merge_requests/7"
 
 # bin/core as interfaces.md sections 3 and 4 describe it, doing the git half for real. fake-core.json beside the repo says what
@@ -108,6 +110,8 @@ if sys.argv[1] == "auth":
     sys.exit(say.get("auth", 0))
 if say.get("error"):
     print(say["error"], file=sys.stderr); sys.exit(1)
+if sys.argv[-1].rpartition("/")[2] == "7" and say.get("has") is not None:
+    print(json.dumps(say["has"])); sys.exit(0)
 print(json.dumps({"web_url": say.get("url", "%s")} if body else say.get("open", [])))
 ''' % MR
 
@@ -209,10 +213,9 @@ class FactTests(CoreCase):
     def test_only_what_it_can_do(self):
         every = {"runner:core-update", "runner:core-check", "runner:core-mr", "runner:pieces:include-paths"}
         self.assertEqual(self.core_caps(), every)
-        with mock.patch.dict(os.environ, {"ABOX_RUNNER_CAPS": "cargo_check"}):  # it can't build a.box
-            self.assertEqual(self.core_caps(), every - {"runner:core-update", "runner:core-check"})
-        with mock.patch.dict(os.environ, {"ABOX_RUNNER_CAPS": "build_abox"}):  # nor open it
-            self.assertEqual(self.core_caps(), every - {"runner:core-check"})
+        for less in ("cargo_check", "build_abox"):  # it can't build a.box, or not see it open: the store refuses an update's result from there
+            with mock.patch.dict(os.environ, {"ABOX_RUNNER_CAPS": less}):
+                self.assertEqual(self.core_caps(), every - {"runner:core-update", "runner:core-check"})
         (self.bin / "fake-glab.json").write_text('{"auth": 1}')
         (self.box.runs / "core-glab.json").unlink()
         self.assertEqual(self.core_caps(), every - {"runner:core-mr"})
@@ -323,6 +326,13 @@ class UpdateTests(OrderCase):
         self.refused(self.core_order(self.mine), "is not on a.box core's main")  # nor one only this box has
         self.refused(self.core_order("f" * 40), "is not on a.box core's main")
         self.assertEqual([c for c in self.core_calls() if c[0] == "update"], [])
+
+    def test_a_core_you_undid_here_does_not_come_back_by_itself(self):
+        self.say(status={"coreSha": self.core0, "held": self.new})
+        self.refused({**self.core_order(), "deterministicReport": {"automatic": True}}, "You undid this a.box core on this box")
+        self.assertEqual(self.main(), self.mine)
+        self.go()  # asked for, it goes in
+        self.assertNotEqual(self.main(), self.mine)
 
     def test_nothing_is_fetched_from_the_orders_url(self):
         elsewhere = self.tmp / "elsewhere"
@@ -483,10 +493,12 @@ class MoveTests(OrderCase):
 
     def test_what_went_where_is_bounded(self):
         rows = [{"what": "x" * 900, "to": "core", "ref": {"contributionId": CONTRIBUTION}, "note": "n" * 900}, {"what": "y", "to": "elsewhere"}, "z",
-                {"what": "w", "to": "template", "ref": {"itemType": "feature", "slug": "../x"}}] + [{"what": "a", "to": "kept"}] * 300
+                {"what": "w", "to": "template", "ref": {"itemType": "feature", "slug": "../x"}},
+                {"what": "d", "to": "template", "ref": {"draftId": OLDER, "slug": "x"}}] + [{"what": "a", "to": "kept"}] * 300
         out = core.moved_report(rows)
         self.assertEqual((len(out), len(out[0]["what"]), len(out[0]["note"]), out[0]["ref"]), (200, 200, 400, {"contributionId": CONTRIBUTION}))
         self.assertEqual(out[1], {"what": "w", "to": "template"})
+        self.assertEqual(out[2], {"what": "d", "to": "template", "ref": {"draftId": OLDER}})
 
 
 class ContributeTests(CoreCase):
@@ -513,6 +525,12 @@ class ContributeTests(CoreCase):
             except SystemExit as e:
                 code = e.code
         return code, out.getvalue(), err.getvalue()
+
+    def test_a_file_a_reviewer_could_not_see_is_refused(self):
+        self.commit({f"rust/app/{'d' * 200}/{'f' * 200}.rs": "x\n"})
+        code, _, err = self.send()
+        self.assertEqual((code, self.body("contribute_core")), (1, []))
+        self.assertIn("a file name in it can't be shown", err)
 
     def files_in_bundle(self):
         """Every path any commit of the sent bundle changes."""
@@ -678,10 +696,64 @@ class MergeRequestTests(JobCase):
     def test_trying_again_finds_the_one_that_is_open(self):
         job = self.contribution()
         self.do(job)
-        (self.bin / "fake-glab.json").write_text(json.dumps({"open": [{"web_url": MR, "source_branch": "store/33333333", "target_branch": "main"}]}))
+        (self.bin / "fake-glab.json").write_text(json.dumps({"open": [{"web_url": MR, "source_branch": "store/33333333", "target_branch": "main",
+                                                                          "description": f"Words\n\nCore-Contribution: {CONTRIBUTION}"}]}))
         n = len([c for c in self.glab_calls() if c["body"]])
         self.assertEqual(self.do(job)["mrUrl"], MR)
         self.assertEqual(len([c for c in self.glab_calls() if c["body"]]), n)
+
+    def test_every_commit_names_the_contribution(self):
+        """GitLab may put the commits on main without the merge request's own words, and any of them can be the one that is looked at."""
+        first = self.contribution({"rust/app/a.rs": "// a\n"}, "One\n\nWhy: because")["contribution"]["head"]
+        job = self.contribution({"rust/app/b.rs": "// b\n"}, "Two", onto=first)
+        job["contribution"]["commitShas"] = [first, job["contribution"]["head"]]
+        got = self.do(job)
+        self.assertIsNone(got.get("error"))
+        rows = git(self.remote, "log", "--reverse", "--format=%an%x01%B%x00", f"{self.core0}..{got['head']}").split("\0")[:2]
+        self.assertEqual([r.strip().splitlines()[0] for r in rows], ["Up\1One", "Up\1Two"])
+        self.assertEqual([r.strip().splitlines()[-1] for r in rows], [f"Core-Contribution: {CONTRIBUTION}"] * 2)
+        self.assertIn("Why: because", rows[0])
+
+    def has(self, **over):
+        mr = {"web_url": MR, "state": "opened", "source_branch": "store/55555555", "target_branch": "main", "source_project_id": 9, "target_project_id": 9,
+              "description": f"Older words\n\nCore-Contribution: {OLDER}", **over}
+        (self.bin / "fake-glab.json").write_text(json.dumps({"has": mr}))
+        return mr
+
+    def test_a_change_that_has_a_merge_request_goes_to_its_branch(self):
+        theirs = self.core_commit("rust/app/old.rs", message=f"As it was\n\nCore-Contribution: {OLDER}", push=False)
+        git(self.up, "push", "-q", "origin", f"{theirs}:refs/heads/store/55555555")
+        self.has()
+        job = self.contribution()
+        job["contribution"]["mrUrl"] = MR
+        got = self.do(job)
+        self.assertEqual((got.get("error"), got["mrUrl"]), (None, MR))
+        self.assertEqual(self.refs(), ["refs/heads/main", "refs/heads/store/55555555"])
+        self.assertEqual(git(self.remote, "rev-parse", "store/55555555"), got["head"])
+        calls = self.glab_calls()
+        self.assertFalse([c for c in calls if "POST" in c["args"]])
+        put = next(c for c in calls if "PUT" in c["args"])  # its last line has to name this contribution now
+        self.assertTrue([a for a in put["args"] if a.endswith("/merge_requests/7")])
+        self.assertEqual((put["body"]["title"], put["body"]["description"].splitlines()[-1]), ("Faster diffs", f"Core-Contribution: {CONTRIBUTION}"))
+
+    def test_no_other_merge_request_gets_a_push(self):
+        job = self.contribution()
+        job["contribution"]["mrUrl"] = MR
+        git(self.up, "push", "-q", "origin", f"{self.core0}:refs/heads/store/55555555", f"{self.core0}:refs/heads/someones")
+        before = git(self.remote, "for-each-ref")
+        for what, mr, saying in (("someone's own branch", {"source_branch": "someones"}, "isn't one a box opened"), ("main", {"source_branch": "main"}, "isn't one a box opened"),
+                                 ("a branch that only starts like one", {"source_branch": "store/55555555/x"}, "isn't one a box opened"),
+                                 ("a fork", {"source_project_id": 8}, "isn't one a box opened"), ("another target", {"target_branch": "release"}, "isn't one a box opened"),
+                                 ("a merged one", {"state": "merged"}, "is merged"), ("a closed one", {"state": "closed"}, "is closed"),
+                                 ("another number", {"web_url": MR + "1"}, "doesn't know"), ("a branch no box made", {}, "isn't this contribution's"),
+                                 ("a branch that is gone", {"source_branch": "store/66666666"}, "is gone")):
+            with self.subTest(what):
+                self.has(**mr)
+                self.assertIn(saying, self.do(job)["error"])
+                self.assertEqual(git(self.remote, "for-each-ref"), before)
+        for bad in ("https://evil.example/x/-/merge_requests/7", MR + "/../8", 7):
+            with self.subTest(bad):
+                self.assertIn("This box refuses it", self.do({**job, "contribution": {**job["contribution"], "mrUrl": bad}})["error"])
 
     def test_the_bundle_has_to_be_the_one_that_was_reviewed(self):
         job = self.contribution()
@@ -769,6 +841,38 @@ class MergeRequestTests(JobCase):
         self.assertFalse((self.tmp / "ran").exists())
 
 
+class RefusedReportTests(JobCase):
+    """The store may refuse a job's report: its owner lost the permission after the box took it."""
+
+    def test_nothing_is_sent_or_pushed_again(self):
+        self.store.answers["report_core_job"] = (403, {"error": "You may not approve core changes any more"})
+        self.box.runs.mkdir(parents=True, exist_ok=True)
+        sc.write_json(self.box.runs / "core-status.json", {"at": time.time(), "maintainer": True})
+        f, err, out = self.tmp / "job.json", io.StringIO(), io.StringIO()
+        f.write_text(json.dumps(self.contribution()))
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), mock.patch.object(core, "push_branch", side_effect=core.push_branch) as push:
+            code = core.cmd_core_job(self.box, sc.Store(self.box), mock.Mock(file=str(f)))
+        self.assertEqual((code, push.call_count, len(self.body("report_core_job"))), (1, 1, 1))
+        self.assertIn("You may not approve core changes any more", err.getvalue())
+        self.assertIn("The branch stays in core's repo", err.getvalue())
+        kept = json.loads((self.box.runs / f"core-job-{JOB[:8]}/result.json").read_text())
+        self.assertEqual((kept["mrUrl"], kept["notTaken"]), (MR, "You may not approve core changes any more"))
+        self.assertFalse((self.box.runs / "core-status.json").exists())
+
+    def test_a_store_that_is_away_is_asked_again(self):
+        answers = [(502, {"error": "bad gateway"}), {"ok": True}]
+        self.store.answers["report_core_job"] = lambda b: answers.pop(0)
+        with mock.patch.object(core.time, "sleep"), contextlib.redirect_stderr(io.StringIO()):
+            self.assertTrue(core.report_job(self.box, sc.Store(self.box), {"id": JOB}, {"error": "x"}))
+        self.assertEqual(len(self.body("report_core_job")), 2)
+
+    def test_a_bundle_it_may_not_have_any_more_pushes_nothing(self):
+        job = self.contribution()
+        self.store.files.clear()
+        self.do(job)
+        self.assertEqual(self.refs(), ["refs/heads/main"])
+
+
 class PollTests(JobCase):
     def setUp(self):
         super().setUp()
@@ -828,6 +932,40 @@ class PollTests(JobCase):
         self.poll()
         self.assertEqual(len(self.body("report_core_main")), 2)
 
+    def test_the_check_of_a_core_that_just_landed_is_taken_at_once(self):
+        """The store sends no core out without it, and nobody is there to ask for it."""
+        def job(_):
+            main = self.body("report_core_main")
+            return {"job": {"id": JOB, "kind": "check", "contribution": None, "core": {"baseSha": self.core0, "headSha": main[-1]["sha"]}} if main else None}
+        self.store.answers["next_core_job"] = job
+        new = self.core_commit("a.md")
+        r, spawn = self.poll()
+        self.assertEqual((r["started"], r["kind"]), ("core-job", "check"))
+        self.assertEqual(json.loads(Path(spawn.call_args[0][0][-1]).read_text())["core"], {"baseSha": self.core0, "headSha": new})
+
+    def test_the_live_link_looks_by_itself_too(self):
+        """With the link up a.box doesn't poll, and no event says that core moved or that this box can do more now."""
+        self.box.runs.mkdir(parents=True, exist_ok=True)
+        at, stream, asked, real = [0], [], [], time.time
+
+        def reader(url, token, q, gen):
+            stream[:] = [q, gen]
+            q.put((gen, "event", ("hello", "{}")))
+            return mock.Mock()
+
+        def work(box, store, facts=True):
+            asked.append(facts)
+            at[0] += 301
+            stream[0].put((stream[1], "ping", None))
+            if len(asked) == 2:
+                (self.settings / "store.json").unlink()
+            return {"started": None}
+        with mock.patch.object(sc, "LinkReader", side_effect=reader), mock.patch.object(sc.signal, "signal"), mock.patch.object(sc.signal, "pthread_sigmask"), \
+                mock.patch.object(sc, "next_work", side_effect=work), mock.patch.object(sc, "report_box"), mock.patch.object(time, "time", lambda: real() + at[0]), \
+                mock.patch("sys.stdout"):
+            sc.cmd_listen(self.box, mock.Mock(no_keepalive=True))
+        self.assertEqual(asked, [False, True])  # an event claims at once; a sweep sends what changed here first
+
     def test_no_one_elses_does(self):
         self.store.answers["core_status"] = {"maintainer": False}
         self.poll()
@@ -859,12 +997,12 @@ class CheckTests(JobCase):
     def check(self, job, build=lambda side: (True, ""), head=None, base_=None, off=False):
         looks = {"base": {"opened": True, "why": "", "capabilities": ["theme:light"], "problems": ["old one"], "shot": None, **(base_ or {})},
                  "head": {"opened": True, "why": "", "capabilities": ["theme:light", "diff:fast"], "problems": ["old one"], "shot": None, **(head or {})}}
-        self.trees = {}
+        self.trees, self.built = {}, []
 
         def look(side):
             self.trees[side.dir.name.rpartition("-")[2]] = git(side.worktree, "rev-parse", "HEAD")
             return looks[side.dir.name.rpartition("-")[2]]
-        with mock.patch.object(sc, "build", side_effect=build), mock.patch.object(core, "look_at", side_effect=look), \
+        with mock.patch.object(sc, "build", side_effect=lambda side: self.built.append(side.dir.name) or build(side)), mock.patch.object(core, "look_at", side_effect=look), \
                 mock.patch.object(sc, "watch_display", return_value=lambda: off), mock.patch.object(sc, "clean_build_folders"):
             return self.do({**job, "kind": "check"})
 
@@ -888,6 +1026,18 @@ class CheckTests(JobCase):
         self.assertEqual((got["base"], got["head"], got["status"]), (self.core0, new, "passed"))
         got = self.check({"id": JOB, "contribution": None, "core": {"baseSha": self.core0, "headSha": "f" * 40}, "bundle": None})
         self.assertIn("isn't on a.box core's main", got["error"])
+
+    def test_the_first_core_is_its_own_base(self):
+        job = {"id": JOB, "contribution": None, "core": {"baseSha": self.core0, "headSha": self.core0}, "bundle": None}
+        got = self.check(job, head={"problems": []})["check"]
+        self.assertEqual((got["base"], got["head"], got["status"], self.built), (self.core0, self.core0, "passed", ["core-check-head"]))
+        self.assertEqual(got["capabilities"]["base"], got["capabilities"]["head"])
+        got = self.check(job)["check"]  # no older build to blame a problem on
+        self.assertEqual((got["status"], got["checks"][0]["note"]), ("failed", "old one"))
+
+    def test_a_pass_has_both_checks_and_what_it_can_do(self):
+        got = self.check(self.contribution(), head={"capabilities": []})["check"]
+        self.assertEqual((got["status"], [c["passed"] for c in got["checks"]]), ("failed", [True, False]))
 
     def test_what_fails_it(self):
         job = self.contribution()
@@ -1050,6 +1200,198 @@ class AgentTests(CoreCase):
                 sc.check_piece({"kind": "settings_merge", "value": v})
 
 
+STICKY = {"itemType": "feature", "slug": "sticky", "title": "Sticky prompt", "revision": "r1", "install": {
+    "pieces": [{"kind": "settings_merge", "value": {"transcripts": {"sticky": True}}}],
+    "behaviorChecks": [{"id": "pins", "title": "Pins", "expect": "The bar pins the prompt", "screenshot": False}]}}
+
+
+class TemplateTests(JobCase):
+    """Templates tried again on a new core. The agent's pass over the checks (verify_loop) and the build are made up."""
+
+    def setUp(self):
+        super().setUp()
+        self.binary = self.tmp / "agent-box-built"
+        self.binary.write_text("the new build")
+        self.seen = []
+
+    def ran(self, templates, verify=None, agent={"kind": "claude", "name": "Claude Code", "command": ["/bin/true"]}):
+        def loop(box, run, plan, args):
+            self.seen.append((plan["items"][0]["slug"], sc.build_binary(run).read_text(), git(run.worktree, "rev-parse", "HEAD"), run.check_only,
+                              sc.core_check(run), [p["kind"] for p in sc.load_pieces(run)]))
+            return (verify or (lambda run: ([{"id": "pins", "passed": True}], [], [])))(run)
+        with mock.patch.object(sc, "verify_loop", side_effect=loop), mock.patch.object(sc, "connected_agent", return_value=agent), mock.patch("sys.stdout"):
+            return sc.store_templates.run_all(self.box, sc.store_templates.sent(templates), self.core0, self.binary)
+
+    def fails(self, *results):
+        def verify(run):
+            raise sc.ChecksFailed(list(results), ["why"])
+        return verify
+
+    def test_one_runs_on_the_new_build_and_leaves_nothing(self):
+        got = self.ran([STICKY])
+        self.assertEqual([(t["slug"], t["revision"], t["status"], t["failedCheckIds"]) for t in got], [("sticky", "r1", "passed", [])])
+        self.assertEqual(self.seen, [("sticky", "the new build", self.core0, True, True, ["settings_merge"])])
+        self.assertEqual(git(self.repo, "worktree", "list").count("\n"), 0)
+        self.assertEqual(git(self.repo, "branch", "--list", "store/*"), "")
+        self.assertIsNone(sc.busy(self.box))
+        self.assertEqual(json.loads((self.box.runs / "c0de0000/status.json").read_text())["partOf"], "core")  # the app shows no run of its own
+        self.assertEqual((self.ran([STICKY])[0]["status"], len(self.seen)), ("passed", 1))  # on the same code it isn't paid for twice
+        self.ran([{**STICKY, "install": {**STICKY["install"], "behaviorChecks": [{"id": "pins", "expect": "Something else"}]}}])
+        self.assertEqual(len(self.seen), 2)
+
+    def test_only_a_check_that_was_done_fails_it(self):
+        got = self.ran([STICKY], self.fails({"id": "pins", "passed": False, "note": "no bar"}, {"id": "more", "passed": False, "undone": True, "note": "?"}))[0]
+        self.assertEqual((got["status"], got["failedCheckIds"], got["note"]), ("failed", ["pins"], "pins: no bar"))
+        got = self.ran([STICKY], self.fails({"id": "pins", "passed": False, "undone": True, "note": "not checked"}))[0]
+        self.assertEqual((got["status"], got["failedCheckIds"]), ("not_run", []))
+        got = self.ran([STICKY], lambda run: run.unchecked("The Mac's display was off"))[0]
+        self.assertEqual((got["status"], "display was off" in got["note"]), ("not_run", True))
+        self.assertEqual(len(self.seen), 3)  # and none of that is kept as a pass
+
+    def test_what_is_not_run_says_why(self):
+        code = {**STICKY, "slug": "code", "install": {**STICKY["install"], "pieces": [{"kind": "commits", "repoUrl": "https://gitlab.com/x/y.git", "commitShas": ["a" * 40]}]}}
+        bad = {**STICKY, "slug": "bad", "install": {**STICKY["install"], "pieces": [{"kind": "settings_merge", "value": {"layers": ["x"]}}]}}
+        bare = {**STICKY, "slug": "bare", "install": {}}
+        got = {t["slug"]: t for t in self.ran([code, bad, bare, STICKY], agent=None)}
+        self.assertEqual({t["status"] for t in got.values()}, {"not_run"})
+        self.assertIn("a build of its own", got["code"]["note"])
+        self.assertIn("This box refuses part of it", got["bad"]["note"])
+        self.assertEqual(got["sticky"]["note"], "Connect an agent")
+        self.assertEqual(self.seen, [])
+
+    def test_a_list_it_cannot_read_is_refused(self):
+        for t in ("x", [{**STICKY, "slug": "../x"}], [{**STICKY, "itemType": "fork"}], [{**STICKY, "revision": ""}], [None], [STICKY] * 51):
+            with self.assertRaises(sc.Refused):
+                sc.store_templates.sent(t)
+
+    def test_what_a_stopped_run_left_is_cleared(self):
+        run = sc.Run(self.box, {"id": "c0de0003", "items": [], "localOnly": True, "partOf": "core"})
+        sc.make_worktree(run, [], base=self.core0)
+        with mock.patch.object(sc, "stop_instance") as stop:
+            sc.store_templates.clear(self.box)
+        self.assertEqual((stop.call_count, run.worktree.exists(), git(self.repo, "branch", "--list", "store/*")), (1, False, ""))
+
+
+class TemplatesAfterUpdateTests(OrderCase):
+    """A core update tries what is in the box again before it goes in."""
+
+    def setUp(self):
+        super().setUp()
+        d = self.box.runs / "aaaaaaaa"
+        d.mkdir(parents=True)
+        item = {**STICKY, "install": {**STICKY["install"], "revision": "r1"}}
+        sc.write_json(d / "order.json", {"id": "aaaaaaaa-0000-4000-8000-000000000000", "kind": "install", "items": [item]})
+        sc.write_json(d / "status.json", {"status": "adopted", "items": [item]})
+        sc.write_json(d / "undo.json", {"adoptedAt": "2026-01-01T00:00:00+00:00"})
+
+    def update(self, status, note=None, automatic=False, built=True):
+        def ready(box, *cmd, **kw):
+            r = real(box, *cmd, **kw)
+            if "--no-adopt" in cmd and built:  # as bin/core leaves it: the merged checkout, and its build
+                side = sc.StackRun(box, sc.stack_worktree(box))
+                side.short, side.dir = "core-update", box.runs / "core-update"
+                git(side.worktree, "checkout", "-q", "--detach", r["newMainSha"])
+                f = sc.target_dir(side) / "release/agent-box"
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text("built")
+            return r
+        real, order = core.core, self.core_order()
+        if automatic:
+            order["deterministicReport"] = {"automatic": True}
+        results = [{**{k: STICKY[k] for k in ("itemType", "slug", "title", "revision")}, "status": status, "failedCheckIds": [], "note": note}]
+        with mock.patch.object(core, "core", side_effect=ready), mock.patch.object(sc.store_templates, "run_all", return_value=results) as run_all:
+            try:
+                run = self.go(order)
+            except SystemExit:
+                run = sc.Run(self.box, order, sc.Store(self.box))
+        return run, run_all
+
+    def said(self):
+        result = [c["body"] for c in self.store.calls if c["path"] == "/api/runner/result"][-1]
+        return result["outcome"], next((c["note"] for c in (result.get("result") or {"verified": {"checks": []}})["verified"]["checks"] if c["id"] == "core-capabilities"), None)
+
+    def test_they_are_tried_before_it_goes_in(self):
+        run, run_all = self.update("passed")
+        box, have, sha, binary = run_all.call_args.args[:4]
+        self.assertEqual([(t["slug"], t["pieces"], [c["id"] for c in t["checks"]]) for t in have], [("sticky", [], ["pins"])])  # its pieces are in the box already
+        self.assertEqual((sha, binary.read_text()), (run.report["coreReady"], "built"))
+        outcome, note = self.said()
+        self.assertEqual(outcome, "ready")
+        self.assertIn("The checks of 1 installed template passed on it", note)
+
+    def test_one_that_breaks_stops_only_an_update_nobody_asked_for(self):
+        self.update("failed", "pins: no bar", automatic=True)
+        self.assertEqual((self.main(), self.said()[0]), (self.mine, "failed"))
+        self.assertIn("No longer working: Sticky prompt (pins: no bar)", self.store.calls[-1]["body"].get("report", {}).get("message") or
+                      next(c["body"]["report"]["message"] for c in reversed(self.store.calls) if c["path"] == "/api/runner/result"))
+        self.update("failed", "pins: no bar")
+        self.assertNotEqual(self.main(), self.mine)
+        self.assertIn("No longer working: Sticky prompt", self.said()[1])
+
+    def test_not_run_is_said(self):
+        self.update("not_run", "Connect an agent")
+        self.assertIn("Not run again: Sticky prompt (Connect an agent)", self.said()[1])
+
+    def test_without_a_build_to_open_it_says_so(self):
+        _, run_all = self.update("passed", built=False)
+        run_all.assert_not_called()
+        self.assertIn("were not run again", self.said()[1])
+
+
+class TestCopyTests(base.BoxCase):
+    """The settings a test instance starts with, on this checkout's real defaults and layers: no real agent may run from them."""
+    MINE = '{\n  "agent": { "kind": "claude", "name": "Claude Code", "command": ["claude", "--acp"] },\n  "designer": { "command": ["codex"] },\n' \
+           '  "store": { "agent_command": ["agy"] },\n  "daemon": { "agents": { "mine": { "bin": "mine" } } }\n}\n'
+
+    def setUp(self):
+        super().setUp()
+        root = base.BIN_DIR.parent
+        shutil.copy(root / "rust/app/core-settings.jsonc", self.repo / "rust/app/core-settings.jsonc")
+        shutil.copytree(root / "packages", self.repo / "packages", dirs_exist_ok=True)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "core and its layers")
+
+    def copy(self, **files):
+        for name in ("settings.jsonc", "box.json"):
+            (self.settings / name).unlink(missing_ok=True)
+        for name, text in files.items():
+            (self.settings / name.replace("_", ".")).write_text(text)
+        run = sc.Run(self.box, self.order(), report=False)
+        with mock.patch("sys.stdout"):
+            sc.prep_test_settings(run, run.test_dir, with_pieces=False)
+        return run, abxcfg.box_layers(run.test_dir), sc.jsonc_load((run.test_dir / "settings.jsonc").read_text())
+
+    def all_stubbed(self, agents):
+        self.assertEqual({a["bin"] for a in agents.values()}, {str(base.BIN_DIR / "store-checkout-stub-agent")})
+        for a in agents.values():
+            self.assertEqual((a["trust"], a["hooks_file"], a["hooks_installer"], a["skip_permissions_args"]), (None, None, None, []))
+
+    def test_every_agent_of_a_classic_box_is_a_stub(self):
+        run, layers, got = self.copy(settings_jsonc=self.MINE)
+        self.assertEqual(layers, ["abox-classic"])
+        known = abxcfg.app_defaults(self.repo, layers)["daemon"]["agents"]
+        self.assertLessEqual({"claude", "codex", "agy"}, set(known))
+        self.assertEqual(set(got["daemon"]["agents"]), {*known, "mine"})
+        self.all_stubbed(got["daemon"]["agents"])
+        self.all_stubbed(sc.stub_agents(run, run.test_dir))  # what the daemon gets in AGENT_BOX_OPTIONS
+        self.assertEqual((got["agent"], got["designer"]["command"], got["store"]["agent_command"]), (None, None, None))
+
+    def test_a_new_box_stays_one_and_its_layers_agents_are_stubs_too(self):
+        _, layers, got = self.copy(box_json='{"version": 1, "existing": false}')
+        self.assertEqual(layers, [])
+        self.assertLessEqual({"claude", "codex", "agy"}, set(got["daemon"]["agents"]))  # the layer can be turned on in the copy
+        self.all_stubbed(got["daemon"]["agents"])
+        _, layers, _ = self.copy(box_json='{"version": 1, "existing": false}', settings_jsonc='{ "state": { "sidebar_open": true } }')
+        self.assertEqual(layers, [])  # the copy of a new box that has a settings file by now
+        self.assertEqual(self.copy()[1], [])  # nor does the copy's own settings file make it an old one
+
+    def test_the_rail_is_there_only_with_its_layer(self):
+        (self.settings / "settings.jsonc").write_text('{ "layers": [] }')
+        self.assertNotIn("quest_rail.rs", sc.box_facts(self.box)["scripts"])
+        (self.settings / "settings.jsonc").write_text('{ "layers": ["abox-classic"] }')
+        self.assertIn("quest_rail.rs", sc.box_facts(self.box)["scripts"])
+
+
 @unittest.skipUnless((base.BIN_DIR / "corelib.py").exists(), "this checkout has no bin/core")
 class RealCoreTests(OrderCase):
     """The same orders and contributions with this checkout's own bin/core. Only building, opening and restarting are made up."""
@@ -1123,6 +1465,63 @@ class RealCoreTests(OrderCase):
         sc.cmd_undo(self.box, sc.Run(self.box, order, sc.Store(self.box)), self.args())
         self.assertEqual((self.reports()[-1]["status"], self.main()), ("undone", mine))
 
+    def halfway(self, at):
+        """A move whose whole process tree is gone at that step, as after a power cut; then the next look at the box."""
+        git(self.repo, "checkout", "-q", "-B", "main", self.old)
+        self.put_core(self.repo)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "My fork, with bin/core")
+        mine, order = self.main(), self.core_order(kind="move")
+        run = sc.Run(self.box, order, sc.Store(self.box))
+        with mock.patch("sys.stdout"), contextlib.suppress(SystemExit):
+            core.run_order(self.box, run, self.args())
+            with mock.patch.dict(os.environ, {"ABOX_CORE_STOP_AFTER": at}):
+                subprocess.run([str(self.repo / "bin/core"), "move", "adopt", "--json"], cwd=self.repo, capture_output=True,
+                               env={**os.environ, "AGENT_BOX_SETTINGS_DIR": str(self.settings)})
+        run.save("undo.json", {"mode": "core_move", "phase": "prepared", "coreSha": self.new, "previousMainSha": mine})
+        run.save("status.json", {**run.load("status.json"), "status": "adopting", "pid": 0})
+        return mine, order
+
+    def test_a_move_that_stops_halfway_says_what_changed(self):
+        mine, order = self.halfway("to_core_origin")
+        self.assertNotEqual(self.main(), mine)
+        held = sc.take_lock(self.box)
+        sc.reap(self.box, sc.Store(self.box))  # bin/core may go on without the run that started it
+        self.assertEqual(sc.Run(self.box, order).load("status.json")["status"], "adopting")
+        held.close()
+        with mock.patch("sys.stdout"):
+            sc.reap(self.box, sc.Store(self.box))
+        last = self.reports()[-1]
+        message = last["report"]["message"]
+        self.assertEqual((last["status"], last["report"]["code"]), ("failed", "halfway"))
+        for said in ("stopped halfway", "checkout is on the new code already", "it gets its updates from core", "`bin/core move undo`"):
+            self.assertIn(said, message)
+        self.assertNotIn("Nothing in your box changed", message)
+        self.assertNotIn("your changed defaults", message)  # it didn't get that far
+        at = self.main()
+        with self.assertRaises(SystemExit):
+            self.go({**order, "id": OLDER})  # "Try again" says the same, and touches nothing
+        again = next(c["body"] for c in reversed(self.store.calls) if c["path"] == "/api/runner/result")
+        self.assertEqual((again["outcome"], again["report"]["code"], again["report"]["message"], self.main()), ("failed", "halfway", message, at))
+        subprocess.run([str(self.repo / "bin/core"), "move", "undo", "--json"], cwd=self.repo, check=True, capture_output=True,
+                       env={**os.environ, "AGENT_BOX_SETTINGS_DIR": str(self.settings)})
+        self.assertEqual((self.main(), core.half_moved(self.box)), (mine, None))
+
+    def test_one_that_stops_before_it_changes_anything_says_that(self):
+        mine, _ = self.halfway("no such step")  # it went in whole, and only the run that did it is gone
+        with mock.patch("sys.stdout"):
+            sc.reap(self.box, sc.Store(self.box))
+        self.assertEqual(self.reports()[-1]["status"], "adopted")
+        run = sc.Run(self.box, {**self.core_order(kind="move"), "id": OLDER}, sc.Store(self.box))
+        git(self.repo, "reset", "-q", "--hard", mine)
+        shutil.rmtree(self.settings.parent / "core/move")
+        run.save("status.json", {"status": "adopting", "pid": 0})
+        with mock.patch("sys.stdout"):
+            sc.reap(self.box, sc.Store(self.box))
+        now = run.load("status.json")
+        self.assertEqual(now["status"], "failed")
+        self.assertIn("Nothing in your box changed", now["message"])
+
     def test_a_contribution_takes_only_core(self):
         git(self.repo, "checkout", "-q", "-b", "idea", "core/main")
         for n, text in (("rust/app/diff.rs", "// fast\n"), ("rust/ext/mine/lib.rs", "// private\n"), ("packages/mine/settings.jsonc", "{}\n"), ("mine.txt", "x\n")):
@@ -1137,6 +1536,13 @@ class RealCoreTests(OrderCase):
         sent = json.loads(out.getvalue())["contribution"]
         self.assertEqual(sent["paths"], ["rust/app/diff.rs"])
         self.assertNotIn("private", out.getvalue())
+        (self.repo / "rust/app/a\u202esr.b").write_text("x\n")  # shows as ab.rs
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "More")
+        with mock.patch.object(sys, "argv", ["store-checkout", "--repo", str(self.repo), "--settings-dir", str(self.settings), "contribute", "--branch", "idea", "--dry-run"]), \
+                contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+            sc.main()
+        self.assertIn("a file name in it can't be shown", err.getvalue())
 
 
 if __name__ == "__main__":

@@ -105,6 +105,7 @@ from jsonc import (  # noqa: E402
     merge_leaves, object_members, remove_span, top_insert, value_span)
 import store_core  # noqa: E402  (what the store does with a.box core itself)
 store_core.bind(globals())
+import store_templates  # noqa: E402
 # Mirrors, the shared build folder and the clip encoder. Never inside ~/.agent-box/state: that is a git repo a.box pushes.
 CACHE = DEFAULT_CACHE = HOME / ".agent-box/store-cache"
 DEFAULT_REPO = HOME / "dev/agent-box"
@@ -1037,6 +1038,7 @@ class Run:
                                   "at": now(), "pid": os.getpid(), "title": order_title(self.order), "items": [], "storeUrl": None})
         self.log(f"[{status}] {message}")
         stop_instance(self)
+        store_templates.clear(self.box)  # a core update's are runs of their own
         if os.getpgid(0) == os.getpid():  # spawned detached: the group is this run and its agents
             os.killpg(os.getpid(), signal.SIGTERM)
         os._exit(3)
@@ -3182,8 +3184,10 @@ def ensure_identity(repo):
 def stub_agents(run, target):
     """Every agent CLI the instance knows runs the stub instead: a test chat starts no real agent, needs no trust or
     hooks in your home dir, and reads its transcript from the run folder (where a verify agent can write one)."""
-    names = set()
-    for read in (lambda: core_defaults(run.worktree, run.box), lambda: core_defaults(run.box.repo, run.box), lambda: jsonc_load((target / "settings.jsonc").read_text())):
+    names, layers = set(), {f.parent.name for root in (run.worktree, run.box.repo) for f in Path(root).glob("packages/*/package.json")}
+    # Core has no agents of its own: they are in its layers, and one the box doesn't have now can be turned on in the copy.
+    for read in (lambda: core_defaults(run.worktree, run.box), lambda: core_defaults(run.box.repo, run.box), lambda: core_defaults(run.worktree, layers=layers),
+                 lambda: core_defaults(run.box.repo, layers=layers), lambda: jsonc_load((target / "settings.jsonc").read_text())):
         try:
             names |= set(((read().get("daemon") or {}).get("agents") or {}).keys())
         except (OSError, ValueError, AttributeError):
@@ -3206,10 +3210,13 @@ def prep_test_settings(run, target, with_pieces):
                                                                        and n in SETTINGS_COPY_SKIP])
     f = target / "settings.jsonc"
     if not f.exists():
+        if not (target / "box.json").exists():  # a settings file alone would say this box is from before layers
+            write_json(target / "box.json", {"version": 1, "existing": any((run.box.settings / n).exists() for n in ("ui-state.json", "designer-session"))})
         f.write_text("{\n}\n")
     apply_settings_pieces(f, [{"kind": "settings_merge", "value": {
         "app": {"auto_update": False, "default_host": "mac"}, "connection": {"env_push_seconds": 0, "ssh_host": ""},
-        "window": {"activate_on_start": False, "remember_frame": True}, "store": {"orders": False},
+        "window": {"activate_on_start": False, "remember_frame": True}, "store": {"orders": False, "agent_command": None},
+        "agent": None, "designer": {"command": None},  # the agent you connected is a real one, which no stub stands in for
         "scripts_options": {"build_dir": str(run.dir / "script-build")},  # ~/.agent-box is out of its reach, and yours
         "daemon": {"agents": stub_agents(run, target)}}}], "test instance")
     # Far off every screen (GPUI_DRAW_OCCLUDED keeps it drawing): a test window never shows up in front of you.
@@ -8095,13 +8102,22 @@ def box_names():
     return (name or host)[:80], host[:120]
 
 
-def core_defaults(root, box=None):
+def box_layers(box):
+    """The layers a box has (bin/abxcfg.py), [] in a checkout from before them."""
+    try:
+        import abxcfg  # noqa: PLC0415
+        return list(abxcfg.box_layers(box.settings))
+    except (OSError, ValueError, AttributeError):
+        return []
+
+
+def core_defaults(root, box=None, layers=None):
     """The settings a checkout's a.box starts from, with the box's layers on them: rust/app/core-settings.jsonc is only
     core's part. From a checkout from before layers, rust/app/default-settings.jsonc, which was all of them."""
     try:
         import abxcfg  # noqa: PLC0415
         if hasattr(abxcfg, "app_defaults"):
-            got = abxcfg.app_defaults(root, abxcfg.box_layers(box.settings) if box else ())
+            got = abxcfg.app_defaults(root, sorted(layers) if layers is not None else abxcfg.box_layers(box.settings) if box else ())
         else:
             got = jsonc_load((Path(root) / "rust/app/default-settings.jsonc").read_text())
     except (OSError, ValueError, AttributeError):
@@ -8138,7 +8154,7 @@ def box_facts(box):
     files = git(box.repo, "ls-files", "rust/app/src", "rust/script-sdk/src", "rust/protocol/src", "rust/daemon/src")[1].splitlines()
     caps |= set(files)
     scripts = sorted({*box.scripts(), *(user.get("scripts") or {}).keys()}
-                     | ({"quest_rail.rs"} if (user.get("factory") or {}).get("quest_rail") is not False else set())
+                     | ({"quest_rail.rs"} if "abox-classic" in box_layers(box) and (user.get("factory") or {}).get("quest_rail") is not False else set())
                      | ({"store_orders.rs"} if (user.get("store") or {}).get("orders") is not False else set()))
     name, host = box_names()
     core = box.core_sha()
@@ -8838,7 +8854,8 @@ def cmd_listen(box, args):
         if pending and store is not None and st["state"] != "revoked":
             last_claim = t
             try:
-                r = next_work(box, store, facts=False)
+                # A sweep has no one waiting: it tells the store what changed here since (a restart, glab signed in).
+                r = next_work(box, store, facts=(pending_why or {}).get("event") == "sweep")
             except SystemExit:
                 r = {"started": None, "reason": "stopped"}
             except Exception as e:  # noqa: BLE001
