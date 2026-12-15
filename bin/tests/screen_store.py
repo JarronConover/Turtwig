@@ -1,6 +1,7 @@
 """A stand-in for a store that sends screens: made-up ones, plain and hostile. The tests run it in-process; to look at them in
-a test box: `python3 bin/tests/screen_store.py PORT [DIR]`, with {"url": "http://127.0.0.1:PORT", "token": "test"} as its
-store.json. DIR holds screens as NAME.json, which it sends instead of its own (start.json is "")."""
+a test box: `python3 bin/tests/screen_store.py PORT [DIR or NAME]`, with {"url": "http://127.0.0.1:PORT", "token": "test"}
+as its store.json. DIR holds screens as NAME.json, which it sends instead of its own (start.json is ""); with a NAME it
+opens on that one of its own. It prints what it's asked, and sends each line typed as topics."""
 import http.server
 import json
 import struct
@@ -119,8 +120,9 @@ class Store:
     """`calls` keeps (op, body, authorization); `topic(...)` sends a live topic to every open stream. Pictures are `tall`
     times as high as they're asked wide."""
 
-    def __init__(self, port=0, tall=0.625, files=None):
+    def __init__(self, port=0, tall=0.625, files=None, first=""):
         self.calls, self.paths, self.streams, self.made, self.tall, self.files, self.slow, self.opened = [], [], [], {}, tall, files, threading.Event(), 0
+        self.first = first
         me = self
 
         class H(http.server.BaseHTTPRequestHandler):
@@ -204,7 +206,7 @@ class Store:
             return json.loads(f.read_text()) if f.exists() else ({"error": "Unknown screen", "code": "SCREEN_UNKNOWN"}, 404)
         if body.get("have") == "still the same":
             return {"v": 1, "same": True}
-        name, i = body["screen"], (body.get("params") or {}).get("i", 0)
+        name, i = body["screen"] or self.first, (body.get("params") or {}).get("i", 0)
         if name == "slow":
             self.slow.wait(20)
         made = {"": lambda: cards(200), "few": lambda: cards(7), "page": lambda: page(i), "long": lambda: page(i, long=True), "slow": lambda: page(),
@@ -230,8 +232,18 @@ class Store:
 
 
 if __name__ == "__main__":
-    store = Store(int(sys.argv[1]), files=sys.argv[2] if len(sys.argv) > 2 else None)
+    what = sys.argv[2] if len(sys.argv) > 2 else ""
+    store = Store(int(sys.argv[1]), **({"files": what} if Path(what or "-").is_dir() else {"first": what}))
     print(store.url, flush=True)
+
+    def say():
+        said = 0
+        while True:
+            for op, body, _ in store.calls[said:]:
+                said += 1
+                print(op, json.dumps({k: v for k, v in body.items() if k not in ("nodes", "size", "v")}), flush=True)
+            time.sleep(0.1)
+    threading.Thread(target=say, daemon=True).start()
     for line in sys.stdin:  # a topic a line
         store.topic(*line.split())
     while True:

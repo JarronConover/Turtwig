@@ -272,6 +272,7 @@ fn start() {
 }
 
 fn close() {
+    st(|s| s.open = false);
     for name in ["store_screen", "store_pics", "store_now", "store_view"] {
         ab::data(name, Value::Null);
     }

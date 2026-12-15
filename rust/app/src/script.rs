@@ -1101,6 +1101,83 @@ fn init() {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /** The store's view through the real script: what it asks for, what it keeps, and what a late answer may not do. */
+    #[test]
+    #[ignore]
+    fn store_screen_script_keeps_the_way_back_and_what_was_typed() {
+        let ctx = |w: f64| Ctx::text(&json!({"now": 1000.0, "app": {"window": {"width": w, "height": 800.0}, "appearance": "dark"}}).to_string());
+        let wide = ctx(1200.);
+        let (mut s, dir) = load_bundled("store_screen.rs", include_str!("../../../scripts/store_screen.rs"), &wide);
+        let data = |out: &[Value], name: &str| out.iter().rev().find(|m| m["type"] == "data" && m["name"] == name).map(|m| m["value"].clone());
+        let did = |out: &[Value], what: &str| out.iter().filter(|m| m["type"] == "do").map(|m| m["action"].clone()).find(|a| a["do"] == what);
+        let asked = |out: &[Value]| -> Vec<Value> {
+            out.iter().filter(|m| m["name"] == "proc.write").map(|m| serde_json::from_str(m["args"]["data"].as_str().unwrap()).unwrap()).collect()
+        };
+        let act = |name: &str, args: Value| json!({"type": "action", "name": name, "args": args});
+        // Closed, it's let go; `suspend` and the fresh start are the app's own.
+        assert!(did(&s.deliver(json!({"type": "event", "name": "start"}), wide.clone()), "script.suspend").is_some());
+        let out = s.deliver(act("store.open", json!({})), wide.clone());
+        let proc_id = out.iter().find(|m| m["name"] == "proc.spawn").expect("its helper")["args"]["proc"].clone();
+        let ask = &asked(&out)[0];
+        assert_eq!((&ask["screen"], &ask["size"]["w"], &ask["dark"]), (&json!(""), &json!(1200.0), &json!(true)));
+        let says = |v: Value| json!({"type": "proc", "proc": proc_id, "stream": "stdout", "data": v.to_string()});
+        let page = |seq: &Value, screen: &str, rows: &str| {
+            says(json!({"seq": seq, "ok": true, "screen": screen, "params": {}, "title": screen, "key": format!("k{screen}"), "etag": "e1", "rows": [rows], "pics": {},
+                "acts": {"next": {"open": {"screen": "next", "params": {}}}, "get": {"send": {"event": "get", "data": {"n": 1}}}, "find": {"send": {"event": "find", "data": {}}}},
+                "fields": {"f": {"id": "q", "value": "", "act": "find", "live": true}}}))
+        };
+        let out = s.deliver(page(&ask["seq"], "", "first"), wide.clone());
+        assert_eq!(data(&out, "store_screen"), Some(json!(["first"])));
+        let first_list = data(&out, "store_view").unwrap()["list"].clone();
+
+        // Typing asks at once, and only the newest answer is drawn.
+        let one = asked(&s.deliver(act("store.screen.type", json!({"id": "f", "text": "a"})), wide.clone()))[0].clone();
+        let two = asked(&s.deliver(act("store.screen.type", json!({"id": "f", "text": "ab"})), wide.clone()))[0].clone();
+        assert_eq!((&two["fields"], &two["press"]), (&json!({"q": "ab"}), &json!(false)));
+        let out = s.deliver(page(&two["seq"], "", "for ab"), wide.clone());
+        assert_eq!((data(&out, "store_screen"), &data(&out, "store_now").unwrap()["fields"]["f"]), (Some(json!(["for ab"])), &json!("ab")));
+        assert_eq!(data(&out, "store_view").unwrap()["list"], first_list, "the same page keeps its scroll");
+        assert_eq!(data(&s.deliver(page(&one["seq"], "", "for a"), wide.clone()), "store_screen"), None, "overtaken");
+
+        // A button is off until its answer; a second press meanwhile does nothing, and only a real one is a press.
+        let out = s.deliver(act("store.screen.do", json!({"act": "get", "by_hand": true})), wide.clone());
+        let get = asked(&out)[0].clone();
+        assert_eq!((&get["event"], &get["press"], &data(&out, "store_now").unwrap()["sending"]), (&json!("get"), &json!(true), &json!("get")));
+        assert!(asked(&s.deliver(act("store.screen.do", json!({"act": "get", "by_hand": true})), wide.clone())).is_empty());
+        let out = s.deliver(says(json!({"seq": get["seq"], "ok": false, "why": "said", "text": "You have this one already."})), wide.clone());
+        assert_eq!((&data(&out, "store_now").unwrap()["sending"], &data(&out, "store_view").unwrap()["note"]), (&json!(null), &json!("You have this one already.")));
+        assert_eq!(asked(&s.deliver(act("store.screen.do", json!({"act": "get"})), wide.clone()))[0]["press"], false);
+
+        // Another page goes on top, and Back finds the first as it was left.
+        let next = asked(&s.deliver(act("store.screen.do", json!({"act": "next"})), wide.clone()))[0].clone();
+        let out = s.deliver(page(&next["seq"], "next", "second"), wide.clone());
+        let v = data(&out, "store_view").unwrap();
+        assert_eq!((&v["back"], v["list"] == first_list), (&json!(true), false));
+        let back = asked(&s.deliver(act("store.back", json!({})), wide.clone()))[0].clone();
+        let out = s.deliver(page(&back["seq"], "", "first again"), wide.clone());
+        let v = data(&out, "store_view").unwrap();
+        assert_eq!((&v["back"], &v["list"], &data(&out, "store_now").unwrap()["fields"]["f"]), (&json!(false), &first_list, &json!("ab")));
+
+        // Asked again only when something changed, or the width crosses 640.
+        assert!(asked(&s.deliver(json!({"type": "event", "name": "window.resized"}), ctx(900.))).is_empty());
+        let again = asked(&s.deliver(json!({"type": "event", "name": "window.resized"}), ctx(500.)))[0].clone();
+        assert_eq!(again["have"], "e1");
+        // A change while that is on its way is asked about once it's there.
+        assert!(asked(&s.deliver(says(json!({"stale": true})), ctx(500.))).is_empty());
+        let out = s.deliver(says(json!({"seq": again["seq"], "ok": true, "same": true})), ctx(500.));
+        assert_eq!((asked(&out).len(), data(&out, "store_screen")), (1, None));
+
+        // Closed: nothing is left on `.data`, and what the helper still says goes nowhere.
+        let out = s.deliver(act("store.close", json!({})), wide.clone());
+        assert!(did(&out, "script.suspend").is_some());
+        for name in ["store_view", "store_screen", "store_pics", "store_now"] {
+            assert_eq!(data(&out, name), Some(Value::Null));
+        }
+        let out = s.deliver(page(&json!(99), "", "late"), wide.clone());
+        assert!(!out.iter().any(|m| m["type"] == "data"), "{out:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /** Compiles abox-classic's `scripts/quest_rail.rs` to Wasm and verifies live start/select/resolve/refresh delivery. */
     #[test]
     #[ignore]

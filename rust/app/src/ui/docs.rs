@@ -80,7 +80,7 @@ Those of core and of `abox-classic` together: a section a box has no layer for d
 | --- | --- |
 | `layers` | This box's layers, by name, in order. Only your settings file can say (a layer or a store listing can't). See Layers. |
 | `patch` | Edits to default nodes by `id` (move, set, insert, replace, remove). **Prefer this to copying a component**: a copy freezes it, so later improvements to the defaults stop reaching you. See Patch. |
-| `views` | Root nodes by name. `views.main` is the window. |
+| `views` | Root nodes by name. `views.main` is the window; `views.over` is drawn over it, whatever `main` is (give it an `if`). |
 | `components` | Reusable nodes; use one as `{"type": "Name", "props": {...}}` and read props inside as `.props.x`. |
 | `theme` | Named values referenced as `@name` in styles (colors, fonts) and readable as `.theme.name`. `animations: false` turns animation off. `light`: token overrides used while the window's appearance is light (`window.appearance` light, or system with macOS light), merged over the rest key by key (`null` removes a token); `.theme` and every `@name` then read the light values, and they switch back live. |
 | `state` | UI state and starting values. Read as `.state.key`; change with `state.set` / `state.toggle` / `state.cycle`. |
@@ -150,7 +150,7 @@ Then show it with a patch: `{ "insert": { "type": "text", "props": { "text": "{{
 
 | `ab::` | does |
 | --- | --- |
-| `action(name, \|args, ctx\| ..)` | define an action |
+| `action(name, \|args, ctx\| ..)` | define an action. `args.by_hand` is true only when a real mouse button or key in the window ran it: not `ui.click` or another drive action, a script, `abx do`, a timer or a link. The app sets it and drops any other |
 | `on(event, \|payload, ctx\| ..)` / `emit(event, payload)` | handle / raise events (`start` fires on every (re)load; `model` on every host update; every event in Events too, its fields as the payload) |
 | `run(action)` | run any action (`json!({"do": ..})` or `json!("name")`) |
 | `context()` / `state()` / `set(key, value)` | read the context and UI state; set state (what `set` and `data` change shows in `context()` at once) |
@@ -301,6 +301,7 @@ Examples:
 | --- | --- | --- |
 | `app.start` | the window opened | |
 | `app.focus` / `app.blur` | the window came to the front / went behind | |
+| `window.resized` | the window has another size | `.width`, `.height` |
 | `app.updated` | auto-update pulled a new build | `.what`, `.restarting` (an app build: it restarts once nothing would be lost; `.app.update_ready` says one waits) |
 | `app.snapshot_done` | `app.snapshot` finished | `.path`, `.ok` |
 | `settings.reloaded` | settings saved and applied | |

@@ -438,6 +438,8 @@ pub const CAPABILITIES: &[(&str, &str)] = &[
     ("theme:light", "`theme.light` token overrides while the appearance is light; `.app.appearance`"),
     ("notify:actions", "`notify {text, title?, kind?, actions?}` and `notify.dismiss`"),
     ("perf:frame_hist", "inspect `perf.frame_hist`, `frame_ms_sum`, `slow_log`"),
+    ("event:by_hand", "a script action's `by_hand`: a real mouse button or key in the window ran it"),
+    ("store:screens:1", "the view that draws what the connected store sends, and the ids of real presses beside its calls"),
     ("ext:app", "native extensions in the app (`rust/extensions.toml`, `bin/ext`)"),
 ];
 

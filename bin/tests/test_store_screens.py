@@ -5,7 +5,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
+from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from unittest import mock
 
@@ -208,6 +210,18 @@ class Screens(unittest.TestCase):
         self.assertEqual(ss.pressed(self.dir), [])
         ss.press(self.dir)
         self.assertEqual(len(ss.pressed(self.dir)), 1)
+
+    def test_every_call_that_hands_out_work_names_the_presses_of_this_box(self):
+        sc = SourceFileLoader("store_checkout_presses", str(Path(ss.__file__).with_name("store-checkout"))).load_module()
+        (self.dir / "store.json").write_text(json.dumps({"url": self.store.url, "token": screen_store.TOKEN, "runnerToken": screen_store.TOKEN}))
+        box = types.SimpleNamespace(settings=self.dir)
+        pressed = [ss.press(self.dir), ss.press(self.dir)]
+        store = sc.Store(box)
+        for action in ("next_order", "next_apply", "undo_requested", "order_status"):
+            store.action(action, order="o-1")
+        store.runner().claim()
+        got = [(body.get("action") or op, body.get("pressed")) for op, body, _ in self.store.calls]
+        self.assertEqual(got, [("next_order", pressed), ("next_apply", pressed), ("undo_requested", pressed), ("order_status", None), ("claim", pressed)])
 
     def test_only_a_still_picture_of_the_asked_size_is_kept(self):
         said = []
