@@ -791,6 +791,33 @@ class SkippedCheckTests(BoxCase):
                 self.assertEqual([c["id"] for c in self.fix_request()["checks"]], ["proof"])
                 self.assertIn("nothing proves it works", self.fix_request()["message"])
 
+    def test_a_check_for_what_stays_counts_when_the_note_leaves_out_all_the_listings_own(self):
+        """review 4 R6: its one check is about the nudges, and the note takes only the sticky prompt."""
+        def own(**kw):
+            return {"id": "sticky-shows", "title": "Sticky", "expect": "The prompt stays on top", "covers": ["script:sticky_prompt.rs"], **kw}
+        self.covering(nudges=["script:jr_nudges.rs"])
+        del self.item["install"]["behaviorChecks"][0]
+        for d, ok in ((own(), True), (own(covers=["script:jr_nudges.rs"]), False), (own(covers=None), False)):
+            with self.subTest(covers=d["covers"]):
+                r = self.partial()
+                r["verified"].update(checkDefs=[d], pending=["sticky-shows"])
+                _, ran, adopt = self.ran_here(r)
+                self.assertEqual((adopt.called, ran), (ok, ["sticky-shows"] if ok else []))
+                if not ok:
+                    self.assertEqual([c["id"] for c in self.fix_request()["checks"]], ["proof"])
+                run = sc.Run(self.box, self.order(via="runner"), sc.Store(self.box))
+                plan = {"summary": "s", "items": [{"slug": "turtwig", "pieces": [self.STICKY], "checks": [d], "skipped": list(self.SKIP)}]}
+                wrong = sc.settle_plan(run, plan)
+                self.assertEqual(not wrong, ok)
+                if not ok:
+                    self.assertIn("write one of your own whose `covers` names a piece you kept", wrong[0])
+
+    def test_a_check_the_runner_made_up_is_no_proof_while_one_of_the_listings_own_still_counts(self):
+        self.item = {"note": self.NOTE}  # `pins` is about the part that is in, and the runner left it out of its result
+        r = self.partial(skipped=[*self.SKIP, {"id": "pins", "reason": "no"}])
+        r["verified"].update(checkDefs=[{"id": "mine", "title": "Mine", "expect": "x", "covers": ["script:sticky_prompt.rs"]}], pending=["mine"])
+        self.assertEqual(sorted(self.ran_here(r)[1]), ["mine", "pins"])
+
     def test_a_refused_skip_that_fails_tells_the_runner_why(self):
         def failing(b, r, p, a):
             raise sc.ChecksFailed([{"id": "pins", "passed": True}, {"id": "nudges", "passed": False, "note": "No nudge"}], ["nudges: No nudge"])
