@@ -157,7 +157,7 @@
               "as": "h", "key": ".h",
               "type": "row",
               "style": { "gap": 6, "align": "center" },
-              "tooltip": "{{ .settings.daemon.hosts[.h].label // .hosts[.h].label // .h }}: {{ if .app.hosts_up[.h] then \"connected\" elif .app.offline[.h] then \"offline, last heard from \" + (.app.offline[.h].ago // \"?\") + \" ago\" else \"connecting\" end }}",
+              "tooltip": "{{ .settings.daemon.hosts[.h].label // .hosts[.h].label // .h }}: {{ if .app.hosts_up[.h] then \"connected\" elif .app.offline[.h] then \"offline, last heard from \" + (.app.offline[.h].ago | if . == \"now\" then \"just now\" else . + \" ago\" end) else \"connecting\" end }}",
               "children": [
                 { "type": "box", "style": { "width": 7, "height": 7, "radius": 4, "background": "{{ if .app.hosts_up[.h] then \"@success\" elif .app.offline[.h] then \"@text_faint\" else \"@warning\" end }}" } },
                 { "type": "text", "props": { "text": "{{ .settings.daemon.hosts[.h].label // .hosts[.h].label // .h }}" }, "style": { "font_size": 12, "color": "@text_muted" } }

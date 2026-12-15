@@ -26,7 +26,7 @@ full at the end of this file. Change anything by overriding it in your settings 
 - Problems (bad JSON, failing expressions, unknown actions) show at the top of the settings panel and
   are written to `problems.txt` next to the settings file (it says `No problems.` when all is well).
   Agents: read it after each save.
-- The designer (the palette button at the top left, ⌘⇧D) is a chat with an agent that edits this file
+- The designer (the palette button at the top, ⌘⇧D) is a chat with an agent that edits this file
   while you watch. Each request first snapshots the file into `history/`; `settings.undo` restores.
 - Scripts and agents can drive the app: write an action (or a list of actions) to `run.json` next to
   the settings file, or to `run.d/<id>.json` (any number at once, run oldest first); the app runs each
