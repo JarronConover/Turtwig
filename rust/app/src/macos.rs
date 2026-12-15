@@ -209,6 +209,25 @@ pub fn window_number() -> Option<i64> {
     windows.iter().find(|w| w.isVisible()).map(|w| w.windowNumber() as i64)
 }
 
+/** `GPUI_DRAW_OCCLUDED=1` (a test instance measured behind the window in use): every window reports itself
+visible, so GPUI keeps its display link running and draws while covered. GPUI stops a window's frames when
+AppKit's `occlusionState` says it can't be seen; this answers for `NSWindow` (GPUI's windows inherit it)
+instead of patching GPUI. Call it before the first window opens. */
+pub fn draw_while_occluded() {
+    if std::env::var("GPUI_DRAW_OCCLUDED").ok().as_deref() != Some("1") {
+        return;
+    }
+    /** NSWindowOcclusionStateVisible. */
+    extern "C-unwind" fn visible(_: &NSObject, _: objc2::runtime::Sel) -> usize {
+        1 << 1
+    }
+    unsafe {
+        let class = objc2::class!(NSWindow) as *const objc2::runtime::AnyClass as *mut objc2::runtime::AnyClass;
+        let imp: objc2::runtime::Imp = std::mem::transmute(visible as extern "C-unwind" fn(&NSObject, objc2::runtime::Sel) -> usize);
+        objc2::ffi::class_replaceMethod(class, objc2::sel!(occlusionState), imp, c"Q@:".as_ptr());
+    }
+}
+
 /** For test instances (`AGENT_BOX_BACKGROUND=1`): the windows sit at desktop level under every other window,
 let clicks through, and stay out of Mission Control and window cycling. `screencapture -l` still captures them. */
 pub fn background_windows() {

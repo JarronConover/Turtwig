@@ -178,6 +178,8 @@ fn main() {
         }
     });
     app.run(|cx: &mut App| {
+        #[cfg(target_os = "macos")]
+        macos::draw_while_occluded();
         if background() {
             cx.set_activation_policy(ActivationPolicy::Accessory);
         }
