@@ -27,6 +27,13 @@ cat > "$app/Contents/Info.plist" << 'PLIST'
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSMicrophoneUsageDescription</key><string>a.box listens while you dictate a message.</string>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key><string>com.tj.agent-box</string>
+      <key>CFBundleURLSchemes</key><array><string>abox</string></array>
+    </dict>
+  </array>
 </dict>
 </plist>
 PLIST
@@ -34,4 +41,6 @@ PLIST
 identity=$(security find-identity -p codesigning 2> /dev/null | awk -F'"' '/Agent Box Local Signing/ {print $2; exit}')
 # allow-jit lets wasmtime compile scripts to machine code.
 codesign --force --sign "${identity:--}" --entitlements app/entitlements.plist "$app" > /dev/null 2>&1
+# Registers the abox:// scheme now, so the store's "Connect your box" link opens this app on first click.
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app" > /dev/null 2>&1 || true
 echo "installed $app"

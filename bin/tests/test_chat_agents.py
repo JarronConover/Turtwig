@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 import time
 import unittest
@@ -34,6 +35,29 @@ def rollout(day, session, cwd, at, **meta):
     path.write_text(json.dumps({"type": "session_meta", "payload": payload}) + "\n")
     os.utime(path, (at, at))
     return path
+
+
+class StateCommitTests(unittest.TestCase):
+    def test_a_commit_of_the_state_leaves_the_stores_files_out_and_says_so_to_other_machines(self):
+        state = chat.STATE_DIR
+        shutil.rmtree(state, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, state, True)
+        run = lambda *a: subprocess.run(["git", "-C", str(state), *a], capture_output=True, text=True, check=True).stdout  # noqa: E731
+        (state / "settings").mkdir(parents=True)
+        run("init", "-q")
+        run("config", "user.email", "t@example.invalid")
+        run("config", "user.name", "T")
+        (state / ".gitignore").write_text("target/\n")
+        (state / "settings/store.json").write_text('{"token": "abx_x"}')
+        for f in ("store-cache/a", "store-checkouts/a", "store-backups/a"):
+            (state / f).parent.mkdir(parents=True)
+            (state / f).write_text("x")
+        (state / "note").write_text("x")
+        chat.commit_state("one")
+        self.assertEqual(run("ls-files").split(), [".gitignore", "note"])
+        self.assertIn("settings/store.json", (state / ".gitignore").read_text().splitlines())
+        chat.commit_state("again")
+        self.assertEqual(run("rev-list", "--count", "HEAD").strip(), "1")
 
 
 def register(entry):
