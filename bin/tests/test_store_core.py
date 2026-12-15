@@ -130,10 +130,13 @@ class CoreCase(base.BoxCase):
     def setUp(self):
         super().setUp()
         self.bin = self.tmp / "fake-bin"
+        (self.repo / "rust/app/default-settings.jsonc").write_text('{ "state": { "sidebar_open": true } }\n')
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "a.box as it was before core")
+        self.old = git(self.repo, "rev-parse", "HEAD")
         self.put_core(self.repo)
         script(self.bin / "glab", FAKE_GLAB)
         self.remote, self.up = self.tmp / "core.git", self.tmp / "upstream"
-        (self.repo / "rust/app/default-settings.jsonc").write_text('{ "state": { "sidebar_open": true } }\n')
         (self.repo / "rust/app/src/ui").mkdir(parents=True)
         (self.repo / "rust/app/src/ui/inspect.rs").write_text(INSPECT % "")
         git(self.repo, "add", "-A")
@@ -217,7 +220,7 @@ class FactTests(CoreCase):
         self.say(status={"coreSha": None, "restartPending": False})
         self.assertNotIn("core", self.facts())
         self.assertEqual(self.core_caps(), {"runner:core-move", "runner:pieces:include-paths"})
-        self.say(status={"coreSha": self.base, "restartPending": False})  # core's history starts with a.box's: this one is from before
+        self.say(status={"coreSha": self.old, "restartPending": False})  # core's history starts with a.box's: this one is from before
         self.assertNotIn("core", self.facts())
         self.assertEqual(self.core_caps(), {"runner:core-move", "runner:pieces:include-paths"})
 
@@ -978,6 +981,22 @@ class AgentTests(CoreCase):
             sc.claude(run, "plan1", "x", cwd=run.dir)
         self.assertEqual(run.report["status"], "yielded")
 
+    @unittest.skipUnless((base.BIN_DIR / "agent").exists(), "this checkout has no bin/agent")
+    def test_the_one_bin_agent_connected(self):
+        for name, says in (("claude", "9.9.9 (Claude Code)"), ("codex", "codex-cli 9.9.9")):
+            script(self.bin / name, f"#!/bin/sh\necho '{says}'\n")
+        agent = lambda *a: subprocess.run([str(base.BIN_DIR / "agent"), *a, "--json"], capture_output=True, text=True,  # noqa: E731
+                                          env={**os.environ, "HOME": str(self.tmp), "AGENT_BOX_SETTINGS_DIR": str(self.settings)})
+        self.assertIsNone(base.real_connected_agent(self.box))
+        self.assertEqual(agent("connect", "codex").returncode, 0)
+        self.assertEqual(base.real_connected_agent(self.box)["kind"], "codex")
+        done = agent("connect", "claude", "--slot", "store")  # this slot's own one goes first
+        self.assertEqual(done.returncode, 0, done.stderr)
+        got = base.real_connected_agent(self.box)
+        self.assertEqual((got["kind"], got["command"]), ("claude", [str(self.bin / "claude")]))
+        self.assertIsNone(sc.agent_refusal(got))
+        self.assertEqual(agent("disconnect").returncode, 0)
+
     def test_a_listing_may_not_pick_the_agent_or_the_layers(self):
         for v in ({"agent": {"kind": "command", "command": ["x"]}}, {"designer": {"command": "x"}}, {"store": {"agent_command": "x"}}, {"layers": []}):
             with self.subTest(v), self.assertRaises(sc.Refused):
@@ -1026,7 +1045,7 @@ class RealCoreTests(OrderCase):
 
     def test_what_stops_it(self):
         with mock.patch.dict(os.environ, {"ABOX_CORE_BUILD": "echo 'error: no such thing'; test $ABOX_CORE_PHASE != build"}):
-            self.refused(self.core_order(), "does not build with your box's changes")
+            self.refused(self.core_order(), "doesn't build: error: no such thing. Nothing in your box changed")
         with mock.patch.dict(os.environ, {"ABOX_CORE_BUILD": "echo 'a script panicked'; test $ABOX_CORE_PHASE != check"}):
             self.refused(self.core_order(), "a script panicked")
         (self.repo / "rust/app/new.rs").write_text("// mine\n")
@@ -1036,9 +1055,8 @@ class RealCoreTests(OrderCase):
         self.assertEqual(rep["conflictedPaths"], ["rust/app/new.rs"])
 
     def test_a_fork_moves_onto_core_and_back(self):
-        git(self.repo, "checkout", "-q", "-B", "main", self.base)  # before core had its own repo
+        git(self.repo, "checkout", "-q", "-B", "main", self.old)
         self.put_core(self.repo)
-        (self.repo / "rust/app/default-settings.jsonc").write_text('{ "state": { "sidebar_open": true } }\n')
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "My fork, with bin/core")
         (self.repo / "rust/app/mine.rs").write_text("// mine\n")

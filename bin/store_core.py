@@ -165,7 +165,7 @@ def core(box, *args, run=None, timeout=3 * 3600, cwd=None):
     except ValueError:
         got = None
     if not isinstance(got, dict):
-        raise CoreError(f"`core {args[0]}` gave no answer (exit {p.returncode})" + (f"; see {run.dir / 'core.log'}" if run else ""))
+        raise CoreError(f"`core {args[0]}` gave no answer (exit {p.returncode})" + (f"; see core.log in {run.dir.name} of your store-checkouts" if run else ""))
     if got.get("error") or (p.returncode and "status" not in got):
         raise CoreError(scrub(said(got) or got.get("error") or f"`core {args[0]}` failed (exit {p.returncode})", 600), code=got.get("error"))
     return got
@@ -338,7 +338,7 @@ def run_order(box, run, args):
         else:
             prepare_update(box, run, want)
     except CoreError as e:
-        run.fail(f"{e}. {UNCHANGED}".replace("..", "."))
+        run.fail(f"{str(e).rstrip('.')}. {UNCHANGED}")
     run.report["verified"] = True
     run.save("report.json", run.report)
     sc.hand_off(box, run, args)
@@ -372,9 +372,9 @@ def refuse_result(run, r, wanted):
         run.report["conflictedPaths"] = paths
         run.fail(f"The new a.box core and your box changed the same code ({', '.join(paths[:4]) or 'see core.log'}). {UNCHANGED} "
                  "Settle it in your a.box checkout: `bin/core update` there shows how, or ask your agent.")
-    why = {"build_failed": "does not build with your box's changes", "check_failed": "did not pass its checks on your box"}.get(
-        got, f"could not be prepared ({sc.clean_text(got, 60)})")
-    run.fail(f"The new a.box core {why}" + (f": {scrub(said(r), 600).rstrip('.')}" if said(r) else "") + f". {UNCHANGED}")
+    why = {"build_failed": "The new a.box core does not build with your box's changes", "check_failed": "The new a.box core did not pass its checks on your box"}.get(
+        got, f"The new a.box core could not be prepared ({sc.clean_text(got, 60)})")
+    run.fail(f"{scrub(said(r), 600).rstrip('.') or why}. {UNCHANGED}")
 
 
 def prepare_move(box, run, want):
@@ -450,7 +450,7 @@ def adopt_order(box, run, args):
     except CoreError as e:
         if move or not is_in(box, undo):
             drop_undo(run)
-            run.fail(f"Checks passed, but it could not go in: {e}. {UNCHANGED}".replace("..", "."))
+            run.fail(f"Checks passed, but it could not go in: {str(e).rstrip('.')}. {UNCHANGED}")
         r = {"status": "adopted", "late": scrub(e)}  # it is in all the same: what is true on the box is what is reported
     if r.get("status") != "adopted":
         drop_undo(run)
@@ -527,7 +527,7 @@ def undo_order(box, run, args):
         r = change_box(box, run, paths, doing, *(["move", "undo"] if move else ["undo", "--to", full_sha(undo["previousMainSha"])]), args=args)
     except CoreError as e:
         if is_in(box, undo):
-            no(f"Undo could not put it back: {e}. Nothing was changed.".replace("..", "."))
+            no(f"Undo could not put it back: {str(e).rstrip('.')}. Nothing was changed.")
         r = {"status": "undone"}
         run.log(f"it is out, with a problem after that: {e}")
     if r.get("status") != "undone" or is_in(box, undo):
