@@ -503,7 +503,11 @@ pub struct Workspace {
     pub(crate) window_size: (f32, f32),
     /** Each composer's text as of the last change, for `.composers`. */
     pub(crate) composer_texts: HashMap<String, String>,
-    drafts_dirty: bool,
+    /** When a message box was last typed in: an app update waits for typing to pause before restarting. */
+    last_typed: Option<std::time::Instant>,
+    /** What a pulled update rebuilt when the new app build waits for a restart (`app.update_restart`). */
+    update_ready: Option<String>,
+    restart_task: Option<Task<()>>,
     /** Dictation into a chat's message box: recording, or turning the recording into text. */
     dictation: Option<Dictation>,
     /** Where `composer.recall` is in each chat's sent messages (0: the newest). */
@@ -602,20 +606,19 @@ impl Workspace {
                 ws.pending_events.push(("app.updated".into(), extra));
                 cx.notify();
                 if app {
-                    ws.save_drafts(cx);
+                    ws.update_ready = Some(text.clone());
+                    ws.ctx_rev += 1;
+                    ws.wait_to_restart(cx);
                 }
-                ws.settings.get("app.restart_command").and_then(Value::as_str).unwrap_or(RESTART_COMMAND).to_string()
             });
-            let Ok(restart) = restart else { break };
-            if app {
-                let _ = std::process::Command::new("/bin/sh").arg("-c").arg(restart).spawn();
-                let _ = this.update(cx, |_, cx| cx.quit());
+            if restart.is_err() {
                 break;
             }
         });
         let liveness_loop = cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_secs(1)).await;
             let keep = this.update(cx, |ws, cx| {
+                ws.save_drafts(cx);
                 if crate::optimistic::prune_expired(&mut ws.pending_mutations) > 0 {
                     ws.merge_models();
                     ws.ctx_rev += 1;
@@ -832,7 +835,9 @@ impl Workspace {
             fs_watchers: HashMap::new(),
             window_size: (0., 0.),
             composer_texts: HashMap::new(),
-            drafts_dirty: false,
+            last_typed: None,
+            update_ready: None,
+            restart_task: None,
             dictation: None,
             recall: HashMap::new(),
             palette_view: None,
@@ -969,6 +974,10 @@ impl Workspace {
             }
         });
         self._subscriptions.extend([activation, bounds, appearance]);
+        self._subscriptions.push(cx.on_app_quit(|ws, cx| {
+            ws.flush_for_quit(cx);
+            async {}
+        }));
         let view = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_, cx| {
             let what = view.upgrade().map(|v| v.read(cx).settings.text_at("window.on_close", "close")).unwrap_or_else(|| "close".into());
@@ -1019,6 +1028,9 @@ impl Workspace {
                 "quest_rail.rs".into(),
                 Value::String(include_str!("../../../scripts/quest_rail.rs").into()),
             );
+        }
+        if self.settings.get("quest_journal.enabled").and_then(Value::as_bool) == Some(true) && !crate::script::scripts_dir().join("quest_log.rs").exists() {
+            scripts_map.entry("quest_log.rs").or_insert_with(|| Value::String(include_str!("../../../scripts/quest_log.rs").into()));
         }
         self.scripts = crate::script::Scripts::load(&scripts_map, self.script_options(), self.script_generation);
         self.pending_script.push(json!({"type": "event", "name": "start", "payload": null}));
@@ -3091,6 +3103,7 @@ impl Workspace {
                 "host_errors": host_errors,
                 "local_host": self.local_host(),
                 "default_host": self.default_host(),
+                "update_ready": self.update_ready,
                 "script_actions": self.scripts.as_ref().map(|s| s.actions.clone()).unwrap_or_default(),
                 "palette": self.palette_view.as_ref().map(|p| self.palette_json(p)),
                 "image_view": self.image_view.as_ref().map(|(k, _)| k.clone()),
@@ -3559,6 +3572,7 @@ impl Workspace {
                     }
                 }
                 InputEvent::Change => {
+                    ws.last_typed = Some(std::time::Instant::now());
                     if let Some(c) = ws.composers.get(&id).cloned() {
                         let text = c.read(cx).value().to_string();
                         let old = ws.composer_texts.get(&id).cloned().unwrap_or_default();
@@ -3583,7 +3597,8 @@ impl Workspace {
                             }
                         }
                     }
-                    ws.update_completion(&id, cx)
+                    ws.update_completion(&id, cx);
+                    ws.save_drafts(cx);
                 }
                 _ => {}
             }
@@ -4713,12 +4728,9 @@ impl Workspace {
     }
 
     /** Queued messages survive a restart: kept in `queued.json` in the settings folder. */
-    /** Unsent text in each message box survives a restart: `drafts.json` in the settings folder. */
+    /** Unsent text in each message box survives a restart: `drafts.json` in the settings folder, written on
+    every edit and checked once a second (for text set without an edit), so a draft is on disk within a second. */
     fn save_drafts(&mut self, cx: &mut Context<Self>) {
-        if !self.drafts_dirty {
-            return;
-        }
-        self.drafts_dirty = false;
         let mut drafts: std::collections::BTreeMap<String, String> = self.drafts_loaded.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         for (id, c) in &self.composers {
             let v = c.read(cx).value().to_string();
@@ -4733,6 +4745,59 @@ impl Workspace {
             self.drafts_saved = text.clone();
             crate::persist::write_async(settings::dir().join("drafts.json"), text);
         }
+    }
+
+    /** Before quitting: drafts and everything else still queued go to disk on this thread. */
+    fn flush_for_quit(&mut self, cx: &mut Context<Self>) {
+        self.save_drafts(cx);
+        crate::persist::flush_pending();
+    }
+
+    /** Why a pulled app update can't restart yet (`app.update_restart`: "idle", the default, waits until
+    no message box holds unsent text and typing has paused `app.update_idle_secs`; "manual" waits for
+    `app.restart`; "now" restarts at once), or None when it can. */
+    fn restart_blocker(&self, cx: &Context<Self>) -> Option<&'static str> {
+        match self.settings.get("app.update_restart").and_then(Value::as_str).unwrap_or("idle") {
+            "now" => None,
+            "manual" => Some("manual"),
+            _ => {
+                if self.composers.values().any(|c| !c.read(cx).value().trim().is_empty()) {
+                    Some("unsent text")
+                } else if self.last_typed.is_some_and(|t| t.elapsed().as_secs_f64() < self.settings.num("app.update_idle_secs", 120.)) {
+                    Some("typing")
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /** A new app build is ready: restart into it once nothing would be lost, checking every few seconds. */
+    fn wait_to_restart(&mut self, cx: &mut Context<Self>) {
+        if self.restart_task.is_some() {
+            return;
+        }
+        self.restart_task = Some(cx.spawn(async move |this, cx| loop {
+            let done = this.update(cx, |ws, cx| {
+                if ws.restart_blocker(cx).is_some() {
+                    return false;
+                }
+                ws.restart_into_update(cx);
+                true
+            });
+            if !matches!(done, Ok(false)) {
+                break;
+            }
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+        }));
+    }
+
+    /** Saves everything, starts the new build (`app.restart_command`) and quits. */
+    pub(crate) fn restart_into_update(&mut self, cx: &mut Context<Self>) {
+        self.flush_for_quit(cx);
+        let restart = self.settings.get("app.restart_command").and_then(Value::as_str).unwrap_or(RESTART_COMMAND).to_string();
+        let _ = std::process::Command::new("/bin/sh").arg("-c").arg(restart).spawn();
+        cx.quit();
     }
 
     fn save_queue(&mut self) {
@@ -6204,10 +6269,8 @@ impl Render for Workspace {
         for (k, v) in texts {
             if self.composer_texts.get(&k) != Some(&v) {
                 self.composer_texts.insert(k, v);
-                self.drafts_dirty = true;
             }
         }
-        self.save_drafts(cx);
         let t = std::time::Instant::now();
         let ctx = self.context();
         self.perf.borrow_mut().spans.insert("context", t.elapsed().as_secs_f32() * 1000.);
