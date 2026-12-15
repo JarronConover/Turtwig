@@ -69,7 +69,8 @@ in that order; a box with none is core alone. What a layer may do:
 
 A layer that isn't there, doesn't parse, or needs an extension this app lacks shows as a settings problem,
 and the box runs without what is missing. `box.json` beside your settings file remembers the box's first
-start: one that was in use before layers got `"layers": ["abox-classic"]`, so it stayed as it was.
+start: one that was in use before layers got `"layers": ["abox-classic"]`, so it stayed as it was, and settings
+without the key mean the same there. `"layers": []` is core alone on any box.
 
 ## Top-level keys
 

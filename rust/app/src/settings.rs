@@ -11,22 +11,30 @@ use crate::layers;
 /** Core's defaults: what every a.box has before any layer (see `layers`). */
 pub const DEFAULTS: &str = include_str!("../default-settings.jsonc");
 
+/** No section is needed for the rest to load: one that is missing or half there never takes the file down. */
 #[derive(Debug, Clone, Deserialize)]
 pub struct Settings {
     /** The default host's connection; `local` (this Mac's daemon) and `hosts.<name>.connection` are read
     from `raw` (see `behavior::host_specs`). */
+    #[serde(default)]
     pub connection: Connection,
     /** Named colors, fonts, and sizes; nodes refer to them as `@name`. Already resolved for the window's
     appearance: in light, `theme.light` is merged over the rest (see `resolve_theme`). */
+    #[serde(default)]
     pub theme: std::rc::Rc<Map<String, Value>>,
     /** UI state and its starting values; actions change it, expressions read it as `.state`. */
+    #[serde(default)]
     pub state: Map<String, Value>,
     /** Root views by name; `main` is the window. */
+    #[serde(default)]
     pub views: Map<String, Value>,
     /** Reusable nodes, used as `{"type": "<Name>", "props": {...}}`. */
+    #[serde(default)]
     pub components: Map<String, Value>,
+    #[serde(default)]
     pub keys: Vec<Value>,
     /** Extra command palette entries: `{"label", "do", "if"}`. */
+    #[serde(default)]
     pub commands: Vec<Value>,
     #[serde(default)]
     pub chat: std::rc::Rc<Value>,
@@ -78,22 +86,26 @@ pub struct Settings {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
 pub struct Connection {
     pub ssh_host: String,
     /** Extra `ssh` arguments for the box connection. */
-    #[serde(default = "default_ssh_options")]
     pub ssh_options: Vec<String>,
     /** How often to copy skills, CLAUDE.md and the like to the box (`bin/env-push`); 0 (unless a layer
-    says otherwise) turns it off. */
-    #[serde(default)]
+    says says otherwise) turns it off. */
     pub env_push_seconds: u64,
 }
 
-fn default_ssh_options() -> Vec<String> {
-    ["-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"].map(String::from).to_vec()
+impl Default for Connection {
+    fn default() -> Self {
+        let ssh_options = ["-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"].map(String::from).to_vec();
+        Self { ssh_host: String::new(), ssh_options, env_push_seconds: 0 }
+    }
 }
 
+/** Any of these may be missing: on a box whose layers have no terminal, a person or a template may set just one. */
 #[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
 pub struct TerminalSettings {
     pub font_family: String,
     pub font_size: f32,
@@ -103,14 +115,12 @@ pub struct TerminalSettings {
     pub background: String,
     /** Key combos (`cmd-backspace`, `alt-left`, `shift-enter`) to the text they send; `{"paste": true}`
     pastes the clipboard; null leaves the combo to the app. Checked before the terminal's own keys. */
-    #[serde(default)]
     pub keys: Map<String, Value>,
     /** Everything else under `terminal`: palette, cursor, size, scrollback, wheel, select, copy_key. */
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
 
-/** A terminal where no layer describes one. */
 impl Default for TerminalSettings {
     fn default() -> Self {
         Self { font_family: "Menlo".into(), font_size: 13., line_height: 1.25, padding: [14., 6.], foreground: "#f5f5f7".into(), background: "#1e1e1f".into(), keys: Map::new(), extra: Map::new() }
@@ -119,7 +129,10 @@ impl Default for TerminalSettings {
 
 impl Default for Settings {
     fn default() -> Self {
-        from_raw(defaults_value()).expect("built-in settings are complete")
+        let (layers, mut warnings) = box_layers();
+        let mut s = build(core_value(), &layers, None).expect("built-in settings are complete");
+        warnings.append(&mut s.warnings);
+        Self { warnings, layers: std::rc::Rc::new(layers), ..s }
     }
 }
 
@@ -177,20 +190,21 @@ pub fn core_value() -> Value {
     serde_json_lenient::from_str(&defaults_text()).or_else(|_| serde_json_lenient::from_str(DEFAULTS)).expect("built-in settings parse")
 }
 
-/** What your own settings go over: core's defaults with this box's layers on them. */
+/** What a person's settings go over on a box with classic. */
+#[cfg(test)]
 pub fn defaults_value() -> Value {
     layers::defaults(core_value(), &box_layers().0).0
 }
 
-/** The names of this box's layers, from its settings file, and what is wrong with them. A box from before layers
-that hasn't been told which it has (its file didn't parse at its first start, say) has what it had. */
+/** The names of this box's layers, from its settings file, and what is wrong with them. On a box from before
+layers, settings that don't mention them (an old copy put back, a file that doesn't parse) have what it had. */
 fn layer_names() -> (Vec<String>, Vec<String>) {
     // Tests see the whole app, whatever the machine they run on has set up.
     if cfg!(test) {
         return (vec![layers::CLASSIC.into()], vec![]);
     }
     match std::fs::read_to_string(path()).ok().and_then(|t| layers::named_in(&t)) {
-        None if crate::first_start::needs_classic() => (vec![layers::CLASSIC.into()], vec![]),
+        None if crate::first_start::had_classic() => (vec![layers::CLASSIC.into()], vec![]),
         setting => layers::names(setting.as_ref()),
     }
 }
@@ -251,9 +265,9 @@ pub fn set_value(key: &[String], value: &Value) -> Result<()> {
     std::fs::write(&p, out).with_context(|| format!("writing {}", p.display()))
 }
 
-/** Settings from already-merged JSON (`Settings::raw` with runtime changes on top), with `theme` resolved
-for the current appearance (`is_light`). */
-pub fn from_raw(raw: Value) -> Result<Settings> {
+/** Settings from already-merged JSON, with `theme` resolved for the current appearance (`is_light`). It has no
+layers or warnings yet: to rebuild settings in use, `Settings::rebuilt` keeps theirs. */
+fn from_raw(raw: Value) -> Result<Settings> {
     let mut s: Settings = serde_json::from_value(raw.clone()).context("settings")?;
     s.raw = raw;
     s.light = is_light();
@@ -382,6 +396,12 @@ pub fn parse_color(hex: &str) -> gpui_kit::Hsla {
 }
 
 impl Settings {
+    /** These settings with other merged JSON (`raw` with runtime changes on top, or as it is after the appearance
+    changed): what isn't in the JSON, the layers with their scripts and the warnings, stays. */
+    pub fn rebuilt(&self, raw: Value) -> Result<Settings> {
+        Ok(Settings { warnings: self.warnings.clone(), layers: self.layers.clone(), ..from_raw(raw)? })
+    }
+
     /** A value by dotted path into any section, e.g. `get("strings.connecting")` or `get("chat.labels.thinking")`. */
     pub fn get(&self, path: &str) -> Option<&Value> {
         let mut parts = path.split('.');
@@ -494,6 +514,16 @@ mod tests {
         assert!(agents["codex"]["resume"].as_array().is_some_and(|a| a.iter().any(|x| x == "{session}")));
     }
 
+    /** A script's `ab.patch` and a change of appearance rebuild the settings: the layers' scripts stay. */
+    #[test]
+    fn rebuilding_settings_keeps_their_layers() {
+        let s = super::Settings::default();
+        assert_eq!(s.layers.len(), 1);
+        let again = s.rebuilt(s.raw.clone()).unwrap();
+        assert_eq!(again.layers[0].scripts, s.layers[0].scripts);
+        assert!(!again.layers[0].scripts.is_empty());
+    }
+
     /** A box with no layers: core alone is whole, and has nothing of chats, worktrees or agents' work. */
     #[test]
     fn core_alone_loads_and_is_a_bare_window() {
@@ -538,6 +568,24 @@ mod tests {
             }
             serde_json::Value::Array(a) => format!("[{}]", a.iter().map(canonical).collect::<Vec<_>>().join(",")),
             other => other.to_string(),
+        }
+    }
+
+    /** On a bare box a person (or a template) may set one value of a section only a layer has, or remove a core one. */
+    #[test]
+    fn a_section_that_is_half_there_or_gone_does_not_take_the_settings_down() {
+        let core: serde_json::Value = serde_json_lenient::from_str(super::DEFAULTS).unwrap();
+        let loads = |user: serde_json::Value| super::build(core.clone(), &[], Some(user.clone())).unwrap_or_else(|e| panic!("{user}: {e:#}"));
+        let full = classic();
+        for (section, all) in full.as_object().unwrap().iter().filter(|(k, _)| core.get(k).is_none() || *k == "chat" || *k == "connection") {
+            for (k, v) in all.as_object().into_iter().flatten() {
+                loads(json!({ section: { k: v } }));
+            }
+        }
+        let s = loads(json!({"terminal": {"font_family": "X"}}));
+        assert_eq!((s.terminal.font_family.as_str(), s.terminal.font_size), ("X", 13.));
+        for section in core.as_object().unwrap().keys() {
+            loads(json!({ section: null }));
         }
     }
 

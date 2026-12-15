@@ -28,14 +28,14 @@ pub fn run() -> Vec<String> {
     run_in(&settings::dir(), STEPS)
 }
 
-/** Whether this folder was in use before layers and hasn't been told which it has: it gets what it had. */
-pub fn needs_classic() -> bool {
-    needs_classic_in(&settings::dir())
+/** Whether this folder was in use before layers. There, settings that say nothing about layers mean abox-classic:
+they come from before (a backup or an undo put them back, or the file didn't parse at the first start). */
+pub fn had_classic() -> bool {
+    had_classic_in(&settings::dir())
 }
 
-fn needs_classic_in(dir: &Path) -> bool {
-    let b = read(dir);
-    existing(dir, &b) && !done(&b, "layers")
+fn had_classic_in(dir: &Path) -> bool {
+    existing(dir, &read(dir))
 }
 
 fn read(dir: &Path) -> Map<String, Value> {
@@ -105,25 +105,6 @@ fn add_classic(path: &Path) -> Result<()> {
     std::fs::write(path, out).with_context(|| format!("writing {}", path.display()))
 }
 
-/** Copies a saved settings file over the current one. One saved (at `made`, in ms) before this box had `layers`
-keeps the layers it has now: they are what the box was when the copy was made. */
-pub fn restore(saved: &Path, made: i64) -> Result<()> {
-    restore_in(&settings::dir(), saved, made)
-}
-
-fn restore_in(dir: &Path, saved: &Path, made: i64) -> Result<()> {
-    let path = dir.join("settings.jsonc");
-    let b = read(dir);
-    let at = b.get("at").and_then(Value::as_str).and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map(|t| t.timestamp_millis());
-    let old = std::fs::read_to_string(saved).with_context(|| format!("reading {}", saved.display()))?;
-    let now = std::fs::read_to_string(&path).ok().and_then(|t| layers::named_in(&t));
-    let text = match now.filter(|_| existing(dir, &b) && at.is_some_and(|at| made < at) && layers::named_in(&old).is_none()) {
-        Some(layers) => crate::jsonc_edit::set(&old, &["layers".into()], &layers).unwrap_or(old),
-        None => old,
-    };
-    std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,18 +125,17 @@ mod tests {
     fn a_box_in_use_gets_the_classic_layer_once_and_keeps_its_comments() {
         let d = folder("used");
         std::fs::write(d.join("settings.jsonc"), "{\n  // my colors\n  \"theme\": { \"accent\": \"#ff0000\" } // red\n}\n").unwrap();
-        assert!(needs_classic_in(&d));
         assert_eq!(run_in(&d, STEPS), Vec::<String>::new());
         let text = std::fs::read_to_string(d.join("settings.jsonc")).unwrap();
         assert!(text.contains("// my colors") && text.contains("// red"), "{text}");
         assert_eq!(layers_of(&d), Some(json!(["abox-classic"])));
         let b = read(&d);
         assert_eq!((&b["version"], &b["existing"], &b["steps"]), (&json!(1), &json!(true), &json!(["layers"])));
-        assert!(!needs_classic_in(&d));
-        // Taking the layer out later is the person's choice.
-        std::fs::write(d.join("settings.jsonc"), "{}").unwrap();
+        // Taking the layer out later is the person's choice; settings from before layers still mean classic.
+        std::fs::write(d.join("settings.jsonc"), "{ \"layers\": [] }").unwrap();
         run_in(&d, STEPS);
-        assert_eq!(layers_of(&d), None);
+        assert_eq!(layers_of(&d), Some(json!([])));
+        assert!(had_classic_in(&d));
         std::fs::remove_dir_all(d).unwrap();
     }
 
@@ -169,7 +149,7 @@ mod tests {
         std::fs::write(d.join("ui-state.json"), "{}").unwrap();
         // A step added later (or a box.json written by hand, with no steps) still knows the box was new.
         std::fs::write(d.join("box.json"), r#"{"version": 1, "existing": false}"#).unwrap();
-        assert!(!needs_classic_in(&d));
+        assert!(!had_classic_in(&d));
         run_in(&d, STEPS);
         assert_eq!(layers_of(&d), None);
         std::fs::remove_dir_all(d).unwrap();
@@ -195,7 +175,7 @@ mod tests {
         std::fs::write(d.join("settings.jsonc"), "{ \"theme\": ").unwrap();
         assert_eq!(run_in(&d, STEPS).len(), 1);
         assert_eq!(std::fs::read_to_string(d.join("settings.jsonc")).unwrap(), "{ \"theme\": ");
-        assert!(needs_classic_in(&d), "until then the box still runs with what it had");
+        assert!(had_classic_in(&d), "until then the box still runs with what it had");
         std::fs::write(d.join("settings.jsonc"), "{ \"theme\": {} }").unwrap();
         assert_eq!(run_in(&d, STEPS), Vec::<String>::new());
         assert_eq!(layers_of(&d), Some(json!(["abox-classic"])));
@@ -213,21 +193,6 @@ mod tests {
         assert_eq!(run_in(&d, &[STEPS[0], ("mark", mark)]), Vec::<String>::new());
         assert_eq!(std::fs::read_to_string(d.join("mark")).unwrap(), "true");
         assert_eq!(read(&d)["steps"], json!(["layers", "mark"]));
-        std::fs::remove_dir_all(d).unwrap();
-    }
-
-    #[test]
-    fn settings_put_back_from_before_layers_keep_the_layers() {
-        let d = folder("undo");
-        std::fs::write(d.join("box.json"), r#"{"version": 1, "existing": true, "at": "2026-01-01T00:00:00Z", "steps": ["layers"]}"#).unwrap();
-        std::fs::write(d.join("saved"), "{ \"theme\": {} }").unwrap();
-        let put_back = |made: i64| {
-            std::fs::write(d.join("settings.jsonc"), "{ \"layers\": [\"abox-classic\", \"more\"] }").unwrap();
-            restore_in(&d, &d.join("saved"), made).unwrap();
-            layers_of(&d)
-        };
-        assert_eq!(put_back(1_700_000_000_000), Some(json!(["abox-classic", "more"])));
-        assert_eq!(put_back(1_900_000_000_000), None, "a later copy without layers was the person's doing");
         std::fs::remove_dir_all(d).unwrap();
     }
 }
