@@ -8,6 +8,7 @@ import shlex
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -954,7 +955,9 @@ class MacSandboxTests(BoxCase):
         with socket.socket(socket.AF_UNIX) as s:
             s.bind(str(d / "s"))
             s.listen()
-            self.assertIn("Operation not permitted", self.sh(f"/usr/bin/nc -U '{d}/s' </dev/null"))
+            unix = shlex.join([sys.executable, "-c", f"import socket; socket.socket(socket.AF_UNIX).connect({str(d / 's')!r}); print('REACHED')"])
+            self.assertIn("Operation not permitted", self.sh(unix))
+            self.assertEqual(self.sh(unix, sc.fetch_profile(self.run_, self.target)), "REACHED")
 
     def test_no_system_service_acts_for_it(self):
         app = self.target / "Evil.app/Contents/MacOS/p"
