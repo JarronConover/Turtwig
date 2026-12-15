@@ -2066,6 +2066,13 @@ impl Workspace {
             other if crate::ui::diff_view::dispatch(self, other, a, window, cx) => {}
             other if crate::terminal::dispatch(self, other, a, window, cx) => {}
             other if crate::ui::drive::dispatch(self, other, a, window, cx) => {}
+            // A script still building may register it: keep it for that script rather than drop it.
+            other if self.scripts.as_ref().is_some_and(|sc| !sc.building.is_empty()) => {
+                let msg = crate::script::action_message(other, a);
+                if let Some(sc) = self.scripts.as_mut() {
+                    sc.hold(msg);
+                }
+            }
             other => self.exprs.note(format!("unknown action `{other}`")),
         }
         self.pending_motion = true;

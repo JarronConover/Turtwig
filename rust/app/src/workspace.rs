@@ -1107,7 +1107,11 @@ impl Workspace {
                 Value::String(include_str!("../../../scripts/quest_rail.rs").into()),
             );
         }
+        let held = self.scripts.as_mut().map(|s| s.take_held()).unwrap_or_default();
         self.scripts = crate::script::Scripts::load(&scripts_map, self.script_options(), self.script_generation);
+        if let Some(s) = self.scripts.as_mut() {
+            held.into_iter().for_each(|m| s.hold(m));
+        }
         self.pending_script.push(json!({"type": "event", "name": "start", "payload": null}));
     }
 
@@ -2691,8 +2695,16 @@ impl Workspace {
                     let Some(s) = ws.scripts.as_mut().filter(|s| s.generation == generation) else { return };
                     let mut outs = s.built(&name, result, ctx.clone());
                     outs.extend(s.deliver_named(&name, json!({"type": "event", "name": "start", "payload": null}), ctx));
+                    let (ready, unowned) = s.release_held();
                     for m in outs {
                         ws.script_out(m, window, cx);
+                    }
+                    // Actions that came in while this script built.
+                    for m in ready {
+                        ws.script_deliver(m, window, cx);
+                    }
+                    for n in unowned {
+                        ws.exprs.note(format!("unknown action `{n}`"));
                     }
                     ws.ctx_rev += 1;
                     cx.notify();

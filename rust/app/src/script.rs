@@ -148,6 +148,9 @@ pub struct Scripts {
     /** What scripts started from the build cache sent from `init` (keys, commands, patches, actions), for the
     app to carry out (`take_started`): `load` has no window to run them in. */
     started: Vec<Value>,
+    /** Actions no script owned yet, sent while some were still building: they go to the script that
+    registers them when its build lands (`release_held`). */
+    held: Vec<Value>,
 }
 
 pub fn scripts_dir() -> PathBuf {
@@ -214,6 +217,7 @@ impl Scripts {
             building: vec![],
             generation,
             started: vec![],
+            held: vec![],
         };
         for (name, source) in sources {
             let hash = hash_of(&[&source, &sdk, &deps]);
@@ -512,6 +516,31 @@ impl Scripts {
 
     pub fn has_action(&self, name: &str) -> bool {
         self.actions.iter().any(|a| a == name)
+    }
+
+    /** Keeps an action message for a script that is still building (at most 64; the oldest goes first). */
+    pub fn hold(&mut self, message: Value) {
+        if self.held.len() >= 64 {
+            self.held.remove(0);
+        }
+        self.held.push(message);
+    }
+
+    /** Moves held actions to a new load (a reload while they waited). */
+    pub fn take_held(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.held)
+    }
+
+    /** The held actions a script now owns, to deliver in order; and once nothing is building, the names of
+    the rest, which no script took. */
+    pub fn release_held(&mut self) -> (Vec<Value>, Vec<String>) {
+        let (ready, wait): (Vec<Value>, Vec<Value>) = std::mem::take(&mut self.held).into_iter().partition(|m| m["name"].as_str().is_some_and(|n| self.has_action(n)));
+        if self.building.is_empty() {
+            (ready, wait.iter().filter_map(|m| m["name"].as_str().map(str::to_string)).collect())
+        } else {
+            self.held = wait;
+            (ready, vec![])
+        }
     }
 }
 
@@ -899,6 +928,35 @@ mod tests {
         assert!(warm.has_action("t3.toggle_sidebar"), "actions register as before");
         assert_eq!(warm.take_started(), vec![key, command, patch], "init's keys, commands and patches survive the load");
         assert!(warm.take_started().is_empty(), "handed over once");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /** An action sent while its script builds waits for it instead of being lost; one no script registers is
+    given up once every build has landed. */
+    #[test]
+    fn actions_sent_during_a_build_reach_the_script() {
+        let dir = std::env::temp_dir().join(format!("abx-held-{}", std::process::id()));
+        let options = Options { build_dir: dir.clone(), sdk_dir: dir.join("no-sdk"), dependencies: Map::new(), time_limit_ms: 200, path: String::new() };
+        let mut inline = Map::new();
+        inline.insert("todo.rs".into(), json!("fn init() {}"));
+        let mut s = Scripts::load(&inline, options, 1).unwrap();
+        assert!(!s.building.is_empty());
+        let add = action_message("todo.add", &Map::new());
+        s.hold(add.clone());
+        s.hold(action_message("nobody.x", &Map::new()));
+        assert_eq!(s.release_held(), (vec![], vec![]), "still building: both wait");
+        let wasm = init_sender_wasm(&[json!({"type": "register", "name": "todo.add"})]);
+        s.built("todo.rs", Ok(wasm), Ctx::text("{}"));
+        // Scripts in the settings folder's scripts/ load too: let their builds land (as failures) first.
+        let others: Vec<String> = s.building.clone();
+        let mut ready = s.release_held().0;
+        for n in others {
+            s.built(&n, Err("skipped".into()), Ctx::text("{}"));
+        }
+        let (more, unowned) = s.release_held();
+        ready.extend(more);
+        assert_eq!((ready, unowned), (vec![add], vec!["nobody.x".to_string()]));
+        assert_eq!(s.release_held(), (vec![], vec![]), "handed over once");
         let _ = std::fs::remove_dir_all(dir);
     }
 

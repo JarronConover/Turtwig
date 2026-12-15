@@ -109,6 +109,14 @@ fn walk(v: &Value, comps: &Map<String, Value>, paths: &mut BTreeSet<Vec<String>>
                 if BUILTINS.contains(&kind) {
                     builtins.push((kind.to_string(), o.get("props").cloned().unwrap_or(Value::Null)));
                 }
+                // A control bound to `props.state` reads `.state.<key>` (a templated key: any state).
+                if let Some(key) = o.get("props").and_then(|p| p.get("state")).and_then(Value::as_str).filter(|k| !k.is_empty()) {
+                    let mut p = vec!["state".to_string()];
+                    if !key.contains("{{") {
+                        p.push(key.to_string());
+                    }
+                    paths.insert(p);
+                }
                 if let Some(c) = comps.get(kind).filter(|_| seen.insert(kind.to_string())) {
                     walk(c, comps, paths, builtins, all, seen);
                 }
@@ -665,6 +673,9 @@ mod tests {
         assert!(deps_of(&json!({"props": {"text": "{{ . | length }}"}}), &Map::new()).everything);
         assert!(deps_of(&json!({"for": ".items[] | select(.ok)"}), &Map::new()).paths.iter().any(|p| p == &["ok"]));
         assert_eq!(deps_of(&json!({"type": "transcript"}), &Map::new()).builtins.len(), 1);
+        let bound = |k: &str| deps_of(&json!({"type": "input", "props": {"state": k}}), &Map::new()).paths.iter().map(|p| p.join(".")).collect::<Vec<_>>();
+        assert_eq!(bound("todo.quick"), ["state.todo.quick"]);
+        assert!(bound("draft_{{ .id }}").contains(&"state".to_string()));
         assert!(!deps_of(&json!({"about": "One icon. Click opens it.", "props": {"text": "{{ .x }}"}}), &Map::new()).everything);
         let all = |t: &str| deps_of(&json!({"props": {"text": t}}), &Map::new()).everything;
         // After a pipe, `.` is what the left side read.
