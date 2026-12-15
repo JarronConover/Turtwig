@@ -3,12 +3,45 @@ use base64::Engine;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use std::io::{Read, Write};
 use std::sync::mpsc::Sender;
+use std::sync::Mutex;
 
 pub struct Term {
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
     child: Box<dyn Child + Send + Sync>,
     session: String,
+    term_id: u64,
+    tty: Option<String>,
+}
+
+/** A tmux client this daemon attached (any connection's): `sizes` is false while it has tmux's
+`ignore-size` flag, so another app's view of the same session doesn't shrink the window under it. */
+struct Client {
+    term_id: u64,
+    session: String,
+    tty: String,
+    sizes: bool,
+}
+
+static CLIENTS: Mutex<Vec<Client>> = Mutex::new(Vec::new());
+
+/** Client flags (`attach -f`, `refresh-client -f`) need tmux 3.2. */
+fn client_flags() -> bool {
+    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OK.get_or_init(|| {
+        let v = crate::util::run("tmux", &["-V"], &[], None, crate::util::tmux_wait()).stdout;
+        let num: String = v.split_whitespace().nth(1).unwrap_or("").trim_start_matches("next-").chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+        let mut parts = num.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+        match (parts.next(), parts.next()) {
+            (Some(major), minor) if major > 0 => (major, minor.unwrap_or(0)) >= (3, 2),
+            _ => !v.is_empty(),
+        }
+    })
+}
+
+fn set_ignore_size(tty: &str, on: bool) -> bool {
+    let flag = if on { "ignore-size" } else { "!ignore-size" };
+    crate::util::run("tmux", &["refresh-client", "-t", tty, "-f", flag], &[], None, crate::util::tmux_wait()).ok
 }
 
 /** A pty running `tmux attach` to `session`; output streams to `tx` as `TermOutput`. */
@@ -22,14 +55,22 @@ pub fn open(term_id: u64, session: &str, cols: u16, rows: u16, tx: Sender<String
         crate::util::run("tmux", &["set-option", "-s", "set-clipboard", "on"], &[], None, crate::util::tmux_wait());
     });
     let pair = native_pty_system().openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })?;
+    let tty = pair.master.tty_name().map(|p| p.to_string_lossy().into_owned()).filter(|_| client_flags());
+    // Another app already shows this session (a second a.box, a test instance): this view joins without
+    // resizing the window until its app claims it (`claim`).
+    let joins = tty.is_some() && CLIENTS.lock().unwrap().iter().any(|c| c.session == session);
     let mut cmd = CommandBuilder::new("tmux");
     let target = format!("={session}");
+    let mut attach = vec!["attach"];
+    if joins {
+        attach.extend(["-f", "ignore-size"]);
+    }
+    attach.extend(["-t", &target]);
     // A chat's own screen shows in the app without tmux's status line; chain it with attach to avoid an extra spawn.
     if session.starts_with("chat-") {
-        cmd.args(["set-option", "-t", &format!("{target}:"), "status", "off", ";", "attach", "-t", &target]);
-    } else {
-        cmd.args(["attach", "-t", &target]);
+        cmd.args(["set-option", "-t", &format!("{target}:"), "status", "off", ";"]);
     }
+    cmd.args(&attach);
     cmd.env("TERM", "xterm-256color");
     cmd.env_remove("TMUX");
     let child = pair.slave.spawn_command(cmd)?;
@@ -51,7 +92,10 @@ pub fn open(term_id: u64, session: &str, cols: u16, rows: u16, tx: Sender<String
         }
         let _ = tx.send(encode(&ServerMessage::Event(Event::TermExit { term_id })));
     });
-    Ok(Term { master: pair.master, writer, child, session: session.to_string() })
+    if let Some(tty) = &tty {
+        CLIENTS.lock().unwrap().push(Client { term_id, session: session.to_string(), tty: tty.clone(), sizes: !joins });
+    }
+    Ok(Term { master: pair.master, writer, child, session: session.to_string(), term_id, tty })
 }
 
 impl Term {
@@ -68,6 +112,33 @@ impl Term {
         self.master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
     }
 
+    /** The view the user is looking at sizes its session's window: this daemon's other clients of the
+    session stop sizing it (tmux would otherwise follow whichever client attached or typed last). */
+    pub fn claim(&self) {
+        let Some(tty) = &self.tty else { return };
+        let (others, mine) = {
+            let clients = CLIENTS.lock().unwrap();
+            let others: Vec<String> = clients.iter().filter(|c| c.session == self.session && c.term_id != self.term_id && c.sizes).map(|c| c.tty.clone()).collect();
+            (others, clients.iter().any(|c| c.term_id == self.term_id && c.sizes))
+        };
+        let quieted: Vec<String> = others.into_iter().filter(|t| set_ignore_size(t, true)).collect();
+        // Right after the attach, tmux may not know the client yet.
+        let sized = mine || (0..10).any(|i| {
+            if i > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            set_ignore_size(tty, false)
+        });
+        let mut clients = CLIENTS.lock().unwrap();
+        for c in clients.iter_mut() {
+            if quieted.contains(&c.tty) {
+                c.sizes = false;
+            } else if c.term_id == self.term_id {
+                c.sizes = sized;
+            }
+        }
+    }
+
     pub fn close(self) {}
 }
 
@@ -75,6 +146,21 @@ impl Drop for Term {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // The view that sized the window went away: the session's other views size it again.
+        let rest: Vec<String> = {
+            let mut clients = CLIENTS.lock().unwrap();
+            let sized = clients.iter().any(|c| c.term_id == self.term_id && c.sizes);
+            clients.retain(|c| c.term_id != self.term_id);
+            let rest = clients.iter_mut().filter(|c| sized && c.session == self.session && !c.sizes);
+            rest.map(|c| {
+                c.sizes = true;
+                c.tty.clone()
+            })
+            .collect()
+        };
+        for tty in rest {
+            set_ignore_size(&tty, false);
+        }
         // Attaching sized a chat's window to the app's view; give it back the size its agent started at
         // (resize-window pins the size, so unpin it for the next attach).
         if self.session.starts_with("chat-") {
