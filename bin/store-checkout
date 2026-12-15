@@ -1748,8 +1748,23 @@ def instance_profile(run):
     return f"(version 1)(allow default)(deny file-read* file-write* {rules})(deny file-write* (subpath {q(box.repo)}))"
 
 
+def wait_instance_slot(run):
+    """`ABOX_INSTANCE_GATE`, when set, is a shell test that passes once this machine may start a test instance (a
+    shared machine allows one at a time); waits for it up to 45 minutes."""
+    gate = os.environ.get("ABOX_INSTANCE_GATE", "")
+    if not gate:
+        return
+    for i in range(135):
+        if subprocess.run(["/bin/sh", "-c", gate]).returncode == 0:
+            return
+        if i == 0:
+            run.log("waiting for this machine's test-instance slot")
+        time.sleep(20)
+
+
 def start_instance(run, before=False):
     stop_instance(run)
+    wait_instance_slot(run)
     binary = (run.box.repo if before else run.worktree) / "rust/target/release/agent-box"
     settings = run.before_dir if before else run.test_dir
     if not binary.exists():
@@ -4630,6 +4645,7 @@ def cmd_listen(box, args):
     import random  # noqa: PLC0415
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, signal.SIG_DFL)  # started by the app, it may inherit them ignored; `kill` must stop it
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGINT})  # or blocked, which SIG_DFL leaves
     box.runs.mkdir(parents=True, exist_ok=True)
     lock = open(box.runs / "link.lock", "a")
     try:
