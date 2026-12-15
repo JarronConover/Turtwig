@@ -125,7 +125,8 @@ def renew_claim(stop, leg, owner, kind):
 def release_dead_claim(leg, conflict):
     """Frees `leg` when the worker that holds it was on this host and is gone, as after a restart. True when freed."""
     m = re.search(r"claimed by (pid:(\d+)@([^\s\"]+))", conflict or "")
-    if not m or m.group(3) != host_tag():
+    # A claim carries AGENT_HOST or the hostname, depending on the shell that launched the worker. Both are this host.
+    if not m or m.group(3) not in (host_tag(), socket.gethostname().split(".")[0]):
         return False
     try:
         cmdline = Path(f"/proc/{m.group(2)}/cmdline").read_bytes()
