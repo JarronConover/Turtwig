@@ -8886,8 +8886,8 @@ def prune_builds(box, keep=None):
         if d.name not in {x.name for x in live} and not (wt / "rust").is_symlink():
             drop(wt / "rust/target")  # where a remote result is built
     old = OLD_CACHE / "checkout-build"  # the shared one from before the cache moved
-    if CACHE == DEFAULT_CACHE and old.is_dir() and not old.is_symlink():
-        shutil.rmtree(old, ignore_errors=True)
+    if CACHE == DEFAULT_CACHE:
+        drop(old)
 
 
 def cmd_runner_loop(box, store, args):

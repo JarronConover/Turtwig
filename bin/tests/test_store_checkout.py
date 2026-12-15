@@ -2285,6 +2285,22 @@ class CacheTests(BoxCase):
         sc.prune_builds(self.box)
         self.assertTrue((over.worktree / "rust/target").exists())
 
+    def test_an_old_shared_build_folder_goes_once_nothing_uses_it(self):
+        """Tonight's N7: 5.4 GB the older code left. A copy of that code can still be building there."""
+        olds = [d / "checkout-build" for d in (sc.OLD_CACHE, sc.CACHE)]
+        for old in olds:
+            (old / "rust/target/release").mkdir(parents=True)
+            (old / "rust/target/release/agent-box").write_text("gigabytes\n")
+        copies = [self.someone("bash", "-c", "read", str(old / "rust/target/release/agent-box")) for old in olds]
+        with mock.patch.object(sc, "DEFAULT_CACHE", sc.CACHE):
+            sc.prune_builds(self.box)
+            self.assertEqual([(old / "rust/target/release/agent-box").exists() for old in olds], [True, True])
+            for p in copies:
+                p.kill()
+                p.wait()
+            sc.prune_builds(self.box)
+        self.assertEqual([(old / "rust").exists() for old in olds], [False, False])
+
     def test_a_link_in_a_worktree_leads_nowhere(self):
         run, mine = self.finished_remote("1"), self.repo / "rust/target/release/agent-box"
         mine.parent.mkdir(parents=True)
