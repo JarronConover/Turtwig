@@ -343,9 +343,11 @@ def sync_feature(fid, fmeta, existing_legs=None, open_needs=None):
     feat_rec = load_json(LEDGER_DIR / f"{fid}.feature.json", {}) or {}
     snap_doc = load_json(LEDGER_DIR / f"{fid}.snapshot.json", {}) or {}
     name = feat_rec.get("name") or fmeta.get("name") or fid
+    # Write only the ledger's own values: fmeta was read at the start of the pass, minutes ago by now, so
+    # writing it back would undo an edit made meanwhile. Omitted fields keep what the daemon has.
     slug = feat_rec.get("slug") or fmeta.get("slug")
-    section_id = feat_rec.get("section_id") or fmeta.get("section_id")
-    orch_chat_id = feat_rec.get("orch_chat_id") or fmeta.get("orch_chat_id")
+    section_id = feat_rec.get("section_id")
+    orch_chat_id = feat_rec.get("orch_chat_id")
     short_titles = feat_rec.get("short") if isinstance(feat_rec.get("short"), dict) else {}
     snap_titles = {
         iss.get("id"): iss.get("title")
@@ -356,8 +358,8 @@ def sync_feature(fid, fmeta, existing_legs=None, open_needs=None):
     status_rows, parent_url = load_status_rows(fid)
 
     uf_args = ["upsert-feature", fid, name]
-    if slug:
-        uf_args += ["--slug", slug]
+    if feat_rec.get("slug"):
+        uf_args += ["--slug", feat_rec["slug"]]
     if section_id:
         uf_args += ["--section", section_id]
     if orch_chat_id:
