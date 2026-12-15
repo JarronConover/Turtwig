@@ -5042,12 +5042,14 @@ def stop_blocked(run, blocked, checks=(), also=""):
     """Ends a run with a check that can't be done without the internet: the order doesn't go in, and says why. It is no
     fault of the listing, so it isn't among the failed checks, goes back to no runner, and no agent is paid to fix it."""
     names = "; ".join(dict.fromkeys(f"{clean_text(b.get('title') or b.get('id'), 160)} {NO_INTERNET}" for b in blocked))
-    run.report["checks"] = report_checks(run, checks)
+    last_look = run.report.get("verified")  # as in `unchecked`: the checks passed and stay
+    if not last_look:
+        run.report["checks"] = report_checks(run, checks)
     run.report["blocked"] = [{"item": b.get("item"), "id": b.get("id"), "title": b.get("title") or b.get("id"), "reason": NO_INTERNET,
                               **({"note": _txt(b["note"], 2000)} if b.get("note") else {})} for b in blocked]
-    bad = "; ".join(f"{c['id']}: {c.get('note')}" for c in run.report["checks"] if not c["passed"])[:500]
+    bad = "; ".join(f"{c['id']}: {c.get('note')}" for c in run.report.get("checks") or [] if not c["passed"])[:500]
     also = also or (f"Also failing: {bad}" if bad else "No check failed")
-    run.fail(f"Blocked: {names[:900]}. {also.rstrip('.')}. Nothing in your box changed. The box's owner can let test copies use the internet "
+    run.fail(f"{'Checks passed, but your box changed since. ' if last_look else ''}Blocked: {names[:900]}. {also.rstrip('.')}. Nothing in your box changed. The box's owner can let test copies use the internet "
              "with `store.test_internet` in settings.jsonc.")
 
 
@@ -6329,6 +6331,8 @@ def cmd_adopt(box, run, args):
         die(f"order {run.short} has not passed its checks ({rep.get('status') or 'not run'})" + ("" if remote else "; --force to adopt anyway"))
     if rep.get("status") == "adopted":
         die(f"order {run.short} is already adopted")
+    for k in ("blocked", "notRun"):  # what stopped the last try says nothing of this one
+        rep.pop(k, None)
     if order_kind(run.order) == "remove":
         return adopt_remove(box, run, args)
     main = box.main_branch()

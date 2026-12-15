@@ -1912,6 +1912,45 @@ class ListingRecordTests(ListingRecordCase):
         sc.cmd_adopt(self.box, two, self.args())
         self.has("two")
 
+    def test_what_stopped_an_adopt_is_gone_once_it_works(self):
+        """review 6a M2: the recheck before it goes in ended as blocked or not run, and adopting it again worked."""
+        for field, stop in (("blocked", lambda r, **k: sc.stop_blocked(r, [{"id": "starts-clean", "title": "Loading it in a test copy"}])),
+                            ("notRun", lambda r, **k: r.unchecked("The Mac's display was off"))):
+            with self.subTest(field):
+                two = self.ready_to_go_in("two", "bbbbbbbb")
+                two.report["checks"] = [{"item": "two", "id": "two-shows", "passed": True}]
+                self.mine()
+                with mock.patch.object(sc, "smoke", side_effect=stop), self.assertRaises(SystemExit):
+                    sc.cmd_adopt(self.box, two, self.args())
+                rep = two.load("report.json")
+                self.assertEqual((rep["status"], [c["id"] for c in rep["checks"]], bool(rep[field])), ("failed", ["two-shows"], True))
+                self.assertIn("Checks passed, but your box changed since", rep["message"])
+                again = sc.Run(self.box, two.order, None)
+                sc.cmd_adopt(self.box, again, self.args())
+                rep = again.load("report.json")
+                self.assertEqual((rep["status"], [c["id"] for c in rep["checks"]]), ("adopted", ["two-shows"]))
+                self.assertNotIn(field, rep)
+                git(self.repo, "reset", "-q", "--hard", self.base)
+                shutil.rmtree(self.box.runs)
+                shutil.rmtree(self.settings / "scripts")
+
+    STOPPED = {"blocked": [{"id": "weather", "title": "Weather"}], "notRun": "The Mac's display was off"}
+
+    def test_a_run_that_starts_over_forgets_what_stopped_the_last(self):
+        """review 6a T1, for an install and an update"""
+        one = self.ready_to_go_in("one", "aaaaaaaa")
+        one.report.update(self.STOPPED)
+        sc.cmd_run(self.box, one, self.args(no_adopt=True, force=True))
+        self.assertFalse(set(self.STOPPED) & set(one.load("report.json")))
+        sc.cmd_adopt(self.box, one, self.args())
+        new = [{**self.ONE, "source": "fn init() { /* one v2 */ }\n"}, self.code(self.c1)]
+        update = sc.Run(self.box, {"id": "cccccccc-1111-2222-3333-444444444444", "kind": "update", "items": [self.item("one", new, basePieces=[self.ONE, self.code(self.c1)])]}, None)
+        self.addCleanup(shutil.rmtree, update.worktree, True)
+        update.report.update(self.STOPPED)
+        sc.run_change(self.box, update, self.args(no_adopt=True))
+        self.assertTrue(update.load("report.json")["verified"])
+        self.assertFalse(set(self.STOPPED) & set(update.load("report.json")))
+
     def test_a_run_that_starts_over_forgets_the_last_ones_recheck(self):
         two = self.ready_to_go_in("two", "bbbbbbbb")
         self.mine()
