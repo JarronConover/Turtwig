@@ -3660,6 +3660,10 @@ def plan_change(run):
                       **({"skipped": skipped} if skipped else {})})
     if missing and not items:
         run.fail(f"{'; '.join(missing)}, so there is nothing to update. Check it out in the store to get it. Nothing in your box changed.")
+    bare = [i["title"] for i in items if not checks_of({"items": [i]})] if kind == "update" and order_automatic(order) else []
+    if bare:
+        run.fail(f"{', '.join(bare)} {'has' if len(bare) == 1 else 'have'} no behavior check to run, so this update doesn't go in on its own: nothing would "
+                 "show that it still works. Update it from the store if you want it. Nothing in your box changed.")
     for r in refused:
         if r not in run.refused:
             run.refused.append(r)

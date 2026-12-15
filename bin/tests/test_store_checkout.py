@@ -1751,6 +1751,36 @@ class EarlierRecordTests(ListingRecordCase):
         self.assertEqual(self.state()[1]["two.rs"], self.ADAPTED["source"])
 
 
+class UncheckedUpdateTests(ListingRecordCase):
+    """review 4 R5: nothing unchecked lands by itself."""
+
+    def test_only_an_update_the_buyer_asked_for_goes_in_without_a_check(self):
+        self.install()
+        new = {s: [{**p, "source": f"fn init() {{ /* {s} v2 */ }}\n"}, self.code(c)] for s, p, c in (("one", self.ONE, self.c1), ("two", self.TWO, self.c2))}
+        one = self.item("one", new["one"], checks=False, basePieces=[self.ONE, self.code(self.c1)])
+        two = self.item("two", new["two"], basePieces=[self.TWO, self.code(self.c2)])
+        for items in ((one,), (two, one)):
+            run = self.change("update", *items, automatic=True, fails=("One has no behavior check", "Update it from the store"))
+            self.assertFalse(run.worktree.exists())  # before anything is built
+        self.change("update", one)
+        self.assertEqual(self.state()[1]["one.rs"], new["one"][0]["source"])
+        sc.smoke.assert_called()
+
+    def test_an_automatic_update_whose_checks_are_all_left_out_does_not_go_in(self):
+        sticky, nudge = ({"kind": "script", "name": f"{n}.rs", "source": "fn init() {}\n"} for n in ("sticky", "nudge"))
+        self.items = [self.item("sticky", [sticky, nudge], note="Only the sticky prompt")]
+        self.items[0]["install"]["behaviorChecks"] = [{"id": "nudges", "title": "Nudges", "expect": "nudge shows", "covers": ["script:nudge.rs"]}]
+        run = sc.Run(self.box, self.order(), None)
+        self.addCleanup(shutil.rmtree, run.worktree, True)
+        run.save("plan.json", {"summary": "s", "items": [{"slug": "sticky", "pieces": [sticky], "skipped": [{"id": "nudges", "reason": "left out"}],
+                                                          "checks": [{"id": "pins", "title": "Pins", "expect": "It pins"}]}]})
+        sc.cmd_run(self.box, run, self.args())
+        new = {**self.items[0], "basePieces": [sticky, nudge], "install": {**self.items[0]["install"], "pieces": [{**sticky, "source": "fn init() { /* v2 */ }\n"}, nudge]}}
+        self.change("update", new, automatic=True, fails="Sticky has no behavior check")
+        self.change("update", new)
+        self.has(scripts=["sticky"])
+
+
 class LeftOutTests(ListingRecordCase):
     """review 4 R1: what the buyer's note left out stays out of every update."""
 
