@@ -25,6 +25,9 @@
                                      sentence, requirements and behavior checks; the install check proves it on core
                                      main in a test instance; then it is listed in the store (`publish_listing`) with
                                      the check's screenshots. Publishing the same branch again makes a new revision.
+  store-checkout contribute [--worktree DIR | --branch B] [--title T] [--summary S] [--draft] [--dry-run]
+                                     send what a worktree or branch changes in a.box core itself to the store: its core
+                                     files only, as a git bundle (nothing is pushed), for a check and a maintainer's review
   store-checkout apply ORDER         the box applies a result another runner made (claimed with `next_apply`): refuses
                                      one built on a core its main doesn't contain, fetches its git bundle, runs the
                                      checks the runner couldn't in a test instance, adopts it (undo record as above),
@@ -100,6 +103,8 @@ sys.path.insert(0, str(BIN))
 from jsonc import (  # noqa: E402
     _after_last_value, array_elements, indent_json, jsonc_load, jsonc_top_members, jsonc_top_spans, line_pad, member_span,
     merge_leaves, object_members, remove_span, top_insert, value_span)
+import store_core  # noqa: E402  (what the store does with a.box core itself)
+store_core.bind(globals())
 # Mirrors, the shared build folder and the clip encoder. Never inside ~/.agent-box/state: that is a git repo a.box pushes.
 CACHE = DEFAULT_CACHE = HOME / ".agent-box/store-cache"
 DEFAULT_REPO = HOME / "dev/agent-box"
@@ -527,9 +532,9 @@ SHA_RE = re.compile(r"^[0-9a-f]{7,64}$")
 # and the settings a listing may never set (they run commands on their own, reach the store, a host or the daemon).
 SCRIPT_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,116}\.rs$")  # 120 at most
 CHECK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,79}$")
-REFUSED_SETTINGS_KEYS = ("patch", "state", "scripts", "keys", "commands", "store", "daemon", "connection", "settings_agent",
-                         "local", "hosts")
-REFUSED_SETTINGS_PATHS = (("setup", "command"), ("app", "auto_update"), ("designer", "claude"))  # and every app.*_command
+REFUSED_SETTINGS_KEYS = ("agent", "patch", "state", "scripts", "keys", "commands", "store", "daemon", "connection", "settings_agent",
+                         "local", "hosts", "layers")
+REFUSED_SETTINGS_PATHS = (("setup", "command"), ("app", "auto_update"), ("designer", "claude"), ("designer", "command"))  # and every app.*_command
 URL_RE = re.compile(r"^(https://[^\s]+|ssh://[^\s]+|git@[\w.-]+:[^\s]+|/[^\s]*)$")
 CONTROL_RE = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 
@@ -614,6 +619,10 @@ def check_piece(p):
             raise Refused("mainline must be a number from 1 to 8")
         for v in p.get("excludePaths") or []:
             safe_path(v)
+        if p.get("includePaths") is not None:
+            if p.get("excludePaths"):
+                raise Refused("a commits piece has includePaths or excludePaths, not both")
+            store_core.checked_include(p["includePaths"])
     elif kind == "settings_patch":
         if not isinstance(p.get("entries"), list) or not p["entries"] or not all(isinstance(e, dict) for e in p["entries"]):
             raise Refused("a settings_patch piece needs a list of entries")
@@ -838,8 +847,9 @@ class Runner:
         except urllib.error.HTTPError as e:
             raise RuntimeError(f"runner {op}: HTTP {e.code} {e.read().decode()[:300]}") from e
 
-    def hello(self, caps, host=None):
-        return self.api("hello", {"capabilities": caps, "version": RUNNER_VERSION, **({"host": host[:120]} if host else {})})
+    def hello(self, caps, host=None, agent=None):
+        return self.api("hello", {"capabilities": sorted({*caps, "include_paths"}), "version": RUNNER_VERSION, "agent": agent,
+                                  **({"host": host[:120]} if host else {})})
 
     def claim(self, install_checks=True):
         return self.api("claim", {} if install_checks else {"installChecks": False})
@@ -867,12 +877,14 @@ def runner_hello(box, runner, force=False):
     """`hello` when this runner's capabilities changed, or every 10 minutes; returns the store's answer (cached)."""
     f = box.runs / "runner.json"
     last = read_json_file(f) or {}
-    caps = capabilities(box.repo)
-    if not force and last.get("capabilities") == caps and last.get("token") == sha256_text(runner.token)[:12] and time.time() - last.get("at", 0) < 600:
+    caps, agent = capabilities(box.repo), connected_agent(box)
+    agent = {"kind": agent["kind"], "name": clean_text(agent["name"], 80)} if agent else None  # never its command, which can name a folder
+    if not force and last.get("capabilities") == caps and last.get("agent") == agent and last.get("token") == sha256_text(runner.token)[:12] \
+            and time.time() - last.get("at", 0) < 600:
         return last
-    r = runner.hello(caps, host=box_names()[1])
+    r = runner.hello(caps, host=box_names()[1], agent=agent)
     box.runs.mkdir(parents=True, exist_ok=True)
-    out = {"capabilities": caps, "token": sha256_text(runner.token)[:12], "at": time.time(), "runner": r.get("runner"),
+    out = {"capabilities": caps, "agent": agent, "token": sha256_text(runner.token)[:12], "at": time.time(), "runner": r.get("runner"),
            "pollSeconds": r.get("pollSeconds")}
     write_json(f, out)
     return out
@@ -924,6 +936,7 @@ class Run:
 
     def set(self, status, message, local=False, **fields):
         """Records a status; `local` keeps it on this box (a wait the store should not see as a new state)."""
+        self.report.pop("code", None)  # only of the failure it was said with
         self.report.update({k: v for k, v in fields.items() if v is not None})
         self.report.update({"status": status, "message": message})
         self.save("report.json", self.report)
@@ -935,7 +948,7 @@ class Run:
                                              "revision": item_revision(i)} for i in self.order.get("items") or []],
                                   "adoptedAt": (self.load("undo.json") or {}).get("adoptedAt") if status == "adopted" else None,
                                   "storeUrl": self.store.url if self.store else None, "partOf": self.order.get("partOf"),
-                                  "ranOn": self.report.get("ranOn")})
+                                  "ranOn": self.report.get("ranOn"), "code": self.report.get("code") if status == "failed" else None})
         self.log(f"[{status}] {message}")
         if self.runner and not local:
             self.tell_runner(status, message)
@@ -1119,6 +1132,10 @@ def wire_report(rep):
         out["adaptations"] = [{"item": _txt(a.get("item"), 200), "note": _txt(a.get("note"), 4000),
                                "pieces": [{k: v for k, v in pc.items() if k != "item"} for pc in checked_pieces(a.get("pieces"), [])][:50]}
                               for a in rep["adaptations"] if isinstance(a, dict)][:20]
+    if rep.get("moved"):
+        out["moved"] = store_core.moved_report(rep["moved"])
+    if rep.get("code"):
+        out["code"] = _txt(rep["code"], 40)
     if isinstance(rep.get("undo"), dict):
         out["undo"] = {k: rep["undo"][k] for k in UNDO_WIRE_KEYS if k in rep["undo"]}
     for k in ("budget",):
@@ -1734,11 +1751,12 @@ def claude_login():
     return "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", login["accessToken"], float(login.get("expiresAt") or 0) / 1000 - time.time()
 
 
-def renew_login():
+def renew_login(box):
     """Any pass of the user's own claude renews a login that is nearly out, so this runs a small one."""
-    if claude_bin():
+    exe = claude_bin(box)
+    if exe:
         with tempfile.TemporaryDirectory() as t:
-            sh([claude_bin(), "-p", "--model", "haiku", "--tools", "", "--strict-mcp-config", "--setting-sources", "", "Reply with ok"],
+            sh([exe, "-p", "--model", "haiku", "--tools", "", "--strict-mcp-config", "--setting-sources", "", "Reply with ok"],
                cwd=t, env=child_env(for_claude=True), timeout=120)
 
 
@@ -1750,7 +1768,7 @@ def wait_for_login(run):
         var, secret, left = claude_login()
         if secret and left <= LOGIN_RENEWS and time.time() - tried >= 60:
             tried = time.time()
-            renew_login()
+            renew_login(run.box)
             var, secret, left = claude_login()
         if secret and left > LOGIN_ENOUGH:
             break
@@ -1770,13 +1788,14 @@ def wait_for_login(run):
 
 
 def login_out(box):
-    """Why this runner can't start an agent now, or None: an order it took would only wait, and go back."""
-    if not linux() or claude_login()[2] > LOGIN_RENEWS:
+    """Why this runner can't start an agent now, or None: an order it took would only wait, and go back. With no agent
+    connected there is no login to wait for: an order that needs one says so."""
+    if not linux() or claude_login()[2] > LOGIN_RENEWS or not claude_bin(box):
         return None
     f = box.runs / "login.json"
     if claude_login()[1] and time.time() - (read_json_file(f) or {}).get("triedAt", 0) >= 300:
         write_json(f, {"triedAt": time.time()})
-        renew_login()
+        renew_login(box)
         if claude_login()[2] > LOGIN_RENEWS:
             return None
     return "this runner's Claude login is missing or has run out (`claude auth login` there); it takes no order until that is done"
@@ -1794,7 +1813,7 @@ def agent_jail(run, phase, cwd, dirs):
     for w in [*writes, RUNNER_HOME / "cache/cargo", package_dir(run)]:  # the last is there so no agent can make it
         Path(w).mkdir(parents=True, exist_ok=True)
     snapshots = HOME / ".claude/shell-snapshots"  # the shell state claude's Bash tool saves and reads back
-    files, exe = jail_files(run, [*writes, snapshots]), Path(claude_bin()).resolve()
+    files, exe = jail_files(run, [*writes, snapshots]), Path(claude_bin(run.box)).resolve()
     out = [bwrap_bin(), *jail_flags(agent=True), *jail_system(agent=True), "--dir", str(snapshots)]
     for name in ("bash", "sh", "zsh", "git"):
         if Path("/usr/bin", name).exists():
@@ -1838,12 +1857,53 @@ def jail_note(run):
             "downloaded; cargo is offline.\n")
 
 
-def claude_bin():
-    """The claude CLI: on PATH, else where its installer puts it (a.box.app starts without ~/.local/bin on PATH)."""
-    for c in (shutil.which("claude"), HOME / ".local/bin/claude", HOME / ".claude/local/claude", "/opt/homebrew/bin/claude"):
-        if c and os.access(str(c), os.X_OK):
-            return str(c)
+NO_AGENT = "Connect an agent"
+
+
+def connected_agent(box):
+    """The agent this box's owner connected for the store ({kind, name, command}), or None. Only bin/agent knows: nothing here
+    looks for one on this machine, or takes another in its place."""
+    try:
+        p = subprocess.run([str(BIN / "agent"), "connected", "--slot", "store", "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           timeout=30, env={**os.environ, "AGENT_BOX_SETTINGS_DIR": str(box.settings)})
+        got = json.loads(p.stdout) if p.returncode == 0 else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    cmd = got.get("command") if isinstance(got, dict) else None
+    if not isinstance(cmd, list) or not cmd or not all(isinstance(c, str) and c for c in cmd):
+        return None
+    return {"kind": str(got.get("kind")), "name": str(got.get("name") or got.get("kind")), "command": cmd}
+
+
+def agent_refusal(agent):
+    """Why the sandbox here doesn't cover an agent, or None. It is made for Claude Code as it comes: its settings limit what
+    Claude's own tools do on a Mac, and the jail on Linux holds its one program and login."""
+    if agent["kind"] != "claude":
+        return f"{clean_text(agent['name'], 60)} can't run store orders on this machine yet: the sandbox they run in only covers Claude Code"
+    if len(agent["command"]) > 1:
+        return "Claude Code is connected with options of its own, which could change its sandbox; connect it without them for the store"
     return None
+
+
+def claude_bin(box):
+    """The connected Claude Code's program, when the sandbox covers it as it is connected."""
+    agent = connected_agent(box)
+    return agent["command"][0] if agent and not agent_refusal(agent) and os.access(agent["command"][0], os.X_OK) else None
+
+
+def need_agent(run):
+    """The program of an agent pass, or the end of the run: no agent is connected, or the sandbox doesn't cover it."""
+    exe = claude_bin(run.box)
+    if exe:
+        return exe
+    agent = connected_agent(run.box)
+    why = (agent_refusal(agent) or f"{clean_text(agent['name'], 60)} isn't where it was when it was connected; connect it again") if agent else NO_AGENT
+    if order_kind(getattr(run, "order", None) or {}) == "install_check":  # says nothing about the listing
+        run.put_back("No agent is connected to this box" if not agent else why)
+    run.set("failed", NO_AGENT if not agent else f"{why}. Nothing in your box changed.", code="no_agent" if not agent else "agent_not_covered")
+    if isinstance(run, Run):
+        stop_instance(run)
+    sys.exit(2)
 
 
 def claude(run, name, prompt, cwd, add_dirs=(), timeout=3600, phase=None):
@@ -1854,9 +1914,7 @@ def claude(run, name, prompt, cwd, add_dirs=(), timeout=3600, phase=None):
         run.log(f"agent `{name}` not started: {budget.over(phase)}")
         return None, ""
     (run.dir / f"{name}.prompt.md").write_text(prompt)
-    claude_cli = claude_bin()
-    if not claude_cli:
-        run.fail("This box's runner can't find the claude CLI (not on PATH or in ~/.local/bin), so no agent could run")
+    claude_cli = need_agent(run)
     require_sandbox(run)
     env = child_env(for_claude=True, AGENT_BOX_SETTINGS_DIR=run.test_dir,  # a bare `abx` never reaches the real app
                     STORE_CHECKOUT_BOX=f"{run.box.repo}\n{run.box.settings}",  # the only box its test instance may be of
@@ -2765,7 +2823,7 @@ def apply_commits(run, plan_):
         parents = git(wt, "rev-list", "--parents", "-n", "1", "--end-of-options", sha)[1].split()
         cmd = ["cherry-pick", "--no-commit"] + (["-m", str(int(p.get("mainline") or 1))] if len(parents) > 2 else [])
         code, out = git(wt, *cmd, "--end-of-options", sha)
-        exclude_paths(wt, p.get("excludePaths") or [])
+        exclude_paths(wt, p.get("excludePaths") or store_core.beside_paths(wt, sha, p.get("includePaths")))
         if code and unmerged(wt):
             rec["conflicts"], rec["error"] = unmerged(wt), out[-600:]
             if n == len(todo) - 1:
@@ -2787,7 +2845,7 @@ def apply_commits(run, plan_):
         if not code:
             rec["as"] = git(wt, "rev-parse", "HEAD")[1].strip()
         applied.append(rec)
-        run.log(f"commit {sha[:10]} applied" + (" (excluded paths left out)" if p.get("excludePaths") else ""))
+        run.log(f"commit {sha[:10]} applied" + (" (excluded paths left out)" if p.get("excludePaths") or p.get("includePaths") else ""))
     return applied, failed
 
 
@@ -3125,9 +3183,9 @@ def stub_agents(run, target):
     """Every agent CLI the instance knows runs the stub instead: a test chat starts no real agent, needs no trust or
     hooks in your home dir, and reads its transcript from the run folder (where a verify agent can write one)."""
     names = set()
-    for f in (run.worktree / "rust/app/default-settings.jsonc", run.box.repo / "rust/app/default-settings.jsonc", target / "settings.jsonc"):
+    for read in (lambda: core_defaults(run.worktree, run.box), lambda: core_defaults(run.box.repo, run.box), lambda: jsonc_load((target / "settings.jsonc").read_text())):
         try:
-            names |= set(((jsonc_load(f.read_text()).get("daemon") or {}).get("agents") or {}).keys())
+            names |= set(((read().get("daemon") or {}).get("agents") or {}).keys())
         except (OSError, ValueError, AttributeError):
             pass
     out = {}
@@ -4741,6 +4799,9 @@ def adopt_remove(box, run, args):
 def cmd_run(box, run, args):
     if run.order.get("runnerBase"):
         for_someone_elses_box(box)
+    if store_core.is_core_order(run.order):
+        run.keep_lease()
+        return store_core.run_order(box, run, args)
     require_sandbox(run)
     run.keep_lease()
     if order_kind(run.order) in ("update", "remove"):
@@ -5183,10 +5244,7 @@ class ViewWatch:
     def __init__(self, run, report):
         self.run, self.report, self.own = run, report, switched_by_listings(run)
         self.files = [run.test_dir / "ui-state.json", run.test_dir / "settings.jsonc"]
-        try:
-            core = jsonc_load((run.worktree / "rust/app/default-settings.jsonc").read_text()).get("state")
-        except (OSError, ValueError, AttributeError):
-            core = None
+        core = core_defaults(run.worktree, run.box).get("state")
         self.core = core if isinstance(core, dict) else {}
         self.begun, self.passed_in = self.now() or ({}, {}), {}
         self.begun[0].update(self.not_theirs())
@@ -5562,7 +5620,7 @@ def check_covers(check, refs):
 def make_bundle(run):
     """A git bundle of the run's branch over its base, or None when the branch adds no commits."""
     base = run.report.get("baseCommitSha")
-    if not base or git(run.worktree, "rev-list", "--count", f"{base}..HEAD")[1].strip() in ("", "0"):
+    if not base or store_core.is_core_order(run.order) or git(run.worktree, "rev-list", "--count", f"{base}..HEAD")[1].strip() in ("", "0"):
         return None
     f = run.dir / "result.bundle"
     f.unlink(missing_ok=True)
@@ -5621,7 +5679,7 @@ def own_result(box, order_id):
     rep, order = read_json_file(d / "report.json") or {}, read_json_file(d / "order.json") or {}
     return (str(order.get("id")) == str(order_id) and rep.get("resultSent") and rep.get("verified")
             and not rep.get("pendingChecks") and rep.get("status") in ("apply_ready", "verified")
-            and git(box.repo, "rev-parse", "--verify", "-q", rep.get("branch") or "-")[0] == 0)
+            and (store_core.is_core_order(order) or git(box.repo, "rev-parse", "--verify", "-q", rep.get("branch") or "-")[0] == 0))
 
 
 def apply_own(box, run, args):
@@ -6056,6 +6114,8 @@ def cmd_apply(box, run, args):
         die(f"order {run.short} has no claimed result (apply.json); the box claims results with `next`")
     if own_result(box, run.id):
         return cmd_adopt(box, run, args)
+    if store_core.is_core_order(run.order):  # nobody else's runner brings a box its core
+        return store_core.adopt_order(box, run, args)
     run.keep_lease()
     clean_build_folders(run)
     result = got.get("result") or {}
@@ -6587,6 +6647,8 @@ def hold_lock(box):
 
 
 def cmd_adopt(box, run, args):
+    if store_core.is_core_order(run.order):
+        return store_core.adopt_order(box, run, args)
     rep = run.report
     undo = run.load("undo.json")
     if rep.get("status") == "adopting" and undo and undo.get("phase") in ("merged", "applied"):
@@ -6814,6 +6876,8 @@ def take_out_code(box, run, undo):
 
 
 def cmd_undo(box, run, args):
+    if store_core.is_core_order(run.order):
+        return store_core.undo_order(box, run, args)
     undo = run.load("undo.json")
     status = run.report.get("status")
     resuming = status == "undoing" and undo and (undo.get("undo") or {}).get("phase") == "code"
@@ -7110,6 +7174,9 @@ def reap(box, store):
             continue
         run = Run(box, order, store)
         undo = run.load("undo.json")
+        if store_core.is_core_order(order):
+            store_core.reap_order(box, run, s["status"], undo)
+            continue
         if s["status"] == "adopting" and undo and undo.get("phase") == "prepared":
             head = git(box.repo, "rev-parse", box.main_branch())[1].strip()
             if head == undo["mergeCommitSha"] or (head != undo.get("previousMainSha") and
@@ -7842,6 +7909,7 @@ def cmd_publish(box, store, args):
     people = [] if src.get("kind") == "settings" else contributors(src["repo"], since, src["tip"], pkg["sidePaths"] + pkg["engineFiles"])
     pub.save("credits.json", {"contributors": people, "forkOf": fork_of, "since": since})
     pub.budget = Budget.for_run(box, args.budget)
+    need_agent(pub)
     out = pub.dir / "draft.json"
     pub.set("drafting", "Writing the listing from the code")
     for attempt in (1, 2):
@@ -7918,6 +7986,9 @@ def cmd_publish(box, store, args):
     install = {"pieces": pieces, "requires": draft["requires"],
                "behaviorChecks": [known_covers(c, pieces) for c in draft["behaviorChecks"]],  # the check may have renamed a piece
                "behaviorSummary": draft["behaviorSummary"], **({"whatsNew": draft["whatsNew"]} if draft["whatsNew"] else {})}
+    provides = store_core.provides(src["repo"], src["tip"], pkg["engineFiles"])
+    if provides:  # an extension's: an order that needs one of these names goes after this listing
+        install["provides"] = provides
     extra = ([f"Needed adapting on core {core[:12]}: " + " ".join(code_adapted)] if code_adapted else []) + (
         [f"Leaves out {len(pkg['unpushed'])} engine commit(s) on {src['branch']} that are not pushed anywhere buyers can fetch; "
          "it passed its checks on core without them."] if pkg["unpushed"] else [])
@@ -8019,6 +8090,20 @@ def box_names():
     return (name or host)[:80], host[:120]
 
 
+def core_defaults(root, box=None):
+    """The settings a checkout's a.box starts from, with the box's layers on them: rust/app/default-settings.jsonc is only
+    core's part. From a checkout as old as that file being all of it, that file."""
+    try:
+        import abxcfg  # noqa: PLC0415
+        if hasattr(abxcfg, "app_defaults"):
+            got = abxcfg.app_defaults(root, abxcfg.box_layers(box.settings) if box else ())
+        else:
+            got = jsonc_load((Path(root) / "rust/app/default-settings.jsonc").read_text())
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return got if isinstance(got, dict) else {}
+
+
 def box_facts(box):
     """What the store checks listings' `requires` against, in their vocabulary, read from this box itself."""
     caps = set(INSPECT_FALLBACK)
@@ -8040,11 +8125,8 @@ def box_facts(box):
         user = jsonc_load((box.settings / "settings.jsonc").read_text())
     except (OSError, ValueError):
         user = {}
-    defaults_text = (box.repo / "rust/app/default-settings.jsonc").read_text() if (box.repo / "rust/app/default-settings.jsonc").exists() else "{}"
-    try:
-        defaults = jsonc_load(defaults_text)
-    except ValueError:
-        defaults = {}
+    defaults = core_defaults(box.repo, box)
+    defaults_text = json.dumps(defaults)
     caps |= {f"state.{k}" for k in [*(defaults.get("state") or {}), *(user.get("state") or {})]}
     ids = set(re.findall(r'"id"\s*:\s*"([^"{}]+)"', defaults_text + json.dumps(user)))
     caps |= {f"layout:node:{i}" for i in ids}
@@ -8055,9 +8137,13 @@ def box_facts(box):
                      | ({"store_orders.rs"} if (user.get("store") or {}).get("orders") is not False else set()))
     name, host = box_names()
     core = box.core_sha()
+    core_facts, core_caps = store_core.facts(box)
+    # What the running binary says it can do goes first: the rest is read off its files, which an older core needs.
+    own = [*store_core.names_list(insp.get("capabilities")), *core_caps]
     caps |= {"runner:order-kinds:install", "runner:order-kinds:update", "runner:order-kinds:remove", "runner:install-check"}
     return {"coreSha": core, "boxName": name, "host": host,
-            "aboxVersion": f"main@{core[:12]}", "capabilities": sorted(caps)[:1000], "scripts": scripts[:500],
+            "aboxVersion": f"main@{core[:12]}", "capabilities": sorted([*dict.fromkeys(own), *sorted(caps - set(own))][:1000]), "scripts": scripts[:500],
+            **({"core": core_facts} if core_facts else {}),
             "settingsPatchIds": list(dict.fromkeys(box.settings_summary().get("patch_ids", [])))[:500]}
 
 
@@ -8126,7 +8212,8 @@ def yield_install_check(box, store):
     claim goes back to the store's queue at its old place, so it runs again once the box is free."""
     s = read_json_file(box.runs / "spawned.json") or {}
     pid = int(s.get("pid") or 0)
-    if s.get("kind") != "install_check" or not alive(pid) or " install-check " not in sh(["ps", "-o", "command=", "-p", str(pid)])[1]:
+    named = {"install_check": " install-check ", "core_check": " core-job "}.get(s.get("kind"))
+    if not named or not alive(pid) or named not in sh(["ps", "-o", "command=", "-p", str(pid)])[1]:
         return None  # nothing to give way, or a record of a finished check whose pid is another process by now
     try:
         os.killpg(pid, signal.SIGTERM)
@@ -8138,8 +8225,10 @@ def yield_install_check(box, store):
             os.killpg(pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
         pass
+    if s.get("kind") == "core_check":
+        store_core.yield_check(box, store, s)
     d = box.runs / str(s.get("order") or "")
-    if s.get("order") and d.is_dir():
+    if s.get("order") and d.is_dir() and s.get("kind") == "install_check":
         stop_instance(types.SimpleNamespace(dir=d, box=box))
         st = read_json_file(d / "status.json") or {}
         write_json(d / "status.json", {**st, "status": "yielded", "message": "Gave way to your order; it runs again once the box is free",
@@ -8164,7 +8253,7 @@ def check_to_yield(box):
     """The install check that is the only run here, when it is time to ask the store whether an order waits; else None."""
     f = box.runs / "spawned.json"
     s = read_json_file(f) or {}
-    if s.get("kind") != "install_check" or not alive(s.get("pid")) or busy(box, besides=int(s["pid"])) \
+    if s.get("kind") not in ("install_check", "core_check") or not alive(s.get("pid")) or busy(box, besides=int(s["pid"])) \
             or time.time() - float(s.get("askedAt") or 0) < CHECK_ASK_SECS:
         return None
     write_json(f, {**s, "askedAt": time.time()})
@@ -8220,6 +8309,7 @@ def next_work(box, store, facts=True):
         r = claim_work(box, store, checking)
         if not checking and not r.get("started"):
             prune_builds(box)  # what a run that was stopped left
+            r = store_core.idle_work(box, store) or r
         return {**r, "busy": True} if checking and not r.get("started") else r
 
 
@@ -8237,6 +8327,7 @@ def claim_work(box, store, checking=None):
         if no_login:
             return {"started": None, "reason": no_login}
         off = display_off()  # an install check would only wait for it, and hold the box meanwhile
+        off = f"the Mac's display is {off}; install checks wait" if off else None if claude_bin(box) else "install checks wait for an agent: connect one"
         c = runner.claim(install_checks=not checking and not off) or {}
     except Exception as e:  # noqa: BLE001
         return {"started": None, "reason": str(e)[:300], "error": True}
@@ -8245,7 +8336,7 @@ def claim_work(box, store, checking=None):
             store.action("release_install_check", checkId=(c.get("check") or {}).get("id"))
         except Exception as e:  # noqa: BLE001
             print(f"store-checkout: release_install_check: {e}", file=sys.stderr)
-        return {"started": None, "reason": "an install check is already running" if checking else f"the Mac's display is {off}; install checks wait"}
+        return {"started": None, "reason": "an install check is already running" if checking else off}
     if c.get("kind") == "install_check":
         return start_install_check(box, c)
     order = c.get("order")
@@ -8897,6 +8988,17 @@ def read_token(v):
     return v
 
 
+def connect_runner_agent(box, kind):
+    """Connects the agent `--agent` names for this runner, and says which one it has or how to connect one."""
+    env = {**os.environ, "AGENT_BOX_SETTINGS_DIR": str(box.settings)}
+    if kind:
+        code, out = sh([str(BIN / "agent"), "connect", kind, "--slot", "store"], env=env, timeout=60)
+        if code:
+            print(f"store-checkout: {clean_text(out, 300)}", file=sys.stderr)
+    agent = connected_agent(box)
+    return agent["name"] if agent else f"none; orders that need one fail until you connect it: AGENT_BOX_SETTINGS_DIR={box.settings} {BIN / 'agent'} connect claude --slot store"
+
+
 def cmd_runner_install(args):
     """One command makes this machine a checkout runner: checks the token with the store (`hello`), clones core,
     makes sure agents run sandboxed, writes ~/.abox-runner/settings/store.json (mode 600) and starts the loop."""
@@ -8931,9 +9033,10 @@ def cmd_runner_install(args):
     write_json(RUNNER_HOME / "runner.json", cfg)
     box = Box(repo, settings)
     ensure_identity(repo)
+    agent = connect_runner_agent(box, args.agent)
     hello = runner_hello(box, Runner(url, token), force=True)
     out = {"runner": cfg["runner"], "store": url, "capabilities": hello.get("capabilities"), "core": cloned,
-           "sandbox": cfg["sandbox"], **({"sandboxNotes": notes} if notes else {}), "log": str(runner_log())}
+           "agent": agent, "sandbox": cfg["sandbox"], **({"sandboxNotes": notes} if notes else {}), "log": str(runner_log())}
     if not ok:
         out["service"] = "not started: there is no sandbox here for what a checkout runs"
         print(json.dumps(out, indent=2))
@@ -9127,6 +9230,20 @@ def main():
     p.add_argument("--agent-timeout", type=int, default=3600)
     p.add_argument("--budget", action="append", default=[], metavar="KEY=VALUE")
     p.add_argument("--with-branch", action="append", default=[], help="merge this branch into the check's core first")
+    p = sub.add_parser("contribute", help="send what a worktree or branch changes in a.box core to the store, for review; never pushes")
+    p.add_argument("--worktree", help="the checkout to send (default: the current directory); only its commits go")
+    p.add_argument("--branch", help="a branch of --repo to send instead of a worktree")
+    p.add_argument("--title", help="default: its first commit's subject")
+    p.add_argument("--summary", help="one sentence")
+    p.add_argument("--description")
+    p.add_argument("--whats-new", help="the one line people see when they get it")
+    p.add_argument("--draft", action="store_true", help="keep it to yourself until you press Send in the store")
+    p.add_argument("--replace", metavar="ID", help="a contribution of yours this one replaces (default: the open one this branch was sent as)")
+    p.add_argument("--mr-url", help="the merge request you already opened for it")
+    p.add_argument("--major-bump", action="store_true", help="it takes away a capability on purpose")
+    p.add_argument("--needed-by", action="append", default=[], metavar="TYPE/SLUG", help="a listing that needs it")
+    p.add_argument("--dry-run", action="store_true", help="show what would be sent")
+    sub.add_parser("core-job").add_argument("file", help=argparse.SUPPRESS)
     sub.add_parser("next")
     sub.add_parser("restack", help="replay store adoptions on a moved origin main (a.box's updater runs this)")
     sub.add_parser("report-box").add_argument("--force", action="store_true")
@@ -9136,6 +9253,7 @@ def main():
     p.add_argument("--token", metavar="-", help="install: `-` reads the runner token from Connect an agent on stdin (or set $ABOX_RUNNER_TOKEN)")
     p.add_argument("--type", choices=["coder", "other", "abox_local"], help="install: the runner type you picked in the store")
     p.add_argument("--source", help="install: a local agent-box checkout to clone core from (default ~/dev/agent-box)")
+    p.add_argument("--agent", choices=["claude"], help="install: connect this agent of yours for the store's orders (else connect one with `bin/agent`)")
     p.add_argument("--no-start", action="store_true", help="install: write everything but start no loop")
     p.add_argument("--once", action="store_true", help="loop: poll once and exit")
     p = sub.add_parser("instance")
@@ -9173,7 +9291,7 @@ def main():
     try:
         return cmd_main(box, store, args)
     finally:
-        if args.cmd in ("run", "adopt", "apply", "install-check", "publish", "restack"):
+        if args.cmd in ("run", "adopt", "apply", "install-check", "publish", "restack", "core-job"):
             try:
                 prune_builds(box)
             except Exception as e:  # noqa: BLE001  (the run's own outcome stands)
@@ -9238,6 +9356,10 @@ def cmd_main(box, store, args):
         return cmd_next(box, store, args)
     if args.cmd == "publish":
         return cmd_publish(box, store, args)
+    if args.cmd == "contribute":
+        return store_core.cmd_contribute(box, store, args)
+    if args.cmd == "core-job":
+        return store_core.cmd_core_job(box, store, args)
     if args.cmd == "runner" and args.action == "loop":
         return cmd_runner_loop(box, store, args)
     if args.cmd == "runner":
