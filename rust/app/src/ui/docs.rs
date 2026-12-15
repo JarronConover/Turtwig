@@ -430,10 +430,8 @@ pub fn write_reference() {
     let _ = std::fs::write(dir.join("settings.schema.json"), serde_json::to_string_pretty(&schema()).unwrap_or_default());
     let p = settings::path();
     if !p.exists() {
-        let _ = std::fs::write(
-            &p,
-            "// a.box settings: everything here overrides the built-in defaults.\n// Reference: SETTINGS.md in this folder (for you and for agents).\n{\n  \"$schema\": \"./settings.schema.json\"\n}\n",
-        );
+        let start = "// a.box settings: everything here overrides the built-in defaults.\n// Reference: SETTINGS.md in this folder (for you and for agents).\n{\n  \"$schema\": \"./settings.schema.json\"\n}\n";
+        let _ = crate::workspace::OwnWrite::during(|| std::fs::write(&p, start));
     }
 }
 

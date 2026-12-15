@@ -598,8 +598,9 @@ mod tests {
     }
 
     /** Moving a setting between core and abox-classic must not change the classic a.box. This is FNV-1a of the
-    merged JSON with sorted keys (bin/tests/test_abxcfg.py checks the Python merge against it); it changes whenever a default does. If you meant to change one, put the number the failure prints
-    here. If you only moved things, something got lost: `cargo test -- --ignored classic_is_the_old_a_box` says what. */
+    merged JSON with sorted keys (bin/tests/test_abxcfg.py checks the Python merge against it); it changes whenever a
+    default does. If you meant to change one, put the number the failure prints here. If you only moved things,
+    something got lost: `cargo test -- --ignored classic_is_the_old_a_box` says what. */
     #[test]
     fn core_and_classic_are_together_what_they_were() {
         const PINNED: u64 = 0x74366083706287c8;

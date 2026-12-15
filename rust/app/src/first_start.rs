@@ -25,7 +25,12 @@ const STEPS: &[(&str, Step)] = &[("layers", keep_classic)];
 
 /** Runs what hasn't run yet; returns what went wrong (it is tried again at the next start or settings change). */
 pub fn run() -> Vec<String> {
-    run_in(&settings::dir(), STEPS)
+    let dir = settings::dir();
+    if !due(&read(&dir), STEPS) {
+        return vec![];
+    }
+    // The settings load right after this, so what it wrote in them is no news.
+    crate::workspace::OwnWrite::during(|| run_in(&dir, STEPS))
 }
 
 /** Whether this folder was in use before layers. There, settings that say nothing about layers mean abox-classic:
@@ -46,13 +51,17 @@ fn existing(dir: &Path, b: &Map<String, Value>) -> bool {
     b.get("existing").and_then(Value::as_bool).unwrap_or_else(|| ["settings.jsonc", "ui-state.json", "designer-session"].iter().any(|f| dir.join(f).exists()))
 }
 
+fn due(b: &Map<String, Value>, steps: &[(&str, Step)]) -> bool {
+    steps.iter().any(|(name, _)| !done(b, name))
+}
+
 fn done(b: &Map<String, Value>, step: &str) -> bool {
     b.get("steps").and_then(Value::as_array).is_some_and(|a| a.iter().any(|s| s == step))
 }
 
 fn run_in(dir: &Path, steps: &[(&str, Step)]) -> Vec<String> {
     let mut b = read(dir);
-    if steps.iter().all(|(name, _)| done(&b, name)) {
+    if !due(&b, steps) {
         return vec![];
     }
     let start = Start { dir, existing: existing(dir, &b) };

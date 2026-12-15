@@ -598,7 +598,8 @@ pub struct Workspace {
     pub(crate) _subscriptions: Vec<Subscription>,
 }
 
-/** The settings file as `settings.set` left it. The app has loaded that already, so the file watcher doesn't load
+/** The settings file as the app itself left it, right before loading it (`settings.set`, the settings panel's Save,
+a first start). The app has loaded that already, so the file watcher doesn't load
 it (and start every script) a second time. */
 pub(crate) struct OwnWrite;
 
@@ -6042,7 +6043,7 @@ impl Workspace {
                         }))
                         .child(gpui_kit::component::button::Button::new("save-settings").label(ws.tr("settings_save", "Save", &[])).on_click(move |_, _, cx| {
                             let text = editor.read(cx).value().to_string();
-                            let _ = std::fs::write(settings::path(), text);
+                            let _ = OwnWrite::during(|| std::fs::write(settings::path(), text));
                             view.update(cx, |ws, cx| ws.reload_settings(cx));
                         })),
                 )

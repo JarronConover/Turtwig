@@ -1814,7 +1814,7 @@ impl Workspace {
             }
             "settings.save" => {
                 if let Some(text) = a.get("text").and_then(Value::as_str) {
-                    let _ = std::fs::write(crate::settings::path(), text);
+                    let _ = crate::workspace::OwnWrite::during(|| std::fs::write(crate::settings::path(), text));
                     self.reload_settings(cx);
                 }
             }
