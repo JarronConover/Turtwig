@@ -3760,6 +3760,34 @@ class DefaultViewOrderTests(NoEngineCase):
         theirs = [{"kind": "script", "name": "sticky.rs", "source": sets}]
         self.assertTrue(self.go(self.script_only(oid="4" + ORDER_ID[1:], pieces=theirs), self.single_chat(sets))[1])  # published so, it is
 
+    def tiles_by_core(self):
+        """Tiles are core's default here, not a setting of the box's, so a listing's `state_defaults` can change it."""
+        (self.settings / "settings.jsonc").write_text("{}")
+        (self.repo / "rust/app/default-settings.jsonc").write_text(json.dumps({"state": {"tile_mode": True}}))
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "core's defaults")
+
+    def test_a_view_the_agent_wrote_into_a_settings_piece_does_not_count_in_the_next_round(self):
+        self.tiles_by_core()
+        agent = self.single_chat("// shows in single chat only\n", switch=False)
+
+        def writes_it(run, name):
+            agent(run, name)
+            if name == "verify1":  # its own pass fails, and the piece stays for the next one
+                f = run.dir / "verify-1.json"
+                sc.write_json(f, {"checks": [{**c, "passed": False} for c in json.loads(f.read_text())["checks"]]})
+                pieces = json.loads((sc.pieces_dir(run) / "settings.json").read_text())
+                pieces.append({"kind": "state_defaults", "item": "sticky", "value": {"tile_mode": False, "sticky_open": True}})
+                sc.write_json(sc.pieces_dir(run) / "settings.json", pieces)
+        notes = self.refused(self.script_only(), writes_it)
+        self.assertIn("`tile_mode` switched to false", notes["pins-after-scroll"])
+        self.assertNotIn("sticky_open", notes["pins-after-scroll"])  # a key of its own is no view of the box
+
+    def test_a_view_the_listing_itself_sets_counts(self):
+        self.tiles_by_core()
+        theirs = [{"kind": "script", "name": "sticky.rs", "source": "fn init() {}\n"}, {"kind": "state_defaults", "value": {"tile_mode": False}}]
+        self.assertTrue(self.go(self.script_only(pieces=theirs), self.single_chat("fn init() {}\n", switch=False))[1])
+
     def test_the_same_order_goes_in_when_the_checks_pass_in_tile_view(self):
         self.assertTrue(self.go(self.script_only(), self.single_chat("// draws it in a tile\n", switch=False))[1])
 

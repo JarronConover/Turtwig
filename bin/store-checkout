@@ -5445,7 +5445,9 @@ class ViewWatch:
         except (OSError, ValueError, AttributeError):
             core = None
         self.core = core if isinstance(core, dict) else {}
-        self.begun, self.log, self.passed_in = self.now() or ({}, {}), [(0, {})], {}
+        self.begun, self.passed_in = self.now() or ({}, {}), {}
+        self.begun[0].update(self.not_theirs())
+        self.log = [(0, self.switched() or {})]
         self.stamps, self.ended = self.stamp(), threading.Event()
         self.thread = threading.Thread(target=self.watch, daemon=True)
         self.thread.start()
@@ -5464,6 +5466,24 @@ class ViewWatch:
                     {".".join(map(str, path)): v for path, v in flatten_leaves(conf)})
         except (OSError, ValueError, AttributeError, TypeError):
             return None
+
+    def not_theirs(self):
+        """{state key: its value in this box} for what a settings piece here sets and the listing as published doesn't: an agent that
+        wrote a view of the box's own into a piece started this round in it."""
+        mine = {k: v for k, v in piece_units(load_pieces(self.run))[0].items() if k.startswith('leaf:["state", ')}
+        if not mine:
+            return {}
+        core, items = self.run.report.get("baseCommitSha"), self.run.order.get("items") or []
+        theirs = piece_units([p for i in items if (i.get("install") or {}).get("pieces") for p in published(i, core)[0]])[0]
+        old = {i.get("slug") for i in items if not (i.get("install") or {}).get("pieces")}  # no recorded pieces: what it has here is its own
+        theirs.update(piece_units([p for p in load_pieces(self.run) if p.get("item") in old])[0])
+        try:
+            own = {**self.core, **(jsonc_load((self.run.box.settings / "settings.jsonc").read_text()).get("state") or {})}
+            ui = json.loads(own_text(self.run.dir, self.files[0]) or "{}")
+        except (OSError, ValueError, AttributeError, TypeError):
+            return {}
+        top = lambda units: {json.loads(k[5:])[1] for k in units if k.startswith('leaf:["state", ')}  # noqa: E731
+        return {k: own[k] for k in top(mine) - top(theirs) if k in own and k not in ui}
 
     def switched(self):
         """{key: what it is now} for what differs from the start; None when that can't be read now. Sizes don't count, nor
