@@ -3447,6 +3447,11 @@ def alive(pid):
         pid = int(pid or 0)
         if pid <= 0:
             return False
+        try:  # a run the live link started is its child: an ended one stays a zombie until reaped here
+            if os.waitpid(pid, os.WNOHANG)[0] == pid:
+                return False
+        except ChildProcessError:
+            pass
         os.kill(pid, 0)
         return True
     except PermissionError:
