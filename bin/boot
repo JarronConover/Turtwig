@@ -17,8 +17,8 @@ boxd="$AGENT_BOX_DIR/rust/target/release/agent-boxd"
 build_daemon() {
   [ -d "$AGENT_BOX_DIR/rust/daemon" ] || return 1
   [ -x "$boxd" ] && [ -z "$(find "$AGENT_BOX_DIR/rust/daemon" "$AGENT_BOX_DIR/rust/protocol" \
-    "$AGENT_BOX_DIR/rust/ext" "$AGENT_BOX_DIR/rust/ext-daemon" "$AGENT_BOX_DIR/rust/extensions.toml" \
-    \( -name '*.rs' -o -name '*.toml' \) -newer "$boxd" | head -1)" ] && return 1
+    "$AGENT_BOX_DIR/rust/ext" "$AGENT_BOX_DIR/rust/ext-daemon" "$AGENT_BOX_DIR/rust/extensions.toml" "$AGENT_BOX_DIR/packages" \
+    \( -name '*.rs' -o -name '*.toml' -o -name package.json \) -newer "$boxd" 2> /dev/null | head -1)" ] && return 1
   if PATH="$HOME/.cargo/bin:$PATH" "$AGENT_BOX_DIR/bin/ext" cargo build --release -q -p agent-boxd \
     >> "$AGENT_HOME/log/boxd-build.log" 2>&1; then
     touch "$boxd" # cargo leaves it alone when what changed was an extension's app half

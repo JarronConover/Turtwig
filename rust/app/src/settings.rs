@@ -573,7 +573,7 @@ mod tests {
     something got lost: `cargo test -- --ignored classic_is_the_old_a_box` says what. */
     #[test]
     fn core_and_classic_are_together_what_they_were() {
-        const PINNED: u64 = 0xe1c0171e4d76f01f;
+        const PINNED: u64 = 0xc85333809cb97242;
         let now = canonical(&classic()).bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
         assert_eq!(now, PINNED, "core + abox-classic changed. Meant to change a default? Set PINNED to {now:#x}. Only moved one? Something was lost.");
     }
@@ -611,7 +611,7 @@ mod tests {
             // Core had these before that commit did.
             ".theme.light", ".input.mods_hold_ms", ".daemon.logs.bridge", ".daemon.host_exec_ack_ms", ".daemon.host_exec_strike_secs",
             // What was one person's: first_start.rs gives a box in use before the old values.
-            ".daemon.hosts.box.claude_settings", ".quest_journal.branch_prefix"];
+            ".daemon.hosts.box.claude_settings", ".quest_journal.branch_prefix", ".quest_journal.known"];
         changes.retain(|c| !meant.contains(&c.split(": ").next().unwrap()));
         assert_eq!(changes, Vec::<String>::new());
     }

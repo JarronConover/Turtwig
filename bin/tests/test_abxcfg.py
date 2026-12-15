@@ -249,7 +249,7 @@ class Environment(Config):
             self.assertTrue((Path(d) / "state" / ".git").is_dir())
 
     def test_the_box_services_that_must_come_back_do_and_the_store_runner_may_end(self):
-        """The factory sync and the Mac watch run under keepalive. The store runner must not: with none installed it ends at
+        """The factory sync, the Mac watch and the memory guard run under keepalive. The store runner must not: with none installed it ends at
         once, and keepalive would start it again forever."""
         names = [s["name"] for s in abxcfg.BOX_BOOT["services"]]
         self.assertEqual(len(names), len(set(names)))
@@ -257,6 +257,7 @@ class Environment(Config):
         for name, script in (("agent-box-factory", "factory-ingest"), ("agent-box-mac-watch", "mac-watch")):
             self.assertTrue(services[name].get("restart"), name)
             self.assertIn(f"/bin/{script} --loop", services[name]["cmd"])
+        self.assertTrue(services["agent-box-memguard"].get("restart"))
         self.assertNotIn("restart", services["abox-runner"])
         cmd = services["abox-runner"]["cmd"].replace("{agent_box_dir}", str(Path(abxcfg.__file__).resolve().parents[1]))
         with tempfile.TemporaryDirectory() as d:

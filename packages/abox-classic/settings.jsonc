@@ -4920,6 +4920,9 @@
     "enabled": false,
     // What the branches of new quests start with, such as "me/".
     "branch_prefix": "",
+    // Loose worktrees that go inside a quest by a word in their branch, for the ones nothing else links:
+    // { "quest": a feature's id or a section's name, "repo": "my-repo", "words": ["search"], "about": "what a section is" }.
+    "known": [],
     "font": "@font_ui",
     "label_font": "@font_ui",
     // Headings, rules, links and the open quest.

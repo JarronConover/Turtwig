@@ -64,6 +64,67 @@ class StateCommitTests(unittest.TestCase):
         chat.commit_state("again")
         self.assertEqual(run("rev-list", "--count", "HEAD").strip(), "1")
 
+    def test_a_pull_never_swaps_the_apps_settings_for_the_other_machines_copy(self):
+        """A pull was a rebase: it put the other machine's settings on disk for a moment, and the app showed them."""
+        base = Path(tempfile.mkdtemp(dir=HOME))
+        state, other, origin = chat.STATE_DIR, base / "other", base / "origin.git"
+        shutil.rmtree(state, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, state, True)
+        git = lambda d, *a: subprocess.run(["git", "-C", str(d), *a], capture_output=True, text=True, check=True).stdout.strip()  # noqa: E731
+
+        def write(root, **files):
+            for name, text in files.items():
+                path = root / name.replace("__", "/")
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "state", str(origin)], check=True)
+        subprocess.run(["git", "clone", "-q", str(origin), str(state)], check=True, capture_output=True)
+        for k, v in (("user.email", "t@example.invalid"), ("user.name", "T")):
+            git(state, "config", k, v)
+        write(state, settings__settings="old", settings__docs="old", registry__a="1", registry__b="1", registry__gone="1", cache__x="1")
+        (state / ".gitignore").write_text("cache/\n")
+        git(state, "add", "-A")
+        git(state, "add", "-f", "cache/x")
+        git(state, "commit", "-q", "-m", "base")
+        git(state, "push", "-q", "origin", "HEAD:state")
+        subprocess.run(["git", "clone", "-q", "-b", "state", str(origin), str(other)], check=True)
+        for k, v in (("user.email", "o@example.invalid"), ("user.name", "O")):
+            git(other, "config", k, v)
+        write(other, settings__docs="theirs", registry__b="theirs", registry__new="theirs")
+        (other / "registry/gone").unlink()
+        git(other, "rm", "-q", "--cached", "cache/x")
+        git(other, "add", "-A")
+        git(other, "commit", "-q", "-m", "theirs")
+        git(other, "push", "-q", "origin", "HEAD:state")
+
+        # Both sides changed `docs` and `b`; `settings` has a change that isn't committed yet, and so does `b`.
+        write(state, settings__settings="new", settings__docs="ours", registry__a="ours", registry__b="ours", registry__gone="ours")
+        git(state, "add", "-A")
+        git(state, "commit", "-q", "-m", "ours")
+        write(state, settings__settings="newer", registry__b="ours, later")
+        seen = {f: (state / "settings" / f).stat() for f in ("settings", "docs")}
+        with mock.patch.object(chat, "app_runs_here", lambda: True), mock.patch.object(chat.abxcfg, "state_repo_url", lambda: str(origin)):
+            chat.pull_state(force=True)
+            read = lambda f: (state / f).read_text() if (state / f).exists() else None  # noqa: E731
+            self.assertEqual([read(f) for f in ("settings/settings", "settings/docs")], ["newer", "ours"])
+            for f, was in seen.items():
+                now = (state / "settings" / f).stat()
+                self.assertEqual((now.st_ino, now.st_mtime_ns), (was.st_ino, was.st_mtime_ns), f"{f} was written")
+            self.assertEqual([read(f"registry/{f}") for f in ("a", "b", "new", "gone")], ["ours", "theirs", "theirs", None])
+            self.assertEqual((read("cache/x"), git(state, "ls-files", "cache")), ("1", ""))  # ignored now: kept on disk
+            chat.commit_state("after")
+        self.assertEqual(git(state, "status", "--porcelain"), "")
+        self.assertEqual(git(origin, "rev-parse", "state"), git(state, "rev-parse", "HEAD"))
+
+        # The machine the app doesn't run on takes the settings, and has nothing of its own left to send.
+        shutil.rmtree(state)
+        shutil.copytree(other, state)
+        with mock.patch.object(chat, "app_runs_here", lambda: False), mock.patch.object(chat.abxcfg, "state_repo_url", lambda: str(origin)):
+            chat.pull_state(force=True)
+        self.assertEqual((state / "settings/settings").read_text(), "newer")
+        self.assertEqual(git(state, "rev-parse", "HEAD"), git(origin, "rev-parse", "state"))
+
 
 def register(entry):
     chat.REGISTRY.mkdir(parents=True, exist_ok=True)

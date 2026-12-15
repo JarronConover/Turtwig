@@ -1260,7 +1260,7 @@ fn init() {
         assert_eq!(v["tab"], "untracked", "nothing is tracked yet, so the first look isn't an empty list");
         assert_eq!(v["mains"][0]["status"], "You need to pick one.");
         assert_eq!(v["mains"][0]["next_list"], json!(["Pick one."]));
-        assert_eq!(v["sides"].as_array().map(Vec::len), Some(2));
+        assert_eq!(v["sides"], json!([]), "a loose worktree or chat isn't a quest");
 
         // New quest: a hyphenated name is still the one that gets tracked.
         let out = s.deliver(action("questlog.new", json!({"name": "Re-do the app", "repo": ""})), ctx(&base));
