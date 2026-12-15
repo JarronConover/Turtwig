@@ -1271,6 +1271,34 @@ class JailTests(BoxCase):
         sc.time.sleep(0.5)
         self.assertEqual(beat.read_text(), last)
 
+    def test_a_folder_inside_someone_elses_repo_brings_none_of_its_history(self):
+        state = self.tmp / "state"  # like ~/.agent-box/state, a repo holding settings and transcripts
+        git(self.tmp, "init", "-q", str(state))
+        inside = state / "cache/mirror.git"
+        inside.mkdir(parents=True)
+        mounts = sc.jail_mounts(self.run_, reads=[inside, self.run_.dir])
+        self.assertIn(str(inside), mounts)
+        self.assertNotIn(str(state / ".git"), mounts)
+        self.assertIn(str(self.repo / ".git"), mounts)  # the checkout's own
+
+    def test_a_jail_binds_nothing_of_the_home_but_the_runners_folders(self):
+        mounts = sc.linux_jail(self.run_, "/")
+        ours = (self.run_.dir, self.run_.worktree, self.repo / ".git", self.tmp / "runner", sc.toolchain()[0])
+        for src in (Path(mounts[i + 1]) for i, a in enumerate(mounts) if a in ("--bind", "--ro-bind")):
+            self.assertTrue(src.parts[1] in ("usr", "etc") or any(src == o or o in src.parents for o in ours), src)
+
+    def test_a_mirror_that_lost_its_refs_folder_is_a_repo_again(self):
+        mirror = sc.repo_cache(str(self.repo))
+        git(mirror, "pack-refs", "--all")
+        shutil.rmtree(mirror / "refs")
+        self.assertEqual(sc.repo_cache(str(self.repo)), mirror)
+        self.assertEqual(git(mirror, "rev-parse", "--absolute-git-dir"), str(mirror.resolve()))
+
+    def test_a_remote_order_keeps_to_the_runners_folder(self):
+        with mock.patch.object(sc, "LOCAL_REPOS", True), mock.patch.object(sc, "CACHE", self.tmp / "shared"):
+            sc.for_someone_elses_box()
+            self.assertEqual(sc.mirror_path("https://example.invalid/a").parent, self.tmp / "runner/cache/mirrors")
+
     def test_a_remote_order_cannot_name_a_repo_on_this_machine(self):
         with mock.patch.object(sc, "LOCAL_REPOS", False), self.assertRaises(RuntimeError):
             sc.repo_cache(str(self.repo))

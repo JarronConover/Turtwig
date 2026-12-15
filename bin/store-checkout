@@ -1259,7 +1259,13 @@ def order_title(order):
 
 # ---------------------------------------------------------------- source repos and listing pieces
 
-LOCAL_REPOS = True  # a remote runner clears it: an order may not name a repo on this machine's disk
+LOCAL_REPOS = True
+
+
+def for_someone_elses_box():
+    """A remote runner's order may not name a repo on this machine's disk, and its mirrors stay in the runner's folder."""
+    global LOCAL_REPOS, CACHE
+    LOCAL_REPOS, CACHE = False, RUNNER_HOME / "cache/mirrors"
 
 
 def mirror_path(url):
@@ -1274,6 +1280,8 @@ def repo_cache(url):
         raise RuntimeError(f"{url} is a path on this runner, not a repo it fetches")
     CACHE.mkdir(parents=True, exist_ok=True)
     d = mirror_path(url)
+    if (d / "HEAD").exists():
+        (d / "refs").mkdir(exist_ok=True)  # a mirror that lost this empty folder is no repo, and git walks up to one that is
     if d.exists():
         git(d, "fetch", "-q", "--prune", "origin", timeout=600)
     else:
@@ -1601,6 +1609,9 @@ def jail_env(run, **extra):
 
 
 def git_common_dir(path):
+    """Where a checkout's history is; None for a folder that is no checkout itself (git would answer for one above it)."""
+    if not (Path(path) / ".git").exists():
+        return None
     code, out = git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
     return Path(out.strip()) if code == 0 and out.strip().startswith("/") else None
 
@@ -3173,9 +3184,8 @@ def adopt_remove(box, run, args):
 
 
 def cmd_run(box, run, args):
-    global LOCAL_REPOS
-    if run.order.get("runnerBase"):  # someone else's box: its order names repos on a forge, never this machine's
-        LOCAL_REPOS = False
+    if run.order.get("runnerBase"):
+        for_someone_elses_box()
     require_sandbox(run)
     run.keep_lease()
     if order_kind(run.order) in ("update", "remove"):
