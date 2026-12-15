@@ -4690,6 +4690,10 @@ def yield_install_check(box, store):
             store.action("release_install_check", checkId=s["checkId"])
         except Exception as e:  # noqa: BLE001
             print(f"store-checkout: release_install_check: {e}", file=sys.stderr)
+    try:  # the stopped check can't clear its own line in the box pill
+        store.api("report_activity", {"activity": None}, timeout=5)
+    except Exception:  # noqa: BLE001
+        pass
     (box.runs / "spawned.json").unlink(missing_ok=True)
     return s.get("order")
 
