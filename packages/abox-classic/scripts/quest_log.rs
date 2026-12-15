@@ -941,7 +941,9 @@ struct Links {
     quests: Vec<String>,
     legs: std::collections::HashMap<String, String>,
     dirs: std::collections::HashMap<String, String>,
-    orchs: Vec<String>,
+    orchs: std::collections::HashMap<String, String>,
+    /** The quest of each worktree in a sidebar section: the one the section is, else the one its parts are all in. */
+    places: std::collections::HashMap<String, String>,
 }
 
 fn links(quests: &[Value], legs: &[Value], folded: &[(String, String)], ctx: &Value) -> Links {
@@ -960,20 +962,42 @@ fn links(quests: &[Value], legs: &[Value], folded: &[(String, String)], ctx: &Va
         }
     }
     dirs.retain(|path, _| !primary.contains(&path.as_str()));
+    let mut places: std::collections::HashMap<String, String> = Default::default();
+    for sec in ctx["sections"].as_array().into_iter().flatten() {
+        let paths: Vec<&str> = sec["items"].as_array().into_iter().flatten().map(|w| s(w, "path")).filter(|p| !primary.contains(p)).collect();
+        let is = ctx["factory"]["features"].as_array().into_iter().flatten().find(|f| !s(f, "section_id").is_empty() && s(f, "section_id") == s(sec, "id")).map(|f| s(f, "id").to_string());
+        let mut parts: Vec<&String> = paths.iter().filter_map(|p| dirs.get(*p)).collect();
+        parts.sort();
+        parts.dedup();
+        let Some(quest) = is.or_else(|| (parts.len() == 1).then(|| parts[0].clone())) else { continue };
+        places.extend(paths.iter().map(|p| (p.to_string(), quest.clone())));
+    }
     Links {
+        places,
         quests: own.iter().map(|q| s(q, "id").to_string()).collect(),
         legs: legs.iter().map(|l| (s(l, "id").to_string(), s(l, "feature_id").to_string())).collect(),
         dirs,
-        orchs: ctx["factory"]["features"].as_array().into_iter().flatten().map(|f| s(f, "orch_chat_id").to_string()).filter(|o| !o.is_empty()).collect(),
+        orchs: ctx["factory"]["features"].as_array().into_iter().flatten().map(|f| (s(f, "orch_chat_id").to_string(), s(f, "id").to_string())).filter(|o| !o.0.is_empty()).collect(),
     }
 }
 
-/** The quest a chat belongs to: what its own scope says, else the quest its worktree is a part of. `*` is the Meta
-Main chat, which is over every quest and in none. Orchestrators and chats with no quest have none. */
+/** The quest whose tabs a chat is in: what its own scope says, else the quest its worktree is a part of. `*` is the Meta
+Main chat, which is over every quest and in none. Orchestrators are in no quest's tabs (`quest_behind` has theirs). */
 fn quest_of(chat: &Value, links: &Links) -> Option<String> {
-    if s(chat, "kind") == "orchestrator" || links.orchs.iter().any(|o| o == s(chat, "id")) {
+    if s(chat, "kind") == "orchestrator" || links.orchs.contains_key(s(chat, "id")) {
         return None;
     }
+    linked_quest(chat, links)
+}
+
+/** The quest a chat works for, orchestrators too: the one it orchestrates, else the one its scope, worktree or
+worktree's section is part of. */
+fn quest_behind(chat: &Value, links: &Links) -> Option<String> {
+    let known = |q: &&String| links.quests.contains(q);
+    links.orchs.get(s(chat, "id")).filter(known).cloned().or_else(|| linked_quest(chat, links)).or_else(|| links.places.get(s(chat, "dir")).filter(known).cloned())
+}
+
+fn linked_quest(chat: &Value, links: &Links) -> Option<String> {
     let known = |id: &str| links.quests.iter().any(|q| q == id).then(|| id.to_string());
     for part in s(chat, "scope").split(',').map(str::trim) {
         let found = match part.split_once(':') {
@@ -1083,12 +1107,13 @@ fn shown_chat(ctx: &Value) -> &str {
     ctx["state"]["tiles"].as_array().into_iter().flatten().find(|t| s(t, "id") == tile && s(t, "tab") == tab).map(|t| s(t, "chat")).unwrap_or("")
 }
 
-/** The quest to highlight for a chat: the one it's in. A quest branched off that one shares its chat, so it's the
+/** The quest to highlight for a chat: the one it's in or works for. A quest branched off that one shares its chat, so it's the
 one highlighted when its row was clicked (`picked`) or its log is what shows (`log`). */
 fn row_of(chat: &str, of: &Value, links: &Links, quests: &[Value], picked: &str, log: &str, ctx: &Value) -> String {
     let quest = match s(of, chat) {
         "*" => return String::new(),
         "" if chat.is_empty() && !tiles_on(ctx) => links.dirs.get(s(&ctx["selected"]["worktree"], "path")).cloned().unwrap_or_default(),
+        "" => ctx["chats"].as_array().into_iter().flatten().find(|c| s(c, "id") == chat).and_then(|c| quest_behind(c, links)).unwrap_or_default(),
         q => q.to_string(),
     };
     let shares = |id: &&&str| {
