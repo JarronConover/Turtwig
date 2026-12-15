@@ -364,9 +364,12 @@ impl TerminalView {
             }
             _ => {}
         }
-        let parts: Vec<&str> = combo.split('-').collect();
-        let Some((key, mods)) = parts.split_last() else { return false };
-        let m = Mods { ctrl: mods.contains(&"ctrl"), alt: mods.contains(&"alt"), shift: mods.contains(&"shift") };
+        let (mods, key) = match combo.strip_suffix('-') {
+            Some(mods) => (mods, "-"),
+            None => combo.rsplit_once('-').unwrap_or(("", &combo)),
+        };
+        let held = |name: &str| mods.split('-').any(|m| m == name);
+        let m = Mods { ctrl: held("ctrl"), alt: held("alt"), shift: held("shift") };
         let ch = (key.chars().count() == 1).then(|| if m.shift { key.to_uppercase() } else { key.to_string() });
         match key_bytes(key, m, ch.as_deref()) {
             Some(b) => {
@@ -1099,9 +1102,13 @@ fn modifier_held(m: &Modifiers, name: &str) -> bool {
     }
 }
 
-/** "opt+Left" and "Cmd-Backspace" both become "alt-left" / "cmd-backspace", modifiers in a fixed order. */
+/** "opt+Left" and "Cmd-Backspace" both become "alt-left" / "cmd-backspace", modifiers in a fixed order. The app's own
+keys (`key_matches` in its main.rs) don't know "opt" or "+"; `terminal.keys` always did. */
 fn normalize_combo(combo: &str) -> String {
-    let parts: Vec<String> = combo.to_ascii_lowercase().split(['-', '+']).filter(|p| !p.is_empty()).map(str::to_string).collect();
+    let combo = combo.to_ascii_lowercase();
+    // The last one can be the key itself: `cmd--`, `-`.
+    let own = combo.ends_with(['-', '+']).then(|| combo[combo.len() - 1..].to_string());
+    let parts: Vec<String> = combo.split(['-', '+']).filter(|p| !p.is_empty()).map(str::to_string).chain(own).collect();
     let Some((key, mods)) = parts.split_last() else { return String::new() };
     let has = |names: &[&str]| mods.iter().any(|m| names.contains(&m.as_str()));
     let mut out: Vec<&str> = vec![];
@@ -1135,6 +1142,9 @@ mod tests {
         assert_eq!(super::normalize_combo("Opt+Left"), "alt-left");
         assert_eq!(super::normalize_combo("cmd-shift-Backspace"), "shift-cmd-backspace");
         assert_eq!(super::normalize_combo("shift-enter"), "shift-enter");
+        assert_eq!(super::normalize_combo("cmd-alt-]"), super::normalize_combo("alt-cmd-]"));
+        assert_eq!(super::normalize_combo("shift-cmd--"), "shift-cmd--");
+        assert_eq!(super::normalize_combo("-"), "-");
     }
 
     #[test]
