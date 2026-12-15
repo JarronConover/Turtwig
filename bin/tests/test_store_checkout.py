@@ -3995,6 +3995,30 @@ class PackageFilesTests(CombinedCase):
         row = sc.index_row({"kind": "settings_patch", "entries": [{"id": f"e{i}"} for i in range(250)] + [{"id": "n" * 500}]}, "/x")
         self.assertEqual((len(row["parts"]), row["more_parts_in_the_file"]), (200, 51))
 
+    def test_the_index_adds_up_the_parts_one_reference_names(self):
+        """review 6a P2"""
+        size = lambda v: len(json.dumps(v))  # noqa: E731
+        big, small = {"insert": {"id": "bar"}, "text": "x" * 30_000}, {"id": "bar", "op": "hide"}
+        row = sc.index_row({"kind": "settings_patch", "entries": [big, small, {"id": "pill"}]}, "/x")
+        self.assertEqual((row["parts"], row["references_to_several_parts"]), ({"patch:bar": size(big) + size(small), "patch:pill": size({"id": "pill"})}, {"patch:bar": 2}))
+        row = sc.index_row({"kind": "settings_merge", "value": {"app.theme": "dark", "app": {"theme": "light"}}}, "/x")
+        self.assertEqual((row["parts"], row["references_to_several_parts"]), ({"setting:app.theme": size("dark") + size("light")}, {"setting:app.theme": 2}))
+        self.assertNotIn("references_to_several_parts", sc.index_row({"kind": "settings_patch", "entries": [big]}, "/x"))
+
+    def test_a_publish_with_two_entries_of_one_id_is_refused(self):
+        """review 6a P2: a box goes by the id when it updates or removes an entry, so it would lose one of them"""
+        src = {"branch": "b", "repo": self.repo, "tip": self.base}
+        args = self.args(settings=None, worktree=None, branch="b", dry_run=True, fork_of=None, title=None)
+        for entries, refused in (([{"insert": {"id": "bar"}, "after": "x"}, {"id": "bar", "op": "hide"}], True), ([{"move": "a"}, {"move": "b"}, {"id": "bar"}], False)):
+            pkg = {"pieces": [{"kind": "settings_patch", "entries": entries}], "diff": "", "diffStat": "", "dropped": [], "engineFiles": [], "sidePaths": [], "commits": [], "remote": None}
+            with self.subTest(refused=refused), mock.patch.object(sc, "publish_source", return_value=src), mock.patch.object(sc, "publish_base", return_value=self.base), \
+                    mock.patch.object(sc, "package_changes", return_value=pkg), mock.patch.object(sc, "fork_point", return_value=(None, None)), \
+                    mock.patch.object(sc, "contributors", return_value=[]), mock.patch.object(sc, "claude", return_value=(0, "")) as agent:
+                self.assertRaises(SystemExit, sc.cmd_publish, self.box, sc.Store(self.box), args)  # the agent writes no listing
+                self.assertEqual(agent.called, not refused)
+                said = sc.read_json_file(self.box.runs / "publish-b/status.json")["message"]
+                self.assertEqual("More than one layout entry has the id bar." in said, refused)
+
     def test_a_script_named_and_rewritten_is_refused(self):
         """review 6a P3: both went to one file, and the later one won"""
         mine = {"kind": "script", "name": "big.rs", "source": "// changed"}

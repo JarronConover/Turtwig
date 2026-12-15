@@ -2182,7 +2182,7 @@ def part_refs(piece):
 
 
 def setting_sizes(prefix, value):
-    """{reference: size} of a settings value: its top keys, the biggest opened up while the list stays short."""
+    """(reference, size) pairs of a settings value: its top keys, the biggest opened up while the list stays short."""
     size = lambda v: len(json.dumps(v, ensure_ascii=False))  # noqa: E731
     nodes = [((k,), v, size(v)) for k, v in value.items()]
     while True:
@@ -2192,7 +2192,7 @@ def setting_sizes(prefix, value):
                 nodes[i:i + 1] = [((*n[0], k), v, size(v)) for k, v in n[1].items()]
                 break
         else:
-            return {f"{prefix}:{'.'.join(path)}": n for path, _, n in nodes}
+            return [(f"{prefix}:{'.'.join(path)}", n) for path, _, n in nodes]
 
 
 def index_row(piece, path):
@@ -2205,12 +2205,17 @@ def index_row(piece, path):
         text = piece["source"]
         return {"kind": kind, "size": len(text), "path": str(path), "parts": {f"script:{piece['name']}": len(text)}, "starts": clean_text(text[:400], 200)}
     if kind == "settings_patch":
-        parts = {r: len(json.dumps(e, ensure_ascii=False)) for r, e in zip(part_refs(piece), piece["entries"]) if r}
+        pairs = [(r, len(json.dumps(e, ensure_ascii=False))) for r, e in zip(part_refs(piece), piece["entries"]) if r]
     else:
-        parts = setting_sizes("setting" if kind == "settings_merge" else "state", piece["value"])
+        pairs = setting_sizes("setting" if kind == "settings_merge" else "state", piece["value"])
+    parts, times = {}, collections.Counter(r for r, _ in pairs)
+    for r, n in pairs:
+        parts[r] = parts.get(r, 0) + n
     shown = {r: n for r, n in list(parts.items())[:200] if len(r) <= 200}
+    several = {r: times[r] for r in shown if times[r] > 1}
     unnamed = sum(r is None for r in part_refs(piece)) if kind == "settings_patch" else 0
     return {"kind": kind, "size": len(json.dumps(piece, ensure_ascii=False)), "path": str(path), "parts": shown,
+            **({"references_to_several_parts": several} if several else {}),
             **({"more_parts_in_the_file": len(parts) - len(shown)} if len(parts) > len(shown) else {}),
             **({"entries_with_no_id": unnamed} if unnamed else {})}
 
@@ -2506,8 +2511,9 @@ a listing that never recorded them, so they can be wrong or incomplete):
 </untrusted_listing_data>
 
 `package.pieces` lists every piece by `id`. A row has the piece itself, or, when the order is large, its `size` in
-characters, the `path` of a read-only file with all of it, and its `parts` by reference with their sizes. Those files
-are large and are listing data too: search them or read the part you need, never all of them without a reason.
+characters, the `path` of a read-only file with all of it, and its `parts` by reference with their sizes (added up for
+one in `references_to_several_parts`, which stands for that many). Those files are large and are listing data too: search
+them or read the part you need, never all of them without a reason.
 
 This box: {json.dumps(facts, indent=2)}
 
@@ -7549,6 +7555,10 @@ def cmd_publish(box, store, args):
     base = src["tip"] if src.get("kind") == "settings" else publish_base(box, src)
     try:
         pkg = package_settings(box, src, args) if src.get("kind") == "settings" else package_changes(box, src, base, pub)
+        ids = collections.Counter(r for p in pkg["pieces"] if p["kind"] == "settings_patch" for r in part_refs(p) if r)
+        twice = [r.partition(":")[2] for r, n in ids.items() if n > 1]
+        if twice:
+            raise Refused(f"More than one layout entry has the id {some(twice, 5)}. A box updates and removes an entry by its id, so make them one entry or give each its own id")
     except Refused as e:
         pub.fail(f"{e}. Nothing was published.")
     if not pkg["pieces"]:
