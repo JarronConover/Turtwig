@@ -18,8 +18,31 @@ fn ids(v: &Value) -> Vec<String> {
     v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
 }
 
+/** What holds a built sub-quest's merge request back, if anything: its tests, or that it's still a draft. */
+fn held(l: &Value) -> Option<&'static str> {
+    if !matches!(s(l, "phase"), "ci" | "for_your_review" | "ready_to_merge") {
+        return None;
+    }
+    match s(l, "ci").to_lowercase().as_str() {
+        "failed" => Some("failed"),
+        "success" | "passed" => l["mr_draft"].as_bool().filter(|d| *d).map(|_| "draft"),
+        "" if l["mr_number"].is_null() => None,
+        _ => Some("tests"),
+    }
+}
+
+/** A sub-quest's phase. One that's held can't be reviewed or shipped yet, so it counts as still in its checks. */
+fn phase_of(l: &Value) -> &str {
+    if held(l).is_some() { "ci" } else { s(l, "phase") }
+}
+
+/** Filed as ready for a person, but held: nobody can act on it now. */
+fn not_yet(l: &Value) -> bool {
+    YOURS.contains(&s(l, "phase")) && held(l).is_some()
+}
+
 fn objective(l: &Value, has_need: bool) -> Value {
-    let phase = s(l, "phase");
+    let phase = phase_of(l);
     let state = if SHIPPED.contains(&phase) {
         "done"
     } else if has_need || YOURS.contains(&phase) {
@@ -29,7 +52,8 @@ fn objective(l: &Value, has_need: bool) -> Value {
     } else {
         "active"
     };
-    json!({ "id": s(l, "id"), "title": cap(s(l, "title")), "state": state, "line": sub_line(l),
+    let line = if has_need && not_yet(l) { "It has a question for you.".to_string() } else { sub_line(l) };
+    json!({ "id": s(l, "id"), "title": cap(s(l, "title")), "state": state, "line": line,
             "path": s(l, "worktree_path"), "repo": s(l, "repo"), "sub": "leg" })
 }
 
@@ -130,14 +154,19 @@ fn day_label(ts: f64, now: f64) -> String {
 /** What a sub-quest is doing, from its phase alone (the factory's detail text is for agents). */
 fn sub_line(l: &Value) -> String {
     let d = s(l, "detail").to_lowercase();
-    match s(l, "phase") {
+    match phase_of(l) {
         "queued" if d.contains("cancel") => "Canceled.",
         "queued" => "Not started yet.",
         "building" => "Being built.",
         "fixing" => "Being fixed.",
         "verifying" => "Being tested.",
         "in_review" => "Being reviewed.",
-        "ci" => "One last check before it ships.",
+        "ci" => match held(l) {
+            Some("failed") => "Waiting on tests. Some are failing.",
+            Some("tests") => "Waiting on tests.",
+            Some(_) => "Tests pass. Its code is still a draft.",
+            None => "One last check before it ships.",
+        },
         "for_your_review" => "Ready for you to review.",
         "awaiting_approval" => "Built and tested. Waiting for a reviewer to approve it.",
         "needs_you" => "Waiting for you to decide something.",
@@ -154,12 +183,17 @@ fn sub_line(l: &Value) -> String {
 /** The same, as a sentence that names the sub-quest. */
 fn named_line(l: &Value, n: &str) -> String {
     let p = format!("The “{n}” part");
-    match s(l, "phase") {
+    match phase_of(l) {
         "queued" => format!("{p} hasn't started yet."),
         "fixing" => format!("{p} is being fixed."),
         "verifying" => format!("{p} is being tested."),
         "in_review" => format!("{p} is being reviewed."),
-        "ci" => format!("{p} is getting one last check."),
+        "ci" => match held(l) {
+            Some("failed") => format!("{p} is waiting on tests. Some are failing."),
+            Some("tests") => format!("{p} is waiting on tests."),
+            Some(_) => format!("{p} passed its tests, but its code is still a draft."),
+            None => format!("{p} is getting one last check."),
+        },
         "for_your_review" => format!("{p} is ready for you to review."),
         "awaiting_approval" => format!("{p} is built and tested. It needs a reviewer to approve it."),
         "needs_you" => format!("{p} needs a decision from you."),
@@ -265,7 +299,7 @@ fn titled(line: String) -> Value {
 
 /** A sub-quest of a quest you paused: nothing moves, so only what waits for you still stands out. */
 fn pause(o: &mut Value, l: &Value, has_need: bool) {
-    let phase = s(l, "phase");
+    let phase = phase_of(l);
     let line = match phase {
         _ if SHIPPED.contains(&phase) => return,
         _ if has_need => "Paused. It has a question for you.",
@@ -285,7 +319,7 @@ fn paused_asks(legs: &[&Value], need_legs: &[String], names: &dyn Fn(&Value) -> 
     legs.iter()
         .filter(|l| !SHIPPED.contains(&s(l, "phase")))
         .filter_map(|l| match need_legs.iter().filter(|n| *n == s(l, "id")).count() {
-            0 => YOURS.contains(&s(l, "phase")).then(|| named_line(l, &names(l))),
+            0 => YOURS.contains(&phase_of(l)).then(|| named_line(l, &names(l))),
             1 => Some(format!("You have a question to answer about “{}”.", names(l))),
             n => Some(format!("You have {n} questions to answer about “{}”.", names(l))),
         })
@@ -304,7 +338,9 @@ struct Journal {
 
 fn journal(f: Option<&Value>, q: &Value, legs: &[&Value], objs: &[Value], names: &dyn Fn(&Value) -> String, total: usize, paused: Option<Vec<String>>) -> Journal {
     let at = q["at"].as_f64();
-    let fresh = legs.iter().all(|l| at.map_or(true, |a| l["phase_since"].as_f64().unwrap_or(0.0) <= a + 5.0));
+    // Words that ask for a review or a merge are out of date once the tests or a draft hold it back.
+    let asks_too_soon = q["yours"].as_bool() != Some(false) && legs.iter().any(|l| not_yet(l)) && !objs.iter().any(|o| s(o, "state") == "yours");
+    let fresh = !asks_too_soon && legs.iter().all(|l| at.map_or(true, |a| l["phase_since"].as_f64().unwrap_or(0.0) <= a + 5.0));
     let text = |k: &str| q[k].as_str().map(str::trim).filter(|x| !x.is_empty()).map(str::to_string);
     let list = |k: &str| -> Option<Vec<Value>> {
         let given = match &q[k] {
@@ -314,8 +350,8 @@ fn journal(f: Option<&Value>, q: &Value, legs: &[&Value], objs: &[Value], names:
         let v: Vec<Value> = given.iter().filter_map(item).collect();
         (!v.is_empty()).then_some(v)
     };
-    let yours_leg = |l: &&&Value| YOURS.contains(&s(l, "phase"));
-    let rank = |l: &&Value| match s(l, "phase") {
+    let yours_leg = |l: &&&Value| YOURS.contains(&phase_of(l));
+    let rank = |l: &&Value| match phase_of(l) {
         "needs_you" => 0,
         "for_your_review" => 1,
         "ready_to_merge" => 2,
@@ -371,7 +407,7 @@ fn journal(f: Option<&Value>, q: &Value, legs: &[&Value], objs: &[Value], names:
                 let ts = l["phase_since"].as_f64().unwrap_or(0.0);
                 let n = names(l);
                 let on = if ts > 0.0 { format!(" on {}", short_date(ts)) } else { String::new() };
-                let line = match s(l, "phase") {
+                let line = match phase_of(l) {
                     "deployed" => format!("The “{n}” part went live{on}."),
                     "done" => format!("The “{n}” part is finished."),
                     "deploying" => format!("The “{n}” part was finished{on}. It goes live soon."),
@@ -452,7 +488,7 @@ fn quest(id: &str, name: &str, main_id: &str, legs: &[&Value], c: &Ctx, branched
             let mut o = objective(l, c.need_legs.iter().any(|n| n == s(l, "id")));
             o["title"] = json!(names(l));
             let fresh = written_at.map_or(true, |a| l["phase_since"].as_f64().unwrap_or(0.0) <= a + 5.0);
-            if let Some(t) = fq["subs"][s(l, "id")].as_str().filter(|t| fresh && !t.trim().is_empty()) {
+            if let Some(t) = fq["subs"][s(l, "id")].as_str().filter(|t| fresh && !not_yet(l) && !t.trim().is_empty()) {
                 o["line"] = json!(t);
             }
             if !paused && abandoned(l, c.now) && s(&o, "state") == "active" {
