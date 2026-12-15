@@ -1788,6 +1788,18 @@ class ListingRecordTests(ListingRecordCase):
         sc.cmd_adopt(self.box, two, self.args())
         self.has("two")
 
+    def test_a_run_that_starts_over_forgets_the_last_ones_recheck(self):
+        two = self.ready_to_go_in("two", "bbbbbbbb")
+        self.mine()
+        self.assertIn("today's main", sc.reverify(two))
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "more of mine")
+        two.report["recheckDue"] = "main"
+        sc.cmd_run(self.box, two, self.args(no_adopt=True, force=True))
+        with mock.patch.object(sc, "smoke") as smoke:
+            sc.cmd_adopt(self.box, two, self.args())
+        smoke.assert_not_called()
+        self.has("two")
+
     def test_main_that_moved_and_moved_back_is_checked_again(self):
         two = self.ready_to_go_in("two", "bbbbbbbb")
         start = git(self.repo, "rev-parse", "HEAD")

@@ -2415,6 +2415,8 @@ def make_worktree(run, with_branches, base=None):
     if code:
         run.fail(f"Could not make the checkout worktree: {out[-300:]}")
     no_push(box.repo, wt)
+    for k in ("rebasedOntoEngineSha", "recheckDue"):  # what reverify said of the branch this one replaces
+        run.report.pop(k, None)
     for b in with_branches:
         code, out = git(wt, "merge", "--no-edit", "-m", f"Merge {b} (engine change this checkout needs)", b)
         if code:
