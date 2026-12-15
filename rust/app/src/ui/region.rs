@@ -579,7 +579,10 @@ impl Workspace {
             Some((e, old)) if old == fp && !self.refresh_now => (e, false),
             Some((e, _)) => {
                 let (n, c, p, mo) = (node, ctx.clone(), path.to_string(), self.motion_off);
-                e.update(cx, |r, _| (r.node, r.ctx, r.path, r.motion_off) = (n, c, p, mo));
+                e.update(cx, |r, _| {
+                    (r.node, r.ctx, r.path, r.motion_off) = (n, c, p, mo);
+                    r.size.set(None);
+                });
                 (e, true)
             }
             None => {
@@ -587,6 +590,10 @@ impl Workspace {
                 (cx.new(|_| Region { ws, id: i, node: n, ctx: c, path: p, motion_off: mo, size: Default::default() }), true)
             }
         };
+        // A list that jumps lays a row out, and once more in the same frame before it's painted: without the size it
+        // comes out at, the row would have no height until something in it changed.
+        let measured = entity.read(cx).size.get();
+        let fresh = fresh || measured.is_none();
         self.regions.insert(id.to_string(), (entity.clone(), fp));
         self.regions_placed.insert(id.to_string());
         let parent = owner();
@@ -594,7 +601,6 @@ impl Workspace {
         if !parent.is_empty() {
             self.region_children.entry(parent).or_default().push(id.to_string());
         }
-        let measured = entity.read(cx).size.get();
         if self.motion.borrow().log_moves.iter().any(|p| id.starts_with(p.as_str())) {
             super::motion::log_line(&format!("region {id} fresh={fresh} measured={measured:?} frame={}", self.motion.borrow().frame));
         }

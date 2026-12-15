@@ -4603,7 +4603,7 @@ impl Workspace {
             div()
                 .absolute()
                 .inset_0()
-                .child(div().size_full().opacity(opacity).child(media_element(src, fit)))
+                .child(div().size_full().opacity(opacity).child(media_element(src, fit, 0.)))
                 .when_some(dim, |d, c| d.child(div().absolute().inset_0().bg(c)))
                 .into_any_element(),
         )
@@ -7361,7 +7361,7 @@ pub(crate) fn waiting_options(w: &Value, settings: &Settings) -> (Vec<String>, V
 /** A picture from a file (absolute, ~/, or relative to the settings folder) or a URL, fit "cover" |
 "contain" | "fill" | "scale_down" | "none". */
 /** A picture, an animated GIF/WebP, or (on macOS) a video, muted and looping: by the source's extension. */
-pub(crate) fn media_element(src: &str, fit: &str) -> AnyElement {
+pub(crate) fn media_element(src: &str, fit: &str, radius: f32) -> AnyElement {
     #[cfg(target_os = "macos")]
     if crate::video::is_video(src) {
         let path = if src.starts_with("http://") || src.starts_with("https://") {
@@ -7379,7 +7379,7 @@ pub(crate) fn media_element(src: &str, fit: &str) -> AnyElement {
         };
         return crate::video::element(&path, fit);
     }
-    image_element(src, fit).size_full().into_any_element()
+    image_element(src, fit).size_full().rounded(px(radius)).into_any_element()
 }
 
 pub(crate) fn image_element(src: &str, fit: &str) -> Img {

@@ -52,7 +52,7 @@ pub const NODE_TYPES: &[(&str, &str)] = &[
     ("scroll", "A scrolling container. `props.axis`: y (default) | x | both. `props.scrollbar`: never (default) | scrolling | hover | always. `props.handle` names it for `ui.scroll` (default: its id). `props.virtual`: true builds only the children on screen (each `for` item is one row), for long lists; then `props.align` top | bottom (rows sit at the bottom when they don't fill it), `props.follow` (stay at the end as rows are added), `props.overdraw` (points drawn past each edge, 400); each row is a `region` unless `props.region_rows` is false."),
     ("text", "Text. `props.text` (templates allowed); a plain string node is shorthand for this. `props.selectable`: true lets it be selected and copied."),
     ("icon", "A Lucide icon. `props.name` (e.g. git-branch, panel-left, plus), `props.size` (points), `props.spin` (bool)."),
-    ("image", "A picture, animated GIF/WebP, or video (mp4, mov, m4v, webm; muted, looping): `props.src` (a file: absolute, ~/, or relative to the settings folder; or an http(s) URL) and `props.fit` (cover, contain, fill, scale_down, none). Size it with `style`; settings `background` puts one behind the whole window. Pictures off screen are let go after `perf.image_idle_s` (15), or sooner, oldest first, past `perf.image_cache_mb` (96)."),
+    ("image", "A picture, animated GIF/WebP, or video (mp4, mov, m4v, webm; muted, looping): `props.src` (a file: absolute, ~/, or relative to the settings folder; or an http(s) URL) and `props.fit` (cover, contain, fill, scale_down, none). Size it with `style`, whose `radius` rounds the picture too; settings `background` puts one behind the whole window. Pictures off screen are let go after `perf.image_idle_s` (15), or sooner, oldest first, past `perf.image_cache_mb` (96)."),
     ("logo", "The app's logo (settings `logo`) at `props.size` (24). Any `logo` key in props overrides it for this node, e.g. `{\"tile\": null}` for bare art."),
     ("spacer", "Takes the remaining space (grow 1)."),
     ("divider", "A 1-point line. `props.axis`: x (default, horizontal) | y."),
@@ -428,7 +428,7 @@ impl Workspace {
                 // props: src (a file or URL), fit (cover | contain | fill | scale_down | none). Size it with style.
                 let src = props.get("src").map(value_text).unwrap_or_default();
                 let fit = props.get("fit").and_then(Value::as_str).unwrap_or("cover").to_string();
-                if src.is_empty() { vec![] } else { vec![crate::workspace::media_element(&src, &fit)] }
+                if src.is_empty() { vec![] } else { vec![crate::workspace::media_element(&src, &fit, st.get("radius").and_then(Value::as_f64).unwrap_or(0.) as f32)] }
             }
             "logo" => {
                 let size = props.get("size").and_then(Value::as_f64).unwrap_or(24.) as f32;
