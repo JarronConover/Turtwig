@@ -187,6 +187,29 @@ fn engine() -> &'static wasmtime::Engine {
     })
 }
 
+/** `wasm` compiled, kept for the next load: a settings change starts every script again, and compiling them all
+anew held the window for seconds. Keeps what the last loads used. */
+fn compiled(wasm: &[u8]) -> Result<wasmtime::Module, String> {
+    static KEPT: std::sync::Mutex<Vec<(u64, wasmtime::Module)>> = std::sync::Mutex::new(Vec::new());
+    const MOST: usize = 64;
+    let hash = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        wasm.hash(&mut h);
+        h.finish()
+    };
+    let mut kept = KEPT.lock().unwrap();
+    let module = match kept.iter().position(|(h, _)| *h == hash) {
+        Some(i) => kept.remove(i).1,
+        None => wasmtime::Module::new(engine(), wasm).map_err(|e| e.to_string())?,
+    };
+    if kept.len() >= MOST {
+        kept.remove(0);
+    }
+    kept.push((hash, module.clone()));
+    Ok(module)
+}
+
 fn sanitize(name: &str) -> String {
     let stem = name.strip_suffix(".rs").unwrap_or(name);
     let s: String = stem.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect();
@@ -282,7 +305,7 @@ impl Scripts {
     }
 
     fn start(&mut self, name: &str, wasm: &[u8], context: Ctx) -> Vec<Value> {
-        let made = wasmtime::Module::new(engine(), wasm).map_err(|e| e.to_string()).and_then(|module| self.instantiate(name, &module, context).map(|live| (module, live)));
+        let made = compiled(wasm).and_then(|module| self.instantiate(name, &module, context).map(|live| (module, live)));
         match made {
             Ok((module, mut live)) => {
                 let index = self.instances.len();

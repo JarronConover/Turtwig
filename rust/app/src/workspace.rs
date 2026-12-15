@@ -600,6 +600,32 @@ pub struct Workspace {
     pub(crate) _subscriptions: Vec<Subscription>,
 }
 
+/** The settings file as `settings.set` left it. The app has loaded that already, so the file watcher doesn't load
+it (and start every script) a second time. */
+pub(crate) struct OwnWrite;
+
+static OWN_WRITE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+impl OwnWrite {
+    /** Runs `write` with the watcher held off, and remembers what it left in the file. */
+    pub fn during<T>(write: impl FnOnce() -> T) -> T {
+        let mut own = OWN_WRITE.lock().unwrap();
+        let out = write();
+        *own = std::fs::read_to_string(settings::path()).ok();
+        out
+    }
+
+    /** False once someone else changed the file, also if they later put the same text back. */
+    fn is_it() -> bool {
+        let mut own = OWN_WRITE.lock().unwrap();
+        let same = own.is_some() && std::fs::read_to_string(settings::path()).ok() == *own;
+        if !same {
+            *own = None;
+        }
+        same
+    }
+}
+
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         // The window keeps the workspace as drawn until it changes (see main.rs `Shell`): every update
@@ -1729,6 +1755,9 @@ impl Workspace {
         let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             if let Ok(ev) = res {
                 for p in &ev.paths {
+                    if p.file_name().map(|n| n.to_owned()) == name && OwnWrite::is_it() {
+                        continue;
+                    }
                     if p.file_name().map(|n| n.to_owned()) == name || (defaults_name.is_some() && p.file_name().map(|n| n.to_owned()) == defaults_name) {
                         let _ = tx.send(false);
                     } else if layers.as_ref().is_some_and(|d| p.starts_with(d)) {
@@ -4459,17 +4488,30 @@ impl Workspace {
 
     /** No field has the keyboard, the window does: shortcuts hang off its root, so they'd be dead with nothing
     focused at all. */
+    pub(crate) fn focus_handle_root(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+
     pub(crate) fn focus_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
     }
 
-    /** After each frame: the focused node was on screen and isn't any more, so the window takes the keyboard.
+    /** After each frame: nothing has the keyboard, or the node that had it left the screen, so the window takes it.
     One focused ahead of its first frame is left alone. */
     fn watch_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(f) = window.focused(cx).filter(|f| *f != self.focus) else {
+        let Some(f) = window.focused(cx) else {
+            // A new window, or a field that let go: no shortcut would work before the first click.
+            self.focus_drawn = None;
+            return cx.defer_in(window, |ws, window, cx| {
+                if window.focused(cx).is_none() {
+                    ws.focus_root(window, cx);
+                }
+            });
+        };
+        if f == self.focus {
             self.focus_drawn = None;
             return;
-        };
+        }
         cx.defer_in(window, move |ws, window, cx| {
             if window.focused(cx).as_ref() != Some(&f) {
                 return;
@@ -4616,7 +4658,7 @@ impl Workspace {
             o.entry("ssh_host").or_insert_with(|| json!(ssh));
         }
         let app = settings::dir().to_string_lossy().into_owned();
-        self.remote_for_host(host).send(Call::Configure { options, own: Some(own), app: Some(app) });
+        self.remote_for_host(host).send(Call::Configure { options, own: Some(own), app: Some(app), host_exec: agent_box_protocol::HOST_EXEC_ACKS });
     }
 
     /** Whether a reply asks you something: it ends with one of `chat.asks_endings` ("?"). */
@@ -6583,7 +6625,7 @@ impl Workspace {
         // The composer's completion list: `chat.completion_keys` {next, prev, accept, close}, each a list of keys.
         if let Some(chat) = self.completion.as_ref().map(|c| c.0.clone()) {
             let keys = self.settings.get("chat.completion_keys").cloned().unwrap_or(Value::Null);
-            let hit = |k: &str| keys.get(k).and_then(Value::as_array).is_some_and(|l| l.iter().any(|x| x.as_str() == Some(pressed.as_str())));
+            let hit = |k: &str| keys.get(k).and_then(Value::as_array).is_some_and(|l| l.iter().any(|x| x.as_str().is_some_and(|k| crate::key_matches(k, &pressed))));
             if hit("next") {
                 self.move_completion(1, cx);
             } else if hit("prev") {
@@ -6602,7 +6644,7 @@ impl Workspace {
             }
         }
         // `chat.suggestion_keys`: keys that take Claude's suggestion into an empty composer (Tab works too).
-        if area == "composer" && self.settings.get("chat.suggestion_keys").and_then(Value::as_array).is_some_and(|l| l.iter().any(|x| x.as_str() == Some(pressed.as_str()))) {
+        if area == "composer" && self.settings.get("chat.suggestion_keys").and_then(Value::as_array).is_some_and(|l| l.iter().any(|x| x.as_str().is_some_and(|k| crate::key_matches(k, &pressed)))) {
             if let Some(id) = self.current_chat().map(|c| c.id.clone()) {
                 self.on_tab(&id, window, cx);
                 return;
@@ -6614,7 +6656,7 @@ impl Workspace {
             .settings
             .keys
             .iter()
-            .filter(|k| k.get("key").and_then(Value::as_str) == Some(pressed.as_str()) && !k.get("not_in").and_then(Value::as_array).is_some_and(|l| l.iter().any(|x| x.as_str() == Some(area))))
+            .filter(|k| k.get("key").and_then(Value::as_str).is_some_and(|k| crate::key_matches(k, &pressed)) && !k.get("not_in").and_then(Value::as_array).is_some_and(|l| l.iter().any(|x| x.as_str() == Some(area))))
             .cloned()
             .collect();
         if candidates.is_empty() {

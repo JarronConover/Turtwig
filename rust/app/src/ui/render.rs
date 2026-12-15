@@ -910,7 +910,7 @@ impl Workspace {
             let clicks = keyboard_click.is_some();
             el = el.track_focus(h).on_key_down(cx.listener(move |ws, e: &KeyDownEvent, window, cx| {
                 let pressed = crate::pressed_key(&e.keystroke);
-                if let Some((_, a)) = keys.iter().find(|(k, _)| *k == pressed) {
+                if let Some((_, a)) = keys.iter().find(|(k, _)| crate::key_matches(k, &pressed)) {
                     ws.run_action(a, window, cx);
                     cx.stop_propagation();
                 } else if let (Some(c), "enter" | "space") = (&keyboard_click, pressed.as_str()) {
@@ -943,7 +943,17 @@ impl Workspace {
         }
         if let (true, Some(Value::Array(menu))) = (menu_on_click, obj.get("menu")) {
             let (spec, menu_ctx, mid) = (menu.clone(), ctx.clone(), id.clone());
+            // The click is the menu's alone: whatever is behind the node doesn't get it too.
+            if !obj.contains_key("drag") {
+                let pid = id.clone();
+                el = el.on_mouse_down(MouseButton::Left, cx.listener(move |ws, e: &MouseDownEvent, _, cx| {
+                    gpui_kit::base::GlobalState::suppress_text_selection(cx);
+                    ws.note_press(&pid, e.position, e.click_count);
+                    cx.stop_propagation();
+                }));
+            }
             el = el.cursor_pointer().on_click(cx.listener(move |ws, e: &ClickEvent, window, cx| {
+                cx.stop_propagation();
                 let at = ws.motion.borrow().bounds.get(&mid).map(|b| point(px(b[0]), px(b[1] + b[3]))).unwrap_or(e.position());
                 super::drive::toggle_menu(ws, &mid, &spec, &menu_ctx, at, window, cx);
             }));
