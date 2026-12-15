@@ -215,6 +215,27 @@ class Environment(Config):
             self.assertEqual(out.stdout.strip(), "")
             self.assertTrue((Path(d) / "state" / ".git").is_dir())
 
+    def test_boot_keeps_the_stores_files_out_of_the_state_repo(self):
+        """On a fresh box and on one whose state repo is already there, before store.json is ever written."""
+        bin_dir = Path(abxcfg.__file__).parent
+        step = [l for l in (bin_dir / "boot").read_text().splitlines() if "AGENT_STATE_DIR" in l and l.startswith(("ensure_branch_clone", "python3"))]
+        for there in (False, True):
+            with self.subTest(there=there), tempfile.TemporaryDirectory() as d:
+                state = Path(d) / "state"
+                if there:
+                    subprocess.run(["git", "init", "-q", str(state)], check=True)
+                    (state / ".gitignore").write_text("target/")  # no newline at the end
+                script = "\n".join([f". {bin_dir / 'env.sh'}", "AGENT_BOX_REPO_URL=", f"AGENT_STATE_DIR={state}", "log test", *step, *step])
+                subprocess.run(["bash", "-c", script], check=True, capture_output=True, env=dict(os.environ))
+                for f in ("settings/store.json", "settings/.store.json.12", "store-cache/m.git/HEAD", "store-checkouts/a/b", "store-backups/x"):
+                    (state / f).parent.mkdir(parents=True, exist_ok=True)
+                    (state / f).write_text("x")
+                (state / "settings/settings.jsonc").write_text("{}")
+                git = lambda *a: subprocess.run(["git", "-C", str(state), *a], capture_output=True, text=True).stdout  # noqa: E731
+                git("add", "-A")
+                self.assertEqual(git("ls-files").split(), [*([".gitignore"] if there else []), "settings/settings.jsonc"])
+                self.assertEqual((state / ".git/info/exclude").read_text().count("store-cache/"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -11,6 +11,7 @@ else "box" when CODER_AGENT_URL is set, else "mac".
   abxcfg.py agent-env              sh code bin/agent-env evals before it runs an agent
   abxcfg.py get KEY [HOST]         a value as JSON: host.KEY (this or HOST's), repos, or an option
   abxcfg.py resolved               every resolved value, as JSON (the daemon's config_get)
+  abxcfg.py ignore-store DIR       keep the a.box store's files out of the state repo at DIR (in its info/exclude)
   abxcfg.py aliases FROM TO FROM_HOME TO_HOME   path pairs to rewrite FROM's paths for TO, longest first
 """
 
@@ -427,6 +428,25 @@ NO_BACKUP = ("no backup repo: set daemon.state_repo_url in settings to a private
              "and move them between machines")
 
 
+def ignore_store_files(state, settings="settings", shared=False):
+    """Keeps what the a.box store writes beside the settings out of their git repo, which is committed whole and pushed:
+    tokens (store.json), run folders with copies of the settings, backups and old caches. In this clone's info/exclude,
+    which is never a change to commit; with `shared`, in .gitignore too, for the machines that pull it."""
+    state = Path(state)
+    if not (state / ".git").exists():
+        return
+    rules = ["store-cache/", "store-checkouts/", "store-backups/", f"{settings}/store.json", f"{settings}/.store.json.*"]
+    r = subprocess.run(["git", "-C", str(state), "rev-parse", "--git-path", "info/exclude"], capture_output=True, text=True)
+    files = [state / r.stdout.strip()] if r.returncode == 0 and r.stdout.strip() else []
+    for f in files + ([state / ".gitignore"] if shared else []):
+        text = f.read_text() if f.exists() else ""
+        missing = [x for x in rules if x not in text.splitlines()]
+        if missing:
+            f.parent.mkdir(parents=True, exist_ok=True)
+            with open(f, "a") as out:
+                out.write(("" if not text or text.endswith("\n") else "\n") + "\n".join(["# The a.box store's tokens, run folders and caches.", *missing]) + "\n")
+
+
 def git_author():
     """(name, email) for the state commits: option git_author {name, email}, else agent-box (<host>) and
     git's user.email."""
@@ -571,6 +591,8 @@ def main(argv):
         print(json.dumps(get(argv[1], argv[2] if len(argv) > 2 else None)))
     elif cmd == "resolved":
         print(json.dumps(resolved()))
+    elif cmd == "ignore-store" and len(argv) == 2:
+        ignore_store_files(argv[1])
     elif cmd == "aliases" and len(argv) == 5:
         for a, b in alias_pairs(*argv[1:5]):
             print(f"{a}\t{b}")

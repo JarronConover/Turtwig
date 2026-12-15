@@ -25,6 +25,7 @@ if [ ${#missing[@]} -gt 0 ] && [ -n "$(b '.install // empty')" ]; then
 fi
 
 ensure_branch_clone "$AGENT_STATE_DIR" "${STATE_BRANCH:-state}"
+python3 "$AGENT_BOX_DIR/bin/abxcfg.py" ignore-store "$AGENT_STATE_DIR" 2>> "$AGENT_LOG"
 ensure_branch_clone "$AGENT_SESSIONS_DIR" "$SESSIONS_BRANCH"
 if [ -n "$AGENT_BOX_REPO_URL" ]; then
   git -C "$AGENT_STATE_DIR" pull -q --ff-only 2>> "$AGENT_LOG" || log "state pull failed"
