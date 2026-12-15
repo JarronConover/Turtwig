@@ -5,8 +5,8 @@
   reward         only a value someone wrote down: the design's Reward or Impact line, an estimate in its
                  Problem, or the sizing on the ticket
   titles         the short part names the dispatcher keeps
-  paused         true while the person lists the quest in ~/.local/state/redo/factory-paused
-  subtitle       what the work is, for the list: ~/.local/state/redo/quest-subtitles.json, else the
+  paused         true while the quest is listed in factory-paused, in option factory.state_dir
+  subtitle       what the work is, for the list: quest-subtitles.json there, else the
                  quest's own `subtitle`, else the first sentence of its summary
   progress       how far along it is (see `progress`)
 
@@ -24,7 +24,10 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-DESIGNS = Path(os.environ.get("QUEST_DESIGNS_DIR", Path.home() / ".local/state/redo/designs"))
+sys.path.insert(0, str(HERE))
+import abxcfg  # noqa: E402
+
+DESIGNS = Path(os.environ.get("QUEST_DESIGNS_DIR", abxcfg.factory_dir() / "designs"))
 
 
 def factory(*args):
@@ -83,8 +86,8 @@ def describe(title, name):
     return title if len(extra) >= 3 and len(title.split()) > 4 else ""
 
 
-LEDGER = Path.home() / ".local/state/redo/ship-feature"
-PAUSE_FILE = Path.home() / ".local/state/redo/factory-paused"
+LEDGER = abxcfg.factory_dir() / "ship-feature"
+PAUSE_FILE = abxcfg.factory_dir() / "factory-paused"
 
 
 def is_paused(fid):
@@ -94,7 +97,7 @@ def is_paused(fid):
         return False
 
 
-SUBTITLES = Path.home() / ".local/state/redo/quest-subtitles.json"
+SUBTITLES = abxcfg.factory_dir() / "quest-subtitles.json"
 
 
 def subtitle(f, summary):
@@ -119,7 +122,7 @@ def canceled(leg):
 
 
 def stage(leg):
-    """A part waiting on the person or broken is as far along as the last stage it worked through."""
+    """A part waiting on the user or broken is as far along as the last stage it worked through."""
     worked = [leg["phase"]] + [h["phase"] for h in reversed(leg.get("history") or [])]
     s = next((STAGES[p] for p in worked if p in STAGES), STAGES["building"])
     return s if STAGES.get(leg["phase"]) == 1.0 else min(s, STAGES["deploying"])

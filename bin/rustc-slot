@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Cargo's rustc-wrapper on the Coder box (bin/boot sets it in ~/.cargo/config.toml): all builds together run at
+# most RUSTC_SLOTS compilers at once, and one past RUSTC_MAX_GB fails alone instead of taking the box with it.
+case " $* " in
+  *" --crate-name ___ "* | *" -vV "*) exec "$@" ;; # cargo asking about the compiler
+  *" --crate-name "*) ;;
+  *) exec "$@" ;;
+esac
+dir=${RUSTC_SLOT_DIR:-$HOME/.cache/rustc-slots}
+slots=${RUSTC_SLOTS:-8}
+mkdir -p "$dir" 2> /dev/null && [ -w "$dir" ] || exec "$@"
+while :; do
+  for ((i = 0; i < slots; i++)); do
+    exec 9>> "$dir/$i" || exec "$@"
+    # The compiler keeps fd 9, so the slot frees when it ends, however it ends.
+    flock -n 9 && exec prlimit --data=$((${RUSTC_MAX_GB:-8} << 30)) -- "$@"
+  done
+  sleep 0.2
+done

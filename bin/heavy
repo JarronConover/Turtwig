@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# heavy CMD...: runs heavy things (a cargo build or test, a full suite, a test box) in turn on the Coder box.
+# Everyone shares one lock. CMD starts once it holds the lock and programs hold under HEAVY_START_PCT (60) of the
+# container's memory, leaving out file cache. (/proc/meminfo and `free` show the whole 249 GB machine, not the
+# box's 48 GB.) While a long run holds the lock, one more may start under HEAVY_SECOND_PCT (45). CMD runs niced,
+# with at most 8 cargo jobs and 12 GB for any one process. A heavy inside a heavy passes straight through.
+set -u
+[ $# -gt 0 ] || { echo "usage: heavy CMD..." >&2; exit 2; }
+export PATH="$HOME/.cargo/bin:$PATH"
+[ -n "${HEAVY_HELD:-}" ] && exec "$@" # inside another heavy: its turn covers this too
+
+lock=${HEAVY_LOCK:-$HOME/.cache/abox-core-heavy.lock}
+cgroup=${HEAVY_CGROUP:-/sys/fs/cgroup}
+pct=${HEAVY_START_PCT:-60}
+second=${HEAVY_SECOND_PCT:-45}
+mkdir -p "$(dirname "$lock")"
+
+# Percent of the limit that programs hold; 0 where there is no limit.
+used_pct() {
+  local max
+  max=$(cat "$cgroup/memory.max" 2> /dev/null)
+  case $max in '' | max) echo 0; return ;; esac
+  awk -v max="$max" -v cur="$(cat "$cgroup/memory.current")" '
+    { s[$1] = $2 }
+    END { printf "%d\n", (cur - s["file"] + s["shmem"] - s["slab_reclaimable"]) * 100 / max }' "$cgroup/memory.stat"
+}
+said=
+while :; do
+  now=$(used_pct)
+  if [ "$now" -lt "$pct" ]; then
+    turn=$lock
+    exec 9>> "$turn"
+    flock -n 9 && break
+    turn=$lock.second
+    exec 9>> "$turn"
+    [ "$now" -lt "$second" ] && flock -n 9 && break
+    why="its turn after: $(cat "$lock.holder" 2> /dev/null)"
+  else
+    why="memory: programs hold $now% of the box, starts under $pct%"
+  fi
+  exec 9>&-
+  [ -n "$said" ] || echo "heavy: waiting for $why" >&2
+  said=1
+  sleep "${HEAVY_POLL_SECS:-2}"
+done
+
+printf '%s in %s (pid %s)\n' "$*" "$PWD" "$$" > "$turn.holder"
+export HEAVY_HELD=$$ CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-8}
+[ "$CARGO_BUILD_JOBS" -le 8 ] 2> /dev/null || CARGO_BUILD_JOBS=8
+nice -n 10 prlimit --data=$((12 << 30)) -- "$@" 9>&-

@@ -22,23 +22,24 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 BIN_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BIN_DIR))
+import abxcfg  # noqa: E402
 import macstate  # noqa: E402
 
 FACTORY_BIN = BIN_DIR / "factory"
 CHAT_BIN = BIN_DIR / "chat"
 SHIP_PY = Path.home() / ".claude/skills/ship-feature/ship.py"
 STATUS_PY = Path.home() / ".claude/skills/feature-status/status.py"
-LEDGER_DIR = Path.home() / ".local/state/redo/ship-feature"
-HANDOFFS_DIR = Path.home() / ".local/state/redo/handoffs"
-CH_STATE_DIR = Path.home() / ".local/state/redo/cursor-handoff"
+FACTORY_DIR = abxcfg.factory_dir()
+LEDGER_DIR = FACTORY_DIR / "ship-feature"
+HANDOFFS_DIR = FACTORY_DIR / "handoffs"
+CH_STATE_DIR = FACTORY_DIR / "cursor-handoff"
 REVIEWS_DIR = Path.home() / ".factory/reviews"
-STATE_FILE = Path.home() / ".local/state/redo/factory-ingest/state.json"
+STATE_FILE = FACTORY_DIR / "factory-ingest/state.json"
 
 TICKET_RE = re.compile(r"^[A-Z][A-Z0-9]*-\d+$")
 AM_TASK_RE = re.compile(r"^After Merge \d+ \(")
@@ -94,23 +95,21 @@ def save_json(path, data):
 
 
 def pid_alive(pid):
+    """Whether that worker still runs. After a restart its number may belong to some other process."""
     try:
         os.kill(int(pid), 0)
-        return True
     except (OSError, ValueError, TypeError):
         return False
-
-
-def local_host_tag():
-    """Match factory-worker's host_tag() so remote host claims aren't probed locally."""
-    return os.environ.get("AGENT_HOST") or socket.gethostname().split(".")[0]
+    try:
+        return b"factory-worker" in Path(f"/proc/{int(pid)}/cmdline").read_bytes()
+    except OSError:
+        return not Path("/proc").exists()  # a Mac has no /proc: the number is all there is
 
 
 def owner_is_local(owner):
-    rest = owner.split(":", 1)[1] if ":" in owner else owner
-    if "@" not in rest:
-        return True
-    return rest.split("@", 1)[1].split(".")[0] == local_host_tag()
+    """A claim carries AGENT_HOST or the hostname, depending on the shell that launched the worker. With only one
+    recognized, quests stayed down after a restart until the claim ran out (2 hours)."""
+    return not macstate.claim_is_remote(owner)
 
 
 def leg_claim_alive(leg_rec):
@@ -132,8 +131,9 @@ def leg_claim_alive(leg_rec):
 
 def find_leg_worktree(leg_id, slug=None):
     """Best-effort worktree lookup for queued/unplanned legs already checked out on disk."""
-    wt_root = Path.home() / "dev/redo-worktrees"
-    if not wt_root.is_dir():
+    repo = abxcfg.default_repo()
+    wt_root = abxcfg.worktrees_base(repo) if repo else None
+    if not wt_root or not wt_root.is_dir():
         return None
     needle = leg_id.lower()
     matches = [p for p in sorted(wt_root.iterdir()) if p.is_dir() and f"-{needle}-" in p.name.lower()]
@@ -202,18 +202,17 @@ def parse_scenarios_from_cursor(agent_id):
 
 
 def lgtm_url(url):
-    """Wrap GitLab URLs through LGTM (GitLab links the person opens go through it)."""
-    if isinstance(url, str) and url.startswith("https://gitlab.com/"):
-        return "https://lgtm.redo.builders/open?url=" + urllib.parse.quote(url, safe="")
-    return url if isinstance(url, str) and url else None
+    """Where an MR or pipeline link opens (`factory.link_url`)."""
+    return abxcfg.link_url(url) if isinstance(url, str) and url else None
 
 
 def linear_ticket_url(tid, explicit=None):
     if isinstance(explicit, str) and explicit.startswith("http"):
         return explicit
     base_tid = (tid or "").split("@", 1)[0]
-    if TICKET_RE.match(base_tid):
-        return f"https://linear.app/redo/issue/{base_tid}"
+    template = abxcfg.factory()["ticket_url"]
+    if template and TICKET_RE.match(base_tid):
+        return abxcfg.subst(template, {"ticket": base_tid})
     return None
 
 
@@ -413,10 +412,10 @@ def sync_feature(fid, fmeta, existing_legs=None, open_needs=None):
             continue
         all_leg_ids.append(lid)
 
-    # Map redo branches to ticket IDs for stacked base display ("stacked: ABC-2").
+    # The default repo's branches by ticket, for a stacked leg's base ("stacked: <ticket>").
     by_branch = {}
     for sr in status_rows.values():
-        if sr.get("branch") and sr.get("repo") == "redo":
+        if sr.get("branch") and sr.get("repo") == abxcfg.default_repo():
             by_branch[sr["branch"]] = sr.get("ticket") or sr.get("leg")
 
     existing_legs = existing_legs or {}
@@ -430,7 +429,7 @@ def sync_feature(fid, fmeta, existing_legs=None, open_needs=None):
         stage_str = w.get("stage") or srow.get("stage") or p.get("stage") or ""
         phase = map_ship_stage(stage_str)
         handoff = load_json(HANDOFFS_DIR / leg_id / "handoff.json", {}) or {}
-        # A leg the person retired as superseded (its MR closed, the fix shipped elsewhere) is done, not blocked.
+        # A leg retired by hand as superseded (its MR closed, the fix shipped elsewhere) is done, not blocked.
         if handoff.get("superseded_by") and phase == "needs_you":
             phase = "done"
             stage_str = f"superseded by {handoff['superseded_by']}"
@@ -451,9 +450,16 @@ def sync_feature(fid, fmeta, existing_legs=None, open_needs=None):
             or find_leg_worktree(leg_id, slug=slug)
         )
         branch = srow.get("branch") or (handoff.get("branch") if isinstance(handoff, dict) else None)
-        repo = w.get("repo") or srow.get("repo") or (handoff.get("repo") if isinstance(handoff, dict) else "redo")
+        repo = w.get("repo") or srow.get("repo") or (handoff.get("repo") if isinstance(handoff, dict) else abxcfg.default_repo())
         ci_val = srow.get("ci")
         rnd = srow.get("review_round")
+        # Never mark a leg ready_to_merge (which triggers "Needs you" in the Quest Log)
+        # while the MR is still draft or CI is explicitly non-green (failed/running/pending/created).
+        if phase == "ready_to_merge" and (
+            bool(srow.get("draft"))
+            or (ci_val and str(ci_val).lower() != "success")
+        ):
+            phase = "ci"
 
         base = srow.get("base") or (handoff.get("base") if isinstance(handoff, dict) else None)
         if base and base != "main":
@@ -646,7 +652,7 @@ def cleanup_shipped_features(snap):
             c for c in chats
             if (c.get("scope") or "").strip() == want_scope and c.get("status") != "archived"
         ]
-        # If the person is talking in that feature's Main chat right now, wait until it's idle.
+        # If the user is actively talking in that feature's Main chat right now, wait until it's idle.
         if any(c.get("alive") and c.get("state") in ("working", "waiting") for c in single_scoped):
             continue
         for c in single_scoped:
@@ -699,6 +705,11 @@ def run_pass(only_feature=None):
     return any_active, snap2.get("refresh_requested_at", 0.0)
 
 
+def set_up():
+    """Whether there is a factory to sync here: its dispatcher skill, or a feature already tracked."""
+    return SHIP_PY.exists() or bool(factory_snapshot().get("features"))
+
+
 def start_webhook_server(port):
     """Webhook-ready receiver so GitLab/Linear webhooks wake the ingester in <1s when enabled."""
     class Handler(BaseHTTPRequestHandler):
@@ -738,6 +749,9 @@ def main():
     if a.once or not a.loop:
         run_pass(only_feature=a.feature)
         return 0
+
+    while not set_up():
+        time.sleep(90)
 
     if a.webhook_port:
         start_webhook_server(a.webhook_port)

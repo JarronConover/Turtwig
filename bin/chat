@@ -155,14 +155,15 @@ repo_of = abxcfg.repo_of
 
 def primary_of(repo):
     """A repo's primary checkout (`repos.REPO.primary`)."""
+    if not repo:
+        sys.exit("no project yet: add its folder in a.box (Add a project…), or start the chat with --dir")
     path = abxcfg.primary(repo)
     if not path:
         sys.exit(f"unknown repo {repo!r} (known: {', '.join(abxcfg.repos())})")
     return path
 
 
-def default_repo():
-    return abxcfg.default_repo() or "redo"
+default_repo = abxcfg.default_repo
 
 
 def now():
@@ -518,7 +519,7 @@ def make_worktree(repo, branch, wt_dir, base=None, fetched=False, serial=None):
         base = base or abxcfg.default_base(primary)
         if not fetched:
             fetch_branch(primary, base)
-        run(["git", "-C", str(primary), "branch", "-q", "--no-track", branch, f"origin/{base}"])
+        run(["git", "-C", str(primary), "branch", "-q", "--no-track", branch, abxcfg.start_point(primary, base)])
     tool = abxcfg.worktree_tool(repo) or {}
     adopt = bool(tool.get("adopt"))
     if adopt or not tool.get("create"):
@@ -747,7 +748,7 @@ def transcript(chat):
         return Path(path) if path else None
     if not chat.get("dir"):
         return None
-    # Claude Code files a session under its resolved cwd: a symlinked dir's (~/dev/redo's) target.
+    # Claude Code files a session under its resolved cwd: a symlinked dir's target.
     paths = [PROJECTS / project_slug(d) / f"{chat['id']}.jsonl" for d in dict.fromkeys([os.path.realpath(chat["dir"]), chat["dir"]])]
     return next((p for p in paths if p.exists()), paths[0])
 
@@ -962,15 +963,23 @@ def cmd_new(args):
         chat_id = getattr(args, "id", None) or str(uuid.uuid4())
         if args.kind not in chat_kinds():
             sys.exit(f"unknown kind {args.kind!r} (known: {', '.join(chat_kinds())})")
-        if args.dir and not args.repo:
-            args.repo = repo_of(args.dir)
-        args.repo = args.repo or default_repo()
+        if args.repo:
+            args.repo = abxcfg.repo_for_folder(args.repo)
+            primary_of(args.repo)
+        elif args.dir:
+            # A folder of no listed repo: the chat opens there, with no repo of its own.
+            top, key = abxcfg.checkout_of(args.dir)
+            args.repo = key if key in abxcfg.repos() else None
+        else:
+            args.repo = default_repo()
         if args.kind in option("branch_kinds", ["orchestrator"]) and not args.branch:
             # Like super.engineering, an orchestrator gets a blank worktree of its own (`orchestrator_branch`:
             # {slug} of its name, {id4} of its id); /ship-feature renames its branch when it takes it over.
             args.branch = abxcfg.subst(option("orchestrator_branch", "sc-{slug}-{id4}"),
                                        {"slug": slug(args.name), "id4": chat_id[:4], "id": chat_id})
         if args.branch:
+            if args.dir and not args.repo:
+                sys.exit(f"{top or args.dir} isn't one of your projects, so it can't get a worktree: add it in a.box (Add a project…) first")
             directory = None
         else:
             directory = Path(args.dir).expanduser().resolve() if args.dir else primary_of(args.repo)
@@ -1126,7 +1135,12 @@ def working(chat):
     if event in ("SessionStart", "SessionEnd"):
         return False
     if event == "Stop":
-        return any(t.get("status") == "running" for t in payload.get("background_tasks") or [])
+        if not payload.get("background_tasks"):
+            return False
+        # The daemon's check (rust/daemon/src/background.rs), the one a.box shows: what was stopped by hand is over.
+        boxd = Path(__file__).resolve().parent.parent / "rust" / "target" / "release" / "agent-boxd"
+        left = run([str(boxd), "background", chat["id"]], check=False, capture_output=True)
+        return left.returncode != 0 or any(json.loads(left.stdout).values())
     if event and not interrupted(chat):
         return True
     table = run(["ps", "-A", "-o", "pid=,ppid=,command="], check=False, capture_output=True).stdout.splitlines()
@@ -1814,7 +1828,7 @@ def sync_files(src, dst, moved):
     """Copy the `move_sync_paths` folders (the factory skills' ledgers) to dst, newer files winning, and
     point the copies at dst's folders: each moved worktree's new path, then `path_aliases`, then dst's home
     for src's."""
-    roots = [r for r in option("move_sync_paths", ["~/.local/state/redo/", "~/.factory/", "~/.config/redo/"]) if r]
+    roots = [r for r in option("move_sync_paths", []) if r]
     if not roots:
         return
     local_end(src, dst)
@@ -2265,7 +2279,7 @@ def dispatcher_parent(session):
     """The /ship-feature parent this Claude session dispatches: the stem of the newest <PARENT>.lock it
     owns in option dispatcher_ledger. None when it owns none, or that parent's ledger is missing or its
     latest digest (events.printed or events.paused, `LEG=stage ... | notes`) has every leg done."""
-    folder = Path(abxcfg.expand(option("dispatcher_ledger", "~/.local/state/redo/ship-feature")))
+    folder = Path(abxcfg.expand(option("dispatcher_ledger") or abxcfg.factory_dir() / "ship-feature"))
     owned = []
     for lock in folder.glob("*.lock") if session and folder.is_dir() else ():
         if lock.name.endswith((".feature.lock", ".watch.lock")):
@@ -2474,7 +2488,7 @@ def main():
     n.add_argument("--kind", default="feature", help=f"one of option chat_kinds ({', '.join(chat_kinds())})")
     n.add_argument("--branch", help="run in this branch's worktree (made by the repo's worktree_tool)")
     n.add_argument("--base", help="new branch starts from origin/<base> instead of the default branch")
-    n.add_argument("--repo", choices=list(abxcfg.repos()), help="default: the --dir's repo, else option default_repo")
+    n.add_argument("--repo", help="default: the --dir's repo, else option default_repo")
     n.add_argument("--dir", help="no branch: run here (default: the primary checkout)")
     n.add_argument("--parent", help="orchestrator chat id")
     n.add_argument("--feature", help="feature slug for grouping")
