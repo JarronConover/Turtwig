@@ -927,6 +927,8 @@ class PollTests(JobCase):
         self.poll()
         got = self.body("report_core_main")[-1]
         self.assertEqual((got["sha"], got["previousSha"], [c["sha"] for c in got["commits"]]), (b, self.core0, [a, b]))
+        self.assertEqual([c["parents"] for c in got["commits"]], [[self.core0], [a]])
+        self.assertEqual(got["commits"][0]["authorName"], git(self.remote, "log", "-1", "--format=%an", a))
         self.assertTrue(got["commits"][0]["message"].endswith(f"Core-Contribution: {CONTRIBUTION}"))
         (self.box.runs / "core-fetch.json").unlink()
         self.poll()

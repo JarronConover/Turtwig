@@ -943,9 +943,9 @@ def report_main(box, store):
     shas = (commits_between(box.repo, prev, sha) if prev else [sha])[-200:]
     commits = []
     for c in shas:
-        name, _, rest = sc.git(box.repo, "show", "-s", "--format=%an%x00%ae%x00%B", "--end-of-options", c)[1].partition("\0")
-        email, _, message = rest.partition("\0")
-        commits.append({"sha": c, "message": message.strip()[:10_000], "authorName": sc.clean_text(name, 120), "authorEmail": sc.clean_text(email, 200)})
+        parents, name, email, message = (sc.git(box.repo, "show", "-s", "--format=%P%x00%an%x00%ae%x00%B", "--end-of-options", c)[1].split("\0", 3) + [""] * 4)[:4]
+        # The parents tell the store which change a merge commit brought in; its message is anyone's to write.
+        commits.append({"sha": c, "parents": parents.split()[:20], "message": message.strip()[:10_000], "authorName": sc.clean_text(name, 120), "authorEmail": sc.clean_text(email, 200)})
     at = committed_at(box.repo, sha)
     store.api("report_core_main", {"sha": sha, **({"previousSha": prev} if prev else {}), **({"committedAt": at} if at else {}), "commits": commits}, timeout=60)
     sc.write_json(f, {"sha": sha, "at": sc.now()})
