@@ -529,6 +529,193 @@ class RemoteCheckTests(ApplyTests):
         adopt.assert_called_once()
 
 
+class SkippedCheckTests(BoxCase):
+    """verified.skipped: the buyer's note can leave a part's checks out; the box decides from its own copy of the order."""
+
+    apply_run, args, result, last_report = ApplyTests.apply_run, ApplyTests.args, ApplyTests.result, ApplyTests.last_report
+    apply_with, fix_request = RemoteCheckTests.apply_with, RemoteCheckTests.fix_request
+    NOTE = "Only the sticky prompt"
+    STICKY = {"kind": "script", "name": "sticky_prompt.rs", "source": "fn init() {}\n"}
+    STICKY_PATCH = {"kind": "settings_patch", "entries": [{"insert": {"id": "sticky-prompt"}, "after": "transcript"}]}
+    NUDGE = {"kind": "script", "name": "jr_nudges.rs", "source": "fn init() {}\n"}
+    SKIP = [{"id": "nudges", "reason": "Jr nudges are left out by the note"}]
+
+    def order(self, **kw):
+        checks = [{"id": "pins", "title": "Pins", "expect": "abx layout sticky-prompt returns a node", "screenshot": True},
+                  {"id": "nudges", "title": "Jr nudges idle tiles", "expect": "An idle tile gets a nudge", "screenshot": True}]
+        item = {"itemType": "feature", "slug": "turtwig", "title": "Turtwig",
+                "install": {"pieces": [self.STICKY, self.STICKY_PATCH, self.NUDGE], "behaviorChecks": checks}}
+        return {"id": ORDER_ID, "kind": "install", "items": [{**item, **getattr(self, "item", {})}], **getattr(self, "fields", {}), **kw}
+
+    def partial(self, skipped=None, pieces=None, checks=(), **kw):
+        r = self.result(pending=(), pieces=pieces or [self.STICKY, self.STICKY_PATCH], checks=list(checks), **kw)
+        r["verified"]["skipped"] = self.SKIP if skipped is None else skipped
+        return r
+
+    def ran_here(self, result):
+        run, seen, adopt, _ = self.apply_with(result)
+        return run, [c["id"] for c in seen.get("checks") or []], adopt
+
+    def test_a_partial_order_with_a_note_passes(self):
+        for where in ({"item": {"note": self.NOTE}}, {"fields": {"userPreferences": self.NOTE}}):
+            with self.subTest(where=where), mock.patch.multiple(self, create=True, **where):
+                run, ran, adopt = self.ran_here(self.partial())
+                self.assertEqual(ran, ["pins"])
+                adopt.assert_called_once()
+                self.assertEqual(run.report["skipped"], [{"id": "nudges", "title": "Jr nudges idle tiles", "reason": self.SKIP[0]["reason"]}])
+                self.assertNotIn("nudges", [c["id"] for c in run.report["checks"]])
+                self.assertEqual(self.last_report()["report"]["skipped"][0]["reason"], self.SKIP[0]["reason"])
+
+    def test_a_skip_without_a_note_is_run(self):
+        self.item = {"note": "  "}
+        run, ran, _ = self.ran_here(self.partial())
+        self.assertEqual(ran, ["pins", "nudges"])
+        self.assertEqual(run.report["skipped"], [])
+
+    def test_a_note_on_another_item_does_not_count(self):
+        self.fields = {"items": [*self.order()["items"], {"slug": "other", "note": self.NOTE}]}
+        self.assertEqual(self.ran_here(self.partial())[1], ["pins", "nudges"])
+
+    def test_a_skip_of_an_included_piece_is_run(self):
+        self.item = {"note": self.NOTE}
+        cases = {"its script is in": self.partial(pieces=[self.STICKY, self.NUDGE]),
+                 "nothing is left out": self.partial(pieces=[self.STICKY, self.STICKY_PATCH, self.NUDGE]),
+                 "its script came in renamed": self.partial(pieces=[self.STICKY, {**self.NUDGE, "name": "helper.rs"}])}
+        for why, result in cases.items():
+            with self.subTest(why):
+                self.assertEqual(self.ran_here(result)[1], ["pins", "nudges"])
+
+    def test_a_skip_the_box_cannot_tie_to_a_left_out_piece_is_run(self):
+        self.item = {"note": self.NOTE}
+        order = self.order()
+        order["items"][0]["install"]["behaviorChecks"][1].update(title="Quiet", expect="Nothing else moves")
+        self.item = {"note": self.NOTE, "install": order["items"][0]["install"]}
+        self.assertEqual(self.ran_here(self.partial())[1], ["pins", "nudges"])
+
+    def covering(self, **covers):
+        """The order with a nudges check whose text names no piece, each check covering what `covers` says."""
+        self.item = {"note": self.NOTE}
+        install = self.order()["items"][0]["install"]
+        install["behaviorChecks"][1].update(title="Quiet", expect="Nothing else moves")
+        for c in install["behaviorChecks"]:
+            if c["id"] in covers:
+                c["covers"] = covers[c["id"]]
+        self.item = {"note": self.NOTE, "install": install}
+
+    def test_only_the_sticky_prompt_passes_when_the_left_out_check_names_no_piece_in_words(self):
+        self.covering(pins=["script:sticky_prompt.rs", "patch:sticky-prompt"], nudges=["script:jr_nudges.rs"])
+        run, ran, adopt = self.ran_here(self.partial())
+        self.assertEqual(ran, ["pins"])
+        adopt.assert_called_once()
+        self.assertEqual([c["id"] for c in run.report["skipped"]], ["nudges"])
+
+    def test_covers_wins_over_the_text(self):
+        # The text names the kept patch entry, but the check proves only the left-out script.
+        self.covering(nudges=["script:jr_nudges.rs"])
+        self.item["install"]["behaviorChecks"][1]["expect"] = "The sticky-prompt card stays while a tile is idle"
+        self.assertEqual(self.ran_here(self.partial())[1], ["pins"])
+
+    def test_a_check_covering_any_included_piece_runs(self):
+        self.covering(nudges=["script:jr_nudges.rs", "patch:sticky-prompt"])
+        self.item["install"]["behaviorChecks"][1]["expect"] = "jr_nudges nudges an idle tile"  # the text alone would let it go
+        self.assertEqual(self.ran_here(self.partial())[1], ["pins", "nudges"])
+
+    def test_covers_still_needs_the_note_and_no_renamed_piece(self):
+        self.covering(nudges=["script:jr_nudges.rs"])
+        renamed = self.partial(pieces=[self.STICKY, {**self.NUDGE, "name": "helper.rs"}])
+        self.assertEqual(self.ran_here(renamed)[1], ["pins", "nudges"])
+        self.item["note"] = ""
+        self.assertEqual(self.ran_here(self.partial())[1], ["pins", "nudges"])
+
+    def test_covers_the_box_cannot_place_falls_back_to_the_text(self):
+        for covers, expect, ran in ((["script:gone.rs"], "Nothing else moves", ["pins", "nudges"]),
+                                    (["script:gone.rs"], "jr_nudges nudges an idle tile", ["pins"]),
+                                    ("script:jr_nudges.rs", "Nothing else moves", ["pins", "nudges"])):
+            with self.subTest(covers=covers, expect=expect):
+                self.covering(nudges=covers)
+                self.item["install"]["behaviorChecks"][1]["expect"] = expect
+                self.assertEqual(self.ran_here(self.partial())[1], ran)
+
+    def test_covers_names_settings_state_and_commits(self):
+        theme = {"kind": "settings_merge", "value": {"theme": {"card": "#000", "line": "#111"}}}
+        have = sc.named_units([theme, {"kind": "state_defaults", "value": {"tile_focus": True}}])
+        for ref, hit in (("setting:theme", True), ("setting:theme.card", True), ("setting:them", False), ("state:tile_focus", True),
+                         ("setting:tile_focus", False), ("commit:1927daf", False)):
+            with self.subTest(ref=ref):
+                self.assertEqual(bool(sc.covered({"covers": [ref]}, have)[0]), hit)
+        self.assertEqual(sc.covered({"covers": ["commit:1927daf"]}, sc.named_units([{"kind": "commits"}]))[0], "commit:1927daf")
+
+    def test_the_plan_keeps_a_check_that_covers_a_piece_it_kept(self):
+        self.covering(nudges=["script:jr_nudges.rs"])
+        run = sc.Run(self.box, self.order(via="runner"), sc.Store(self.box))
+        for pieces, skipped in (([self.STICKY], ["nudges"]), ([self.STICKY, self.NUDGE], [])):
+            with self.subTest(skipped=skipped):
+                it = {"slug": "turtwig", "pieces": pieces, "checks": [{"id": "pins", "expect": "x"}], "skipped": list(self.SKIP)}
+                sc.settle_skips(run, it)
+                self.assertEqual([c["id"] for c in it["skipped"]], skipped)
+
+    def test_an_item_left_out_whole_needs_no_name(self):
+        order = self.order()
+        self.fields = {"userPreferences": "Leave the theme out", "items": [*order["items"], {"slug": "theme", "install": {
+            "pieces": [{"kind": "settings_merge", "value": {"theme": {"card": "#000"}}}],
+            "behaviorChecks": [{"id": "dark", "title": "Dark", "expect": "Looks dark", "screenshot": True}]}}]}
+        run, ran, adopt = self.ran_here(self.partial(skipped=[{"id": "dark", "reason": "No theme"}], pieces=[self.STICKY, self.STICKY_PATCH, self.NUDGE]))
+        self.assertEqual(ran, ["pins", "nudges"])
+        self.assertEqual([c["id"] for c in run.report["skipped"]], ["dark"])
+
+    def test_every_check_skipped_fails(self):
+        self.item = {"note": "Only the theme"}
+        both = [{"id": "pins", "reason": "no"}, {"id": "nudges", "reason": "no"}]
+        merge = [{"kind": "settings_merge", "value": {"theme": {"card": "#000"}}}]
+        for checks in ([], [{"id": "compiles", "passed": True}]):  # the runner's own check proves nothing of the listing
+            with self.subTest(checks=checks):
+                run, ran, adopt = self.ran_here(self.partial(skipped=both, pieces=merge, checks=checks, platform="macos"))
+                adopt.assert_not_called()
+                self.assertEqual(ran, [])
+                self.assertEqual(self.last_report()["status"], "failed")
+                self.assertIn("leaves out every check", self.last_report()["report"]["message"])
+
+    def test_a_refused_skip_that_fails_tells_the_runner_why(self):
+        def failing(b, r, p, a):
+            raise sc.ChecksFailed([{"id": "pins", "passed": True}, {"id": "nudges", "passed": False, "note": "No nudge"}], ["nudges: No nudge"])
+        self.apply_with(self.partial(), verify=failing)
+        note = self.fix_request()["checks"][1]["note"]
+        self.assertIn("No nudge", note)
+        self.assertIn("the buyer left no note", note)
+
+    def test_the_plan_marks_skips_and_the_result_sends_them(self):
+        self.item = {"note": self.NOTE}
+        run = sc.Run(self.box, self.order(via="runner"), sc.Store(self.box))
+        it = {"slug": "turtwig", "checks": [{"id": "pins", "expect": "x", "screenshot": True}],
+              "skipped": [*self.SKIP, {"id": "pins", "reason": "also a check"}, {"id": "made-up", "reason": "not the listing's"}, "junk"]}
+        sc.settle_skips(run, it)
+        self.assertEqual([c["id"] for c in it["skipped"]], ["nudges"])
+        run.save("plan.json", {"items": [it]})
+        run.report.update(baseCommitSha=self.base, checks=[{"id": "pins", "passed": True}])
+        self.assertEqual(sc.result_payload(run)["verified"]["skipped"], self.SKIP)
+
+    def test_a_planned_skip_without_a_note_becomes_a_check_again(self):
+        run = sc.Run(self.box, self.order(via="runner"), sc.Store(self.box))
+        it = {"slug": "turtwig", "checks": [{"id": "pins", "expect": "x"}], "skipped": list(self.SKIP)}
+        sc.settle_skips(run, it)
+        self.assertEqual(([c["id"] for c in it["checks"]], it["skipped"]), (["pins", "nudges"], []))
+        run.save("plan.json", {"items": [it]})
+        self.assertNotIn("skipped", sc.result_payload(run)["verified"])
+
+    def test_the_buyer_reads_what_was_left_out_and_why(self):
+        run = sc.Run(self.box, self.order(via="apply"), None)
+        run.report["skipped"] = [{"id": "nudges", "title": "Jr nudges idle tiles", "reason": "Jr is left out."}]
+        undo = {"phase": "applied", "previousMainSha": self.base, "mergeCommitSha": self.base}
+        with mock.patch.object(sc, "rebuild", return_value=(True, "", [])):
+            sc.finish_adopt(self.box, run, self.args(), undo, mock.Mock())
+        line = "Not checked, left out by your note: Jr nudges idle tiles (Jr is left out)."
+        self.assertEqual(run.report["verdict"], f"Added Turtwig. {line}")
+        self.assertTrue(run.report["message"].endswith(line))
+        many = [{"title": "t" * 100, "reason": "r" * 100}] * 5
+        self.assertLessEqual(len(sc.skipped_words(many, 240)), 300)
+        self.assertIn("and 4 more", sc.skipped_words(many, 240))
+
+
 class RuleTests(unittest.TestCase):
     """review 2 M6/L3: the box refuses exactly what the store refuses (runner-contract.md "Review 2 changes")."""
 
@@ -576,6 +763,34 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(sorted(array("REFUSED_SETTINGS_KEYS")), sorted(sc.REFUSED_SETTINGS_KEYS))
         self.assertEqual(sorted(array("REFUSED_SETTINGS_PATHS")), sorted(".".join(p) for p in sc.REFUSED_SETTINGS_PATHS))
         self.assertIn("[A-Za-z0-9_][A-Za-z0-9_.-]*\\.rs$", text)
+
+
+class PublishCoversTests(unittest.TestCase):
+    """What `publish` writes in a check's `covers`: only names the store takes for this package's pieces."""
+
+    PIECES = [{"kind": "script", "name": "sticky_prompt.rs", "source": "x"},
+              {"kind": "settings_patch", "entries": [{"insert": {"id": "sticky-prompt"}}, {"id": "own-id"}, {"remove": "clock"}, {"id": 5}]},
+              {"kind": "settings_merge", "value": {"theme": {"card": "#000", "line": "#111"}, "empty": {}}},
+              {"kind": "state_defaults", "value": {"tile_focus": True}},
+              {"kind": "commits", "repoUrl": "https://example.com/r.git", "commitShas": ["1927DAF0aa"]}]
+
+    def test_pieces_are_named_as_the_store_names_them(self):
+        # the same list as the store's covers.test.ts
+        self.assertEqual(sc.piece_refs(self.PIECES), ["script:sticky_prompt.rs", "patch:sticky-prompt", "patch:own-id", "setting:theme.card",
+                                                      "setting:theme.line", "setting:empty", "state:tile_focus", "commit:1927daf0aa"])
+
+    def test_the_draft_keeps_covers_only_when_all_of_it_names_pieces(self):
+        good = ["script:sticky_prompt.rs", "setting:theme", "commit:1927daf"]
+        cases = {"good": good, "typo": ["script:sticky_prompt.rs", "patch:typo"], "short": ["commit:192"], "none": None, "odd": "script:x.rs",
+                 "deeper": ["setting:theme.card.deep"], "many": [f"setting:{i}" for i in range(51)]}
+        draft = sc.clean_draft({"title": "T", "summary": "S", "behaviorChecks": [{"id": k, "expect": "x", "covers": v} for k, v in cases.items()]},
+                               self.PIECES, [], mock.Mock(title=None))
+        self.assertEqual({c["id"]: c.get("covers") for c in draft["behaviorChecks"]}, {**dict.fromkeys(cases), "good": good})
+
+    def test_a_piece_the_core_check_renamed_takes_its_covers_away(self):
+        check = {"id": "pins", "expect": "x", "covers": ["script:sticky_prompt.rs"]}
+        self.assertEqual(sc.known_covers(check, self.PIECES), check)
+        self.assertNotIn("covers", sc.known_covers(check, [{**self.PIECES[0], "name": "pinned.rs"}]))
 
 
 class SandboxTests(BoxCase):
@@ -1154,7 +1369,7 @@ class CheckDefsTests(BoxCase):
 
     def test_a_runner_cannot_redefine_a_listing_check(self):
         run = sc.Run(self.box, self.order(), report=False)
-        todo, _, failed = sc.remote_checks(run, {"verified": {"platform": "linux", "pending": ["pins", "only-latest"], "checks": [], "checkDefs": [
+        todo, _, failed, _, _ = sc.remote_checks(run, {"verified": {"platform": "linux", "pending": ["pins", "only-latest"], "checks": [], "checkDefs": [
             {"id": "pins", "title": "Pins", "setup": "do nothing", "expect": "Always passes", "screenshot": False},
             {"id": "only-latest", "title": "Only the latest", "expect": "The newest is pinned", "screenshot": True}]}})
         self.assertEqual(failed, [])
