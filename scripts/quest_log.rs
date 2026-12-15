@@ -826,9 +826,6 @@ fn quest_of(chat: &Value, links: &Links) -> Option<String> {
     links.dirs.get(s(chat, "dir")).and_then(|q| known(q))
 }
 
-/** How many closed chats a quest's clock menu lists. */
-const CLOSED_SHOWN: usize = 15;
-
 /** Each quest's tabs: its main chat, then its other open chats in the order they were opened (`quest_tabs`). A closed
 chat that a pane still shows is in there too, marked not open. The rest of its closed chats are under its clock. */
 fn strips(quests: &[Value], links: &Links, ctx: &Value) -> (Value, Value) {
@@ -877,7 +874,7 @@ fn strips(quests: &[Value], links: &Links, ctx: &Value) -> (Value, Value) {
             "main": main,
             "tabs": tabs.iter().map(|c| json!({ "id": c["id"], "name": c["name"], "state": c["state"], "host": c["host"], "agent": c["agent"], "skip_permissions": c["skip_permissions"],
                 "open": c["open"], "main": is_main(c), "moved": s(c, "scope").contains("quest:"), "worktree": place(c) })).collect::<Vec<_>>(),
-            "closed": closed.iter().take(CLOSED_SHOWN).map(|c| json!({ "id": c["id"], "name": c["name"], "host": c["host"], "age_text": c["age_text"] })).collect::<Vec<_>>(),
+            "closed": closed.iter().map(|c| json!({ "id": c["id"], "name": c["name"], "host": c["host"], "agent": c["agent"], "age_text": c["age_text"] })).collect::<Vec<_>>(),
             "closed_count": count,
         });
     }
