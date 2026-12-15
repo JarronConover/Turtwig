@@ -6702,9 +6702,7 @@ def cmd_install_check(box, store, args):
     listing, claim = None, None
     if getattr(args, "claim_file", None):
         claim = read_json_file(args.claim_file) or {}
-        pkg, lst = (claim.get("packages") or [{}])[0], (claim.get("listings") or [{}])[0]
-        listing = {**(pkg.get("legacy") or {}), **{k: v for k, v in pkg.items() if k != "legacy" and v is not None},
-                   "title": pkg.get("title") or lst.get("title"), "itemType": pkg.get("itemType") or lst.get("itemType") or "feature"}
+        listing = claimed_listing(claim)
     elif args.manifest:
         listing = json.loads(Path(args.manifest).read_text())
     elif store.ok:
@@ -8017,6 +8015,13 @@ def claim_work(box, store, checking=None):
     return {"started": "run", "order": run.id, "pid": pid}
 
 
+def claimed_listing(claim):
+    """The listing an install check is of, from the claim's package."""
+    pkg, lst = (claim.get("packages") or [{}])[0], (claim.get("listings") or [{}])[0]
+    return {**(pkg.get("legacy") or {}), **{k: v for k, v in pkg.items() if k != "legacy" and v is not None},
+            "title": pkg.get("title") or lst.get("title"), "itemType": pkg.get("itemType") or lst.get("itemType") or "feature"}
+
+
 def blocked_key(box, slug, revision):
     """What a blocked install check is remembered by: the same one isn't paid for twice."""
     return [slug, str(revision or ""), box.core_sha()]
@@ -8028,13 +8033,14 @@ def start_install_check(box, c):
     slug = (check.get("listing") or {}).get("slug")
     if not (LISTING_SLUG_RE.match(str(slug)) and UUID_RE.match(str(check.get("id")))):
         return {"started": None, "reason": "the store sent an install check this runner can't read", "error": True}
-    if not test_internet(box) and blocked_key(box, slug, check.get("revision")) in (read_json_file(box.runs / "blocked.json") or []):
+    asked = check["revision"] if re.match(r"^[0-9a-f]{6,64}$", str(check.get("revision"))) else None
+    if not test_internet(box) and blocked_key(box, slug, asked or (claimed_listing(c).get("install") or {}).get("revision")) in (read_json_file(box.runs / "blocked.json") or []):
         return {"started": None, "reason": f"the install check of {slug} {NO_INTERNET}"}
     short = short_id(f"install-check-{slugify(slug, 30)}")
     (box.runs / short).mkdir(parents=True, exist_ok=True)
     claim_file = box.runs / short / "claim.json"
     write_json(claim_file, c)
-    rev = ["--revision", check["revision"]] if re.match(r"^[0-9a-f]{6,64}$", str(check.get("revision"))) else []
+    rev = ["--revision", asked] if asked else []
     pid = spawn_detached(runner_argv(box) + ["install-check", slug, "--check-id", check["id"], "--claim-file", str(claim_file), *rev],
                          box.runs / short / "runner.log")
     write_json(box.runs / "spawned.json", {"pid": pid, "order": short, "kind": "install_check", "at": now(), "checkId": check["id"]})

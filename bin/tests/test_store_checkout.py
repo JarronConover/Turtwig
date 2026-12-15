@@ -4880,6 +4880,29 @@ class NoInternetTests(CombinedCase):
             sc.start_install_check(self.box, claim)
             self.assertEqual(spawn.call_count, 2)
 
+    def test_a_blocked_install_check_is_remembered_when_its_claim_names_no_revision(self):
+        """review 6a D2: remembered by the listing's own revision, but looked up by the claim's"""
+        def blocked(box, run, args):
+            run.report.update(blocked=[{"id": "pins"}], checks=[])
+            run.fail("Blocked")
+        pkg = self.packaged()["items"][0]
+        pkg["install"]["revision"] = self.REV
+        for revision in (None, "r3"):  # the runner hands on only one that looks like a revision
+            for packages in ([pkg], [{"slug": "sticky", "legacy": {"install": pkg["install"]}}]):
+                claim = {"kind": "install_check", "check": {"id": MEDIA_ID, "revision": revision, "listing": {"slug": "sticky"}}, "packages": packages}
+                (self.box.runs / "blocked.json").unlink(missing_ok=True)
+                with self.subTest(revision=revision, legacy="legacy" in packages[0]), mock.patch.object(sc, "cmd_run", side_effect=blocked), mock.patch.object(sc, "stop_instance"), \
+                        mock.patch("sys.stdout"), mock.patch.object(sc, "spawn_detached", return_value=1) as spawn:
+                    self.assertEqual(sc.start_install_check(self.box, claim)["started"], "install-check")
+                    argv = spawn.call_args.args[0]
+                    self.assertNotIn("--revision", argv)
+                    sc.cmd_install_check(self.box, sc.Store(self.box), self.args(target="sticky", claim_file=argv[argv.index("--claim-file") + 1], check_id=MEDIA_ID, revision=None))
+                    self.assertIn(sc.NO_INTERNET, sc.start_install_check(self.box, claim)["reason"])
+                    self.assertEqual(spawn.call_count, 1)
+                    newer = copy.deepcopy(claim)
+                    (newer["packages"][0].get("install") or newer["packages"][0]["legacy"]["install"])["revision"] = "123456abcdef"
+                    self.assertEqual(sc.start_install_check(self.box, newer)["started"], "install-check")
+
 
 class ScriptCrateTests(CombinedCase):
     """review 6a D1: which crates a checkout's scripts build with, and that none of them comes from a place a listing picks."""
