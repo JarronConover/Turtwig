@@ -2979,7 +2979,7 @@ def wait_for_display(run, status=None):
             run.unchecked("The Mac's display was off or locked" + (f" for {waited / 3600:.0f} hours" if waited > 2 * 3600 else
                                                                    f" for {waited / 60:.0f} minutes" if waited > 90 else ""))
         if off != said:
-            run.waiting = f"Waiting for the Mac's display, which is {off}. The checks need it, and go on by themselves once it is on and unlocked."
+            run.waiting = f"Waiting for the Mac's display, which is {off}. The checks need it, and go on by themselves once it is on and unlocked. The Mac has to stay awake."
             run.set(status, run.waiting)
             said = off
         time.sleep(float(os.environ.get("STORE_CHECKOUT_WAIT_SECONDS") or 30))

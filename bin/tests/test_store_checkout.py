@@ -3082,10 +3082,10 @@ class DisplayTests(CombinedCase):
         self.assertTrue(self.verify(run, [([self.PASS], None)])[0][0]["passed"])
         self.assertEqual((len(self.naps), len(self.prompts)), (1, 1))
         said = [p["label"] for p in self.sent("/runner/progress")]
-        self.assertTrue(any("Waiting for the Mac's display, which is locked" in x for x in said), said)
+        self.assertTrue(any("Waiting for the Mac's display, which is locked" in x and x.endswith("The Mac has to stay awake.") for x in said), said)
         self.assertEqual(said[-1], "Checking the behavior in a test instance")
         labels = [(b["activity"] or {}).get("label", "") for b in self.sent("/report_activity")]
-        self.assertTrue(any(x.startswith("Waiting for the Mac's display") for x in labels), labels)
+        self.assertTrue(any(x.startswith("Waiting for the Mac's display") and x.endswith("The Mac has to stay awake.") for x in labels), labels)  # not cut off
         sc.stop_instance.assert_called()
 
     def test_a_round_it_went_off_in_does_not_count(self):
