@@ -1163,11 +1163,13 @@ fn init() {
         // Asked again only when something changed, or the width crosses 640.
         assert!(asked(&s.deliver(json!({"type": "event", "name": "window.resized"}), ctx(900.))).is_empty());
         let again = asked(&s.deliver(json!({"type": "event", "name": "window.resized"}), ctx(500.)))[0].clone();
-        assert_eq!(again["have"], "e1");
+        assert_eq!(again["have"], Value::Null, "another width is another page");
         // A change while that is on its way is asked about once it's there.
         assert!(asked(&s.deliver(says(json!({"stale": true})), ctx(500.))).is_empty());
-        let out = s.deliver(says(json!({"seq": again["seq"], "ok": true, "same": true})), ctx(500.));
-        assert_eq!((asked(&out).len(), data(&out, "store_screen")), (1, None));
+        let stale = asked(&s.deliver(page(&again["seq"], "", "narrow"), ctx(500.)))[0].clone();
+        assert_eq!(stale["have"], "e1");
+        let out = s.deliver(says(json!({"seq": stale["seq"], "ok": true, "same": true})), ctx(500.));
+        assert_eq!((asked(&out).len(), data(&out, "store_screen")), (0, None));
 
         // Closed: nothing is left on `.data`, and what the helper still says goes nowhere.
         let out = s.deliver(act("store.close", json!({})), wide.clone());
