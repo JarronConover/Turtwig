@@ -5,7 +5,7 @@ built-in defaults that reproduce the original setup (a Coder workspace "box" and
 
 This machine's host id: AGENT_BOX_HOST, else ~/.agent-box/host (one line), else the first `hosts` entry
 whose `detect` matches ({env: VAR} set, {os: darwin|linux}, {hostname: regex}; all given must match),
-else "box" when CODER_AGENT_URL is set, else "mac".
+else "mac" on macOS and "box" anywhere else.
 
   abxcfg.py shell                  sh exports env.sh evals (AGENT_HOST, SESSIONS_BRANCH, GIT_AUTHOR_*, ...)
   abxcfg.py agent-env              sh code bin/agent-env evals before it runs an agent
@@ -24,6 +24,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 from pathlib import Path
 
 HOME = Path.home()
@@ -57,12 +58,10 @@ AGENT_ENV = {
 }
 
 BOX_BOOT = {
-    "kill_patterns": ["^agentapi server"],
     "packages": ["tmux", "rsync", "jq", "ttyd"],
     "install": "sudo apt-get update -qq > /dev/null 2>&1; "
                "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq {packages} > /dev/null 2>&1",
     "claude_onboarding": True,
-    "git_insteadof": {"https://gitlab.com/": ["git@gitlab.com:", "ssh://git@gitlab.com/"]},
     # agent-box-gc runs one gc at a time instead.
     "git_config": {"maintenance.auto": "false", "gc.auto": "0"},
     # Every worktree runs its own Bazel server; idle ones exit after 15 minutes instead of 3 hours.
@@ -95,17 +94,18 @@ BOX_BOOT = {
     ],
 }
 
+# Boot steps only a Coder workspace needs: its template runs a claude of its own, and its git login is https only.
+CODER_BOOT = {
+    "kill_patterns": ["^agentapi server"],
+    "git_insteadof": {"https://gitlab.com/": ["git@gitlab.com:", "ssh://git@gitlab.com/"]},
+}
+
 HOSTS = {
     "box": {
         "label": "box", "detect": {"env": "CODER_AGENT_URL"}, "ssh": None, "agent_box_dir": "~/agent-box",
         "sc_store": "sc.json", "supervise": True, "relay_app_actions": True, "sync_transcripts": "all", "stacks": False,
-        # No stacks run here, so redo worktrees skip wt (a slot per worktree) for plain `git worktree`.
-        "repos": {"redo": {"worktree_tool": None, "copy_files": ["conf.sh", ".secrets.sh", ".bazelrc.user"]}},
-        "foreign_sessions": False, "build_unwatched": True, "env": {"REDO_GITLAB_USER_AUTH": "1"},
-        "agent_env": {"path_prepend": ["{agent_box_dir}/shim", "~/redo-monorepo-worktrees/bin", "~/.local/bin"],
-                      "set": {"WT_PRIMARY": "~/dev/redo", "WT_BASE": "~/dev/redo-worktrees"}},
-        "claude_settings": {"enableAllProjectMcpServers": True, "permissions": {"defaultMode": "bypassPermissions"},
-                            "skipDangerousModePermissionPrompt": True},
+        "foreign_sessions": False, "build_unwatched": True, "env": {},
+        "agent_env": {"path_prepend": ["{agent_box_dir}/shim", "~/.local/bin"]}, "claude_settings": {},
         "agent_bin_dirs": [], "boot": BOX_BOOT,
     },
     "mac": {
@@ -123,27 +123,9 @@ HOST_FALLBACK = {
     "agent_env": {}, "claude_settings": {}, "agent_bin_dirs": [], "boot": {},
 }
 
-WT_TOOL = {
-    "bin": "wt", "bin_paths": ["~/redo-monorepo-worktrees/bin/wt", "~/dev/redo-monorepo-worktrees/bin/wt"],
-    "create": ["{bin}", "{branch}", "--no-start"],
-    "adopt": ["{bin}", "adopt", "{path}", "--no-start"],
-    "remove": ["{bin}", "remove", "{path}", ["{force}"]],
-    "delete": ["{bin}", "remove", "{path}", "--force", "--purge-cache"],
-    "list": ["{bin}", "list"],
-    "start": ["{bin}", "start", "{branch}", "-d"],
-    "partial_note": "run `wt adopt {path}` before starting its stack",
-    "env": {"WT_PRIMARY": "{primary}", "WT_BASE": "{worktrees_base}"},
-}
-
-REPOS = {
-    "redo": {"primary": "~/dev/redo", "worktrees": "~/dev/redo-worktrees/{branch_slug}", "hue": 210,
-             "forge_project": "redo/redoapp/product/redo", "names": ["redo"], "worktree_tool": WT_TOOL},
-    "internal-tools": {"primary": "~/dev/redotech-internal-tools", "worktrees": "~/dev/redotech-internal-tools-worktrees/{name}",
-                       "hue": 120, "forge_project": "redo/redoapp/internal/redotech-internal-tools",
-                       "names": ["redotech-internal-tools", "internal-tools"]},
-    "redo-data": {"primary": "~/dev/redo-data", "worktrees": "~/dev/redo-data-worktrees/{name}", "hue": 30,
-                  "forge_project": "redo/redoapp/product/redo-data", "names": ["redo-data"]},
-}
+# The factory (bin/factory-*): where it and its skills keep their records, and where its links go ({url}: a GitLab
+# page, {ticket}: a ticket's id; null: the page itself, and no ticket link) and what the place they open is called.
+FACTORY = {"state_dir": "~/.local/state/a.box", "link_url": None, "link_name": None, "ticket_url": None}
 
 # Logs the daemon's log_tail may read, by name.
 LOGS = {
@@ -161,15 +143,12 @@ ENV_PUSH = {
         {"path": "~/.agents/skills/", "two_way": True, "deletes": True, "exclude": [".git", "__pycache__"]},
         {"path": "~/.claude/CLAUDE.md", "two_way": True},
         {"path": "~/.agent-box/uploads/"},
-        {"path": "~/.config/redo/cursor-environments.json"},
-        {"path": "~/.config/redo/cursor-typecheck-agents.json"},
-        {"path": "~/.claude/hooks/block-squash.py", "replace": True},
         {"path": "~/.agent-box/sidebar-order.json"},
     ],
     "memory": True, "memory_deletes": True, "max_deletes": 25,
     "skills_link": True,
     # PreToolUse hooks copied over (the remote's copies of them replaced): this exact matcher, or a command matching this regex.
-    "hooks_match": {"matcher": "mcp__.+__save_issue", "command": "block-squash"},
+    "hooks_match": None,
 }
 
 
@@ -234,6 +213,27 @@ def hosts():
     return merged(HOSTS, option("hosts", {}))
 
 
+def user():
+    """Who the agents work for, as their instructions say it (option user_name)."""
+    return option("user_name") or "the user"
+
+
+def factory():
+    return {**FACTORY, **(option("factory", {}) or {})}
+
+
+def factory_dir():
+    return Path(expand(factory()["state_dir"]))
+
+
+def link_url(url):
+    """Where a GitLab page opens (factory.link_url), else the page."""
+    template = factory()["link_url"]
+    if template and url.startswith("https://gitlab.com/"):
+        return subst(template, {"url": urllib.parse.quote(url, safe="")})
+    return url
+
+
 def _detects(rule):
     if not isinstance(rule, dict) or not rule:
         return False
@@ -260,7 +260,7 @@ def host_id():
     for hid, h in hosts().items():
         if _detects((h or {}).get("detect")):
             return hid
-    return "box" if os.environ.get("CODER_AGENT_URL") else "mac"
+    return "mac" if sys.platform == "darwin" else "box"
 
 
 def host(hid=None):
@@ -318,8 +318,8 @@ def agent_box_dir(hid=None):
 
 
 def repos():
-    """REPOS, then the `repos` option, then this host's own `repos` (an entry's null key removes it)."""
-    out = merged(REPOS, option("repos", {}))
+    """The `repos` option, then this host's own `repos` (an entry's null key removes it)."""
+    out = merged({}, option("repos", {}))
     for key, over in (host().get("repos") or {}).items():
         if over is None:
             out.pop(key, None)
@@ -332,7 +332,7 @@ def repos():
 
 def default_repo():
     names = list(repos())
-    want = option("default_repo", "redo")
+    want = option("default_repo")
     return want if want in names else (names[0] if names else None)
 
 
@@ -350,12 +350,28 @@ def repo_of(directory):
     return None
 
 
+def checkout_of(directory):
+    """(primary checkout, its repo's key) of the repo a folder is in, listed or not; (None, None) outside git."""
+    out = subprocess.run(["git", "-C", str(directory), "worktree", "list", "--porcelain"], capture_output=True, text=True)
+    first = out.stdout.split("\n", 1)[0]
+    if out.returncode or not first.startswith("worktree "):
+        return None, None
+    top = Path(first[9:])
+    return top, repo_of(top) or top.name
+
+
 def repo_for_folder(name):
     """A repo key for a checkout folder name: a repo's key or one of its `names`, else the name itself."""
     for key, r in repos().items():
         if name == key or name in (r.get("names") or []) or (r.get("primary") and Path(expand(r["primary"])).name == name):
             return key
     return name
+
+
+def folder_repos():
+    """{checkout folder name: repo key}, for every name repo_for_folder knows."""
+    return {n: key for key, r in repos().items()
+            for n in [key, *(r.get("names") or []), *([Path(expand(r["primary"])).name] if r.get("primary") else [])]}
 
 
 def hue(repo):
@@ -420,6 +436,14 @@ def default_base(checkout=None):
         if r.returncode == 0 and name.startswith("origin/") and name != "origin/HEAD":
             return name[len("origin/"):]
     return option("default_base", "main")
+
+
+def start_point(checkout, base):
+    """What a new branch from `base` starts at: origin's, else the local one, else (a repo with neither) HEAD."""
+    for ref in (f"refs/remotes/origin/{base}", f"refs/heads/{base}"):
+        if subprocess.run(["git", "-C", str(checkout), "rev-parse", "-q", "--verify", ref], capture_output=True).returncode == 0:
+            return ref.removeprefix("refs/remotes/").removeprefix("refs/heads/")
+    return "HEAD"
 
 
 def state_branch():
@@ -503,10 +527,10 @@ def foreign_tools():
 
 
 def path_aliases():
-    """[{host: path}]: folders that are the same checkout on each host (the box's ~/project is the Mac's
-    ~/dev/redo). A 2-list is [mac path, box path]."""
+    """[{host: path}]: folders that are the same checkout on each host (the box's ~/work is the Mac's
+    ~/dev/work). A 2-list is [mac path, box path]."""
     out = []
-    for a in option("path_aliases", [{"mac": "~/dev/redo", "box": "~/project"}]) or []:
+    for a in option("path_aliases", []) or []:
         if isinstance(a, list) and len(a) == 2:
             a = {"mac": a[0], "box": a[1]}
         if isinstance(a, dict):
@@ -589,6 +613,13 @@ def shell():
     return "\n".join(f"export {k}={shlex.quote(str(v))}" for k, v in values.items())
 
 
+def boot(h):
+    """What `boot` does on a host; the built-in steps take CODER_BOOT's on a Coder workspace."""
+    steps = h.get("boot") or {}
+    coder = os.environ.get("CODER_AGENT_URL") or os.environ.get("CODER")
+    return {**steps, **CODER_BOOT} if coder and steps == BOX_BOOT else {**steps}
+
+
 def get(key, hid=None):
     h = host(hid)
     special = {
@@ -596,7 +627,8 @@ def get(key, hid=None):
         "agent_env": lambda: agent_env(h), "foreign_tools": foreign_tools, "path_aliases": path_aliases,
         "logs": lambda: {**LOGS, **(option("logs", {}) or {})},
         "env_push": lambda: {**ENV_PUSH, **(option("env_push", {}) or {})},
-        "boot": lambda: {**(h.get("boot") or {})},
+        "boot": lambda: boot(h),
+        "factory": factory, "user": user,
         "git_author": lambda: dict(zip(("name", "email"), git_author())),
         "state_repo_url": state_repo_url, "state_branch": state_branch, "default_repo": default_repo,
     }

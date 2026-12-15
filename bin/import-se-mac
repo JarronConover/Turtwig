@@ -21,12 +21,15 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import abxcfg
+
 HOME = Path.home()
 HERE = Path(__file__).resolve().parent
 SC = HOME / ".super.engineering" / "bin" / "sc"
 SE_DB = HOME / ".superconductor" / "db" / "super.engineering.db"
 PROJECTS = HOME / ".claude" / "projects"
-REPO_KEYS = {"redo": "redo", "redotech-internal-tools": "internal-tools", "redo-data": "redo-data"}
+REPO_KEYS = abxcfg.folder_repos()
 ENV = {k: v for k, v in os.environ.items() if not k.startswith(("SUPER_ENGINEERING_", "SUPERCONDUCTOR_"))}
 
 
@@ -40,7 +43,7 @@ def load(name, path):
 
 def sc(*args):
     # Some sc commands find their workspace from the current folder.
-    out = subprocess.run([str(SC), *args], capture_output=True, text=True, env=ENV, timeout=60, cwd=HOME / "dev" / "redo")
+    out = subprocess.run([str(SC), *args], capture_output=True, text=True, env=ENV, timeout=60, cwd=HOME)
     try:
         return json.loads(out.stdout)
     except json.JSONDecodeError:

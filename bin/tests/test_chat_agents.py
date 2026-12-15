@@ -269,7 +269,7 @@ class Generic(unittest.TestCase):
 
 class Dispatchers(unittest.TestCase):
     """dispatcher_parent: which /ship-feature parent a relaunched chat resumes, from its locks and ledger."""
-    LEDGER = Path(HOME, ".local", "state", "redo", "ship-feature")
+    LEDGER = Path(HOME, ".local", "state", "a.box", "ship-feature")
 
     def setUp(self):
         shutil.rmtree(self.LEDGER, ignore_errors=True)
@@ -283,29 +283,29 @@ class Dispatchers(unittest.TestCase):
         (self.LEDGER / f"{parent}.json").write_text(json.dumps({"events": events}))
 
     def test_the_newest_lock_the_session_owns(self):
-        self.lock("AIOPSUP-1", "s1", 100)
-        self.lock("AIOPSUP-2", "s1", 200)
-        self.lock("AIOPSUP-3", "s2", 300)
-        self.lock("AIOPSUP-9.feature", "s1", 900)
-        self.lock("AIOPSUP-9.watch", "s1", 900)
-        for p in ("AIOPSUP-1", "AIOPSUP-2", "AIOPSUP-3"):
-            self.ledger(p, ("AIOPSUP-5=verifying AIOPSUP-6=your review | ", 1))
-        self.assertEqual(chat.dispatcher_parent("s1"), "AIOPSUP-2")
+        self.lock("APP-1", "s1", 100)
+        self.lock("APP-2", "s1", 200)
+        self.lock("APP-3", "s2", 300)
+        self.lock("APP-9.feature", "s1", 900)
+        self.lock("APP-9.watch", "s1", 900)
+        for p in ("APP-1", "APP-2", "APP-3"):
+            self.ledger(p, ("APP-5=verifying APP-6=your review | ", 1))
+        self.assertEqual(chat.dispatcher_parent("s1"), "APP-2")
         self.assertIsNone(chat.dispatcher_parent("s3"))
         self.assertIsNone(chat.dispatcher_parent(None))
 
     def test_a_finished_or_unknown_feature_is_left_alone(self):
-        self.lock("AIOPSUP-1", "s1", 100)
+        self.lock("APP-1", "s1", 100)
         self.assertIsNone(chat.dispatcher_parent("s1"))
-        self.ledger("AIOPSUP-1", ("AIOPSUP-5=done AIOPSUP-6=done | ", 1))
+        self.ledger("APP-1", ("APP-5=done APP-6=done | ", 1))
         self.assertIsNone(chat.dispatcher_parent("s1"))
         # The newer of printed and paused counts.
-        self.ledger("AIOPSUP-1", ("AIOPSUP-5=done AIOPSUP-6=done | ", 1), ("6=hold | fixcap", 2))
-        self.assertEqual(chat.dispatcher_parent("s1"), "AIOPSUP-1")
-        self.ledger("AIOPSUP-1", ("AIOPSUP-5=done AIOPSUP-6=merged/deploying |", 1))
-        self.assertEqual(chat.dispatcher_parent("s1"), "AIOPSUP-1")
-        self.ledger("AIOPSUP-1")
-        self.assertEqual(chat.dispatcher_parent("s1"), "AIOPSUP-1")
+        self.ledger("APP-1", ("APP-5=done APP-6=done | ", 1), ("6=hold | fixcap", 2))
+        self.assertEqual(chat.dispatcher_parent("s1"), "APP-1")
+        self.ledger("APP-1", ("APP-5=done APP-6=merged/deploying |", 1))
+        self.assertEqual(chat.dispatcher_parent("s1"), "APP-1")
+        self.ledger("APP-1")
+        self.assertEqual(chat.dispatcher_parent("s1"), "APP-1")
 
 
 class IdleStop(unittest.TestCase):

@@ -18,7 +18,14 @@ if "abxcfg" not in sys.modules:
 sys.path.insert(0, str(BIN))
 import abxcfg  # noqa: E402
 
-ENV_KEYS = ("AGENT_BOX_OPTIONS", "AGENT_BOX_HOST", "CODER_AGENT_URL", "AGENT_BOX_SSH", "AGENT_BOX_REPO_URL")
+WT = {"bin": "wt-tool", "create": ["{bin}", "{branch}", "--no-start"], "remove": ["{bin}", "remove", "{path}", ["{force}"]],
+      "env": {"WT_BASE": "{worktrees_base}"}}
+REPOS = {
+    "app": {"primary": "~/dev/app", "worktrees": "~/dev/app-worktrees/{branch_slug}", "hue": 210, "worktree_tool": WT},
+    "tools": {"primary": "~/dev/company-tools", "worktrees": "~/dev/company-tools-worktrees/{name}", "names": ["company-tools"]},
+}
+
+ENV_KEYS = ("AGENT_BOX_OPTIONS", "AGENT_BOX_HOST", "CODER_AGENT_URL", "CODER", "AGENT_BOX_SSH", "AGENT_BOX_REPO_URL")
 
 
 class Config(unittest.TestCase):
@@ -39,11 +46,10 @@ class Config(unittest.TestCase):
 
 
 class HostIdentity(Config):
-    def test_coder_env_is_the_box_and_anything_else_the_mac(self):
-        os.environ["CODER_AGENT_URL"] = "https://coder"
-        self.assertEqual(abxcfg.host_id(), "box")
-        del os.environ["CODER_AGENT_URL"]
-        self.assertEqual(abxcfg.host_id(), "mac")
+    def test_macos_is_the_mac_and_any_linux_the_box(self):
+        for platform, host in (("darwin", "mac"), ("linux", "box")):
+            with mock.patch.object(sys, "platform", platform):
+                self.assertEqual(abxcfg.host_id(), host)
 
     def test_env_then_host_file_then_detect_rules(self):
         # The Mac's own rule (os: darwin) would match first on a Mac.
@@ -91,20 +97,33 @@ class HostIdentity(Config):
 
 
 class Repos(Config):
-    def test_defaults_and_overrides(self):
-        self.assertEqual(list(abxcfg.repos()), ["redo", "internal-tools", "redo-data"])
-        self.opts(repos={"redo-data": None, "app": {"primary": "~/src/app"}}, default_repo="app")
-        self.assertEqual(list(abxcfg.repos()), ["redo", "internal-tools", "app"])
-        self.assertEqual(abxcfg.default_repo(), "app")
-        self.assertEqual(abxcfg.primary("app"), Path.home() / "src" / "app")
+    def test_there_are_no_repos_until_the_person_adds_one(self):
+        self.assertEqual((abxcfg.repos(), abxcfg.default_repo()), ({}, None))
+        self.opts(repos=REPOS)
+        self.assertEqual((list(abxcfg.repos()), abxcfg.default_repo()), (["app", "tools"], "app"))
+        self.opts(repos=REPOS, default_repo="tools")
+        self.assertEqual(abxcfg.default_repo(), "tools")
+        self.assertEqual(abxcfg.primary("tools"), Path.home() / "dev" / "company-tools")
 
     def test_folders_map_to_repo_keys_and_unknown_ones_keep_their_name(self):
-        self.assertEqual(abxcfg.repo_for_folder("redotech-internal-tools"), "internal-tools")
-        self.assertEqual(abxcfg.repo_for_folder("redo"), "redo")
+        self.opts(repos=REPOS)
+        self.assertEqual(abxcfg.repo_for_folder("company-tools"), "tools")
+        self.assertEqual(abxcfg.repo_for_folder("app"), "app")
         self.assertEqual(abxcfg.repo_for_folder("side-project"), "side-project")
-        self.assertEqual(abxcfg.hue("redo"), 210.0)
+        self.assertEqual(abxcfg.hue("app"), 210.0)
         self.assertEqual(abxcfg.hue("side-project"), abxcfg.hue("side-project"))
         self.assertNotEqual(abxcfg.hue("side-project"), abxcfg.hue("other-project"))
+
+    def test_a_worktree_starts_from_what_the_repo_has(self):
+        """origin's branch, else the local one, else the current commit: a repo with no remote still gets worktrees."""
+        repo = Path(tempfile.mkdtemp(dir=Path.home()))
+        git = lambda *a: subprocess.run(["git", "-C", str(repo), *a], capture_output=True, check=True)  # noqa: E731
+        git("init", "-q", "-b", "trunk")
+        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x")
+        self.assertEqual((abxcfg.start_point(repo, "trunk"), abxcfg.start_point(repo, "main")), ("trunk", "HEAD"))
+        git("update-ref", "refs/remotes/origin/trunk", "HEAD")
+        self.assertEqual(abxcfg.start_point(repo, "trunk"), "origin/trunk")
+        shutil.rmtree(repo)
 
     def test_repo_of_a_primary_checkout(self):
         folder = Path.home() / "src" / "thing"
@@ -114,33 +133,31 @@ class Repos(Config):
         self.assertIsNone(abxcfg.repo_of(Path.home()))
 
     def test_worktree_paths_follow_the_template(self):
-        self.assertEqual(abxcfg.worktree_path("redo", "tj/x-1"), Path.home() / "dev" / "redo-worktrees" / "tj-x-1")
-        self.assertEqual(abxcfg.worktree_path("redo-data", "tj/x", "sc-abc123"),
-                         Path.home() / "dev" / "redo-data-worktrees" / "sc-abc123")
-        self.assertEqual(abxcfg.worktree_path("redo-data", "tj/x"), Path.home() / "dev" / "redo-data-worktrees" / "tj-x")
-        self.assertEqual(abxcfg.worktrees_base("redo"), Path.home() / "dev" / "redo-worktrees")
-        self.opts(repos={"app": {"primary": "~/src/app"}})
-        self.assertEqual(abxcfg.worktree_path("app", "feat/y"), Path.home() / "src" / "app-worktrees" / "feat-y")
+        self.opts(repos={**REPOS, "plain": {"primary": "~/src/plain"}})
+        dev = Path.home() / "dev"
+        self.assertEqual(abxcfg.worktree_path("app", "me/x-1"), dev / "app-worktrees" / "me-x-1")
+        self.assertEqual(abxcfg.worktree_path("tools", "me/x", "sc-abc123"), dev / "company-tools-worktrees" / "sc-abc123")
+        self.assertEqual(abxcfg.worktree_path("tools", "me/x"), dev / "company-tools-worktrees" / "me-x")
+        self.assertEqual(abxcfg.worktrees_base("app"), dev / "app-worktrees")
+        self.assertEqual(abxcfg.worktree_path("plain", "feat/y"), Path.home() / "src" / "plain-worktrees" / "feat-y")
 
     def test_worktree_tool_templates(self):
-        tool = abxcfg.worktree_tool("redo")
-        tool["bin"] = "wt"
-        self.assertEqual(abxcfg.tool_argv("redo", tool, "create", branch="b", path="/p"), ["wt", "b", "--no-start"])
-        self.assertEqual(abxcfg.tool_argv("redo", tool, "remove", path="/p", force=""), ["wt", "remove", "/p"])
-        self.assertEqual(abxcfg.tool_argv("redo", tool, "remove", path="/p", force="--force"), ["wt", "remove", "/p", "--force"])
-        env = abxcfg.tool_env("redo", tool)
-        self.assertEqual(env["WT_BASE"], str(Path.home() / "dev" / "redo-worktrees"))
-        self.assertIsNone(abxcfg.worktree_tool("redo-data"))
-
-    def test_box_redo_worktrees_skip_the_worktree_tool(self):
-        os.environ["AGENT_BOX_HOST"] = "box"
-        self.assertIsNone(abxcfg.worktree_tool("redo"))
-        self.assertEqual(abxcfg.primary("redo"), Path.home() / "dev" / "redo")
+        self.opts(repos=REPOS)
         os.environ["AGENT_BOX_HOST"] = "mac"
-        self.assertEqual(abxcfg.worktree_tool("redo")["create"], ["{bin}", "{branch}", "--no-start"])
+        tool = abxcfg.worktree_tool("app")
+        self.assertEqual(abxcfg.tool_argv("app", tool, "create", branch="b", path="/p"), ["wt-tool", "b", "--no-start"])
+        self.assertEqual(abxcfg.tool_argv("app", tool, "remove", path="/p", force=""), ["wt-tool", "remove", "/p"])
+        self.assertEqual(abxcfg.tool_argv("app", tool, "remove", path="/p", force="--force"), ["wt-tool", "remove", "/p", "--force"])
+        self.assertEqual(abxcfg.tool_env("app", tool)["WT_BASE"], str(Path.home() / "dev" / "app-worktrees"))
+        self.assertIsNone(abxcfg.worktree_tool("tools"))
+
+    def test_a_hosts_own_repo_options_win_there(self):
+        self.opts(repos=REPOS, hosts={"box": {"repos": {"app": {"worktree_tool": None}}}})
         os.environ["AGENT_BOX_HOST"] = "box"
-        self.opts(hosts={"box": {"repos": {"redo": {"worktree_tool": {"bin": "wt", "create": ["{bin}", "{branch}"]}}}}})
-        self.assertEqual(abxcfg.worktree_tool("redo")["create"], ["{bin}", "{branch}"])
+        self.assertIsNone(abxcfg.worktree_tool("app"))
+        self.assertEqual(abxcfg.primary("app"), Path.home() / "dev" / "app")
+        os.environ["AGENT_BOX_HOST"] = "mac"
+        self.assertEqual(abxcfg.worktree_tool("app")["create"], ["{bin}", "{branch}", "--no-start"])
 
     def test_default_base_reads_origin_head(self):
         repo = Path(tempfile.mkdtemp(dir=Path.home()))
@@ -158,12 +175,13 @@ class Repos(Config):
 
 class Paths(Config):
     def test_aliases_map_the_same_checkout_and_then_the_home(self):
+        self.opts(path_aliases=[{"mac": "~/dev/app", "box": "~/project"}])
         pairs = abxcfg.alias_pairs("mac", "box", "/Users/me", "/home/coder")
-        self.assertEqual(pairs, [("/Users/me/dev/redo", "/home/coder/project"), ("/Users/me", "/home/coder")])
+        self.assertEqual(pairs, [("/Users/me/dev/app", "/home/coder/project"), ("/Users/me", "/home/coder")])
         t = lambda p, a="mac", b="box", ha="/Users/me", hb="/home/coder": abxcfg.translate(p, a, b, ha, hb)  # noqa: E731
-        self.assertEqual(t("/Users/me/dev/redo/apps/x"), "/home/coder/project/apps/x")
-        self.assertEqual(t("/Users/me/dev/redo-worktrees/b"), "/home/coder/dev/redo-worktrees/b")
-        self.assertEqual(t("/home/coder/project", "box", "mac", "/home/coder", "/Users/me"), "/Users/me/dev/redo")
+        self.assertEqual(t("/Users/me/dev/app/apps/x"), "/home/coder/project/apps/x")
+        self.assertEqual(t("/Users/me/dev/app-worktrees/b"), "/home/coder/dev/app-worktrees/b")
+        self.assertEqual(t("/home/coder/project", "box", "mac", "/home/coder", "/Users/me"), "/Users/me/dev/app")
         self.assertEqual(t("/opt/x"), "/opt/x")
 
     def test_pair_lists_and_unknown_hosts(self):
@@ -173,20 +191,23 @@ class Paths(Config):
 
 
 class Environment(Config):
-    def test_box_agent_env_adds_the_shim_and_wt(self):
+    def test_a_hosts_agent_env_is_the_persons_to_set(self):
+        self.assertEqual(abxcfg.agent_env(abxcfg.host("box"))["set"], {})
+        self.opts(hosts={"box": {"env": {"LOGIN": "1"}, "agent_env": {"path_prepend": ["~/wt/bin"], "set": {"WT_BASE": "~/wt"}}}})
         e = abxcfg.agent_env(abxcfg.host("box"))
-        self.assertEqual(e["set"]["WT_PRIMARY"], "~/dev/redo")
-        self.assertEqual(e["set"]["REDO_GITLAB_USER_AUTH"], "1")
+        self.assertEqual((e["set"]["WT_BASE"], e["set"]["LOGIN"]), ("~/wt", "1"))
+        self.assertEqual(e["path_prepend"], ["~/wt/bin"])
         self.assertIn("SUPER_ENGINEERING_", e["unset_prefixes"])
         self.assertIn("CLAUDECODE", e["unset"])
         self.assertEqual(abxcfg.agent_env(abxcfg.host("mac"))["set"], {})
 
     def test_agent_env_sh_runs(self):
         os.environ["AGENT_BOX_HOST"] = "box"
+        self.opts(hosts={"box": {"agent_env": {"set": {"WT_BASE": "~/wt"}}}})
         script = abxcfg.agent_env_sh() + '\necho "$WT_BASE|${CLAUDECODE:-gone}|${SUPER_ENGINEERING_X:-gone}"'
         env = dict(os.environ, CLAUDECODE="1", SUPER_ENGINEERING_X="1", PATH="/usr/bin:/bin")
         out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env).stdout.strip()
-        self.assertEqual(out, f"{Path.home()}/dev/redo-worktrees|gone|gone")
+        self.assertEqual(out, f"{Path.home()}/wt|gone|gone")
 
     def test_no_foreign_tools(self):
         self.opts(foreign_tools=None)
@@ -216,6 +237,19 @@ class Environment(Config):
             out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=dict(os.environ))
             self.assertEqual(out.stdout.strip(), "")
             self.assertTrue((Path(d) / "state" / ".git").is_dir())
+
+    def test_only_a_coder_workspace_boots_its_own_steps(self):
+        self.assertNotIn("kill_patterns", abxcfg.boot(abxcfg.host("box")))
+        os.environ["CODER_AGENT_URL"] = "https://coder"
+        self.assertEqual(abxcfg.boot(abxcfg.host("box"))["kill_patterns"], ["^agentapi server"])
+        self.assertEqual(abxcfg.boot(abxcfg.host("mac")), {})
+
+    def test_factory_links_open_the_page_itself_until_a_place_is_set(self):
+        page = "https://gitlab.com/a/b/-/merge_requests/1"
+        self.assertEqual((abxcfg.link_url(page), abxcfg.user()), (page, "the user"))
+        self.opts(factory={"link_url": "https://review.example.com/?u={url}"}, user_name="Ada")
+        self.assertEqual(abxcfg.link_url(page), "https://review.example.com/?u=https%3A%2F%2Fgitlab.com%2Fa%2Fb%2F-%2Fmerge_requests%2F1")
+        self.assertEqual((abxcfg.user(), abxcfg.factory_dir()), ("Ada", Path.home() / ".local/state/a.box"))
 
     def test_the_box_services_that_must_come_back_do_and_the_store_runner_may_end(self):
         """The factory sync, the Mac watch and the memory guard run under keepalive. The store runner must not: with none installed it ends at

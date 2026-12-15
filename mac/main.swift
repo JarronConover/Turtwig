@@ -9,7 +9,7 @@ import WebKit
 // ttyd) are native web views placed over holes the main page reports.
 // Everything heavy runs on the box, reached through an ssh tunnel.
 
-let sshHost = UserDefaults.standard.string(forKey: "sshHost") ?? "coder.tj-agents"
+let sshHost = UserDefaults.standard.string(forKey: "sshHost") ?? "box"
 let dashPort = 18790
 let ttyPort = 18791
 let agentBoxDir = (NSHomeDirectory() as NSString).appendingPathComponent("dev/agent-box")
@@ -381,7 +381,7 @@ final class Shell: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMe
         p.executableURL = URL(fileURLWithPath: (agentBoxDir as NSString).appendingPathComponent("bin/" + tool))
         p.arguments = Array(args.dropFirst())
         var env = ProcessInfo.processInfo.environment
-        env["PATH"] = "\(NSHomeDirectory())/.local/bin:\(NSHomeDirectory())/dev/redo-monorepo-worktrees/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
+        env["PATH"] = "\(NSHomeDirectory())/.local/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
         p.environment = env
         let out = Pipe()
         p.standardOutput = out

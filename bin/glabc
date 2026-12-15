@@ -10,7 +10,7 @@ share each GitLab fetch instead of each polling every MR on its own clock.
 
 Any other glab arguments (a write: -X, -f, --method...) run uncached and drop that project's cached reads.
 
-How long a read stays fresh follows the MR's stage (TJ, 11-17): CI 90 s; human review 4 min; TJ's final look
+How long a read stays fresh follows the MR's stage: CI 90 s; human review 4 min; the owner's final look
 10 min; ready to merge 30 min; a merged MR a day. Stages where the change comes from our own tools (implementing,
 verifying, parked) hold reads up to 6 h: those tools' own reads (`--max-age`) refresh the cache. After a stage
 changes, polling starts at 90 s and backs off to the stage's interval (a third of the time spent in it), so bot

@@ -9,7 +9,7 @@ in Mac mode), so use this only to hand chats over to the box for good.
 Each chat lands in the box's checkout of the same repo; a chat that was on a
 branch that exists on the remote gets that branch's worktree on the box (made
 by bin/chat's ensure_worktree, so wt for redo). Imported chats are registered
-stopped: nothing starts until TJ starts one from a.box. Safe to re-run: chats
+stopped: nothing starts until you start one from a.box. Safe to re-run: chats
 already in the registry keep their entry, and a transcript the box has since
 continued is never overwritten.
 """
@@ -28,12 +28,15 @@ import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import abxcfg
+
 HOME = Path.home()
 HERE = Path(__file__).resolve().parent
 SE_DB = HOME / ".superconductor" / "db" / "super.engineering.db"
 PROJECTS = HOME / ".claude" / "projects"
 BOX_HOME = "/home/coder"
-REPO_NAMES = {"redo": "redo", "redotech-internal-tools": "internal-tools", "redo-data": "redo-data"}
+REPO_NAMES = abxcfg.folder_repos()
 DEFAULT_BRANCHES = {"", "HEAD", "main", "master"}
 # The a.box chats themselves; this script's own session is skipped too.
 SKIP_TITLE = re.compile(r"agent.?box|a\.box", re.I)
@@ -122,7 +125,7 @@ _remote_heads = {}
 
 def on_remote(repo, branch):
     if repo not in _remote_heads:
-        primary = HOME / "dev" / {v: k for k, v in REPO_NAMES.items()}[repo]
+        primary = abxcfg.expand(abxcfg.repos()[repo]["primary"])
         out = subprocess.run(["git", "-C", str(primary), "ls-remote", "--heads", "origin"],
                              capture_output=True, text=True, check=True).stdout
         _remote_heads[repo] = {line.split("refs/heads/", 1)[1] for line in out.splitlines() if "refs/heads/" in line}
