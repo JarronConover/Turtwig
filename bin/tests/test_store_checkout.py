@@ -1751,6 +1751,114 @@ class EarlierRecordTests(ListingRecordCase):
         self.assertEqual(self.state()[1]["two.rs"], self.ADAPTED["source"])
 
 
+class LeftOutTests(ListingRecordCase):
+    """review 4 R1: what the buyer's note left out stays out of every update."""
+
+    STICKY = {"kind": "script", "name": "sticky.rs", "source": "fn init() { /* sticky */ }\n"}
+    NUDGE = {"kind": "script", "name": "nudge.rs", "source": "fn init() { /* nudge */ }\n"}
+    THEME = {"kind": "settings_merge", "value": {"theme": {"card": "#000", "nudge": {"color": "#f00"}}}}
+    PART = {"kind": "settings_merge", "value": {"theme": {"card": "#000"}}}
+
+    def listing(self, *pieces, covers=True, **kw):
+        checks = [{"id": "pins", "title": "Pins", "expect": "The sticky prompt pins", "covers": ["script:sticky.rs"]},
+                  {"id": "nudges", "title": "Nudges", "expect": "nudge shows on an idle tile", "covers": ["script:nudge.rs", "setting:theme.nudge"]}]
+        return {"itemType": "feature", "slug": "sticky", "title": "Sticky", **kw, "install": {"pieces": list(pieces), "behaviorChecks": checks if covers else [
+            {k: v for k, v in c.items() if k != "covers"} for c in checks]}}
+
+    def install_part(self, pieces=None, code=()):
+        """Only the sticky half goes in, by the note."""
+        self.old = [self.STICKY, self.NUDGE, self.THEME, *([self.code(self.c1)] if code else [])]
+        self.items = [self.listing(*self.old, note="Only the sticky prompt")]
+        run = sc.Run(self.box, self.order(), None)
+        self.addCleanup(shutil.rmtree, run.worktree, True)
+        run.save("plan.json", {"summary": "s", "items": [{"slug": "sticky", "pieces": pieces or [self.STICKY, self.PART], "checks": [self.items[0]["install"]["behaviorChecks"][0]],
+                                                          "skipped": [{"id": "nudges", "reason": "left out"}]}]})
+        sc.cmd_run(self.box, run, self.args())
+        self.has(scripts=["sticky"])
+        self.checked.clear()
+        return run
+
+    def new(self, *pieces, **kw):
+        return self.listing(*pieces, basePieces=self.old, **kw)
+
+    def test_a_left_out_script_or_setting_the_listing_changes_stays_out(self):
+        v2 = [{**self.STICKY, "source": "fn init() { /* sticky v2 */ }\n"}, {**self.NUDGE, "source": "fn init() { /* nudge v2 */ }\n"},
+              {"kind": "settings_merge", "value": {"theme": {"card": "#222", "nudge": {"color": "#0f0"}}}}]
+        for automatic, covers in ((True, True), (False, False)):
+            with self.subTest(automatic=automatic, covers=covers):
+                self.install_part()
+                run = self.change("update", self.new(*v2, covers=covers), automatic=automatic)
+                self.assertEqual(self.state()[1:], ({"sticky.rs": v2[0]["source"]}, {"theme": {"card": "#222"}}))
+                self.assertEqual(self.checked, [["pins"]])
+                self.assertEqual([(c["id"], c["reason"]) for c in run.report["skipped"]], [("nudges", "It is only about what was left out when Sticky went in")])
+                # Nor with the next one, which knows it from the first install though the update's own package had it.
+                self.old = v2
+                self.change("update", self.new(v2[0], {**self.NUDGE, "source": "fn init() { /* nudge v3 */ }\n"}, v2[2]), automatic=automatic)
+                self.has(scripts=["sticky"])
+                self.remove("sticky")
+                self.assertEqual(self.state()[1:], ({}, {}))
+                git(self.repo, "reset", "-q", "--hard", self.base)
+                shutil.rmtree(self.box.runs)
+
+    def test_a_left_out_piece_an_agent_puts_back_stays_out(self):
+        self.install_part()
+        with mock.patch.object(sc, "load_pieces", side_effect=lambda run, real=sc.load_pieces: real(run) + [{**self.NUDGE, "item": "sticky"}]):
+            self.change("update", self.new({**self.STICKY, "source": "fn init() { /* sticky v2 */ }\n"}, self.NUDGE, self.THEME))
+        self.has(scripts=["sticky"])
+
+    def test_engine_code_left_out_stays_out(self):
+        self.install_part(code=True)
+        v2 = self.listing_commit("one", "// engine one, v2\n")
+        self.change("update", self.new({**self.STICKY, "source": "fn init() { /* sticky v2 */ }\n"}, self.NUDGE, self.THEME, self.code(v2)), automatic=True)
+        self.has(scripts=["sticky"])
+
+    def test_a_new_piece_of_a_partly_taken_listing_fails_and_says_why(self):
+        self.install_part()
+        more = {"kind": "script", "name": "nudge_sound.rs", "source": "fn init() {}\n"}
+        for automatic in (True, False):
+            with self.subTest(automatic=automatic):
+                self.change("update", self.new(*self.old, more), automatic=automatic,
+                            fails=("adds its script nudge_sound.rs", "only part of Sticky went into your box", "remove Sticky and check it out again"))
+
+    def test_a_whole_listing_taken_gets_new_pieces(self):
+        self.old = [self.STICKY]
+        self.items = [self.listing(self.STICKY)]
+        run = sc.Run(self.box, self.order(), None)
+        self.addCleanup(shutil.rmtree, run.worktree, True)
+        run.save("plan.json", {"summary": "s", "items": [{"slug": "sticky", "pieces": self.old, "checks": self.items[0]["install"]["behaviorChecks"][:1]}]})
+        sc.cmd_run(self.box, run, self.args())
+        self.change("update", self.new(self.STICKY, self.NUDGE), automatic=True)
+        self.has(scripts=["nudge", "sticky"])
+
+    def test_a_listing_left_out_whole_gets_no_update(self):
+        self.notes = {"two": "Not this one"}
+        self.install()
+        two = self.item("two", [{**self.TWO, "source": "fn init() { /* v2 */ }\n"}, {**self.TWO, "name": "two_extra.rs"}], basePieces=[self.TWO])
+        for automatic in (True, False):
+            self.change("update", two, automatic=automatic, fails="Two is not in your box (your note left it out when it was checked out)")
+        one = self.item("one", [{**self.ONE, "source": "fn init() { /* one v2 */ }\n"}, self.code(self.c1)], basePieces=[self.ONE, self.code(self.c1)])
+        run = self.change("update", one, two)  # "update all": the one that is in goes ahead
+        self.assertEqual(self.state()[1], {"one.rs": "fn init() { /* one v2 */ }\n"})
+        self.assertIn("Two is not in your box", run.report["plan"]["summary"])
+
+    def test_an_order_with_no_record_of_its_pieces_goes_by_the_files_it_went_in_from(self):
+        order = self.install_part()
+        (order.dir / "pieces.final.json").unlink()
+        (order.dir / "listings.json").unlink()
+        self.change("update", self.new(self.STICKY, {**self.NUDGE, "source": "fn init() { /* nudge v2 */ }\n"}, self.THEME))
+        self.has(scripts=["sticky"])
+
+    def test_a_piece_the_runner_renamed_is_not_left_out(self):
+        """With no note, a piece in under another name is an adaptation: a change to it goes to an agent, as before."""
+        self.install_part()
+        order = self.items[0]
+        d = self.box.runs / ORDER_ID[:8]
+        (d / "listings.json").unlink()
+        (d / "order.json").write_text(json.dumps(self.order(items=[{k: v for k, v in order.items() if k != "note"}])))
+        (d / "pieces.final.json").write_text(json.dumps([{**self.STICKY, "item": "sticky"}, {**self.NUDGE, "name": "nudges.rs", "item": "sticky"}]))
+        self.assertEqual(sc.left_out(order, [d], self.old), set())
+
+
 class CacheTests(BoxCase):
     """review 3 N1 and N7: mirrors and the shared build folder are outside the pushed state repo, and agents only read
     the mirrors of their own order."""

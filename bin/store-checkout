@@ -2338,6 +2338,7 @@ def change_ops(run, target):
     base = saved.get("base") or {}
     removing = order_kind(run.order) == "remove"
     theirs = (saved.get("restore") or {}) if removing else piece_units(load_pieces(run))[0]
+    theirs = {k: v for k, v in theirs.items() if k not in (saved.get("leftOut") or [])}  # nor when an agent put it back
     keys = set(base) | set(theirs)
     ours = ours_units(target, keys)
     forced = set(run.report.get("forcedUnits") or [])
@@ -3190,6 +3191,11 @@ def unit_keys(pieces):
             | ({"commits"} if commit_shas(pieces) else set()))
 
 
+def unit_refs_words(keys):
+    words = ["its engine code" if k == "commits" else unit_words(k) for k in sorted(keys)]
+    return ", ".join(words[:4]) + (f" and {len(words) - 4} more" if len(words) > 4 else "")
+
+
 def box_runs(box, exclude=None):
     """(run folder, status, undo record) of every order that went into this box and was not undone, oldest first."""
     out = []
@@ -3281,6 +3287,25 @@ def installed_pieces(item, owners):
     if final is None:
         return None
     return [{k: v for k, v in p.items() if k != "item"} for p in final if p.get("item") == item.get("slug")] + installed_code(item, owners)
+
+
+def left_out(item, owners, listed):
+    """The units of a listing that its orders published but did not put in the box, so no update brings them in. `listed`
+    (its pieces as the store says this box got them) serves where an order has no package. Pieces the runner put in under
+    another name, with no note from the buyer, are an adaptation and not left out."""
+    out = set()
+    for n, d in enumerate(owners):
+        if final_pieces(d) is None:
+            continue
+        order, rep = read_json_file(d / "order.json") or {}, read_json_file(d / "report.json") or {}
+        src = next((i for i in order.get("items") or [] if same_listing(i, item)), {})
+        kept = (read_json_file(d / "listings.json") or {}).get(listing_key(item)) or {}
+        pkg = item_package(src, str(rep.get("baseCommitSha") or ""))
+        published = set(kept.get("published") or []) or unit_keys((pkg["variant"] or {}).get("pieces") or pkg["pieces"]) or unit_keys(listed)
+        brought = unit_keys(installed_pieces(item, owners[:n + 1]))
+        if kept.get("noted", noted(order, src)) or not brought - published:
+            out |= published - brought
+    return out - unit_keys(installed_pieces(item, owners) or [])
 
 
 def held_units(box, going, exclude=None):
@@ -3534,6 +3559,19 @@ def shared_code(box, d, shared, title, why=""):
             f"{f' ({why})' if why else ''}. Undo that order ({order}) to take out all of it. Nothing in your box changed.")
 
 
+def checks_left(checks, now, pkg, listed, title):
+    """(checks to run, skipped ones with the reason) for an update of a listing that is only partly in the box."""
+    have, named = named_units(now), named_units([*(listed or []), *((pkg["variant"] or {}).get("pieces") or pkg["pieces"])])
+    run_, skipped = [], []
+    for c in checks:
+        if still_about(c, named, have):
+            run_.append(c)
+        else:
+            skipped.append({"id": c.get("id"), "title": clean_text(c.get("title") or c.get("id"), 160),
+                            "reason": f"It is only about what was left out when {title} went in"[:300]})
+    return run_, skipped
+
+
 def plan_change(run):
     """The plan for an update or remove order, made without an agent: per listing, the merge base (what this box
     installed, else the store's basePieces), the new pieces, and the earlier commits to take out."""
@@ -3543,7 +3581,7 @@ def plan_change(run):
     base_all, theirs_all, listed_all, kinds, unit_items, restore, owners_all, items, refused = {}, {}, {}, {}, {}, {}, [], [], []
     code_change, own_hard, prune, carried = False, [], [], []
     asked = {listing_key(i) for i in order.get("items") or []}
-    held, going, missing = held_units(box, asked, run.dir), {}, []
+    held, going, missing, left_all, left_steps = held_units(box, asked, run.dir), {}, [], set(), []
     for it in order.get("items") or []:
         title = clean_text(it.get("title") or it.get("slug"), 120)
         owners = listing_runs(box, it, exclude=run.dir)
@@ -3567,19 +3605,35 @@ def plan_change(run):
             except RuntimeError as e:
                 run.fail(f"Could not read the new version of {title}: {e}. Nothing in your box changed.")
             old_units, new_units = piece_units(listed)[0] if listed is not None else bu, piece_units(theirs)[0]
+            published = unit_keys(theirs) | unit_keys(listed)
+            out = left_out(it, owners, listed) if installed is not None else set()
+            added = unit_keys(theirs) - unit_keys(listed) - unit_keys(base) - out
+            some = commit_shas(base) and commit_shas(listed or []) not in (commit_shas(base), commit_shas(theirs)) and \
+                set(commit_shas(base)) < set(commit_shas(listed or []))
+            if (out and added) or some:
+                run.fail(f"The new version of {title} {f'adds {unit_refs_words(added)}' if added else 'changes its engine code'}, and only "
+                         f"part of {title} went into your box (not {unit_refs_words(out) if out else 'all of its engine code'}), so the box "
+                         f"can't tell whether you want that. To get it, remove {title} and check it out again with a note. "
+                         "Nothing in your box changed.")
+            if out:
+                theirs = [p for p in theirs if p.get("kind") != "commits" or "commits" not in out]
+                old_units, new_units = ({k: v for k, v in x.items() if k not in out} for x in (old_units, new_units))
+                left_all |= out
+                left_steps.append({"action": f"leave out {unit_refs_words(out)}", "why": f"it was left out when {title} went in"})
             target, hard = carry_adaptations(bu, old_units, new_units)
             own_hard += hard
             carried += [k for k in target if k not in hard and target[k] != new_units.get(k, MISSING)]
             listed_all.update(piece_units(listed)[0] if listed is not None else bu)
             theirs = pieces_from_units(theirs, target)
             tu, tk = piece_units(theirs)
-            code = commit_shas(theirs) not in (commit_shas(base), *([commit_shas(listed)] if listed else []))
+            code = commit_shas(theirs) not in (commit_shas(base), *([commit_shas(listed)] if listed and "commits" not in out else []))
             now_code = [p for p in (theirs if code else base) if p.get("kind") == "commits"]
             pieces, checks = [p for p in theirs if p.get("kind") != "commits" or code], pkg["behaviorChecks"]
+            checks, skipped = checks_left(checks, theirs + now_code, pkg, listed, title) if out & published else (checks, [])
             bu = {k: v for k, v in bu.items() if k in tu or k not in held}
         else:
             bu = {k: v for k, v in bu.items() if k not in held}  # another listing has it in the box too
-            tu, tk, code, pieces, checks, now_code = {}, {}, bool(commit_shas(base)), [], [], []
+            tu, tk, code, pieces, checks, skipped, now_code = {}, {}, bool(commit_shas(base)), [], [], [], []
             recorded = [c for d in owners for c in (read_json_file(d / "undo.json") or {}).get("changes") or []
                         if c.get("kind") in ("leaf", "leaf_remove") and isinstance(c.get("path"), list)]
             for key in (k for k in bu if k.startswith("leaf:")):
@@ -3604,7 +3658,8 @@ def plan_change(run):
         if code or kind == "remove":
             for d in owners:
                 going.setdefault(d, set()).add(listing_key(it))
-        items.append({"slug": it.get("slug"), "title": title, "pieces": pieces, "checks": checks, "code": now_code})
+        items.append({"slug": it.get("slug"), "title": title, "pieces": pieces, "checks": checks, "code": now_code,
+                      **({"skipped": skipped} if skipped else {})})
     if missing and not items:
         run.fail(f"{'; '.join(missing)}, so there is nothing to update. Check it out in the store to get it. Nothing in your box changed.")
     for r in refused:
@@ -3632,7 +3687,7 @@ def plan_change(run):
     conflicts = []
     if kind == "update":
         _, _, conflicts = merge3(base_all, theirs_all, ours, keep_on_conflict={k for k in keys if kinds.get(k) == "state_defaults"})
-    run.save("units.json", {"base": base_all, "listed": listed_all, "kinds": kinds, "prune": prune, "carried": carried, "restore": restore, "unitItems": unit_items, "codeChange": code_change,
+    run.save("units.json", {"base": base_all, "listed": listed_all, "kinds": kinds, "prune": prune, "carried": carried, "restore": restore, "unitItems": unit_items, "codeChange": code_change, "leftOut": sorted(left_all),
                             "owners": [d.name for d in owners_all], "drops": drops,
                             "ownerTitles": [(read_json_file(d / "status.json") or {}).get("title") or "" for d in owners_all]})
     if conflicts and order_automatic(order):
@@ -3643,7 +3698,7 @@ def plan_change(run):
     run.report["ownConflicts"] = own_hard
     titles = ", ".join(i["title"] for i in items)
     plan_ = {"summary": (f"Update {titles}" if kind == "update" else f"Remove {titles}"), "kind": kind, "items": items,
-             "steps": [{"action": unit_words(k), "why": "you changed it in your box; merged by an agent"} for k in conflicts]}
+             "steps": [{"action": unit_words(k), "why": "you changed it in your box; merged by an agent"} for k in conflicts] + left_steps}
     if missing:
         plan_["summary"] += f" ({'; '.join(missing)})"
     run.save("plan.json", plan_)
@@ -3890,6 +3945,8 @@ def run_change(box, run, args):
         run.report.pop(k, None)
     run.report["baseCommitSha"] = git(box.repo, "rev-parse", run_base(run))[1].strip()
     plan_ = plan_change(run)
+    if skipped_of(plan_):
+        run.report["skipped"] = skipped_of(plan_)
     saved = run.load("units.json") or {}
     title = order_title(run.order)
     run.set("applying", "Making your branch and applying the new version" if kind == "update" else "Taking it out in a branch first",
