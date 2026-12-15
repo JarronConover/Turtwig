@@ -303,19 +303,27 @@ impl Workspace {
     fn dispatch(&mut self, name: &str, a: &serde_json::Map<String, Value>, window: &mut Window, cx: &mut Context<Self>) {
         let s = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_string).filter(|x| !x.is_empty());
         let chat = || s("chat").or_else(|| self.current_chat().map(|c| c.id.clone()));
+        // Most actions may change anything the context shows, so it's rebuilt after them. These say themselves what
+        // they change (`set_state`, a script's data, the actions they run), so a key typed or a wheel event that
+        // ends in one doesn't rebuild it all.
+        let mut rebuild = true;
+        let noted = self.exprs.errors.borrow().len();
         match name {
             "state.set" => {
+                rebuild = false;
                 if let Some(k) = s("key") {
                     self.set_state(k, a.get("value").cloned().unwrap_or(Value::Null));
                 }
             }
             "state.toggle" => {
+                rebuild = false;
                 if let Some(k) = s("key") {
                     let v = self.state.get(&k).and_then(Value::as_bool).or_else(|| a.get("default").and_then(Value::as_bool)).unwrap_or(false);
                     self.set_state(k, Value::Bool(!v));
                 }
             }
             "state.cycle" => {
+                rebuild = false;
                 if let (Some(k), Some(Value::Array(vals))) = (s("key"), a.get("values")) {
                     let cur = self.state.get(&k).cloned().unwrap_or(Value::Null);
                     let i = vals.iter().position(|v| *v == cur).map(|i| (i + 1) % vals.len()).unwrap_or(0);
@@ -1697,6 +1705,7 @@ impl Workspace {
             }
             "completion.close" => self.completion = None,
             "ui.click" => {
+                rebuild = false;
                 let (id, label) = (s("id"), s("label").map(|l| l.to_lowercase()));
                 let suffix = if a.get("double").and_then(Value::as_bool) == Some(true) { ":double" } else if a.get("press").and_then(Value::as_bool) == Some(true) { ":press" } else { "" };
                 let id = id.map(|i| format!("{i}{suffix}"));
@@ -2059,14 +2068,15 @@ impl Workspace {
             other if self.scripts.as_ref().is_some_and(|sc| sc.has_action(other)) => {
                 let msg = crate::script::action_message(other, a);
                 self.script_deliver(msg, window, cx);
+                rebuild = false;
             }
             // Actions that live with the views they drive (transcript steps, the diff, terminals).
             other if crate::ui::trace_view::dispatch(self, other, a, window, cx) => {}
             other if crate::ui::quote_view::dispatch(self, other, a, window, cx) => {}
             other if crate::ui::diff_view::dispatch(self, other, a, window, cx) => {}
             other if crate::terminal::dispatch(self, other, a, window, cx) => {}
-            other if crate::ui::drive::dispatch(self, other, a, window, cx) => {}
-            other if self.ext_action(other, a, abox_ext::Caller::App, window, cx) => {}
+            other if crate::ui::drive::dispatch(self, other, a, window, cx) => rebuild = false,
+            other if self.ext_action(other, a, abox_ext::Caller::App, window, cx) => rebuild = false,
             // A script still building may register it: keep it for that script rather than drop it.
             other if self.scripts.as_ref().is_some_and(|sc| !sc.building.is_empty()) => {
                 let msg = crate::script::action_message(other, a);
@@ -2077,7 +2087,10 @@ impl Workspace {
             other => self.exprs.note(format!("unknown action `{other}`")),
         }
         self.pending_motion = true;
-        self.ctx_rev += 1;
+        // A problem one of them noted shows in `.app.errors`, which is in there too.
+        if rebuild || self.exprs.errors.borrow().len() != noted {
+            self.ctx_rev += 1;
+        }
         cx.notify();
     }
 }

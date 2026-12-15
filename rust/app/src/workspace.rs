@@ -465,6 +465,8 @@ pub struct Workspace {
     pub(crate) in_row: bool,
     /** The context each virtual list was last measured against. */
     pub(crate) list_generations: HashMap<String, (u64, u64)>,
+    /** What each virtual list's rows were last built from. */
+    pub(crate) lists_built: HashMap<String, crate::ui::render::ListBuilt>,
     pub(crate) anim_epoch: std::time::Instant,
     /** Each chat's transcript list: only the rows on screen are built and laid out. */
     pub(crate) lists: HashMap<String, TranscriptList>,
@@ -498,7 +500,8 @@ pub struct Workspace {
     /** A context rebuild was put off for input in progress (`perf.defer_context_ms`); a wake is due. */
     pub(crate) ctx_deferred: std::cell::Cell<bool>,
     ctx_wake_pending: bool,
-    ctx_cache: Option<(u64, u64, std::time::Instant, crate::script::Ctx)>,
+    /** For scripts: built at (`any_rev`, `light_rev`), with the layout as of `bounds_rev`, when. */
+    ctx_cache: Option<(u64, u64, u64, std::time::Instant, crate::script::Ctx)>,
     /** context_data, and what it was built for: (ctx_rev, model seq, transcript revisions, frame). */
     ctx_data: std::cell::RefCell<Option<((u64, u64, u64, u64), std::time::Instant, Val)>>,
     chat_json_memo: std::cell::RefCell<Option<HashMap<String, Value>>>,
@@ -567,7 +570,7 @@ pub struct Workspace {
     /** Settings to apply to the window at the next chance (a reload has no window at hand). */
     window_dirty: bool,
     hosts_dirty: bool,
-    /** `.settings` and `.app.layout`, rebuilt only when settings or a frame changes them. */
+    /** `.settings` and `.app.layout`, rebuilt only when settings change or a frame draws a node elsewhere (`bounds_rev`). */
     settings_val: Val,
     layout_val: std::cell::RefCell<Option<(u64, Val)>>,
     pub(crate) notify_count: u64,
@@ -842,6 +845,7 @@ impl Workspace {
             region_debug: HashMap::new(),
             in_row: false,
             list_generations: HashMap::new(),
+            lists_built: HashMap::new(),
             anim_epoch: std::time::Instant::now(),
             lists: HashMap::new(),
             virtual_lists: HashMap::new(),
@@ -1187,15 +1191,22 @@ impl Workspace {
         }
     }
 
-    /** The context as JSON for scripts, reused until something changes it (`ctx_rev`) or 250ms pass. */
+    /** The context as JSON for scripts, reused until something changes it (`ctx_rev`) or 250ms pass. Where nodes are
+    drawn (`.app.layout`) changes with neither: a script waiting for a node to be drawn gets it as of the last frame. */
     fn script_context(&mut self) -> crate::script::Ctx {
-        if let Some((rev, light, at, c)) = &self.ctx_cache {
+        let drawn = self.motion.borrow().bounds_rev;
+        if let Some((rev, light, layout, at, c)) = &self.ctx_cache {
             if *rev == self.any_rev() && *light == self.light_rev && (at.elapsed().as_millis() as f64) < self.settings.num("scripts_options.context_cache_ms", 250.) {
-                return c.clone();
+                if *layout == drawn {
+                    return c.clone();
+                }
+                let (rev, light, at, c) = (*rev, *light, *at, c.with_layout(self.layout_context()));
+                self.ctx_cache = Some((rev, light, drawn, at, c.clone()));
+                return c;
             }
         }
         let c = crate::script::Ctx::new(self.context());
-        self.ctx_cache = Some((self.any_rev(), self.light_rev, std::time::Instant::now(), c.clone()));
+        self.ctx_cache = Some((self.any_rev(), self.light_rev, drawn, std::time::Instant::now(), c.clone()));
         c
     }
 
@@ -3392,14 +3403,15 @@ impl Workspace {
 
     /** `.app.layout`: where each node with an id was drawn last frame, `{id: {x, y, w, h}}`. */
     fn layout_context(&self) -> Val {
-        if let Some((gen, v)) = self.layout_val.borrow().as_ref() {
-            if *gen == self.render_generation {
+        let drawn = self.motion.borrow().bounds_rev;
+        if let Some((rev, v)) = self.layout_val.borrow().as_ref() {
+            if *rev == drawn {
                 return v.clone();
             }
         }
         let bounds: Map<String, Value> = self.motion.borrow().bounds.iter().map(|(k, b)| (k.clone(), json!({"x": b[0], "y": b[1], "w": b[2], "h": b[3]}))).collect();
         let v = to_val(&Value::Object(bounds));
-        *self.layout_val.borrow_mut() = Some((self.render_generation, v.clone()));
+        *self.layout_val.borrow_mut() = Some((drawn, v.clone()));
         v
     }
 

@@ -70,6 +70,63 @@ pub const NODE_TYPES: &[(&str, &str)] = &[
     ("<Component>", "Any name under `components`; its `props` are available inside as `.props`. `style` merges into its root's, and `id`, `on`, `menu`, `tooltip`, `drag`, `drop_key`, `drop_zones`, `layer`, `animate`, `motion` and `transition` set on the use replace its root's."),
 ];
 
+/** What a virtual list's rows were built from. They come from nothing else, so they hold while it does. */
+pub(crate) struct ListBuilt {
+    generation: (u64, u64),
+    children: Value,
+    region_rows: bool,
+    path: String,
+    ctx: Val,
+}
+
+impl ListBuilt {
+    /** Whether a build now would give the same rows. The very same context always does (a region drawn again
+    without being placed afresh keeps its own); another one is compared only within a generation, where all
+    but a few small values are shared, so it costs a pointer each. */
+    fn holds(&self, generation: (u64, u64), children: &Value, region_rows: bool, path: &str, ctx: &Val) -> bool {
+        self.generation.1 == generation.1
+            && self.region_rows == region_rows
+            && self.path == path
+            && (super::expr::same_ref(&self.ctx, ctx) || self.generation == generation && super::expr::same(&self.ctx, ctx))
+            && self.children == *children
+    }
+}
+
+/** A virtual list's rows, each with its context and path (its key): a `for` child gives one per item. */
+fn list_rows(exprs: &super::expr::Exprs, children: &Value, region_rows: bool, path: &str, ctx: &Val) -> Vec<(Value, Val, String)> {
+    let kids = match children {
+        Value::Array(k) => k.as_slice(),
+        Value::Null => &[],
+        one => std::slice::from_ref(one),
+    };
+    let mut rows = vec![];
+    for (i, kid) in kids.iter().enumerate() {
+        let at = format!("{path}/{i}");
+        let Some(code) = kid.get("for").and_then(Value::as_str) else {
+            rows.push((kid.clone(), ctx.clone(), at));
+            continue;
+        };
+        let items: Vec<Val> = match exprs.run(code, ctx).as_slice() {
+            [Val::Arr(a)] => a.iter().cloned().collect(),
+            other => other.to_vec(),
+        };
+        let name = kid.get("as").and_then(Value::as_str).unwrap_or("item").to_string();
+        let mut one = kid.clone();
+        if let Value::Object(o) = &mut one {
+            o.remove("for");
+            if region_rows {
+                o.entry("region").or_insert(Value::Bool(true));
+            }
+        }
+        for (j, item) in items.into_iter().enumerate() {
+            let c = with(ctx, vec![(name.clone(), item), ("index".into(), to_val(&Value::from(j)))]);
+            let key = kid.get("key").and_then(Value::as_str).map(|k| value_text(&to_json(&exprs.first(k, &c)))).unwrap_or(j.to_string());
+            rows.push((one.clone(), c, format!("{at}[{key}]")));
+        }
+    }
+    rows
+}
+
 impl Workspace {
     /** Where a looping animation of `period_ms` is now (0..1). Looping animations redraw at
     `motion.animation_fps` (0: they hold still) instead of every display frame, since a frame redraws the whole window. */
@@ -948,38 +1005,12 @@ impl Workspace {
     /** A `scroll` with `props.virtual`: its children (each `for` item counts as one) become rows of a list
     that builds and lays out only the rows on screen. */
     fn virtual_list(&mut self, obj: &Map<String, Value>, props: &Map<String, Value>, ctx: &Val, path: &str, id: &str, cx: &mut Context<Self>) -> AnyElement {
-        let kids: Vec<Value> = match obj.get("children") {
-            Some(Value::Array(k)) => k.clone(),
-            Some(one) => vec![one.clone()],
-            None => vec![],
-        };
-        let mut rows: Vec<(Value, Val, String)> = vec![];
-        for (i, kid) in kids.iter().enumerate() {
-            let at = format!("{path}/{i}");
-            let Some(code) = kid.get("for").and_then(Value::as_str) else {
-                rows.push((kid.clone(), ctx.clone(), at));
-                continue;
-            };
-            let items: Vec<Val> = match self.exprs.run(code, ctx).as_slice() {
-                [Val::Arr(a)] => a.iter().cloned().collect(),
-                other => other.to_vec(),
-            };
-            let name = kid.get("as").and_then(Value::as_str).unwrap_or("item").to_string();
-            let mut one = kid.clone();
-            if let Value::Object(o) = &mut one {
-                o.remove("for");
-                // Each row draws as its own region (`props.region_rows`: false draws them all every frame).
-                if props.get("region_rows").and_then(Value::as_bool) != Some(false) {
-                    o.entry("region").or_insert(Value::Bool(true));
-                }
-            }
-            for (j, item) in items.into_iter().enumerate() {
-                let c = with(ctx, vec![(name.clone(), item), ("index".into(), to_val(&Value::from(j)))]);
-                let key = kid.get("key").and_then(Value::as_str).map(|k| value_text(&to_json(&self.exprs.first(k, &c)))).unwrap_or(j.to_string());
-                rows.push((one.clone(), c, format!("{at}[{key}]")));
-            }
-        }
-        let keys: Vec<String> = rows.iter().map(|r| r.2.clone()).collect();
+        // Each row draws as its own region (`props.region_rows`: false draws them all every frame).
+        let region_rows = props.get("region_rows").and_then(Value::as_bool) != Some(false);
+        let children = obj.get("children").unwrap_or(&Value::Null);
+        // Rows off screen keep their last height until they scroll into view; content may have changed,
+        // which only a new context (or a frame drawing every region) can bring.
+        let generation = (self.ctx_generation.get(), self.settings_rev);
         let spec = (
             props.get("align").and_then(Value::as_str) == Some("bottom"),
             props.get("overdraw").and_then(Value::as_f64).unwrap_or(400.).max(0.) as u32,
@@ -987,6 +1018,7 @@ impl Workspace {
         );
         if super::drive::ui(|u| u.lists.insert(id.to_string(), spec)).is_some_and(|old| old != spec) {
             self.virtual_lists.remove(id);
+            self.lists_built.remove(id);
         }
         match obj.get("on").and_then(|o| o.get("reach_start")) {
             Some(a) => self.reach_actions.insert(id.to_string(), (a.clone(), ctx.clone())),
@@ -1018,20 +1050,28 @@ impl Workspace {
             (state, vec![], Default::default())
         });
         let state = entry.0.clone();
-        if entry.1 != keys {
+        // A frame that only scrolls draws from the same context: the rows and keys it has still hold.
+        let built = self.lists_built.get(id).filter(|b| !self.refresh_now && b.holds(generation, children, region_rows, path, ctx));
+        if built.is_none() {
+            let t = std::time::Instant::now();
+            let rows = list_rows(&self.exprs, children, region_rows, path, ctx);
+            let keys: Vec<String> = rows.iter().map(|r| r.2.clone()).collect();
             let (old, new) = (&entry.1, &keys);
             let head = old.iter().zip(new).take_while(|(a, b)| a == b).count();
             let tail = old[head..].iter().rev().zip(new[head..].iter().rev()).take_while(|(a, b)| a == b).count();
-            state.splice(head..old.len() - tail, new.len() - tail - head);
-            entry.1 = keys;
+            if old != new {
+                state.splice(head..old.len() - tail, new.len() - tail - head);
+                entry.1 = keys;
+            }
+            entry.2 = std::rc::Rc::new(rows);
+            self.lists_built.insert(id.to_string(), ListBuilt { generation, children: children.clone(), region_rows, path: path.to_string(), ctx: ctx.clone() });
+            self.perf.borrow_mut().list_built(id, t.elapsed());
+        } else {
+            self.perf.borrow_mut().list_reused(id);
         }
-        // Rows off screen keep their last height until they scroll into view; content may have changed,
-        // which only a new context (or a frame drawing every region) can bring.
-        let generation = (self.ctx_generation.get(), self.settings_rev);
         if self.refresh_now || self.list_generations.insert(id.to_string(), generation) != Some(generation) {
-            state.remeasure_items(0..rows.len());
+            state.remeasure_items(0..entry.2.len());
         }
-        entry.2 = std::rc::Rc::new(rows);
         let list_id = id.to_string();
         let owner = super::region::owner();
         let bar = scrollbar_mode(props.get("scrollbar")).map(|m| gpui_kit::component::scroll::Scrollbar::vertical(&state).mode(m));
@@ -1606,5 +1646,126 @@ mod helper_tests {
         assert_eq!(key_map(Some(&json!({"key": "up", "do": "y"})), id), vec![("up".to_string(), json!("y"))]);
         let opts = select_options(Some(&json!(["a", {"value": 2, "label": "Two"}])));
         assert_eq!(opts, vec![(json!("a"), "a".to_string()), (json!(2), "Two".to_string())]);
+    }
+}
+
+#[cfg(test)]
+mod virtual_list_tests {
+    use super::super::expr::{same, same_ref, to_val, with, Exprs};
+    use super::{list_rows, ListBuilt};
+    use jaq_json::Val;
+    use serde_json::{json, Value};
+
+    fn list() -> Value {
+        json!([{"type": "text", "props": {"text": "Head"}},
+               {"for": ".data.items | map(select(.hide | not))", "as": "it", "key": ".it.id", "type": "row", "props": {"text": "{{ .it.title }} {{ .state.pick }}"}}])
+    }
+
+    fn item(i: usize) -> Value {
+        json!({"id": format!("i{i}"), "title": format!("Item {i}")})
+    }
+
+    fn context(items: Vec<Value>) -> Val {
+        to_val(&json!({"data": {"items": items}, "state": {"pick": "i1"}, "app": {"layout": {"a": {"x": 1}}}}))
+    }
+
+    fn built(ctx: &Val) -> ListBuilt {
+        ListBuilt { generation: (1, 1), children: list(), region_rows: true, path: "p".into(), ctx: ctx.clone() }
+    }
+
+    fn keys(ctx: &Val) -> Vec<String> {
+        list_rows(&Exprs::default(), &list(), true, "p", ctx).into_iter().map(|r| r.2).collect()
+    }
+
+    #[test]
+    fn a_scroll_frame_keeps_its_rows() {
+        let ctx = context((0..3).map(item).collect());
+        assert_eq!(keys(&ctx), ["p/0", "p/1[i0]", "p/1[i1]", "p/1[i2]"]);
+        let b = built(&ctx);
+        // Its region drawn again by the list's scrolling: the same context, whatever was built meanwhile.
+        assert!(b.holds((1, 1), &list(), true, "p", &ctx));
+        assert!(b.holds((2, 1), &list(), true, "p", &ctx));
+        // The window drawn again: a new top level over the same parts, or the same props resolved again.
+        assert!(b.holds((1, 1), &list(), true, "p", &with(&ctx, vec![])));
+        let props = |n: i32| with(&ctx, vec![("props".into(), to_val(&json!({"rows": [1, n]})))]);
+        assert!(built(&props(2)).holds((1, 1), &list(), true, "p", &props(2)));
+        assert!(!built(&props(2)).holds((1, 1), &list(), true, "p", &props(3)), "a prop changed");
+    }
+
+    #[test]
+    fn any_change_builds_them_again() {
+        let items: Vec<Value> = (0..4).map(item).collect();
+        let ctx = context(items.clone());
+        let b = built(&ctx);
+        let edit = |f: &dyn Fn(&mut Vec<Value>)| {
+            let mut i = items.clone();
+            f(&mut i);
+            context(i)
+        };
+        let changed = [
+            ("added", edit(&|i| i.push(item(9))), 6),
+            ("removed", edit(&|i| drop(i.remove(1))), 4),
+            ("reordered", edit(&|i| i.swap(0, 3)), 5),
+            ("filtered", edit(&|i| i[2]["hide"] = json!(true)), 4),
+            ("edited in place", edit(&|i| i[2]["title"] = json!("New")), 5),
+        ];
+        for (what, now, rows) in &changed {
+            // Even were the generation to miss it, the values say so.
+            assert!(!b.holds((1, 1), &list(), true, "p", now), "{what}");
+            assert!(!b.holds((2, 1), &list(), true, "p", now), "{what}");
+            assert_eq!(keys(now).len(), *rows, "{what}");
+        }
+        assert_eq!(keys(&changed[2].1)[1], "p/1[i3]");
+        assert_eq!(keys(&changed[4].1), keys(&ctx), "same keys, so only the rows' contexts tell an edit");
+        // Light state, a loop variable around the list, and layout, with the rest shared.
+        for (what, k, v) in [("light state", "state", json!({"pick": "i2"})), ("loop variable", "group", json!(2)), ("layout", "app", json!({"layout": {"a": {"x": 2}}}))] {
+            assert!(!b.holds((1, 1), &list(), true, "p", &with(&ctx, vec![(k.into(), to_val(&v))])), "{what}");
+        }
+        // A new context that happens to be equal builds again too, rather than compare all of it.
+        assert!(!b.holds((2, 1), &list(), true, "p", &with(&ctx, vec![])));
+        assert!(!b.holds((1, 2), &list(), true, "p", &ctx), "settings");
+        assert!(!b.holds((1, 1), &list(), false, "p", &ctx), "region_rows");
+        assert!(!b.holds((1, 1), &list(), true, "q", &ctx), "path");
+        assert!(!b.holds((1, 1), &json!([{"type": "text"}]), true, "p", &ctx), "the node");
+    }
+
+    #[test]
+    fn shared_parts_compare_by_reference() {
+        let a = to_val(&json!({"x": [1, 2], "y": "s"}));
+        assert!(same_ref(&a, &a.clone()));
+        let again = to_val(&json!({"x": [1, 2], "y": "s"}));
+        assert!(!same_ref(&a, &again) && same(&a, &again));
+        assert!(!same(&a, &to_val(&json!({"x": [1, 2], "z": "s"}))));
+        assert!(!same(&a, &to_val(&json!({"x": [2, 1], "y": "s"}))));
+        assert!(!same_ref(&to_val(&json!([])), &Val::Null));
+    }
+
+    /** `cargo test -p agent-box-app virtual_list_tests -- --ignored --nocapture`: what a scroll frame paid, and pays. */
+    #[test]
+    #[ignore]
+    fn times_500_rows() {
+        let row = |i: usize| json!({"id": format!("i{i}"), "title": format!("Item {i}"), "tags": ["a", "b"], "due": i});
+        let ctx = context((0..500).map(row).collect());
+        let node = json!([{"for": ".data.items", "as": "it", "key": ".it.id", "type": "row", "on": {"click": {"do": "state.set", "key": "x", "value": "{{ .it.id }}"}},
+            "children": (0..12).map(|n| json!({"type": "text", "props": {"text": format!("{{{{ .it.title }}}} {n}")}, "style": {"color": "@text", "padding": [2, 4]}})).collect::<Vec<_>>()}]);
+        let exprs = Exprs::default();
+        let b = ListBuilt { generation: (1, 1), children: node.clone(), region_rows: true, path: "p".into(), ctx: ctx.clone() };
+        let time = |what: &str, f: &dyn Fn() -> usize| {
+            f();
+            let mut ms: Vec<f64> = (0..200).map(|_| {
+                let t = std::time::Instant::now();
+                std::hint::black_box(f());
+                t.elapsed().as_secs_f64() * 1000.
+            }).collect();
+            ms.sort_by(f64::total_cmp);
+            println!("{what}: median {:.4} ms, p95 {:.4} ms", ms[100], ms[190]);
+        };
+        time("build 500 rows and keys", &|| {
+            let rows = list_rows(&exprs, &node, true, "p", &ctx);
+            rows.iter().map(|r| r.2.clone()).collect::<Vec<_>>().len()
+        });
+        time("reuse, same context", &|| b.holds((1, 1), &node, true, "p", &ctx) as usize);
+        let next = with(&ctx, vec![]);
+        time("reuse, window drawn again", &|| b.holds((1, 1), &node, true, "p", &next) as usize);
     }
 }

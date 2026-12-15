@@ -238,6 +238,26 @@ pub fn first_field(base: &Val, key: &str) -> Val {
     }
 }
 
+/** Whether two values are one and the same (shared, or an equal scalar). */
+pub fn same_ref(a: &Val, b: &Val) -> bool {
+    match (a, b) {
+        (Val::Arr(x), Val::Arr(y)) => Rc::ptr_eq(x, y),
+        (Val::Obj(x), Val::Obj(y)) => Rc::ptr_eq(x, y),
+        (Val::Arr(_) | Val::Obj(_), _) | (_, Val::Arr(_) | Val::Obj(_)) => false,
+        _ => a == b,
+    }
+}
+
+/** Whether two values are equal, looking inside only the parts they don't share. */
+pub fn same(a: &Val, b: &Val) -> bool {
+    same_ref(a, b)
+        || match (a, b) {
+            (Val::Arr(x), Val::Arr(y)) => x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| same(p, q)),
+            (Val::Obj(x), Val::Obj(y)) => x.len() == y.len() && x.iter().all(|(k, p)| y.get(k).is_some_and(|q| same(p, q))),
+            _ => false,
+        }
+}
+
 /** The context with extra named values (loop items, component props) added at the top level.
 Only the top-level map is copied; everything under it is shared. */
 pub fn with(base: &Val, extra: Vec<(String, Val)>) -> Val {

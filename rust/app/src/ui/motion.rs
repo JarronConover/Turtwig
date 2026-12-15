@@ -76,6 +76,8 @@ pub struct MotionStore {
     snap_frame: u64,
     /** Where nodes with their own `id` ended up this frame, for `inspect.json`. */
     pub bounds: HashMap<String, [f32; 4]>,
+    /** Changes with `bounds`, as a frame draws: what was read before it is old after it. */
+    pub bounds_rev: u64,
     /** Nodes whose bounds a `Track` recorded (they don't move), by the frame it last did. */
     tracked: HashMap<String, u64>,
     /** The region that drew each node, and the regions still on screen: a reused one's nodes stay. */
@@ -110,6 +112,7 @@ impl Default for MotionStore {
             viewport: Size::default(),
             snap_frame: 0,
             bounds: HashMap::new(),
+            bounds_rev: 0,
             tracked: HashMap::new(),
             owners: HashMap::new(),
             live_owners: Default::default(),
@@ -184,6 +187,15 @@ impl MotionStore {
         !self.entries.is_empty()
     }
 
+    /** Records where a node is drawn; gives where it was. */
+    fn record(&mut self, key: &str, b: [f32; 4]) -> Option<[f32; 4]> {
+        let old = self.bounds.insert(key.to_string(), b);
+        if old != Some(b) {
+            self.bounds_rev += 1;
+        }
+        old
+    }
+
     pub fn prune(&mut self) {
         let frame = self.frame;
         let (owners, live) = (&self.owners, &self.live_owners);
@@ -191,7 +203,9 @@ impl MotionStore {
         self.entries.retain(|k, e| e.seen + 2 >= frame || kept(k));
         self.tracked.retain(|k, seen| *seen + 2 >= frame || kept(k));
         let (entries, tracked) = (&self.entries, &self.tracked);
+        let had = self.bounds.len();
         self.bounds.retain(|k, _| entries.contains_key(k) || tracked.contains_key(k));
+        self.bounds_rev += (self.bounds.len() != had) as u64;
         self.owners.retain(|k, _| entries.contains_key(k) || tracked.contains_key(k));
         let live = &self.live_owners;
         self.draws.retain(|o, _| live.contains(o));
@@ -303,7 +317,7 @@ impl Element for Motion {
         let off = self.store.borrow_mut().offset(&self.key, bounds.origin, window);
         if !self.key.contains('/') {
             let b = [f32::from(bounds.origin.x), f32::from(bounds.origin.y), f32::from(bounds.size.width), f32::from(bounds.size.height)];
-            self.store.borrow_mut().bounds.insert(self.key.clone(), b);
+            self.store.borrow_mut().record(&self.key, b);
         }
         let actual = point(f32::from(bounds.origin.x) + off.x, f32::from(bounds.origin.y) + off.y);
         self.store.borrow_mut().stack.push(actual);
@@ -361,7 +375,7 @@ impl Element for Track {
             let frame = store.frame;
             store.tracked.insert(self.key.clone(), frame);
             let b = [f32::from(bounds.origin.x), f32::from(bounds.origin.y), f32::from(bounds.size.width), f32::from(bounds.size.height)];
-            let old = store.bounds.insert(self.key.clone(), b);
+            let old = store.record(&self.key, b);
             if let Some(o) = old.filter(|o| o.iter().zip(b.iter()).any(|(a, c)| (a - c).abs() > 0.5)) {
                 if store.log_moves.iter().any(|p| self.key.starts_with(p.as_str())) {
                     log_line(&format!("{} {:?} -> {:?} frame={}", self.key, o, b, frame));
@@ -379,6 +393,23 @@ impl Element for Track {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn only_a_node_that_moved_came_or_went_changes_the_layout() {
+        let mut store = MotionStore::default();
+        store.tracked.insert("a".into(), 0);
+        store.record("a", [0., 0., 10., 10.]);
+        let drawn = store.bounds_rev;
+        store.record("a", [0., 0., 10., 10.]);
+        store.prune();
+        assert_eq!(store.bounds_rev, drawn, "drawn again in the same place");
+        store.record("a", [0., 5., 10., 10.]);
+        assert!(store.bounds_rev > drawn, "moved");
+        let moved = store.bounds_rev;
+        store.frame = 9;
+        store.prune();
+        assert!(store.bounds.is_empty() && store.bounds_rev > moved, "no longer drawn");
+    }
 
     #[::core::prelude::v1::test]
     fn hitstop_freezes_motion_clock_and_shifts_entries_on_release() {

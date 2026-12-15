@@ -23,6 +23,8 @@ pub struct Perf {
     /** Times each region's fingerprint moved (or a refresh asked), since launch: what its own deps caused,
     unlike draws, which GPUI also repeats after any frame that skipped the region. */
     pub fresh_total: std::collections::BTreeMap<String, u64>,
+    /** Per virtual list since launch: times its rows were built, times reused, and the ms building took. */
+    lists_total: std::collections::BTreeMap<String, (u64, u64, f64)>,
     /** Regions placed since the last summary whose expressions read the whole context (a bare `.`), so
     they redraw on every context build. */
     pub reads_everything: std::collections::BTreeSet<String>,
@@ -65,6 +67,16 @@ impl Perf {
         self.regions_fresh.clear();
         self.regions_drawn.clear();
         self.reads_everything.clear();
+    }
+
+    pub fn list_built(&mut self, id: &str, took: std::time::Duration) {
+        let l = self.lists_total.entry(id.to_string()).or_default();
+        l.0 += 1;
+        l.2 += took.as_secs_f64() * 1000.;
+    }
+
+    pub fn list_reused(&mut self, id: &str) {
+        self.lists_total.entry(id.to_string()).or_default().1 += 1;
     }
 
     pub fn fetched(&mut self, chat: &str, wait: std::time::Duration, apply: std::time::Duration, entries: usize) {
@@ -138,6 +150,7 @@ impl Perf {
             "regions_drawn": counts(&self.regions_drawn),
             "regions_total": self.regions_total,
             "fresh_total": self.fresh_total,
+            "lists_total": self.lists_total.iter().map(|(id, (built, reused, ms))| (id.clone(), json!({"built": built, "reused": reused, "build_ms": ms}))).collect::<serde_json::Map<_, _>>(),
             "regions_reading_everything": self.reads_everything,
             "frame_hist": self.frame_hist,
             "frame_ms_sum": self.frame_ms_sum,

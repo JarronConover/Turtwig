@@ -78,6 +78,13 @@ impl Ctx {
         c
     }
 
+    /** The same context with `.app.layout` as drawn now. Its text stays: that never holds the layout. */
+    pub fn with_layout(&self, layout: jaq_json::Val) -> Ctx {
+        use crate::ui::expr::{first_field, with};
+        let app = with(&first_field(&self.val, "app"), vec![("layout".into(), layout)]);
+        Ctx { val: with(&self.val, vec![("app".into(), app)]), text: self.text.clone() }
+    }
+
     fn whole(&self) -> Rc<str> {
         self.text
             .get_or_init(|| {
@@ -801,6 +808,17 @@ pub fn http(req: &Value, path: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kept_context_takes_the_new_layout() {
+        let v = |j: Value| crate::ui::expr::to_val(&j);
+        let before = Ctx::new(v(json!({"app": {"mods": 1, "layout": {"a": {"y": 1}}}, "state": {"k": 2}})));
+        let text = before.whole();
+        let after = before.with_layout(v(json!({"a": {"y": 1}, "field": {"y": 5}})));
+        assert_eq!((before.at("app.layout.field"), after.at("app.layout.field.y")), (Value::Null, json!(5)));
+        assert_eq!((after.at("app.mods"), after.at("state.k")), (json!(1), json!(2)));
+        assert!(Rc::ptr_eq(&text, &after.whole()), "its text isn't made again");
+    }
 
     #[test]
     fn curl_gets_arguments_not_a_shell_line() {
