@@ -7725,11 +7725,11 @@ pub(crate) fn url_parts(url: &str) -> Value {
 mod url_tests {
     #[test]
     fn store_connect_link_parts() {
-        let v = super::url_parts("abox://Store/connect?v=1&store=https%3A%2F%2Fabox-store.redo.builders&code=abxc_a-b_c#x");
+        let v = super::url_parts("abox://Store/connect?v=1&store=https%3A%2F%2Fabox.redo.builders&code=abxc_a-b_c#x");
         assert_eq!(v["scheme"], "abox");
         assert_eq!(v["host"], "store");
         assert_eq!(v["path"], "/connect");
-        assert_eq!(v["query"]["store"], "https://abox-store.redo.builders");
+        assert_eq!(v["query"]["store"], "https://abox.redo.builders");
         assert_eq!(v["query"]["code"], "abxc_a-b_c");
         assert_eq!(super::url_parts("abox://store")["path"], "");
     }
