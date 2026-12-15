@@ -203,6 +203,17 @@ class Box(sc.Box):
     def extensions(self):
         return extensions_in((self.repo / "rust/extensions.toml").read_text()) if (self.repo / "rust/extensions.toml").is_file() else {}
 
+    def layer_extensions(self):
+        """What the box's layers need compiled in as well (packages/NAME/package.json; bin/ext cargo adds them to a build)."""
+        import abxcfg
+        out = set()
+        for name in self.layers():
+            try:
+                out.update(abxcfg.jsonc((self.repo / "packages" / name / "package.json").read_text()).get("extensions") or [])
+            except (OSError, ValueError):
+                pass
+        return out
+
 
 def shown_url(url):
     """A URL without a login in it."""
