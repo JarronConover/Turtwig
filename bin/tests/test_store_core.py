@@ -294,6 +294,15 @@ class OrderCase(CoreCase):
         self.store.calls.clear()
         return result["report"]
 
+    def taken_back(self, order, *went_in):
+        self.store.answers["report_checkout"] = lambda body: (409, {"error": "This checkout was cancelled"}) if body.get("status") == "adopting" else {"ok": True}
+        with self.assertRaises(SystemExit):
+            self.go(order)
+        self.assertEqual(self.main(), self.mine)
+        self.assertNotIn(list(went_in), self.core_calls())
+        run = sc.Run(self.box, order, sc.Store(self.box))
+        self.assertEqual((run.report["status"], (run.dir / "undo.json").exists()), ("cancelled", False))
+
 
 class UpdateTests(OrderCase):
     def test_an_update_goes_in_and_comes_out(self):
@@ -429,6 +438,10 @@ class UpdateTests(OrderCase):
         self.assertEqual([c[0] for c in self.core_calls()].count("undo"), 5)  # one that came in between is waited for, not forever
         self.assertEqual(self.reports()[-1]["status"], "adopted")
 
+    def test_one_the_store_takes_back_while_it_waits_does_not_go_in(self):
+        """Maintainers can stop a core that turned out bad, and an update may wait hours for a quiet moment."""
+        self.taken_back(self.core_order(), "update", "--to", self.new)
+
     def test_an_undo_that_fails_says_so(self):
         self.go()
         at = self.main()
@@ -481,6 +494,10 @@ class MoveTests(OrderCase):
         self.assertIn(["move", "undo"], self.core_calls())
         self.assertEqual(self.main(), self.mine)
         self.assertEqual(self.reports()[-1]["status"], "undone")
+
+    def test_one_the_store_takes_back_while_it_waits_does_not_go_in(self):
+        self.say(status={"coreSha": None})
+        self.taken_back(self.move(), "move", "adopt")
 
     def test_one_that_can_not_be_built_changes_nothing(self):
         self.say(**{"move_apply": {"status": "build_failed"}})
