@@ -5501,18 +5501,18 @@ def reverify(run):
     """When the box's main (or settings) moved since the checks ran, rebases the branch onto today's main, rebuilds and
     runs the agent-free check before anything is merged. Returns a note, or None when nothing moved."""
     box, wt, rep = run.box, run.worktree, run.report
-    base, head = rep.get("baseCommitSha"), box.core_sha()
-    main_moved = bool(base) and head != base and head != rep.get("rebasedOntoEngineSha")
+    was, head = rep.get("rebasedOntoEngineSha") or rep.get("baseCommitSha"), box.core_sha()
+    main_moved = bool(was) and head != was
     settings_moved = rep.get("settingsHashAtCheck") not in (None, settings_hash(box))
     if not main_moved and not settings_moved:
         return None
     if wait_for_display(run, "adopting"):
         return reverify(run)  # more may have moved meanwhile
     if main_moved:
-        n = git(box.repo, "rev-list", "--count", f"{rep.get('rebasedOntoEngineSha') or base}..{head}")[1].strip()
+        n = git(box.repo, "rev-list", "--count", f"{was}..{head}")[1].strip()
         run.set("adopting", f"Checks passed, but your agent-box main moved {n} commit(s) since; checking again on today's main")
-        before = branch_commits(wt, rep.get("rebasedOntoEngineSha") or base)
-        code, out = git(wt, "rebase", head)
+        before = branch_commits(wt, was)
+        code, out = git(wt, "rebase", "--onto", head, was)  # its own commits only: an order it was built on can be undone by now
         if code:
             conflicts = unmerged(wt)
             git(wt, "rebase", "--abort")

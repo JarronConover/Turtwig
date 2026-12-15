@@ -1757,6 +1757,34 @@ class ListingRecordTests(ListingRecordCase):
                 shutil.rmtree(self.box.runs)
                 shutil.rmtree(self.settings / "scripts")
 
+    def ready_to_go_in(self, slug, oid):
+        """An order of one listing that passed its checks and hasn't gone in yet."""
+        item = self.item(slug)
+        run = sc.Run(self.box, {"id": f"{oid}-1111-2222-3333-444444444444", "kind": "install", "items": [item]}, None)
+        self.addCleanup(shutil.rmtree, run.worktree, True)
+        run.save("plan.json", {"summary": slug, "items": [{"slug": slug, "pieces": item["install"]["pieces"], "checks": item["install"]["behaviorChecks"]}]})
+        sc.cmd_run(self.box, run, self.args(no_adopt=True))
+        return run
+
+    def test_an_order_undone_since_does_not_come_back_with_the_next(self):
+        """Two was checked with One in the box: its branch holds One's commit, which rebasing onto a main without it replayed."""
+        one = self.ready_to_go_in("one", "aaaaaaaa")
+        sc.cmd_adopt(self.box, one, self.args())
+        two = self.ready_to_go_in("two", "bbbbbbbb")
+        self.undo(one)
+        sc.cmd_adopt(self.box, two, self.args())
+        self.has("two")
+
+    def test_main_that_moved_and_moved_back_is_checked_again(self):
+        two = self.ready_to_go_in("two", "bbbbbbbb")
+        start = git(self.repo, "rev-parse", "HEAD")
+        self.mine()
+        self.assertIn("today's main", sc.reverify(two))
+        git(self.repo, "reset", "-q", "--hard", start)
+        sc.cmd_adopt(self.box, two, self.args())
+        self.has("two")
+        self.assertFalse((self.repo / "mine").exists())
+
     def test_the_runner_names_an_adaptation_for_every_listing_it_may_serve(self):
         self.install()
         commits = git(self.repo, "rev-list", "--reverse", f"{self.base}..store/checkout-{ORDER_ID[:8]}").split()[1:]
