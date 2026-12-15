@@ -1,19 +1,27 @@
 #!/usr/bin/env python3
-"""memguard: keeps this container under its memory limit by stopping Bazel servers.
+"""memguard: keeps this container under its memory limit by stopping what can be started again.
 
 Kubernetes OOM-kills the whole container (memory.oom.group), so one process crossing the limit restarts the box
-and every chat on it. Each worktree runs its own Bazel server (up to an 8G heap, plus its workers), and a few
-busy ones are what cross it. Past MEMGUARD_PCT of the limit this kills the largest Bazel server; the next build
-in that worktree starts a fresh one. It never touches anything else, and logs the biggest processes when no
-Bazel server is left to stop.
+and every chat on it. Past MEMGUARD_PCT of the limit this stops one thing at a time, largest first, until the box
+is back under: test servers left running with no parent for MEMGUARD_LEFTOVER_SECS, then Bazel servers (the next
+build starts a fresh one), then newer parentless servers. Chats, a.box's own services, and anything still running
+under one of them are never touched; with nothing left to stop, it posts the biggest processes to the inbox.
 """
 import os, signal, subprocess, sys, time
+from collections import namedtuple
 from datetime import datetime, timezone
 from pathlib import Path
 
 CGROUP = Path("/sys/fs/cgroup")
+PROC = Path("/proc")
 LOG = Path.home() / ".agent-box" / "log" / "agent-box.log"
 INBOX = Path(__file__).resolve().parent / "inbox"
+MIN_BYTES = 300 * 2**20  # stopping anything smaller wouldn't help
+KEEP_NAMES = {"claude", "agy", "codex", "tmux", "coder", "caddy", "tailscaled", "sshd"}
+KEEP_PATHS = (str(Path.home() / "agent-box") + "/", "/code-server")
+
+Proc = namedtuple("Proc", "pid ppid rss age argv0 cmd")
+Target = namedtuple("Target", "kind name rss pids")
 
 
 def log(msg):
@@ -30,73 +38,141 @@ def limit():
     return None if raw == "max" else int(raw)
 
 
-def working_set():
-    """What Kubernetes compares with the limit: usage less the page cache it can drop."""
-    current = int((CGROUP / "memory.current").read_text())
-    for line in (CGROUP / "memory.stat").read_text().splitlines():
-        key, _, value = line.partition(" ")
-        if key == "inactive_file":
-            return current - int(value)
-    return current
+def memory_used():
+    """What programs hold. Page cache and reclaimable slab don't count: the kernel drops them before it kills."""
+    stat = dict(line.split() for line in (CGROUP / "memory.stat").read_text().splitlines())
+    cache = int(stat.get("file", 0)) - int(stat.get("shmem", 0)) + int(stat.get("slab_reclaimable", 0))
+    return int((CGROUP / "memory.current").read_text()) - cache
 
 
 def processes():
-    """(pid, rss bytes, argv[0], command line) for every process."""
-    out = []
-    for d in Path("/proc").iterdir():
+    """{pid: Proc} for every process with a command line."""
+    out = {}
+    uptime = float((PROC / "uptime").read_text().split()[0])
+    for d in PROC.iterdir():
         if not d.name.isdigit():
             continue
         try:
             argv = (d / "cmdline").read_bytes().split(b"\0")
-            rss = next((int(l.split()[1]) * 1024 for l in (d / "status").read_text().splitlines()
-                        if l.startswith("VmRSS:")), 0)
+            fields = (d / "stat").read_text().rpartition(")")[2].split()
         except (OSError, ValueError):
             continue
         if argv and argv[0]:
-            out.append((int(d.name), rss, argv[0].decode(errors="replace"), b" ".join(argv).decode(errors="replace")))
+            rss = int(fields[21]) * os.sysconf("SC_PAGE_SIZE")
+            age = uptime - int(fields[19]) / os.sysconf("SC_CLK_TCK")
+            out[int(d.name)] = Proc(int(d.name), int(fields[1]), rss, age, argv[0].decode(errors="replace"),
+                                    b" ".join(argv).decode(errors="replace").strip())
     return out
+
+
+def listens(pids):
+    """Whether any of these processes has a listening TCP port."""
+    inodes = set()
+    for table in ("net/tcp", "net/tcp6"):
+        try:
+            rows = (PROC / table).read_text().splitlines()[1:]
+        except OSError:
+            continue
+        inodes |= {f"socket:[{r[9]}]" for r in map(str.split, rows) if r[3] == "0A"}
+    for pid in pids:
+        try:
+            for fd in (PROC / str(pid) / "fd").iterdir():
+                try:
+                    if os.readlink(fd) in inodes:
+                        return True
+                except OSError:
+                    pass
+        except OSError:
+            pass
+    return False
+
+
+def keep(p):
+    return os.path.basename(p.argv0.split(" ")[0]) in KEEP_NAMES or any(path in p.cmd for path in KEEP_PATHS)
+
+
+def targets(procs, leftover_secs, listening=listens):
+    """What may be stopped, in the order to stop it."""
+    children = {}
+    for p in procs.values():
+        children.setdefault(p.ppid, []).append(p.pid)
+    found = []
+    for root in (procs[pid] for pid in children.get(1, [])):
+        if root.argv0.startswith("bazel("):  # a Bazel server's argv[0] is "bazel(<workspace>)"
+            if root.rss >= MIN_BYTES:
+                found.append((1, Target("a Bazel server", root.argv0, root.rss, [root.pid])))
+            continue
+        tree = [root.pid]
+        for pid in tree:
+            tree.extend(children.get(pid, []))
+        rss = sum(procs[pid].rss for pid in tree)
+        if rss < MIN_BYTES or any(keep(procs[pid]) for pid in tree) or not listening(tree):
+            continue
+        rank = 0 if root.age >= leftover_secs else 2
+        found.append((rank, Target("a leftover test server", root.cmd[:90], rss, tree)))
+    return [t for _, t in sorted(found, key=lambda f: (f[0], -f[1].rss))]
+
+
+def stop(target):
+    """Bazel servers are killed outright; a test server gets 3 seconds to close first."""
+    def send(sig):
+        for pid in target.pids:
+            try:
+                os.kill(pid, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+    if target.kind != "a Bazel server":
+        send(signal.SIGTERM)
+        time.sleep(3)
+    send(signal.SIGKILL)
 
 
 def gb(n):
     return f"{n / 2**30:.1f}G"
 
 
+def post(title, text):
+    """In the background: on a starved box the inbox can take a minute, and the guard can't wait for it."""
+    subprocess.Popen([sys.executable, str(INBOX), "post", title, "--text", text, "--source", "memguard",
+                      "--key", "memguard"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def main():
-    pct = float(os.environ.get("MEMGUARD_PCT", "0.88"))
+    pct = float(os.environ.get("MEMGUARD_PCT", "0.80"))
     poll = float(os.environ.get("MEMGUARD_POLL_SECS", "2"))
-    cooldown = float(os.environ.get("MEMGUARD_COOLDOWN_SECS", "20"))
+    cooldown = float(os.environ.get("MEMGUARD_COOLDOWN_SECS", "5"))
+    leftover_secs = float(os.environ.get("MEMGUARD_LEFTOVER_SECS", "600"))
     max_bytes = limit()
     if not max_bytes:
         log("no cgroup memory limit here; nothing to guard")
-        return
+        while True:  # bin/keepalive would restart it for good if it ended
+            time.sleep(3600)
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)  # nobody waits for post()
     threshold = int(max_bytes * pct)
-    log(f"guarding {gb(max_bytes)}: stops the largest Bazel server past {gb(threshold)}")
+    log(f"guarding {gb(max_bytes)}: stops leftover test servers, then Bazel servers, past {gb(threshold)}")
     warned = False
     while True:
-        used = working_set()
+        used = memory_used()
         if used < threshold:
-            warned = False
+            warned = warned and used > threshold * 0.9
             time.sleep(poll)
             continue
         procs = processes()
-        # A Bazel server's argv[0] is "bazel(<workspace>)".
-        servers = sorted((p for p in procs if p[2].startswith("bazel(")), key=lambda p: -p[1])
-        if not servers:
+        found = targets(procs, leftover_secs)
+        if not found:
             if not warned:
-                top = ", ".join(f"{p[3][:60]} {gb(p[1])}" for p in sorted(procs, key=lambda p: -p[1])[:5])
-                log(f"{gb(used)} of {gb(max_bytes)} and no Bazel server to stop; largest: {top}")
+                top = ", ".join(f"{p.cmd[:60]} {gb(p.rss)}" for p in sorted(procs.values(), key=lambda p: -p.rss)[:5])
+                msg = f"{gb(used)} of {gb(max_bytes)} and nothing safe to stop; largest: {top}"
+                log(msg)
+                post("Box memory: nearly full", msg)
                 warned = True
             time.sleep(poll)
             continue
-        pid, rss, name, _ = servers[0]
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            continue
-        msg = f"{gb(used)} of {gb(max_bytes)}: stopped {name} ({gb(rss)}) so the box isn't OOM-killed"
+        target = found[0]
+        stop(target)
+        msg = f"{gb(used)} of {gb(max_bytes)}: stopped {target.name} ({gb(target.rss)}) so the box isn't OOM-killed"
         log(msg)
-        subprocess.run([sys.executable, str(INBOX), "post", "Box memory: stopped a Bazel server", "--text", msg,
-                        "--source", "memguard", "--key", "memguard"], capture_output=True, timeout=60)
+        post(f"Box memory: stopped {target.kind}", msg)
         time.sleep(cooldown)
 
 

@@ -81,7 +81,8 @@ BOX_BOOT = {
         {"name": "agent-box-ts", "cmd": "mkdir -p {agent_home}/ts && tailscaled --tun=userspace-networking --statedir={agent_home}/ts "
                                         "--socket={agent_home}/ts/tailscaled.sock --port=0 2>&1 | tee -a {agent_home}/log/ts.log"},
         {"name": "agent-box-gc", "cmd": "{agent_box_dir}/bin/git-gc"},
-        {"name": "agent-box-memguard", "cmd": "{agent_box_dir}/bin/memguard"},
+        # Without it one runaway job OOM-kills the box, so it comes back like the two below.
+        {"name": "agent-box-memguard", "restart": True, "cmd": "{agent_box_dir}/bin/memguard"},
         # The Quest Rail's deterministic sync: restarted on exit (bin/keepalive) and recreated by `chat supervise`.
         {"name": "agent-box-factory", "restart": True,
          "cmd": "{agent_box_dir}/bin/factory-ingest --loop --webhook-port 8795 2>&1 | tee -a {agent_home}/log/factory-ingest.log"},
