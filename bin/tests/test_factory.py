@@ -79,7 +79,7 @@ class FactoryIngestTests(unittest.TestCase):
             with mock.patch.object(self.mod, "LEDGER_DIR", ledger), \
                  mock.patch.object(self.mod, "SHIP_PY", ledger / "F-9.feature.json"), \
                  mock.patch.object(self.mod, "load_status_rows", return_value=(status_rows, "https://linear.app/redo/issue/F-9")), \
-                 mock.patch.object(self.mod, "local_host_tag", return_value="box"), \
+                 mock.patch.dict(os.environ, {"AGENT_HOST": "box"}), \
                  mock.patch.object(self.mod, "pid_alive", return_value=True), \
                  mock.patch.object(self.mod, "find_leg_worktree", return_value=None), \
                  mock.patch.object(self.mod.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=labels_out, stderr="")), \
@@ -90,6 +90,33 @@ class FactoryIngestTests(unittest.TestCase):
             self.assertEqual(by_leg["L-2"], "verifying", "live worker claim must not be stomped to needs_you")
             self.assertEqual(by_leg["L-3"], "queued", "queued snapshot legs beyond plan must be synced")
             self.assertFalse(any(c[0] == "need-post" for c in calls), "active worker leg must not auto-post a need")
+
+    def test_sync_feature_downgrades_ready_to_merge_when_ci_not_green_or_draft(self):
+        with tempfile.TemporaryDirectory() as td:
+            ledger = Path(td)
+            (ledger / "F-8.feature.json").write_text(json.dumps({"name": "Backfill", "engine": "v2"}))
+            (ledger / "F-8.snapshot.json").write_text(json.dumps({"parent": "F-8", "issues": [
+                {"id": "L-RED", "title": "Red CI", "status": "Reviewing"},
+                {"id": "L-DRAFT", "title": "Draft MR", "status": "Reviewing"},
+                {"id": "L-GREEN", "title": "Green MR", "status": "Reviewing"},
+            ]}))
+            status_rows = {
+                "L-RED": {"leg": "L-RED", "stage": "ready: approved", "ci": "failed", "draft": False},
+                "L-DRAFT": {"leg": "L-DRAFT", "stage": "ready: approved", "ci": "success", "draft": True},
+                "L-GREEN": {"leg": "L-GREEN", "stage": "ready: approved", "ci": "success", "draft": False},
+            }
+            labels_out = json.dumps([{"plan": [], "watch": {}}])
+            calls = []
+            with mock.patch.object(self.mod, "LEDGER_DIR", ledger), \
+                 mock.patch.object(self.mod, "SHIP_PY", ledger / "F-8.feature.json"), \
+                 mock.patch.object(self.mod, "load_status_rows", return_value=(status_rows, None)), \
+                 mock.patch.object(self.mod, "find_leg_worktree", return_value=None), \
+                 mock.patch.object(self.mod.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=labels_out, stderr="")), \
+                 mock.patch.object(self.mod, "factory_cmd", side_effect=lambda *a: calls.append(a)):
+                legs = dict(self.mod.sync_feature("F-8", {}, existing_legs={}, open_needs=[]))
+            self.assertEqual(legs["L-RED"], "ci", "failed CI must not be marked ready_to_merge")
+            self.assertEqual(legs["L-DRAFT"], "ci", "draft MR must not be marked ready_to_merge")
+            self.assertEqual(legs["L-GREEN"], "ready_to_merge", "non-draft green approved MR stays ready_to_merge")
 
     def test_sync_feature_mac_offline_waits_instead_of_parking(self):
         with tempfile.TemporaryDirectory() as td:
@@ -113,7 +140,7 @@ class FactoryIngestTests(unittest.TestCase):
             with mock.patch.object(self.mod, "LEDGER_DIR", ledger), \
                  mock.patch.object(self.mod, "SHIP_PY", ledger / "F-7.feature.json"), \
                  mock.patch.object(self.mod, "load_status_rows", return_value=(status_rows, None)), \
-                 mock.patch.object(self.mod, "local_host_tag", return_value="box"), \
+                 mock.patch.dict(os.environ, {"AGENT_HOST": "box"}), \
                  mock.patch.object(self.mod.macstate, "local_host_tags", return_value={"box"}), \
                  mock.patch.object(self.mod.macstate, "offline", return_value=True), \
                  mock.patch.object(self.mod, "find_leg_worktree", return_value=None), \
@@ -159,6 +186,14 @@ class FactoryIngestTests(unittest.TestCase):
                 self.assertEqual(len(spawned), 1, "one healer for the cause, not one per feature")
             self.assertFalse(any(c[0] in ("upsert-leg", "need-post") for c in calls), "legs keep their last state")
 
+    def test_a_worker_from_before_a_restart_counts_as_gone(self):
+        """Its claim may carry the hostname or AGENT_HOST, and its number may now belong to another process."""
+        with mock.patch.dict(os.environ, {"AGENT_HOST": "box"}), \
+             mock.patch("socket.gethostname", return_value="coder-abc.local"):
+            for host in ("box", "coder-abc"):
+                self.assertFalse(self.mod.leg_claim_alive({"claim_owner": f"pid:{os.getpid()}@{host}", "claim_at": 0}))
+            self.assertFalse(self.mod.owner_is_local("pid:1@tj-MacBook-Pro"))
+
     def test_heal_dead_claims_releases_and_marks_drift(self):
         snap = {
             "legs": [
@@ -177,7 +212,7 @@ class FactoryIngestTests(unittest.TestCase):
             ]
         }
         calls = []
-        with mock.patch.object(self.mod, "local_host_tag", return_value="box"), \
+        with mock.patch.dict(os.environ, {"AGENT_HOST": "box"}), \
              mock.patch.object(self.mod, "pid_alive", return_value=False), \
              mock.patch.object(self.mod, "factory_cmd", side_effect=lambda *a: calls.append(a)), \
              mock.patch.object(self.mod.subprocess, "Popen"):
@@ -197,7 +232,7 @@ class FactoryIngestTests(unittest.TestCase):
              mock.patch.object(self.mod, "discover_v2_features", return_value={"F-1": {}}), \
              mock.patch.object(self.mod, "sync_feature", side_effect=lambda *a, **k: order.append("sync") or []), \
              mock.patch.object(self.mod, "refresh_quest_cards"), \
-             mock.patch.object(self.mod, "local_host_tag", return_value="box"), \
+             mock.patch.dict(os.environ, {"AGENT_HOST": "box"}), \
              mock.patch.object(self.mod, "pid_alive", return_value=False), \
              mock.patch.object(self.mod.subprocess, "Popen"), \
              mock.patch.object(self.mod, "factory_cmd", side_effect=lambda *a: order.append(a[0])):

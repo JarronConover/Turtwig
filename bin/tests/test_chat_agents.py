@@ -269,7 +269,7 @@ class Generic(unittest.TestCase):
 
 class Dispatchers(unittest.TestCase):
     """dispatcher_parent: which /ship-feature parent a relaunched chat resumes, from its locks and ledger."""
-    LEDGER = Path(HOME, ".local", "state", "redo", "ship-feature")
+    LEDGER = Path(HOME, ".local", "state", "a.box", "ship-feature")
 
     def setUp(self):
         shutil.rmtree(self.LEDGER, ignore_errors=True)
@@ -283,29 +283,29 @@ class Dispatchers(unittest.TestCase):
         (self.LEDGER / f"{parent}.json").write_text(json.dumps({"events": events}))
 
     def test_the_newest_lock_the_session_owns(self):
-        self.lock("ABC-1", "s1", 100)
-        self.lock("ABC-2", "s1", 200)
-        self.lock("ABC-3", "s2", 300)
-        self.lock("ABC-9.feature", "s1", 900)
-        self.lock("ABC-9.watch", "s1", 900)
-        for p in ("ABC-1", "ABC-2", "ABC-3"):
-            self.ledger(p, ("ABC-5=verifying ABC-6=your review | ", 1))
-        self.assertEqual(chat.dispatcher_parent("s1"), "ABC-2")
+        self.lock("APP-1", "s1", 100)
+        self.lock("APP-2", "s1", 200)
+        self.lock("APP-3", "s2", 300)
+        self.lock("APP-9.feature", "s1", 900)
+        self.lock("APP-9.watch", "s1", 900)
+        for p in ("APP-1", "APP-2", "APP-3"):
+            self.ledger(p, ("APP-5=verifying APP-6=your review | ", 1))
+        self.assertEqual(chat.dispatcher_parent("s1"), "APP-2")
         self.assertIsNone(chat.dispatcher_parent("s3"))
         self.assertIsNone(chat.dispatcher_parent(None))
 
     def test_a_finished_or_unknown_feature_is_left_alone(self):
-        self.lock("ABC-1", "s1", 100)
+        self.lock("APP-1", "s1", 100)
         self.assertIsNone(chat.dispatcher_parent("s1"))
-        self.ledger("ABC-1", ("ABC-5=done ABC-6=done | ", 1))
+        self.ledger("APP-1", ("APP-5=done APP-6=done | ", 1))
         self.assertIsNone(chat.dispatcher_parent("s1"))
         # The newer of printed and paused counts.
-        self.ledger("ABC-1", ("ABC-5=done ABC-6=done | ", 1), ("6=hold | fixcap", 2))
-        self.assertEqual(chat.dispatcher_parent("s1"), "ABC-1")
-        self.ledger("ABC-1", ("ABC-5=done ABC-6=merged/deploying |", 1))
-        self.assertEqual(chat.dispatcher_parent("s1"), "ABC-1")
-        self.ledger("ABC-1")
-        self.assertEqual(chat.dispatcher_parent("s1"), "ABC-1")
+        self.ledger("APP-1", ("APP-5=done APP-6=done | ", 1), ("6=hold | fixcap", 2))
+        self.assertEqual(chat.dispatcher_parent("s1"), "APP-1")
+        self.ledger("APP-1", ("APP-5=done APP-6=merged/deploying |", 1))
+        self.assertEqual(chat.dispatcher_parent("s1"), "APP-1")
+        self.ledger("APP-1")
+        self.assertEqual(chat.dispatcher_parent("s1"), "APP-1")
 
 
 class IdleStop(unittest.TestCase):
@@ -358,9 +358,9 @@ class Permissions(unittest.TestCase):
         self.db.execute("DROP TABLE IF EXISTS events")
         self.db.execute("CREATE TABLE events (seq INTEGER PRIMARY KEY, at REAL, event TEXT, session_id TEXT, payload TEXT)")
         self.addCleanup(self.db.close)
-        self.restarts, self.waits = [], []
+        self.restarts, self.waits, self.left = [], [], 0
         for name, fake in {"tmux_alive": lambda n: True, "launch": self.launch, "after_launch": lambda c: None,
-                           "run": lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""),
+                           "run": self.run_cmd,
                            "background": lambda *a: self.waits.append(a) if a[0] == "_restart_when_idle" else None}.items():
             patched = mock.patch.object(chat, name, fake)
             patched.start()
@@ -370,7 +370,13 @@ class Permissions(unittest.TestCase):
         c.pop("restart_when_idle", None)
         self.restarts.append(c["skip_permissions"])
 
+    def run_cmd(self, cmd, **kw):
+        out = json.dumps({"working": self.left, "watching": 0}) if cmd[1:2] == ["background"] else ""  # agent-boxd's answer
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+
     def hook(self, event, **payload):
+        if event == "Stop":
+            self.left = sum(t["status"] == "running" for t in payload["background_tasks"])
         self.db.execute("INSERT INTO events (at, event, session_id, payload) VALUES (0, ?, ?, ?)", (event, self.chat["id"], json.dumps(payload)))
         self.db.commit()
 

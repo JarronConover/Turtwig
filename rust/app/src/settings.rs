@@ -573,7 +573,7 @@ mod tests {
     something got lost: `cargo test -- --ignored classic_is_the_old_a_box` says what. */
     #[test]
     fn core_and_classic_are_together_what_they_were() {
-        const PINNED: u64 = 0xc85333809cb97242;
+        const PINNED: u64 = 0x50735102e6ada40d;
         let now = canonical(&classic()).bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
         assert_eq!(now, PINNED, "core + abox-classic changed. Meant to change a default? Set PINNED to {now:#x}. Only moved one? Something was lost.");
     }
@@ -611,7 +611,11 @@ mod tests {
             // Core had these before that commit did.
             ".theme.light", ".input.mods_hold_ms", ".daemon.logs.bridge", ".daemon.host_exec_ack_ms", ".daemon.host_exec_strike_secs",
             // What was one person's: first_start.rs gives a box in use before the old values.
-            ".daemon.hosts.box.claude_settings", ".quest_journal.branch_prefix", ".quest_journal.known"];
+            ".daemon.hosts.box.claude_settings", ".quest_journal.branch_prefix", ".quest_journal.known",
+            ".app.path", ".worktree.default_repo", ".daemon.default_repo", ".daemon.repos.redo", ".daemon.repos.internal-tools", ".daemon.repos.redo-data",
+            ".daemon.hosts.box.repos", ".daemon.path_aliases", ".daemon.move_sync_paths", ".daemon.dispatcher_ledger", ".daemon.env_push.paths", ".daemon.env_push.hooks_match",
+            // Settings that were in the code, and the sidebar's "Add a project…".
+            ".store.url", ".daemon.factory", ".daemon.user_name", ".components.LegActionBar.about", ".components.Sidebar.children[0].children[3].children"];
         changes.retain(|c| !meant.contains(&c.split(": ").next().unwrap()));
         assert_eq!(changes, Vec::<String>::new());
     }

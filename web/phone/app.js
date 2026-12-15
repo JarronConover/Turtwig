@@ -175,17 +175,21 @@
   const chatOf = (id) => (state.model?.chats || []).find((c) => c.id === id);
   const allWorktrees = () => [...(state.model?.sections || []).flatMap((s) => s.items), ...(state.model?.projects || []).flatMap((p) => p.items)];
 
+  // An idle chat whose agents or commands still run.
+  const leftRunning = (c) => c.state === "idle" && c.status_line;
+
   function chatMeta(c) {
     if (c.state === "waiting") return "Needs you";
     if (c.state === "working") {
       const sl = c.status_line;
       return sl ? `${sl.verb}${sl.since ? ` · ${duration(sl.since)}` : ""}` : "Working";
     }
+    if (leftRunning(c)) return [c.status_line.verb, ...c.status_line.notes].join(" · ");
     const when = c.last_activity ? ` · ${ago(c.last_activity)}` : "";
     return c.state === "stopped" || !c.alive ? `Stopped${when}` : `Idle${when}`;
   }
 
-  const dotClass = (c) => `st-${c.state === "waiting" ? "waiting" : c.state === "working" ? "working" : c.alive && c.state !== "stopped" ? "idle" : "stopped"}`;
+  const dotClass = (c) => `st-${c.state === "waiting" ? "waiting" : c.state === "working" || leftRunning(c) ? "working" : c.alive && c.state !== "stopped" ? "idle" : "stopped"}`;
 
   function chatRow(c) {
     return `<button class="chat-row" data-go="#/chat/${esc(c.id)}"><span class="dot ${dotClass(c)}"></span><span class="name">${esc(c.name)}</span><span class="meta">${esc(chatMeta(c))}</span></button>`;

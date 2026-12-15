@@ -1090,7 +1090,8 @@
   // internet. "runner_repos": ["https://..."], in ~/.abox-runner/settings/settings.jsonc on a remote runner, names the
   // private repos it may read with your git login; any order that names one can then read it.
   // "agent_command": the agent its orders run on; null is the one you connected.
-  "store": { "orders": true, "agent_command": null },
+  // "url": the store to connect to when none is connected (empty: connecting asks for its address).
+  "store": { "orders": true, "url": "https://abox.redo.builders", "agent_command": null },
 
   // Each machine's daemon and scripts (sent to it on connect and when settings change; kept in
   // ~/.agent-box/config.json there for bin/chat and sync-worker).
@@ -1104,7 +1105,7 @@
     "ssh_mux_secs": 120, "config_source_days": 30,
     // Machines (bin/abxcfg.py resolves these for the daemon and every script). A host is AGENT_BOX_HOST, else
     // ~/.agent-box/host, else the first entry whose `detect` matches ({env: VAR}, {os: darwin|linux},
-    // {hostname: regex}). Per host: label, ssh (how the others reach it; null: they can't), home, agent_box_dir,
+    // {hostname: regex}), else mac on macOS and box on Linux. Per host: label, ssh (how the others reach it; null: they can't), home, agent_box_dir,
     // sc_store (its sidebar file), sessions_branch (default from `sessions_branch`), supervise (keep its chats
     // running), relay_app_actions, sync_transcripts ("all" | "registry": only its registry chats), stacks
     // (stack-start allowed), foreign_sessions (report super.engineering's running sessions), build_unwatched,

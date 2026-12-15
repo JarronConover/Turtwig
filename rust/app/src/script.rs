@@ -704,6 +704,7 @@ pub fn pure_call(name: &str, args: &Value) -> Option<Result<Value, String>> {
             r.map(|_| Value::Bool(true)).map_err(|e| e.to_string())
         }
         "env" => Ok(args["name"].as_str().and_then(|n| std::env::var(n).ok()).map(Value::String).unwrap_or(Value::Null)),
+        "utc_offset" => Ok(json!(args["at"].as_f64().and_then(|t| chrono::DateTime::from_timestamp(t as i64, 0)).map(|t| t.with_timezone(&chrono::Local).offset().local_minus_utc()))),
         _ => return None,
     };
     Some(r)
@@ -1074,7 +1075,9 @@ fn init() {
 
     /** One of the app's own scripts, compiled to Wasm and loaded. */
     fn load_bundled(name: &str, source: &str, ctx: &Ctx) -> (Scripts, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("abx-{name}-{}", std::process::id()));
+        static LOADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("abx-{name}-{}-{n}", std::process::id()));
         let home = std::env::var("HOME").unwrap_or_default();
         let options = Options {
             build_dir: dir.clone(),
@@ -1231,19 +1234,19 @@ fn init() {
     fn quest_log_script_adds_quests_and_sub_quests() {
         let base = json!({
             "now": 1797318000.0,
-            "settings": { "quest_journal": { "branch_prefix": "me/", "theme": {} }, "worktree": { "default_repo": "redo" } },
+            "settings": { "quest_journal": { "theme": {}, "branch_prefix": "me/" }, "worktree": { "default_repo": "app" } },
             "app": { "default_host": "box" },
             "state": {},
             "chats": [
-                { "id": "loose", "name": "Ideas", "dir": "/r/redo", "repo": "redo", "status": "running", "last_activity": 5.0 },
-                { "id": "w1", "name": "Fix-it", "dir": "/wt/a", "repo": "agent-box", "status": "running", "last_activity": 4.0 },
+                { "id": "loose", "name": "Ideas", "dir": "/r/app", "repo": "app", "status": "running", "last_activity": 5.0 },
+                { "id": "w1", "name": "Fix-it", "dir": "/wt/a", "repo": "site", "status": "running", "last_activity": 4.0 },
             ],
-            "worktrees": [{ "id": "a", "path": "/wt/a", "branch": "me/a", "repo": "agent-box" }],
+            "worktrees": [{ "id": "a", "path": "/wt/a", "branch": "me/a", "repo": "site" }],
             "sections": [],
             "factory": { "features": [
                 { "id": "F-1", "name": "Past answers", "quest": { "at": 1.0, "status": "You need to pick one.", "yours": true, "next": "Pick one." } },
                 { "id": "F-2", "name": "Later" },
-            ], "legs": [{ "id": "L-1", "feature_id": "F-1", "title": "Search", "phase": "building", "phase_since": 1.0, "worktree_path": "/wt/l1", "repo": "redo" }], "needs": [] },
+            ], "legs": [{ "id": "L-1", "feature_id": "F-1", "title": "Search", "phase": "building", "phase_since": 1.0, "worktree_path": "/wt/l1", "repo": "app" }], "needs": [] },
         });
         let ctx = |v: &Value| Ctx::text(&v.to_string());
         let (mut s, dir) = load_bundled("quest_log.rs", include_str!("../../../packages/abox-classic/scripts/quest_log.rs"), &ctx(&base));
@@ -1259,15 +1262,15 @@ fn init() {
         assert_eq!(v["tab"], "untracked", "nothing is tracked yet, so the first look isn't an empty list");
         assert_eq!(v["mains"][0]["status"], "You need to pick one.");
         assert_eq!(v["mains"][0]["next_list"], json!(["Pick one."]));
-        assert_eq!(v["sides"], json!([]), "a loose worktree or chat isn't a quest");
+        assert_eq!(v["sides"], json!([]), "loose chats and worktrees are not quests");
 
         // New quest: a hyphenated name is still the one that gets tracked.
         let out = s.deliver(action("questlog.new", json!({"name": "Re-do the app", "repo": ""})), ctx(&base));
         let new = did(&out, "worktree.new").expect("a worktree");
-        assert_eq!((new["repo"].clone(), new["host"].clone(), new["branch"].clone()), (json!("redo"), json!("box"), json!("me/re-do-the-app")));
+        assert_eq!((new["repo"].clone(), new["host"].clone(), new["branch"].clone()), (json!("app"), json!("box"), json!("me/re-do-the-app")));
         let mut later = base.clone();
         later["state"]["quest_pending_track"] = state_of(&out, "quest_pending_track").unwrap();
-        later["sections"] = json!([{ "id": "S1", "name": "Re-do the app", "items": [{ "id": "n", "path": "/wt/n", "branch": "me/re-do-the-app", "repo": "redo" }] }]);
+        later["sections"] = json!([{ "id": "S1", "name": "Re-do the app", "items": [{ "id": "n", "path": "/wt/n", "branch": "me/re-do-the-app", "repo": "app" }] }]);
         let out = s.deliver(model(), ctx(&later));
         assert_eq!(state_of(&out, "quest_tracked"), Some(json!(["section:S1"])));
 
@@ -1285,7 +1288,7 @@ fn init() {
         loose["sections"] = json!([{ "id": "S2", "name": "Fix it", "items": [base["worktrees"][0].clone()] }]);
         let out = s.deliver(model(), ctx(&loose));
         let wt = did(&out, "worktree.new").expect("a worktree");
-        assert_eq!((wt["repo"].clone(), wt["then"][0]["section"].clone()), (json!("agent-box"), json!("S2")));
+        assert_eq!((wt["repo"].clone(), wt["then"][0]["section"].clone()), (json!("site"), json!("S2")));
         assert_eq!(state_of(&out, "quest_tracked"), Some(json!(["section:S2"])));
         assert_eq!(state_of(&out, "quest_main").unwrap()["section:S2"], "w1");
 
@@ -1304,6 +1307,69 @@ fn init() {
         assert_eq!(state_of(&out, "quest_order").unwrap()[0], "F-2");
         let out = s.deliver(action("questlog.kind", json!({"id": "a"})), ctx(&base));
         assert_eq!(state_of(&out, "quest_kind"), Some(json!({"a": "main"})));
+        assert!(s.errors.is_empty(), "{:?}", s.errors);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /** A ticket filed as ready to merge is "Your call" only while it can be merged, unless it has a question. */
+    #[test]
+    #[ignore]
+    fn quest_log_script_asks_only_for_what_can_be_done_now() {
+        let leg = |id: &str, ci: Value, draft: bool| json!({ "id": id, "feature_id": id, "title": "Cart", "phase": "ready_to_merge", "phase_since": 1.0, "ci": ci, "mr_draft": draft, "mr_number": 7 });
+        let cases = [("green", json!("success"), false), ("draft", json!("success"), true), ("red", json!("failed"), false), ("running", json!("running"), false), ("none", Value::Null, false), ("asks", json!("failed"), true)];
+        let ctx = json!({
+            "now": 1797318000.0, "settings": { "quest_journal": { "theme": {} } }, "state": {}, "chats": [], "worktrees": [], "sections": [],
+            "factory": {
+                "features": cases.iter().map(|c| json!({ "id": c.0, "name": c.0, "quest": { "at": 9.0, "yours": true, "status": "You need to merge it." } })).collect::<Vec<_>>(),
+                "legs": cases.iter().map(|c| leg(c.0, c.1.clone(), c.2)).collect::<Vec<_>>(),
+                "needs": [{ "id": "n", "leg_id": "asks", "feature_id": "asks" }] },
+        });
+        let ctx = Ctx::text(&ctx.to_string());
+        let (mut s, dir) = load_bundled("quest_log.rs", include_str!("../../../packages/abox-classic/scripts/quest_log.rs"), &ctx);
+        let out = s.deliver(json!({"type": "event", "name": "start"}), ctx);
+        let log = out.iter().rev().find(|m| m["type"] == "data" && m["name"] == "questlog").expect("publishes")["value"].clone();
+        let said: HashMap<String, (bool, String)> = ["mains", "sides"].iter().flat_map(|k| log[*k].as_array().into_iter().flatten())
+            .map(|q| (q["id"].as_str().unwrap().to_string(), (q["status_you"] == true, q["objectives"][0]["line"].as_str().unwrap().to_string()))).collect();
+        let is = |id: &str, yours: bool, line: &str| assert_eq!(said[id], (yours, line.to_string()), "{id}");
+        is("green", true, "Ready to ship.");
+        is("draft", false, "Tests pass. Its code is still a draft.");
+        is("red", false, "Waiting on tests. Some are failing.");
+        is("running", false, "Waiting on tests.");
+        is("none", false, "Waiting on tests.");
+        is("asks", true, "It has a question for you.");
+        assert!(s.errors.is_empty(), "{:?}", s.errors);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /** A loose worktree goes in the quest its links point at; a word of its branch only chooses between several. */
+    #[test]
+    #[ignore]
+    fn quest_log_script_places_loose_worktrees_by_their_links() {
+        let wt = |id: &str, branch: &str, root: Value| json!({ "id": id, "path": format!("/wt/{id}"), "branch": branch, "repo": "site", "root": root });
+        let ctx = json!({
+            "now": 1797318000.0,
+            "settings": { "quest_journal": { "theme": {}, "branch_prefix": "me/", "known": [
+                { "quest": "F-1", "repo": "site", "words": ["shop"] }, { "quest": "Engine", "repo": "site", "words": ["engine"] } ] } },
+            "state": {},
+            "chats": [{ "id": "c", "name": "Pay", "dir": "/wt/by-chat", "status": "running", "scope": "leg:L-1" }],
+            "worktrees": [
+                wt("l1", "me/cart", json!("r1")), wt("e1", "me/engine", json!("r1")), wt("e2", "me/fonts", json!("r2")),
+                wt("by-root", "me/shop-fonts", json!("r2")), wt("by-chat", "me/pay", json!("")),
+                wt("tie", "me/engine-cart", json!("r1")), wt("no-word", "me/cart-two", json!("r1")),
+                wt("word-only", "me/shop-hours", json!("")), wt("older", "me/shop-old", Value::Null) ],
+            "sections": [{ "id": "S", "name": "Engine", "items": [
+                { "id": "e1", "path": "/wt/e1", "branch": "me/engine", "repo": "site" }, { "id": "e2", "path": "/wt/e2", "branch": "me/fonts", "repo": "site" } ] }],
+            "factory": { "features": [{ "id": "F-1", "name": "Shop" }], "needs": [],
+                "legs": [{ "id": "L-1", "feature_id": "F-1", "title": "Cart", "phase": "building", "phase_since": 1.0, "worktree_path": "/wt/l1", "branch": "me/cart", "repo": "site" }] },
+        });
+        let ctx = Ctx::text(&ctx.to_string());
+        let (mut s, dir) = load_bundled("quest_log.rs", include_str!("../../../packages/abox-classic/scripts/quest_log.rs"), &ctx);
+        let out = s.deliver(json!({"type": "event", "name": "start"}), ctx);
+        let log = out.iter().rev().find(|m| m["type"] == "data" && m["name"] == "questlog").expect("publishes")["value"].clone();
+        let quests: Vec<&Value> = ["mains", "sides"].iter().flat_map(|k| log[*k].as_array().into_iter().flatten()).collect();
+        let at = |path: &str| quests.iter().find(|q| q["objectives"].as_array().into_iter().flatten().any(|o| o["path"] == path)).and_then(|q| q["id"].as_str()).unwrap_or("").to_string();
+        assert_eq!((at("/wt/by-root"), at("/wt/by-chat"), at("/wt/tie")), ("section:S".into(), "F-1".into(), "section:S".into()), "{log}");
+        assert_eq!((at("/wt/no-word"), at("/wt/word-only"), at("/wt/older")), (String::new(), String::new(), "F-1".into()));
         assert!(s.errors.is_empty(), "{:?}", s.errors);
         let _ = std::fs::remove_dir_all(dir);
     }

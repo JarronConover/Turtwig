@@ -36,7 +36,6 @@ thread_local! {
 
 const ACTIVE: [&str; 11] = ["queued", "claimed", "planning", "plan_ready", "applying", "adapting", "verifying", "adopting", "undoing", "drafting", "publishing"];
 const QUIET_TICKS: u32 = 12; // a minute of refreshes
-const STORE_PROD: &str = "https://abox.redo.builders";
 const DEVICE_TITLE: &str = "Connect to the store";
 
 fn env(name: &str) -> String {
@@ -150,6 +149,11 @@ fn listing_links(r: &Value) -> Vec<String> {
 fn store_url() -> Option<String> {
     let settings = ST.with(|s| s.borrow().settings.clone());
     ab::read(&format!("{settings}/store.json")).and_then(|t| ab::serde_json::from_str::<Value>(&t).ok())?["url"].as_str().map(str::to_string)
+}
+
+/** The store to connect to when none is connected: settings `store.url`. */
+fn default_store() -> Option<String> {
+    ab::context()["settings"]["store"]["url"].as_str().filter(|u| !u.is_empty()).map(str::to_string)
 }
 
 /** Shown while the order is in your box (`.data.store_orders.undoable`); undo itself refuses one a later order built on. */
@@ -515,7 +519,7 @@ fn init() {
         connect(if a["yes"] == true { "--yes" } else { "" }, json!({}), Some(url));
     });
     ab::action("store.connect", |_, _| {
-        let store = store_url().unwrap_or_else(|| STORE_PROD.into());
+        let store = store_url().or_else(default_store).unwrap_or_default();
         ab::run(json!({
             "do": "form", "title": "Connect to store", "button": "Connect",
             "fields": [{ "label": "Code from the store page (empty: get a code here)" }, { "label": "Store", "value": store }],
@@ -530,7 +534,11 @@ fn init() {
     ab::action("store.connect_code", |a, _| {
         let code = a["code"].as_str().unwrap_or("").trim().to_string();
         let store = a["store"].as_str().unwrap_or("").trim().to_string();
-        let mut env = json!({ "ABOX_STORE": if store.is_empty() { STORE_PROD.to_string() } else { store } });
+        let Some(store) = Some(store).filter(|s| !s.is_empty()).or_else(default_store) else {
+            ab::run(json!({ "do": "notify", "text": "Which store? Type its address, or set store.url in settings." }));
+            return;
+        };
+        let mut env = json!({ "ABOX_STORE": store });
         if !code.is_empty() {
             env["ABOX_CODE"] = json!(code); // else the box shows a code to confirm in the store
         }

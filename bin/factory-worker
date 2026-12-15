@@ -23,6 +23,7 @@ from pathlib import Path
 
 BIN_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BIN_DIR))
+import abxcfg  # noqa: E402
 import macstate  # noqa: E402
 
 WORKER_TIMEOUT_SECS = 6 * 60 * 60
@@ -30,8 +31,8 @@ CLAIM_TTL_SECS = 7200
 CLAIM_RENEW_SECS = 600
 FACTORY_BIN = BIN_DIR / "factory"
 ORCH_BIN = BIN_DIR / "factory-orch"
-PAUSE_FILE = Path.home() / ".local/state/redo/factory-paused"
-LOG_DIR = Path.home() / ".local/state/redo/factory-workers"
+PAUSE_FILE = abxcfg.factory_dir() / "factory-paused"
+LOG_DIR = abxcfg.factory_dir() / "factory-workers"
 
 
 def factory_cmd(*args):
@@ -62,7 +63,7 @@ def launch_block(feature):
     """Why this quest can't start a worker now, or None. Two workers on one leg are stopped by the claim in `_run`."""
     try:
         if feature in PAUSE_FILE.read_text().split():
-            return "The person paused this quest. Don't launch or retry; end your pass."
+            return f"{abxcfg.user()} paused this quest. Don't launch or retry; end your pass."
     except OSError:
         pass
     return None
@@ -124,7 +125,8 @@ def renew_claim(stop, leg, owner, kind):
 def release_dead_claim(leg, conflict):
     """Frees `leg` when the worker that holds it was on this host and is gone, as after a restart. True when freed."""
     m = re.search(r"claimed by (pid:(\d+)@([^\s\"]+))", conflict or "")
-    if not m or m.group(3) != host_tag():
+    # A claim carries AGENT_HOST or the hostname, depending on the shell that launched the worker. Both are this host.
+    if not m or m.group(3) not in (host_tag(), socket.gethostname().split(".")[0]):
         return False
     try:
         cmdline = Path(f"/proc/{m.group(2)}/cmdline").read_bytes()

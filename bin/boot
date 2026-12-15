@@ -122,6 +122,14 @@ while IFS=$'\t' read -r key value; do
   [ -n "$key" ] && git config --global "$key" "$value"
 done < <(b '.git_config // {} | to_entries[] | [.key, (.value | tostring)] | @tsv')
 
+# Every cargo build on the box shares one limit on compilers (bin/rustc-slot). A copy, so that builds still work
+# while this checkout changes.
+if [ "$AGENT_HOST" = box ] && [ -d "$HOME/.cargo/bin" ]; then
+  install -m 755 "$AGENT_BOX_DIR/bin/rustc-slot" "$HOME/.cargo/bin/rustc-slot"
+  grep -qs rustc-wrapper "$HOME/.cargo/config.toml" ||
+    printf '[build]\nrustc-wrapper = "%s"\n' "$HOME/.cargo/bin/rustc-slot" >> "$HOME/.cargo/config.toml"
+fi
+
 # Lines ~/.bazelrc must hold.
 while IFS= read -r line; do
   [ -n "$line" ] && { grep -qxF "$line" "$HOME/.bazelrc" 2> /dev/null || printf '%s\n' "$line" >> "$HOME/.bazelrc"; }

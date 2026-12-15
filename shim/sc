@@ -400,7 +400,7 @@ def worktree_create(args):
     if repo not in REPOS:
         repo = abxcfg.repo_for_folder(repo)
     if repo not in REPOS:
-        die(f"unknown project {repo!r} (projects here: {', '.join(REPOS)})")
+        die(f"unknown project {repo!r} (projects here: {', '.join(REPOS)})" if REPOS else "no project yet: add its folder in a.box first")
     if "--prompt" in args or "--stdin" in args or "--from-file" in args:
         die("sc worktree create --prompt isn't supported on the agent box; use `chat new --branch`")
     name = flag(args, "--worktree-name") or abxcfg.subst(abxcfg.option("worktree_name", "sc-{hex6}"),
@@ -424,7 +424,7 @@ def worktree_create(args):
     else:
         path.parent.mkdir(parents=True, exist_ok=True)
         cmd = ["worktree", "add", str(path)]
-        cmd += [branch] if exists or on_origin else ["--no-track", "-b", branch, f"origin/{base}"]
+        cmd += [branch] if exists or on_origin else ["--no-track", "-b", branch, abxcfg.start_point(checkout, base)]
         git(*cmd, cwd=checkout, check=True)
         for f in abxcfg.repos()[repo].get("copy_files") or []:
             src, dst = Path(checkout) / f, path / f

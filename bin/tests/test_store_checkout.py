@@ -1,4 +1,5 @@
 import http.server
+import contextlib
 import copy
 import importlib.machinery
 import importlib.util
@@ -2825,6 +2826,39 @@ class CheckElsewhereTests(BoxCase):
 
 
 class ConnectTests(BoxCase):
+    def test_the_store_it_connects_to(self):
+        """`--store`, then the connected one, then `store.url`: the person's own, else the one that ships."""
+        asked, settings = [], self.box.settings / "settings.jsonc"
+
+        def call(origin, op, body, **_):
+            asked.append(origin)
+            raise sc.Refused("Could not reach the store at x (refused)")
+
+        def connect(store=None):
+            with mock.patch.object(sc, "connect_call", call), mock.patch.dict(os.environ), contextlib.redirect_stdout(io.StringIO()) as out:
+                os.environ.pop("ABOX_STORE", None)
+                self.assertEqual(sc.cmd_connect(self.box, mock.Mock(link=None, code=None, store=store)), 1)
+            return json.loads(out.getvalue())["error"]
+        was = settings.read_text() if settings.exists() else None
+        try:
+            (self.box.settings / "store.json").unlink(missing_ok=True)
+            settings.write_text("{}")
+            self.assertIn("Could not reach the store", connect())
+            settings.write_text('{"store": {"url": "https://mine.example.com"}}')
+            connect()
+            connect("https://typed.example.com")
+            (self.box.settings / "store.json").write_text('{"url": "https://connected.example.com"}')
+            connect()
+            import abxcfg
+            self.assertEqual(asked, [abxcfg.app_defaults()["store"]["url"], "https://mine.example.com", "https://typed.example.com", "https://connected.example.com"])
+            (self.box.settings / "store.json").unlink()
+            settings.write_text('{"store": {"url": ""}}')
+            self.assertEqual(connect(), "Set store.url to your store's address")
+            self.assertEqual(len(asked), 4)
+        finally:
+            (self.box.settings / "store.json").unlink(missing_ok=True)
+            settings.write_text(was) if was is not None else settings.unlink()
+
     def test_connect_keeps_the_runner_token_and_says_hello(self):
         self.store.answers["hello"] = {"runner": {"id": "r1", "name": "My Mac", "type": "abox_local"}, "pollSeconds": 30}
         sc.finish_connect(self.box, self.store.url, {"token": "abx_new", "runnerToken": "abr_new",

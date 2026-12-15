@@ -2769,8 +2769,23 @@ impl Workspace {
         crate::behavior::host_name(&self.settings.raw, "default_host", "box")
     }
 
+    /** The repo a new chat, worktree or Main Session goes in when nothing says which: `worktree.default_repo`, else
+    `daemon.default_repo`, else the first project. None: there is no project yet. */
+    pub(crate) fn default_repo(&self) -> Option<String> {
+        let named = |k: &str| self.settings.get(k).and_then(Value::as_str).filter(|r| !r.is_empty()).map(str::to_string);
+        named("worktree.default_repo")
+            .or_else(|| named("daemon.default_repo"))
+            .or_else(|| self.settings.get("daemon.repos").and_then(Value::as_object).and_then(|r| r.keys().next().cloned()))
+            .or_else(|| self.model.projects.first().map(|p| p.repo.clone()))
+    }
+
     pub(crate) fn is_local_host(&self, host: &str) -> bool {
         host == self.local_host() || self.conns.get(host).is_some_and(|c| c.spec.ssh_host.is_empty())
+    }
+
+    /** What a machine is called (`hosts.<name>.label`), else its name. */
+    pub(crate) fn host_label(&self, host: &str) -> String {
+        self.settings.get(&format!("hosts.{host}.label")).and_then(Value::as_str).unwrap_or(host).to_string()
     }
 
     /** The ssh host a machine is reached at ("" for this one). */
@@ -3381,6 +3396,7 @@ impl Workspace {
                 "host_errors": host_errors,
                 "local_host": self.local_host(),
                 "default_host": self.default_host(),
+                "default_repo": self.default_repo(),
                 "update_ready": self.update_ready,
                 "script_actions": self.scripts.as_ref().map(|s| s.actions.clone()).unwrap_or_default(),
                 "palette": self.palette_view.as_ref().map(|p| self.palette_json(p)),
@@ -3634,7 +3650,7 @@ impl Workspace {
             "uncommitted": w.uncommitted, "unpushed": w.unpushed, "behind": w.behind, "mr": w.mr,
             "age": w.age, "age_text": age_text(w.age, &self.age_format()), "status": status, "section": section,
             "selected": self.selected.as_deref() == Some(&w.path),
-            "host": w.host, "offline": offline, "moving": moving,
+            "host": w.host, "offline": offline, "moving": moving, "root": w.root,
         })
     }
 
@@ -7400,7 +7416,7 @@ pub(crate) fn image_element(src: &str, fit: &str) -> Img {
 }
 
 /** `app.path` when unset. */
-const DEFAULT_PATH: &[&str] = &["~/.local/bin", "~/.cargo/bin", "~/.super.engineering/bin", "~/dev/redo-monorepo-worktrees/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+const DEFAULT_PATH: &[&str] = &["~/.local/bin", "~/.cargo/bin", "~/.super.engineering/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"];
 
 /** Whether this box has a store that can send it orders (`bin/store-checkout connect` writes store.json). */
 fn connected_to_store() -> bool {
