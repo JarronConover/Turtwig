@@ -20,6 +20,9 @@ import time
 from pathlib import Path
 
 BIN_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(BIN_DIR))
+import macstate  # noqa: E402
+
 FACTORY_BIN = BIN_DIR / "factory"
 ORCH_BIN = BIN_DIR / "factory-orch"
 LOG_DIR = Path.home() / ".local/state/redo/factory-workers"
@@ -27,6 +30,22 @@ LOG_DIR = Path.home() / ".local/state/redo/factory-workers"
 
 def factory_cmd(*args):
     return subprocess.run([str(FACTORY_BIN), *args], capture_output=True, text=True, timeout=30)
+
+
+def failed_on_offline_mac(spec):
+    """The Mac is offline and the run failed on it: a bridge timeout in its log, or it ran in a Mac path."""
+    if not macstate.offline():
+        return False
+    if (spec.get("cwd") or "").startswith(("/Users/", "/private/")):
+        return True
+    try:
+        with open(spec["log_path"], "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 65536))
+            tail = f.read().decode("utf-8", "replace")
+    except (OSError, KeyError):
+        return False
+    return bool(macstate.BRIDGE_DOWN_RE.search(tail))
 
 
 def host_tag():
@@ -136,7 +155,11 @@ def cmd_run(args):
                 proc = subprocess.run(argv, cwd=cwd)
                 exit_code = proc.returncode
 
-        if exit_code != 0:
+        if exit_code != 0 and failed_on_offline_mac(spec):
+            # The Mac is unreachable and this run needed it: it waits for the Mac, not a failure or a retry.
+            factory_cmd("upsert-leg", leg, feature, title, "--phase", phase,
+                        "--detail", f"{macstate.WAITING} ({kind} needs it)")
+        elif exit_code != 0:
             factory_cmd(
                 "upsert-leg", leg, feature, title,
                 "--phase", "drift",

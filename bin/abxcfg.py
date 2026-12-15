@@ -82,6 +82,9 @@ BOX_BOOT = {
         # The Quest Rail's deterministic sync: restarted on exit (bin/keepalive) and recreated by `chat supervise`.
         {"name": "agent-box-factory", "restart": True,
          "cmd": "{agent_box_dir}/bin/factory-ingest --loop --webhook-port 8795 2>&1 | tee -a {agent_home}/log/factory-ingest.log"},
+        # Mac reachability (bin/macstate.py): Mac-hosted work waits while the laptop is closed, resumes when it's back.
+        {"name": "agent-box-mac-watch", "restart": True,
+         "cmd": "{agent_box_dir}/bin/mac-watch --loop 2>&1 | tee -a {agent_home}/log/mac-watch.log"},
     ],
 }
 
@@ -141,6 +144,7 @@ LOGS = {
     "supervisor": "~/.agent-box/log/supervisor.log", "boxd-build": "~/.agent-box/log/boxd-build.log",
     "dashboard": "~/.agent-box/log/dashboard.log", "ttyd": "~/.agent-box/log/ttyd.log",
     "phone": "~/.agent-box/log/phone.log", "ts": "~/.agent-box/log/ts.log",
+    "mac-watch": "~/.agent-box/log/mac-watch.log",
 }
 
 ENV_PUSH = {

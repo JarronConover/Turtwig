@@ -27,6 +27,9 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 BIN_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(BIN_DIR))
+import macstate  # noqa: E402
+
 FACTORY_BIN = BIN_DIR / "factory"
 CHAT_BIN = BIN_DIR / "chat"
 SHIP_PY = Path.home() / ".claude/skills/ship-feature/ship.py"
@@ -117,6 +120,9 @@ def leg_claim_alive(leg_rec):
     if owner.startswith("pid:") and owner_is_local(owner):
         pid_str = owner.split(":", 1)[1].split("@", 1)[0]
         return pid_alive(pid_str)
+    # A Mac worker's claim can't age out while the Mac is unreachable: it's paused, not dead.
+    if macstate.claim_is_remote(owner) and macstate.offline():
+        return True
     claim_at = leg_rec.get("claim_at") or 0
     return (time.time() - float(claim_at)) < 4 * 3600
 
@@ -392,6 +398,7 @@ def sync_feature(fid, fmeta, existing_legs=None, open_needs=None):
 
     existing_legs = existing_legs or {}
     open_needs = open_needs or []
+    mac_offline = macstate.offline()
     synced_legs = []
     for leg_id in all_leg_ids:
         p = plan.get(leg_id) or {}
@@ -453,6 +460,16 @@ def sync_feature(fid, fmeta, existing_legs=None, open_needs=None):
             phase = cur_leg["phase"]
             effective_detail = cur_leg.get("detail") or f"worker active ({cur_leg.get('claim_kind') or 'running'})"
 
+        # Mac offline: a leg whose next step needs it keeps its phase and says it's waiting; never parked or raised.
+        mac_waiting = False
+        if mac_offline and isinstance(cur_leg, dict) and not (
+                worker_active and not macstate.claim_is_remote(cur_leg.get("claim_owner"))):
+            if macstate.leg_needs_mac(cur_leg) or macstate.leg_needs_mac({**cur_leg, "detail": effective_detail}):
+                mac_waiting = True
+                phase = cur_leg.get("phase") or phase
+                cur_detail = cur_leg.get("detail") or ""
+                effective_detail = cur_detail if cur_detail.startswith(macstate.WAITING) else macstate.WAITING
+
         meta = {
             "lgtm_url": lgtm_url(mr_url),
             "linear_url": linear_ticket_url(leg_id, srow.get("url")),
@@ -494,7 +511,9 @@ def sync_feature(fid, fmeta, existing_legs=None, open_needs=None):
         # Keep factory_needs in sync for un-claimed needs_you legs so the Quest Rail shows them (never posted into chats).
         auto_need_id = f"ingest-{leg_id}"
         leg_open_needs = [n for n in open_needs if n.get("leg_id") == leg_id]
-        if phase == "needs_you" and not worker_active:
+        if mac_waiting:
+            pass
+        elif phase == "needs_you" and not worker_active:
             if not leg_open_needs:
                 problem_notes = [n for n in notes if not n.startswith("After Merge:")]
                 problem = "; ".join(problem_notes[:3]) or stage_str or "Leg is blocked and needs your call."

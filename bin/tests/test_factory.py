@@ -91,6 +91,42 @@ class FactoryIngestTests(unittest.TestCase):
             self.assertEqual(by_leg["L-3"], "queued", "queued snapshot legs beyond plan must be synced")
             self.assertFalse(any(c[0] == "need-post" for c in calls), "active worker leg must not auto-post a need")
 
+    def test_sync_feature_mac_offline_waits_instead_of_parking(self):
+        with tempfile.TemporaryDirectory() as td:
+            ledger = Path(td)
+            (ledger / "F-7.feature.json").write_text(json.dumps({"name": "Mac", "engine": "v2"}))
+            (ledger / "F-7.snapshot.json").write_text(json.dumps({"parent": "F-7", "issues": [
+                {"id": "L-MAC", "title": "Mac leg", "status": "Todo"},
+                {"id": "L-BOX", "title": "Box leg", "status": "Todo"},
+            ]}))
+            status_rows = {
+                "L-MAC": {"leg": "L-MAC", "stage": "blocked (verify): host_exec to 'mac' timed out", "status": "Todo"},
+                "L-BOX": {"leg": "L-BOX", "stage": "parked: fix cap (3 sends)", "status": "Todo"},
+            }
+            labels_out = json.dumps([{"plan": [], "watch": {}}])
+            existing_legs = {
+                "L-MAC": {"id": "L-MAC", "phase": "verifying", "detail": "Mac snapshot run",
+                          "claim_owner": "pid:77@tj-MacBook-Pro", "claim_kind": "verify", "claim_at": time.time() - 5 * 3600},
+                "L-BOX": {"id": "L-BOX", "phase": "verifying", "detail": "cursor verifying"},
+            }
+            calls = []
+            with mock.patch.object(self.mod, "LEDGER_DIR", ledger), \
+                 mock.patch.object(self.mod, "SHIP_PY", ledger / "F-7.feature.json"), \
+                 mock.patch.object(self.mod, "load_status_rows", return_value=(status_rows, None)), \
+                 mock.patch.object(self.mod, "local_host_tag", return_value="box"), \
+                 mock.patch.object(self.mod.macstate, "local_host_tag", return_value="box"), \
+                 mock.patch.object(self.mod.macstate, "offline", return_value=True), \
+                 mock.patch.object(self.mod, "find_leg_worktree", return_value=None), \
+                 mock.patch.object(self.mod.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=labels_out, stderr="")), \
+                 mock.patch.object(self.mod, "factory_cmd", side_effect=lambda *a: calls.append(a)):
+                self.assertTrue(self.mod.leg_claim_alive(existing_legs["L-MAC"]), "an old Mac claim is paused, not dead")
+                legs = dict(self.mod.sync_feature("F-7", {}, existing_legs=existing_legs, open_needs=[]))
+            self.assertEqual(legs["L-MAC"], "verifying", "the Mac leg keeps its phase while the Mac is away")
+            mac_up = next(c for c in calls if c[0] == "upsert-leg" and c[1] == "L-MAC")
+            self.assertEqual(mac_up[mac_up.index("--detail") + 1], "Waiting for the Mac")
+            self.assertEqual(legs["L-BOX"], "needs_you", "box legs still park as before")
+            self.assertEqual([c[2] for c in calls if c[0] == "need-post"], ["L-BOX"], "no need is raised for the Mac leg")
+
     def test_heal_dead_claims_releases_and_marks_drift(self):
         snap = {
             "legs": [

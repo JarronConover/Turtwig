@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""mac-watch: the box's Mac reachability service (boot service agent-box-mac-watch, under bin/keepalive).
+
+Every minute it runs one cheap `true` on the Mac through the a.box bridge and records the result in
+boxd.db (bin/macstate.py). Two failures in a row mark the Mac offline; one success marks it online.
+
+While offline: every leg whose next step needs the Mac (Mac claim or worktree, or a detail naming the
+Mac) and has no live box worker gets detail "Waiting for the Mac", phase unchanged. factory-ingest,
+factory-worker and the watchdogs read the same state, so nothing Mac-hosted is marked dead or retried.
+
+On return: details this service set are restored at once for legs whose worker is alive again, and a
+detached runner wakes each feature that had a Mac-dependent leg, one at a time with a stagger, so the
+orchestrators resume those steps without hammering the Mac.
+
+Usage:
+  mac-watch --loop [--interval 60]
+  mac-watch --once
+  mac-watch status
+  mac-watch simulate offline|online|clear     (writes the probe override file)
+  mac-watch _resume FEATURE...                (the detached wake runner)
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+BIN_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(BIN_DIR))
+import macstate  # noqa: E402
+
+FACTORY_BIN = BIN_DIR / "factory"
+ORCH_BIN = BIN_DIR / "factory-orch"
+STATE_FILE = Path(os.environ.get("MAC_WATCH_STATE") or Path.home() / ".local/state/agent-box/mac-watch.json")
+RESUME_LOG = STATE_FILE.with_name("mac-watch-resume.log")
+OFFLINE_AFTER = 2
+WAKE_REASON = ("Mac is back: resume steps that were waiting for it. Run Mac builds one at a time, under "
+               "/opt/homebrew/bin/flock ~/.local/state/mac-build.lock on the Mac.")
+WAKE_STAGGER = float(os.environ.get("MAC_WATCH_WAKE_STAGGER") or 120)
+WAKE_TIMEOUT = 900
+RESTORE_AFTER = 1800
+
+
+def log(msg):
+    print(f"[{time.strftime('%H:%M:%S')}] mac-watch: {msg}", flush=True)
+
+
+def load_state():
+    try:
+        return json.loads(STATE_FILE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(st):
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(st, indent=2))
+    tmp.replace(STATE_FILE)
+
+
+def factory_cmd(*args):
+    try:
+        return subprocess.run([str(FACTORY_BIN), *args], capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        return None
+
+
+def snapshot():
+    r = factory_cmd("snapshot")
+    try:
+        return json.loads(r.stdout) if r and r.returncode == 0 else None
+    except ValueError:
+        return None
+
+
+def pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def local_worker_alive(leg):
+    owner = (leg.get("claim_owner") or "").strip()
+    if not owner.startswith("pid:") or macstate.claim_is_remote(owner):
+        return False
+    return pid_alive(owner.split(":", 1)[1].split("@", 1)[0])
+
+
+def worker_alive(leg):
+    """A worker is running again: a live local pid, or a fresh remote (Mac) claim once the Mac is back."""
+    owner = (leg.get("claim_owner") or "").strip()
+    if not owner:
+        return False
+    if macstate.claim_is_remote(owner):
+        return (time.time() - float(leg.get("claim_at") or 0)) < 4 * 3600
+    return local_worker_alive(leg)
+
+
+def set_detail(leg, detail):
+    factory_cmd("upsert-leg", leg["id"], leg["feature_id"], leg.get("title") or leg["id"],
+                "--phase", leg.get("phase") or "building", "--detail", detail)
+
+
+def mark_waiting(snap, st):
+    """Offline: mark every Mac-dependent leg without a live box worker "Waiting for the Mac" (phase kept)."""
+    waiting = st.setdefault("waiting", {})
+    feats = set(st.get("wake_features") or [])
+    for leg in snap.get("legs") or []:
+        if not macstate.leg_needs_mac(leg) or local_worker_alive(leg):
+            continue
+        feats.add(leg["feature_id"])
+        detail = leg.get("detail") or ""
+        if detail.startswith(macstate.WAITING):
+            continue
+        waiting[leg["id"]] = {"feature": leg["feature_id"], "prev_detail": detail, "at": time.time()}
+        set_detail(leg, macstate.WAITING)
+        log(f"{leg['feature_id']}/{leg['id']}: {macstate.WAITING} (phase {leg.get('phase')} kept; was {detail[:80]!r})")
+    st["wake_features"] = sorted(feats)
+
+
+def restore_details(snap, st, only_alive):
+    """Back online: put back details this service set. only_alive: just legs whose worker runs again
+    (the rest wait for their woken orchestrator)."""
+    waiting = st.get("waiting") or {}
+    legs = {l["id"]: l for l in snap.get("legs") or []}
+    for lid, rec in list(waiting.items()):
+        leg = legs.get(lid)
+        if not leg:
+            waiting.pop(lid, None)
+            continue
+        if not (leg.get("detail") or "").startswith(macstate.WAITING):
+            waiting.pop(lid, None)  # someone (the orchestrator, ingest, a worker) already updated it
+            continue
+        if only_alive and not worker_alive(leg):
+            continue
+        set_detail(leg, rec.get("prev_detail") or "Mac is back: resuming")
+        waiting.pop(lid, None)
+        log(f"{leg['feature_id']}/{lid}: Mac is back, detail restored")
+
+
+def active_features(snap):
+    return {f["id"] for f in snap.get("features") or []
+            if f.get("status") != "Shipped" and int(f.get("total_count") or 0) > 0}
+
+
+def start_resume(features):
+    """Detached runner: wakes survive a mac-watch restart; one runner at a time."""
+    pid_file = STATE_FILE.with_name("mac-watch-resume.pid")
+    try:
+        if pid_alive(int(pid_file.read_text().strip())):
+            log("a resume runner is already waking features; it covers this return")
+            return
+    except (OSError, ValueError):
+        pass
+    RESUME_LOG.parent.mkdir(parents=True, exist_ok=True)
+    with open(RESUME_LOG, "a") as lf:
+        p = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "_resume", *features],
+                             stdin=subprocess.DEVNULL, stdout=lf, stderr=lf, start_new_session=True)
+    pid_file.write_text(str(p.pid))
+    log(f"waking {len(features)} feature(s), {int(WAKE_STAGGER)}s apart: {', '.join(features)} (pid {p.pid}, log {RESUME_LOG})")
+
+
+def cmd_resume(features):
+    """Wake each feature in turn. Each wake runs in the background; the stagger keeps orchestrators from
+    all starting Mac work at once (Mac builds themselves serialize on the Mac's mac-build.lock)."""
+    dry = os.environ.get("MAC_WATCH_WAKE_DRY") == "1"
+    for i, fid in enumerate(features):
+        if i:
+            time.sleep(WAKE_STAGGER)
+        if macstate.read()["online"] is False:
+            log(f"Mac went offline again; not waking {', '.join(features[i:])}")
+            return 0
+        argv = ["timeout", str(WAKE_TIMEOUT), str(ORCH_BIN), "wake", fid, "--reason", WAKE_REASON]
+        if dry:
+            argv.append("--dry-run")
+        out = open(RESUME_LOG.with_name(f"mac-watch-wake-{fid}.log"), "a")
+        out.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} wake {fid}{' (dry run)' if dry else ''} ===\n")
+        out.flush()
+        subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
+        log(f"woke {fid}{' (dry run)' if dry else ''}")
+    return 0
+
+
+def tick(st):
+    ok, err = macstate.probe()
+    now = time.time()
+    cur = macstate.read()
+    if ok:
+        st["fails"] = 0
+        if cur["online"] is not True:
+            macstate.write(online=True, online_since=now, offline_since=None, probe_at=now, probe_fails=0, probe_error=None)
+            if cur["online"] is False:
+                gone = int(now - (cur["offline_since"] or now))
+                log(f"Mac is back after {gone // 60} min")
+                snap = snapshot() or {}
+                restore_details(snap, st, only_alive=True)
+                feats = set(st.get("wake_features") or [])
+                feats |= {l["feature_id"] for l in snap.get("legs") or []
+                          if (l.get("detail") or "").startswith(macstate.WAITING)}
+                feats &= active_features(snap)
+                st["wake_features"] = []
+                st["last_return_at"] = now
+                if feats:
+                    start_resume(sorted(feats))
+            else:
+                log("Mac is online")
+        else:
+            macstate.write(probe_at=now, probe_fails=0, probe_error=None)
+            if st.get("waiting"):
+                snap = snapshot()
+                if snap:
+                    # Woken orchestrators get RESTORE_AFTER to update their legs; then stale marks are put back.
+                    restore_details(snap, st, only_alive=now - float(st.get("last_return_at") or 0) < RESTORE_AFTER)
+        return
+    st["fails"] = int(st.get("fails") or 0) + 1
+    if st["fails"] == 1:
+        st["first_fail_at"] = now
+    macstate.write(probe_at=now, probe_fails=st["fails"], probe_error=err)
+    if st["fails"] < OFFLINE_AFTER:
+        log(f"Mac probe failed ({err}); offline after {OFFLINE_AFTER} in a row")
+        return
+    if cur["online"] is not False:
+        since = st.get("first_fail_at") or now
+        macstate.write(online=False, offline_since=since)
+        log(f"Mac is offline ({err}); Mac-dependent legs now wait for it")
+    snap = snapshot()
+    if snap:
+        mark_waiting(snap, st)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="mac-watch")
+    ap.add_argument("--loop", action="store_true")
+    ap.add_argument("--once", action="store_true")
+    ap.add_argument("--interval", type=float, default=60.0)
+    ap.add_argument("cmd", nargs="?")
+    ap.add_argument("args", nargs="*")
+    a = ap.parse_args()
+
+    if a.cmd == "_resume":
+        return cmd_resume(a.args)
+    if a.cmd == "status":
+        st = macstate.read()
+        print(json.dumps({**st, "summary": macstate.describe(st), "override": macstate.override(),
+                          "watch": load_state()}, indent=2))
+        return 0 if st["online"] is not False else 1
+    if a.cmd == "simulate":
+        what = (a.args or [""])[0]
+        macstate.OVERRIDE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        if what in ("offline", "online"):
+            macstate.OVERRIDE_FILE.write_text(what + "\n")
+        elif what == "clear":
+            macstate.OVERRIDE_FILE.unlink(missing_ok=True)
+        else:
+            ap.error("simulate offline|online|clear")
+        print(f"probe override: {macstate.override() or 'none (real probe)'}")
+        return 0
+    if a.cmd:
+        ap.error(f"unknown command {a.cmd}")
+
+    if a.once or not a.loop:
+        st = load_state()
+        tick(st)
+        save_state(st)
+        print(macstate.describe())
+        return 0
+
+    log(f"probing the Mac every {int(a.interval)}s ({macstate.describe()})")
+    while True:
+        st = load_state()
+        try:
+            tick(st)
+        except Exception as e:  # keep probing; keepalive restarts us only if the loop itself dies
+            log(f"tick failed: {e!r}")
+        save_state(st)
+        time.sleep(a.interval)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
