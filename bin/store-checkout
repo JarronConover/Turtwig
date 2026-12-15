@@ -3793,7 +3793,7 @@ def contributors(repo, base, tip, paths):
             p["role"] = "author"
         return True
 
-    for rec in out.split("\x1e")[1:]:
+    for rec in out.split("\x1e"):  # sh() strips, and str.strip() eats a leading \x1e too
         parts = rec.split("\x00", 4)
         if len(parts) < 5:
             continue
