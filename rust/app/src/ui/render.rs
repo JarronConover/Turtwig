@@ -56,7 +56,7 @@ pub const NODE_TYPES: &[(&str, &str)] = &[
     ("logo", "The app's logo (settings `logo`) at `props.size` (24). Any `logo` key in props overrides it for this node, e.g. `{\"tile\": null}` for bare art."),
     ("spacer", "Takes the remaining space (grow 1)."),
     ("divider", "A 1-point line. `props.axis`: x (default, horizontal) | y."),
-    ("markdown", "Rendered Markdown. `props.text`, `props.id` for a stable identity, `props.selectable` (default `chat.selectable`). Looks like settings `markdown` (same keys as `chat.markdown`, which it defaults to), with `props.markdown` over it."),
+    ("markdown", "Rendered Markdown. `props.text`, `props.id` for a stable identity, `props.selectable` (default `chat.selectable`). Looks like settings `markdown` (same keys as `chat.markdown`, which it defaults to), with `props.markdown` over it; `props.markdown.untrusted`: true for text other people wrote: HTML and pictures in it aren't drawn, so it can't load anything. With `on.link` a link runs that action with `.url` instead of opening."),
     ("select", "A dropdown: a button showing the chosen option that opens a menu of `props.options` ([values] or [{value, label}]) bound to `props.state` (or `props.value`), `props.placeholder` when nothing is chosen, `props.icon` (chevron-down). `on.change` gets `.value`. Look: `theme.select` and `style`. Agents: `ui.menu {id, item}` or `ui.click {id: \"ID:VALUE\"}`."),
     ("transcript", "The built-in chat transcript. `props.chat` (chat id; default the selected chat). Look: settings `chat`."),
     ("composer", "The built-in message box for a chat. `props.chat`, `props.placeholder` (a template, re-read whenever the context changes, so it can follow the chat's state; else `chat.placeholder`; Claude's suggested next prompt still shows over it while the chat is idle)."),
@@ -76,9 +76,17 @@ pub(crate) struct ListBuilt {
     region_rows: bool,
     path: String,
     ctx: Val,
+    /** The region (or "" the window) that drew it, and in which frame. */
+    owner: String,
+    frame: u64,
 }
 
 impl ListBuilt {
+    /** Whether the list is still on screen, given the regions that are: one the window draws itself is drawn every frame. */
+    pub(crate) fn on_screen(&self, placed: &std::collections::HashSet<String>, frame: u64) -> bool {
+        if self.owner.is_empty() { self.frame + 1 >= frame } else { placed.contains(&self.owner) }
+    }
+
     /** Whether a build now would give the same rows. The very same context always does (a region drawn again
     without being placed afresh keeps its own); another one is compared only within a generation, where all
     but a few small values are shared, so it costs a pointer each. */
@@ -867,7 +875,7 @@ impl Workspace {
                 el = el.on_click(cx.listener(move |ws, e: &ClickEvent, window, cx| {
                     if !has_double || e.click_count() < 2 {
                         let a = at_event(ws, &c, &late_click, e.modifiers());
-                        ws.run_action(&a, window, cx);
+                        ws.run_pressed(&a, window, cx);
                         cx.stop_propagation();
                     }
                 }));
@@ -890,10 +898,10 @@ impl Workspace {
             el = el.track_focus(h).on_key_down(cx.listener(move |ws, e: &KeyDownEvent, window, cx| {
                 let pressed = crate::pressed_key(&e.keystroke);
                 if let Some((_, a)) = keys.iter().find(|(k, _)| crate::key_matches(k, &pressed)) {
-                    ws.run_action(a, window, cx);
+                    ws.run_pressed(a, window, cx);
                     cx.stop_propagation();
                 } else if let (Some(c), "enter" | "space") = (&keyboard_click, pressed.as_str()) {
-                    ws.run_action(c, window, cx);
+                    ws.run_pressed(c, window, cx);
                     cx.stop_propagation();
                 } else if pressed == "tab" || pressed == "shift-tab" {
                     if pressed == "tab" { window.focus_next(cx) } else { window.focus_prev(cx) }
@@ -1056,10 +1064,12 @@ impl Workspace {
                 entry.1 = keys;
             }
             entry.2 = std::rc::Rc::new(rows);
-            self.lists_built.insert(id.to_string(), ListBuilt { generation, children: children.clone(), region_rows, path: path.to_string(), ctx: ctx.clone() });
+            self.lists_built.insert(id.to_string(), ListBuilt { generation, children: children.clone(), region_rows, path: path.to_string(), ctx: ctx.clone(), owner: super::region::owner(), frame: self.render_generation });
             self.perf.borrow_mut().list_built(id, t.elapsed());
         } else {
             self.perf.borrow_mut().list_reused(id);
+            let frame = self.render_generation;
+            self.lists_built.get_mut(id).into_iter().for_each(|b| b.frame = frame);
         }
         if self.refresh_now || self.list_generations.insert(id.to_string(), generation) != Some(generation) {
             state.remeasure_items(0..entry.2.len());
@@ -1663,7 +1673,7 @@ mod virtual_list_tests {
     }
 
     fn built(ctx: &Val) -> ListBuilt {
-        ListBuilt { generation: (1, 1), children: list(), region_rows: true, path: "p".into(), ctx: ctx.clone() }
+        ListBuilt { generation: (1, 1), children: list(), region_rows: true, path: "p".into(), ctx: ctx.clone(), owner: String::new(), frame: 1 }
     }
 
     fn keys(ctx: &Val) -> Vec<String> {
@@ -1742,7 +1752,7 @@ mod virtual_list_tests {
         let node = json!([{"for": ".data.items", "as": "it", "key": ".it.id", "type": "row", "on": {"click": {"do": "state.set", "key": "x", "value": "{{ .it.id }}"}},
             "children": (0..12).map(|n| json!({"type": "text", "props": {"text": format!("{{{{ .it.title }}}} {n}")}, "style": {"color": "@text", "padding": [2, 4]}})).collect::<Vec<_>>()}]);
         let exprs = Exprs::default();
-        let b = ListBuilt { generation: (1, 1), children: node.clone(), region_rows: true, path: "p".into(), ctx: ctx.clone() };
+        let b = ListBuilt { generation: (1, 1), children: node.clone(), region_rows: true, path: "p".into(), ctx: ctx.clone(), owner: String::new(), frame: 1 };
         let time = |what: &str, f: &dyn Fn() -> usize| {
             f();
             let mut ms: Vec<f64> = (0..200).map(|_| {

@@ -103,6 +103,7 @@ sys.path.insert(0, str(BIN))
 from jsonc import (  # noqa: E402
     _after_last_value, array_elements, indent_json, jsonc_load, jsonc_top_members, jsonc_top_spans, line_pad, member_span,
     merge_leaves, object_members, remove_span, top_insert, value_span)
+import store_screens  # noqa: E402  (what `screen` asks and answers)
 import store_core  # noqa: E402  (what the store does with a.box core itself)
 store_core.bind(globals())
 import store_templates  # noqa: E402
@@ -760,6 +761,7 @@ class Store:
         self.url = (url or cfg.get("url") or "").rstrip("/")
         self.token = cfg.get("token") or ""
         self.runner_token = cfg.get("runnerToken") or ""
+        self.settings = box.settings
 
     @property
     def ok(self):
@@ -772,7 +774,7 @@ class Store:
 
     def runner(self):
         """This box's own checkout runner (`abox_local`, store.json `runnerToken`), or None before the box has one."""
-        return Runner(self.url, self.runner_token) if self.url and self.runner_token else None
+        return Runner(self.url, self.runner_token, self.settings) if self.url and self.runner_token else None
 
     def api(self, op, body, timeout=20):
         if not self.url:
@@ -786,6 +788,8 @@ class Store:
             raise RuntimeError(f"store {op} {body.get('action', '')}: HTTP {e.code} {e.read().decode()[:300]}") from e
 
     def action(self, action, **fields):
+        if action in ("next_order", "next_apply", "undo_requested"):
+            fields["pressed"] = store_screens.pressed(self.settings)
         return self.api("cart_and_checkout", {"action": action, **fields})
 
     def upload(self, path, caption):
@@ -836,8 +840,8 @@ def capabilities(repo=None):
 class Runner:
     """The runner protocol (`POST <store>/api/runner/<op>`, runner token): claim, progress, upload, result."""
 
-    def __init__(self, url, token):
-        self.url, self.token = url.rstrip("/"), token
+    def __init__(self, url, token, settings=None):
+        self.url, self.token, self.settings = url.rstrip("/"), token, settings
 
     def api(self, op, body, timeout=30):
         req = urllib.request.Request(f"{self.url}/api/runner/{op}", data=json.dumps(body).encode(), method="POST",
@@ -853,7 +857,9 @@ class Runner:
                                   **({"host": host[:120]} if host else {})})
 
     def claim(self, install_checks=True):
-        return self.api("claim", {} if install_checks else {"installChecks": False})
+        # Work from a screen's button goes only to the box it was pressed on, which names the presses it saw.
+        pressed = {"pressed": store_screens.pressed(self.settings)} if self.settings else {}
+        return self.api("claim", {**pressed, **({} if install_checks else {"installChecks": False})})
 
     def progress(self, order_id, status, label=None):
         return self.api("progress", {"orderId": order_id, "status": status, **({"label": clean_text(label, 160)} if label else {})})
@@ -8813,6 +8819,7 @@ def cmd_listen(box, args):
                 except Exception as e:  # noqa: BLE001
                     log(f"report_box: {e}")
                 pending, pending_why, pending_at = True, {"event": "hello"}, t
+                store_screens.note_topics(box.runs, {"topics": [store_screens.EVERY]})
             elif name in ("order", "undo", "update", "apply"):
                 pending, pending_why, pending_at = True, {"event": name, "orderId": payload.get("orderId")}, t
                 log(f"event {name} {payload.get('orderId') or ''}")
@@ -8824,6 +8831,8 @@ def cmd_listen(box, args):
                 if gave:
                     log(f"install check {gave} gave way to the {name}")
                 save(lastEventAt=now())
+            elif name == "screen":  # something an open screen shows has changed
+                store_screens.note_topics(box.runs, payload)
             elif name == "revoked":
                 drop("revoked", lastError="Disconnected from store: this box's token was revoked")
                 log("token revoked")

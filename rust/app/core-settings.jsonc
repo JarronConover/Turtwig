@@ -139,7 +139,9 @@
         { "type": "DesignerPanel", "id": "designer", "if": ".state.designer_open", "region": true },
         { "type": "Confirm", "id": "confirm" }
       ]
-    }
+    },
+    // Drawn over the window whatever `main` is.
+    "over": { "type": "StoreView", "id": "store-view", "if": ".data.store_view.open" }
   },
 
   "components": {
@@ -182,7 +184,7 @@
         { "id": "strip-update", "if": ".app.update_ready", "type": "Pill", "style": { "margin": [0, 6, 0, 0] }, "props": { "icon": "rotate-cw", "text": "Restart to update", "do": "app.restart" } },
         { "type": "DesignerButton", "id": "designer-button" },
         { "type": "IconButton", "id": "palette-button", "props": { "icon": "command", "tooltip": "Commands  ⌘K", "do": "palette.open" } },
-        { "type": "IconButton", "id": "store-button", "props": { "icon": "store", "tooltip": "Templates from the store", "do": { "do": "store.browse" } } },
+        { "type": "IconButton", "id": "store-button", "props": { "icon": "store", "tooltip": "The store", "do": "store.open" } },
         { "type": "IconButton", "id": "settings-button", "props": { "icon": "settings", "tooltip": "Settings  ⌘,", "do": "settings.open" } }
       ]
     },
@@ -203,7 +205,7 @@
               "children": [
                 { "type": "logo", "props": { "size": 44 }, "style": { "margin": [0, 0, 8, 0] } },
                 { "type": "text", "props": { "text": "This box is empty" }, "style": { "font_size": 19, "font_weight": "semibold" } },
-                { "type": "text", "props": { "text": "It becomes whatever you put in it. Tell the designer what you want and watch it take shape, or start from a template in the store." }, "style": { "font_size": 13.5, "line_height": 1.55, "color": "@text_muted", "text_align": "center" } },
+                { "type": "text", "props": { "text": "It becomes whatever you put in it. Tell the designer what you want and watch it take shape, or start from something in the store." }, "style": { "font_size": 13.5, "line_height": 1.55, "color": "@text_muted", "text_align": "center" } },
                 {
                   "type": "row",
                   "style": { "gap": 10, "align": "center", "margin": [12, 0, 0, 0] },
@@ -219,8 +221,8 @@
                       "id": "home-store",
                       "type": "row",
                       "style": { "height": 32, "padding": [0, 15], "gap": 7, "align": "center", "radius": 16, "border": 1, "border_color": "@line", "background": "@pill", "font_size": 13, "cursor": "pointer", "hover": { "background": "@pill_hover" }, "active": { "opacity": 0.75 } },
-                      "on": { "click": { "do": "store.browse" } },
-                      "children": [{ "type": "icon", "props": { "name": "store", "size": 14 } }, { "type": "text", "props": { "text": "Add a template" } }]
+                      "on": { "click": "store.open" },
+                      "children": [{ "type": "icon", "props": { "name": "store", "size": 14 } }, { "type": "text", "props": { "text": "Open the store" } }]
                     }
                   ]
                 },
@@ -513,6 +515,132 @@
       ]
     },
 
+    "StoreView": {
+      "about": "What the connected store sends, over the whole window (scripts/store_screen.rs). `store.open` and `store.close` open and close it.",
+      "type": "column",
+      "occlude": true,
+      "style": { "position": "absolute", "left": 0, "top": 0, "right": 0, "bottom": 0, "background": "@window" },
+      "animate": { "from": { "opacity": 0 }, "duration": 120 },
+      "children": [
+        {
+          "id": "store-bar",
+          "type": "row",
+          "region": true,
+          "style": { "height": 44, "shrink": 0, "gap": 4, "align": "center", "padding": [0, 14, 0, 88] },
+          "children": [
+            { "if": ".data.store_view.back", "type": "IconButton", "id": "store-back", "props": { "icon": "arrow-left", "tooltip": "Back  esc", "do": "store.back" } },
+            { "id": "store-title", "type": "text", "props": { "text": "{{ .data.store_view.title // \"\" | if . == \"\" then \"Store\" else . end }}" }, "style": { "font_size": 13, "font_weight": "semibold", "truncate": true, "min_width": 0, "margin": [0, 6] } },
+            { "if": ".data.store_view.busy", "type": "spinner", "props": { "size": 13, "color": "@text_faint" } },
+            { "type": "spacer", "style": { "height": "full", "min_width": 12 }, "on": { "mouse_down": "window.move", "double_click": "window.zoom" } },
+            { "type": "IconButton", "id": "store-close", "props": { "icon": "x", "tooltip": "Close", "do": "store.close" } }
+          ]
+        },
+        {
+          "if": ".data.store_view.note",
+          "id": "store-note",
+          "type": "row",
+          "style": { "shrink": 0, "gap": 10, "align": "center", "padding": [8, 24], "background": "@pill", "border_top": 1, "border_bottom": 1, "border_color": "@line", "font_size": 12.5 },
+          "children": [
+            { "type": "icon", "props": { "name": "info", "size": 14, "color": "@text_muted" } },
+            { "type": "text", "props": { "text": "{{ .data.store_view.note }}" }, "style": { "grow": 1, "width": 0, "min_width": 0 } },
+            { "type": "Pill", "id": "store-note-retry", "props": { "text": "Try again", "do": "store.retry" } }
+          ]
+        },
+        {
+          "if": ".data.store_view.text",
+          "id": "store-says",
+          "type": "column",
+          "style": { "grow": 1, "align": "center", "justify": "center", "gap": 14, "padding": 32 },
+          "children": [
+            { "type": "icon", "props": { "name": "store", "size": 28, "color": "@text_faint" } },
+            { "type": "text", "props": { "text": "{{ .data.store_view.text }}" }, "style": { "font_size": 14, "line_height": 1.5, "max_width": 420, "text_align": "center", "color": "@text_muted" } },
+            { "if": ".data.store_view.why | IN(\"not_connected\", \"refused\")", "type": "Pill", "id": "store-connect", "props": { "text": "Connect", "do": "store.connect" } },
+            { "if": ".data.store_view.why == \"none\"", "type": "Pill", "id": "store-browser", "props": { "text": "Open in your browser", "do": "store.browse" } },
+            { "if": ".data.store_view.why | IN(\"not_connected\", \"refused\", \"none\", \"gone\") | not", "type": "Pill", "id": "store-retry", "props": { "text": "Try again", "do": "store.retry" } }
+          ]
+        },
+        {
+          "if": "(.data.store_view.text == null) and .data.store_view.list",
+          "type": "scroll",
+          "id": "{{ .data.store_view.list }}",
+          "props": { "virtual": true, "scrollbar": "scrolling", "overdraw": 500 },
+          "style": { "grow": 1, "min_height": 0, "width": "full" },
+          "children": [
+            { "type": "box", "style": { "height": 12 } },
+            {
+              // A row of the page; a grid is one row of cells for each line of it, as many as the window has room for.
+              "for": "([.app.window.width - 48, 1160] | min) as $w | [.data.store_screen[]? | if .cells then . as $g | ([1, ([(.cells | length), (($w + .gap) / (.min + .gap) | floor)] | min)] | max) as $n | (.cells | length) as $all | range(0; $all; $n) | {cells: $g.cells[.:. + $n], n: $n, gap: $g.gap, g: (if . + $n < $all then $g.gap else $g.g end)} else . end]",
+              "as": "row", "key": ".index",
+              "type": "column",
+              "style": { "width": "full", "align": "center", "padding": ["{{ 0 }}", 24, "{{ .row.g }}", 24] },
+              "children": [
+                {
+                  "type": "box",
+                  "style": { "width": "full", "max_width": 1160, "display": "{{ if .row.cells then \"grid\" else \"flex\" end }}", "grid_cols": "{{ .row.cells and .row.n or null }}", "gap": "{{ .row.gap // 0 }}" },
+                  "children": [{ "for": ".row.cells // [.row.n] | .[]", "as": "n", "type": "StoreNode" }]
+                }
+              ]
+            },
+            { "type": "box", "style": { "height": 32 } }
+          ]
+        }
+      ]
+    },
+
+    // One node of a page. Its props and styles were made by bin/store_screens.py from tables of its own; only its texts are
+    // the store's, and a text that comes from `.n` is shown as it is, never worked out as an expression.
+    "StoreNode": [
+      { "if": ".n.t == \"box\" and .n.a == null", "type": "box", "style": "{{ .n.s }}", "children": [{ "for": ".n.c[]", "as": "n", "type": "StoreNode" }] },
+      { "if": ".n.t == \"text\" and .n.a == null", "type": "text", "style": "{{ .n.s }}", "props": "{{ .n.p }}" },
+      {
+        "if": ".n.a != null and .n.t != \"button\"", "type": "box", "id": "{{ \"store-do-\" + .n.a }}", "style": "{{ .n.s }}",
+        "on": { "click": { "do": "store.screen.do", "act": "{{ .n.a }}" } },
+        "children": [{ "for": ".n.c[]?", "as": "n", "type": "StoreNode" }, { "if": ".n.t == \"text\"", "type": "text", "props": "{{ .n.p }}" }]
+      },
+      {
+        // Off until the store has answered it.
+        "if": ".n.t == \"button\"", "type": "box", "id": "{{ \"store-do-\" + (.n.a // \"none\") }}", "tooltip": "{{ .n.why // \"\" }}",
+        "style": "{{ .n.s + (if .n.a != null and .data.store_now.sending == .n.a then {opacity: 0.5} else {} end) }}",
+        "on": { "click": "{{ if .n.a then {do: \"store.screen.do\", act: .n.a} else null end }}" },
+        "children": [{ "for": ".n.c[]", "as": "n", "type": "StoreNode" }]
+      },
+      { "if": ".n.t == \"icon\"", "type": "icon", "style": "{{ .n.s }}", "props": "{{ .n.p }}" },
+      {
+        // The file is here once bin/store_screens.py has fetched and checked it; until then, or without one, its words.
+        "if": ".n.t == \"image\"", "type": "box", "style": "{{ .n.s }}",
+        "children": [
+          { "if": ".data.store_pics[.n.p.pic // \"\"]", "type": "image", "style": { "width": "full", "height": "full", "radius": 8, "overflow": "hidden" },
+            "props": { "src": "{{ .data.store_pics[.n.p.pic] }}", "fit": "{{ .n.p.fit }}" } },
+          { "if": ".data.store_pics[.n.p.pic // \"\"] == null", "type": "column", "style": { "align": "center", "gap": 8, "padding": 16, "max_width": "full" }, "children": [
+            { "type": "icon", "props": { "name": "image", "size": 18, "color": "@text_faint" } },
+            { "if": ".n.p.alt != \"\"", "type": "text", "props": { "text": "{{ .n.p.alt }}" }, "style": { "font_size": 12, "color": "@text_faint", "text_align": "center", "truncate": 2 } }
+          ] }
+        ]
+      },
+      { "if": ".n.t == \"markdown\"", "type": "markdown", "style": "{{ .n.s }}", "props": "{{ .n.p }}", "on": { "link": { "do": "store.screen.link", "url": "{{ .url }}" } } },
+      {
+        "if": ".n.t == \"input\"", "type": "input", "id": "{{ .n.id }}", "style": "{{ .n.s }}", "props": "{{ .n.p + {value: (.data.store_now.fields[.n.id] // \"\")} }}",
+        "on": {
+          "change": { "do": "store.screen.type", "id": "{{ .n.id }}", "text": "{{ .input }}" },
+          "submit": { "do": "store.screen.type", "id": "{{ .n.id }}", "text": "{{ .input }}", "enter": true }
+        }
+      },
+      {
+        "if": ".n.t == \"choice\"", "type": "row", "style": { "gap": 6, "align": "center", "wrap": true },
+        "children": [{
+          "for": ".n.p.options[]", "as": "o", "key": ".o.v", "type": "row", "id": "{{ .n.id }}",
+          "style": {
+            "height": 28, "padding": [0, 12], "align": "center", "radius": 14, "border": 1, "font_size": 12.5, "cursor": "pointer", "hover": { "background": "@pill_hover" },
+            "background": "{{ if .data.store_now.fields[.n.id] == .o.v then \"@selection\" else \"@pill\" end }}",
+            "border_color": "{{ if .data.store_now.fields[.n.id] == .o.v then \"@selection_border\" else \"@line\" end }}"
+          },
+          "on": { "click": { "do": "store.screen.type", "id": "{{ .n.id }}", "text": "{{ .o.v }}" } },
+          "children": [{ "type": "text", "props": { "text": "{{ .o.l }}" } }]
+        }]
+      },
+      { "if": ".n.t == \"progress\"", "type": "progress", "style": "{{ .n.s }}", "props": "{{ .n.p }}" }
+    ],
+
     "Confirm": {
       "about": "The dialog the `confirm` action opens (.app.confirm: title, text, confirm, cancel). Esc cancels.",
       "if": ".app.confirm",
@@ -615,7 +743,8 @@
     { "key": "cmd-,", "do": "settings.open" },
     { "key": "cmd-shift-d", "do": { "do": "state.toggle", "key": "designer_open" } },
     { "key": "cmd-q", "do": "app.quit" },
-    { "key": "escape", "if": ".app.confirm", "do": "confirm.cancel" }
+    { "key": "escape", "if": ".app.confirm", "do": "confirm.cancel" },
+    { "key": "escape", "if": ".data.store_view.open and (.app.confirm | not)", "do": "store.back" }
   ],
 
   "commands": [
@@ -624,6 +753,7 @@
     { "label": "Connect an agent…", "if": ".connected_agent.designer | not", "do": [{ "do": "state.set", "key": "designer_open", "value": true }, "agent.find"] },
     { "label": "Change the agent ({{ .connected_agent.designer.name }})…", "if": ".connected_agent.designer", "do": [{ "do": "state.set", "key": "designer_open", "value": true }, { "do": "state.set", "key": "agent_picker", "value": true }, "agent.find"] },
     { "label": "Disconnect the agent ({{ .connected_agent.designer.name }})", "if": ".connected_agent.designer", "do": { "do": "agent.disconnect", "slot": "{{ if .connected_agent.designer.slot_override then \"designer\" else null end }}" } },
+    { "label": "Open the store", "do": "store.open" },
     { "label": "Settings", "do": "settings.open" },
     { "label": "Settings reference", "do": "settings.docs" },
     { "label": "Reload settings", "do": "settings.reload" },

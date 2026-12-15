@@ -660,6 +660,15 @@ impl Workspace {
         });
         crate::ui::anim::keep(&placed);
         self.thumbs.keep(&placed);
+        // A list gone from the screen keeps where it was scrolled to, not its rows and the whole context they were built from.
+        let (frame, lists) = (self.render_generation, &mut self.virtual_lists);
+        self.lists_built.retain(|id, b| {
+            let on = b.on_screen(&placed, frame);
+            if let (false, Some(l)) = (on, lists.get_mut(id)) {
+                l.2 = Default::default();
+            }
+            on
+        });
         self.motion.borrow_mut().live_owners = placed.clone();
         self.drop_unplaced_fields(&placed);
         self.live_regions = placed;

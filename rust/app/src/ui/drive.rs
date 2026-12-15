@@ -305,7 +305,7 @@ pub(crate) fn dispatch(ws: &mut Workspace, name: &str, a: &Map<String, Value>, w
             // Once this action is done: the key's own handlers update the workspace too.
             match gpui::Keystroke::parse(&s("key").unwrap_or_default()) {
                 Ok(k) => window.defer(cx, move |window, cx| {
-                    window.dispatch_keystroke(k, cx);
+                    super::by_hand::made_up(|| window.dispatch_keystroke(k, cx));
                 }),
                 Err(e) => ws.exprs.note(format!("ui.keystroke: {e}")),
             }
@@ -322,7 +322,7 @@ pub(crate) fn dispatch(ws: &mut Workspace, name: &str, a: &Map<String, Value>, w
                         cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
                         let t = i as f32 / steps as f32;
                         let at = point(position.x + (to.x - position.x) * t, position.y + (to.y - position.y) * t);
-                        let _ = cx.update(|window, cx| window.dispatch_event(gpui::PlatformInput::FileDrop(gpui::FileDropEvent::Pending { position: at }), cx));
+                        let _ = cx.update(|window, cx| super::by_hand::made_up(|| window.dispatch_event(gpui::PlatformInput::FileDrop(gpui::FileDropEvent::Pending { position: at }), cx)));
                     }
                 })
                 .detach();
@@ -340,7 +340,7 @@ pub(crate) fn dispatch(ws: &mut Workspace, name: &str, a: &Map<String, Value>, w
             };
             if let Some(e) = event {
                 window.defer(cx, move |window, cx| {
-                    window.dispatch_event(gpui::PlatformInput::FileDrop(e), cx);
+                    super::by_hand::made_up(|| window.dispatch_event(gpui::PlatformInput::FileDrop(e), cx));
                 });
             }
         }
@@ -352,20 +352,20 @@ pub(crate) fn dispatch(ws: &mut Workspace, name: &str, a: &Map<String, Value>, w
             let then = a.get("then_x").map(|_| point(px(n("then_x")), px(n("then_y"))));
             cx.spawn_in(window, async move |_, cx| {
                 let press = gpui::MouseDownEvent { button: MouseButton::Left, position: from, modifiers, click_count: 1, first_mouse: false };
-                let _ = cx.update(|window, cx| window.dispatch_event(gpui::PlatformInput::MouseDown(press), cx));
+                let _ = cx.update(|window, cx| super::by_hand::made_up(|| window.dispatch_event(gpui::PlatformInput::MouseDown(press), cx)));
                 for i in 1..=steps {
                     cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
                     let t = i as f32 / steps as f32;
                     let at = point(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
                     let moved = gpui::MouseMoveEvent { position: at, pressed_button: Some(MouseButton::Left), modifiers };
-                    let _ = cx.update(|window, cx| window.dispatch_event(gpui::PlatformInput::MouseMove(moved), cx));
+                    let _ = cx.update(|window, cx| super::by_hand::made_up(|| window.dispatch_event(gpui::PlatformInput::MouseMove(moved), cx)));
                 }
                 let up = gpui::MouseUpEvent { button: MouseButton::Left, position: to, modifiers, click_count: 1 };
-                let _ = cx.update(|window, cx| window.dispatch_event(gpui::PlatformInput::MouseUp(up), cx));
+                let _ = cx.update(|window, cx| super::by_hand::made_up(|| window.dispatch_event(gpui::PlatformInput::MouseUp(up), cx)));
                 if let Some(then) = then {
                     cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
                     let moved = gpui::MouseMoveEvent { position: then, pressed_button: None, modifiers };
-                    let _ = cx.update(|window, cx| window.dispatch_event(gpui::PlatformInput::MouseMove(moved), cx));
+                    let _ = cx.update(|window, cx| super::by_hand::made_up(|| window.dispatch_event(gpui::PlatformInput::MouseMove(moved), cx)));
                 }
             })
             .detach();
@@ -393,7 +393,7 @@ pub(crate) fn dispatch(ws: &mut Workspace, name: &str, a: &Map<String, Value>, w
                         }),
                         None => gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent { position, pressed_button: None, modifiers }),
                     };
-                    let _ = cx.update(|window, cx| window.dispatch_event(input, cx));
+                    let _ = cx.update(|window, cx| super::by_hand::made_up(|| window.dispatch_event(input, cx)));
                 }
             })
             .detach();

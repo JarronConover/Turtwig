@@ -381,6 +381,8 @@ pub struct Workspace {
     pub(crate) scroll_handles: HashMap<String, ScrollHandle>,
     pub(crate) drag: Option<Drag>,
     pub(crate) pending_actions: Vec<Value>,
+    /** What a real Enter in a field runs (see ui::by_hand), after `pending_actions`. */
+    pub(crate) pending_pressed: Vec<Value>,
     pub(crate) pending_select: Option<String>,
     /** A chat being switched to another agent (`chat.switch_model`): the chat that replaces it takes its tab. */
     pub(crate) pending_replace: Option<String>,
@@ -840,6 +842,7 @@ impl Workspace {
             scroll_handles: HashMap::new(),
             drag: None,
             pending_actions: vec![],
+            pending_pressed: vec![],
             pending_select: None,
             pending_replace: None,
             opened: HashSet::new(),
@@ -1172,6 +1175,9 @@ impl Workspace {
         if !custom(&scripts_map, "store_orders.rs") && self.settings.get("store.orders").and_then(Value::as_bool) != Some(false) {
             scripts_map.insert("store_orders.rs".into(), Value::String(include_str!("../../../scripts/store_orders.rs").into()));
         }
+        if !custom(&scripts_map, "store_screen.rs") && self.settings.get("store.orders").and_then(Value::as_bool) != Some(false) {
+            scripts_map.insert("store_screen.rs".into(), Value::String(include_str!("../../../scripts/store_screen.rs").into()));
+        }
         self.scripts = crate::script::Scripts::load(&scripts_map, self.script_options(), self.script_generation);
         if let Some(s) = self.scripts.as_mut() {
             held.into_iter().for_each(|m| s.hold(m));
@@ -1215,7 +1221,7 @@ impl Workspace {
         if std::mem::take(&mut self.window_dirty) {
             self.apply_window_settings(window, cx);
         }
-        let idle = |ws: &Self| ws.pending_script.is_empty() && ws.pending_events.is_empty() && ws.pending_actions.is_empty() && ws.pending_requests.is_empty();
+        let idle = |ws: &Self| ws.pending_script.is_empty() && ws.pending_events.is_empty() && ws.pending_actions.is_empty() && ws.pending_pressed.is_empty() && ws.pending_requests.is_empty();
         if idle(self) {
             return;
         }
@@ -1237,6 +1243,11 @@ impl Workspace {
             }
             for a in std::mem::take(&mut self.pending_actions) {
                 self.run_action(&a, window, cx);
+            }
+            for a in std::mem::take(&mut self.pending_pressed) {
+                crate::ui::by_hand::mark(true);
+                self.run_action(&a, window, cx);
+                crate::ui::by_hand::mark(false);
             }
         }
         // `abx state` reads inspect.json right after asking for it: written now, not on its schedule.
@@ -6678,6 +6689,7 @@ impl Render for Workspace {
         if size != self.window_size {
             self.window_size = size;
             self.ctx_rev += 1;
+            self.pending_events.push(("window.resized".into(), [("width".to_string(), json!(size.0)), ("height".to_string(), json!(size.1))].into_iter().collect()));
         }
         let texts: Vec<(String, String)> = self.composers.iter().map(|(k, c)| (k.clone(), c.read(cx).value().to_string())).collect();
         for (k, v) in texts {
@@ -6693,7 +6705,7 @@ impl Render for Workspace {
         let t = std::time::Instant::now();
         let body = self.render_view("main", &ctx, window, cx);
         // Panels drawn from settings views instead of the built-in ones, over everything.
-        let shown: Vec<&str> = [("palette", self.palette_view.is_some()), ("dialog", self.dialog.as_ref().is_some_and(|d| d.view)), ("settings", self.settings_sheet)]
+        let shown: Vec<&str> = [("over", true), ("palette", self.palette_view.is_some()), ("dialog", self.dialog.as_ref().is_some_and(|d| d.view)), ("settings", self.settings_sheet)]
             .into_iter()
             .filter(|(name, on)| *on && self.settings.views.contains_key(*name))
             .map(|(name, _)| name)
@@ -6742,17 +6754,22 @@ impl Render for Workspace {
             .bg(bg)
             .text_color(fg)
             .font_family(font)
-            .capture_key_down(|_, _, _| note_input())
+            .capture_key_down(|_, _, _| {
+                note_input();
+                crate::ui::by_hand::input();
+            })
             .capture_key_down(cx.listener(Self::handle_keys))
             .child(input_watch())
             .on_modifiers_changed(cx.listener(|ws, e: &ModifiersChangedEvent, window, cx| ws.set_mods(crate::ui::render::mods_of(e.modifiers), window, cx)))
             // A click's handlers can change what a built-in shows (a collapsed file, an expanded step)
             // without anything a region's fingerprint reads: the frame after one draws every region.
             .capture_any_mouse_down(cx.listener(|ws, _, window, _| {
+                crate::ui::by_hand::input();
                 ws.refresh_regions = true;
                 crate::ext::keyboard_taken(window);
             }))
             .capture_any_mouse_up(cx.listener(|ws, e: &MouseUpEvent, _, cx| {
+                crate::ui::by_hand::input();
                 ws.refresh_regions = true;
                 if e.button == MouseButton::Left {
                     ws.end_drag(cx);
