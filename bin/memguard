@@ -2,26 +2,53 @@
 """memguard: keeps this container under its memory limit by stopping what can be started again.
 
 Kubernetes OOM-kills the whole container (memory.oom.group), so one process crossing the limit restarts the box
-and every chat on it. Past MEMGUARD_PCT of the limit this stops one thing at a time, largest first, until the box
-is back under: test servers left running with no parent for MEMGUARD_LEFTOVER_SECS, then Bazel servers (the next
-build starts a fresh one), then newer parentless servers. Chats, a.box's own services, and anything still running
-under one of them are never touched; with nothing left to stop, it posts the biggest processes to the inbox.
+and every chat on it. Two rules, whatever the memory:
+
+- A test server that outlived what started it is stopped after a short grace: its parent is gone and nobody reads
+  its output any more, or the chat that started it is gone. (Seven forgotten copies of the store, each at 3.2 GB,
+  took the box down on 2026-12-15.) MEMGUARD_KEEP=1 in a server's environment exempts it; databases are exempt.
+- Every MEMGUARD_SAMPLE_SECS the memory log gets a line with what holds the memory.
+
+As memory fills, one thing at a time, least valuable first (STEPS): leftover servers and idle Bazel servers, then
+cargo builds and the chats' backup push, then test servers, browsers and test runs, then busy Bazel servers, and
+last, just before the limit, Redo's own test runs. Chats, a.box's services and Redo workers are never touched. What was stopped goes to the log, to the stopped command's
+own error output, and to its chat's inbox.
 """
-import os, signal, subprocess, sys, time
+import json, os, re, signal, subprocess, sys, time
 from collections import namedtuple
 from datetime import datetime, timezone
 from pathlib import Path
 
-CGROUP = Path("/sys/fs/cgroup")
+CGROUP = Path(os.environ.get("MEMGUARD_CGROUP", "/sys/fs/cgroup"))
 PROC = Path("/proc")
 LOG = Path.home() / ".agent-box" / "log" / "agent-box.log"
+MEMORY_LOG = Path.home() / ".agent-box" / "log" / "memory.log"
+SESSIONS = Path.home() / ".claude" / "sessions"
 INBOX = Path(__file__).resolve().parent / "inbox"
+BOOT_BUILD = str(Path.home() / "agent-box" / "rust")
 MIN_BYTES = 300 * 2**20  # stopping anything smaller wouldn't help
 KEEP_NAMES = {"claude", "agy", "codex", "tmux", "coder", "caddy", "tailscaled", "sshd"}
 KEEP_PATHS = (str(Path.home() / "agent-box") + "/", "/code-server")
+SERVER = re.compile(r"\.output/server/|\bserver/index\.mjs|/vite[@/]|\bvite\b|\bnext (dev|start)\b|-m http\.server"
+                    r"|--headless|\bvitest\b|\bjest\b|\bplaywright test\b")
+DATABASE = re.compile(r"(^|/)(postgres|mongod|redis-server|cockroach)\b")
+REDO_WORK = tuple(str(Path.home() / d) for d in ("project", "dev/redo", ".local/state/redo/replays"))
+BACKUP = re.compile(r"\bgit(-core/git)? pack-objects\b")
 
-Proc = namedtuple("Proc", "pid ppid rss age argv0 cmd")
-Target = namedtuple("Target", "kind name rss pids")
+# What each kind is called, and the share of the limit from which it may be stopped.
+LEFTOVER, IDLE_BAZEL, BUILD, PUSH, TEST, BAZEL, REDO = range(7)
+STEPS = {
+    LEFTOVER: ("a leftover test server", 0.60),
+    IDLE_BAZEL: ("an idle Bazel server", 0.60),
+    BUILD: ("a cargo build", 0.75),
+    PUSH: ("a backup push", 0.75),
+    TEST: ("a test server or test run", 0.78),
+    BAZEL: ("a Bazel server", 0.80),
+    REDO: ("a Redo test run", 0.88),
+}
+
+Proc = namedtuple("Proc", "pid ppid rss age argv0 cmd pgid sid cpu", defaults=(0, 0, 0))
+Target = namedtuple("Target", "step name rss pids")
 
 
 def log(msg):
@@ -61,7 +88,8 @@ def processes():
             rss = int(fields[21]) * os.sysconf("SC_PAGE_SIZE")
             age = uptime - int(fields[19]) / os.sysconf("SC_CLK_TCK")
             out[int(d.name)] = Proc(int(d.name), int(fields[1]), rss, age, argv[0].decode(errors="replace"),
-                                    b" ".join(argv).decode(errors="replace").strip())
+                                    b" ".join(argv).decode(errors="replace").strip(), int(fields[2]), int(fields[3]),
+                                    int(fields[11]) + int(fields[12]))
     return out
 
 
@@ -87,43 +115,210 @@ def listens(pids):
     return False
 
 
+def name_of(p):
+    return os.path.basename(p.argv0.split(" ")[0])
+
+
 def keep(p):
-    return os.path.basename(p.argv0.split(" ")[0]) in KEEP_NAMES or any(path in p.cmd for path in KEEP_PATHS)
+    return name_of(p) in KEEP_NAMES or any(path in p.cmd for path in KEEP_PATHS)
 
 
-def targets(procs, leftover_secs, listening=listens):
-    """What may be stopped, in the order to stop it."""
+def environ(pid):
+    try:
+        raw = (PROC / str(pid) / "environ").read_bytes()
+    except OSError:
+        return {}
+    return dict(v.split("=", 1) for v in raw.decode(errors="replace").split("\0") if "=" in v)
+
+
+def cwd(pid):
+    try:
+        return os.readlink(PROC / str(pid) / "cwd")
+    except OSError:
+        return ""
+
+
+def sessions(procs):
+    """{session id: its folder} for every Claude session running now."""
+    out = {}
+    for f in SESSIONS.glob("*.json"):
+        if f.stem.isdigit() and int(f.stem) in procs and name_of(procs[int(f.stem)]) == "claude":
+            try:
+                d = json.loads(f.read_text())
+            except (OSError, ValueError):
+                continue
+            out[d.get("sessionId")] = d.get("cwd") or ""
+    return out
+
+
+def unread_output(pids):
+    """Whether this server's output goes to a pipe or socket (Node's kind of pipe) whose reader is gone."""
+    def links(pid, fds):
+        for fd in fds:
+            try:
+                yield os.readlink(PROC / str(pid) / "fd" / fd)
+            except OSError:
+                pass
+    ours = set(links(pids[0], ("1", "2")))
+    sockets = {link[8:-1] for link in ours if link.startswith("socket:[")}
+    if sockets:
+        try:
+            rows = subprocess.run(["ss", "-xanH"], capture_output=True, text=True, timeout=10).stdout.splitlines()
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return any(r[-3] in sockets and r[-1] == "0" for r in map(str.split, rows) if len(r) >= 8)
+    pipes = {link for link in ours if link.startswith("pipe:")}
+    for d in PROC.iterdir() if pipes else ():
+        if d.name.isdigit() and int(d.name) not in pids:
+            try:
+                pipes -= set(links(d.name, os.listdir(d / "fd")))
+            except OSError:
+                continue
+            if not pipes:
+                return False
+    return bool(pipes)
+
+
+def family(pid, children):
+    tree = [pid]
+    for p in tree:
+        tree.extend(children.get(p, []))
+    return tree
+
+
+def children_of(procs):
     children = {}
     for p in procs.values():
         children.setdefault(p.ppid, []).append(p.pid)
-    found = []
-    for root in (procs[pid] for pid in children.get(1, [])):
+    return children
+
+
+def parentless(procs):
+    """(root, its tree) for each process whose parent is gone and that holds no chat or service of ours."""
+    children = children_of(procs)
+    for pid in children.get(1, []):
+        tree = family(pid, children)
+        if not procs[pid].argv0.startswith("bazel(") and not any(keep(procs[p]) for p in tree):
+            yield procs[pid], tree
+
+
+def forgotten(procs, live, env=environ, unread=unread_output):
+    """{pid: tree} of the test servers that outlived the test or the chat that started them."""
+    out = {}
+    for root, tree in parentless(procs):
+        if not any(SERVER.search(procs[p].cmd) for p in tree) or any(DATABASE.search(procs[p].argv0) for p in tree):
+            continue
+        e = env(root.pid)
+        if e.get("MEMGUARD_KEEP"):
+            continue
+        owner = e.get("CLAUDE_CODE_SESSION_ID")
+        starter_gone = root.pgid not in procs and root.sid not in procs
+        # No session known at all means the list couldn't be read, not that every chat is gone.
+        if (live and owner and owner not in live) or (starter_gone and unread(tree)):
+            out[root.pid] = tree
+    return out
+
+
+def targets(procs, left=(), listening=listens, before=None, env=environ, where=cwd):
+    """What may be stopped as memory fills, in the order to stop it. `left`: what forgotten() found; `before`:
+    {pid: cpu ticks} a moment ago."""
+    children = children_of(procs)
+    found, taken = [], set()
+
+    def add(step, root, tree, name=None):
+        rss = sum(procs[p].rss for p in tree)
+        if rss >= MIN_BYTES and not taken.intersection(tree):
+            taken.update(tree)
+            found.append((Target(step, name or root.cmd[:90], rss, tree), root.age))
+
+    for pid in children.get(1, []):
+        root = procs[pid]
         if root.argv0.startswith("bazel("):  # a Bazel server's argv[0] is "bazel(<workspace>)"
-            if root.rss >= MIN_BYTES:
-                found.append((1, Target("a Bazel server", root.argv0, root.rss, [root.pid])))
+            tree = family(pid, children)
+            idle = before is not None and all(p in before and procs[p].cpu - before[p] <= 10 for p in tree)
+            add(IDLE_BAZEL if idle else BAZEL, root, [pid], root.argv0)
+
+    def test_step(tree):
+        return REDO if any(where(p).startswith(REDO_WORK) for p in tree) else TEST
+
+    for root, tree in parentless(procs):
+        server = any(SERVER.search(procs[p].cmd) for p in tree)
+        if (server or listening(tree)) and not env(root.pid).get("MEMGUARD_KEEP"):
+            add(LEFTOVER if root.pid in left else test_step(tree), root, tree)
+    for root in sorted(procs.values(), key=lambda p: -p.age):  # a tree's top before what runs in it
+        tree = family(root.pid, children)
+        if any(name_of(procs[p]) in KEEP_NAMES or procs[p].argv0.startswith("bazel(") for p in tree):
             continue
-        tree = [root.pid]
-        for pid in tree:
-            tree.extend(children.get(pid, []))
-        rss = sum(procs[pid].rss for pid in tree)
-        if rss < MIN_BYTES or any(keep(procs[pid]) for pid in tree) or not listening(tree):
-            continue
-        rank = 0 if root.age >= leftover_secs else 2
-        found.append((rank, Target("a leftover test server", root.cmd[:90], rss, tree)))
-    return [t for _, t in sorted(found, key=lambda f: (f[0], -f[1].rss))]
+        if name_of(root) == "cargo":
+            if where(root.pid) != BOOT_BUILD:  # bin/boot building a.box's own daemon
+                add(BUILD, root, tree)
+        elif BACKUP.search(root.cmd):
+            add(PUSH, root, tree)
+        elif (SERVER.search(root.cmd) and name_of(root) not in ("bash", "sh") and not keep(root)
+              and not env(root.pid).get("MEMGUARD_KEEP") and not under_bazel(root, procs)):
+            add(test_step(tree), root, tree)
+    # The newest build has the least to lose; of the rest, the largest frees the most.
+    return [t for t, age in sorted(found, key=lambda f: (f[0].step, f[1] if f[0].step == BUILD else -f[0].rss))]
+
+
+def under_bazel(p, procs):
+    """Bazel's own test runs end with their server, and only as a last resort."""
+    while p and p.pid != 1:
+        if p.argv0.startswith("bazel("):
+            return True
+        p = procs.get(p.ppid)
+    return False
+
+
+def owner_of(target, procs, live):
+    """The session id of the chat this belongs to: the one it runs under, started it, or works in its folder."""
+    by_pid = {}
+    p = procs.get(target.pids[0])
+    while p and p.pid != 1:
+        by_pid[p.pid] = p
+        p = procs.get(p.ppid)
+    for pid, p in by_pid.items():
+        if name_of(p) == "claude":
+            try:
+                return json.loads((SESSIONS / f"{pid}.json").read_text()).get("sessionId")
+            except (OSError, ValueError):
+                break
+    sid = environ(target.pids[0]).get("CLAUDE_CODE_SESSION_ID")
+    if sid:
+        return sid
+    here = cwd(target.pids[0]) + "/"
+    homes = [(len(folder), s) for s, folder in live.items() if folder and here.startswith(folder + "/")]
+    return max(homes)[1] if homes else None
+
+
+def tell(pid, msg):
+    """Leaves the reason in the stopped command's own error output, where its chat looks."""
+    try:
+        fd = os.open(PROC / str(pid) / "fd" / "2", os.O_WRONLY | os.O_APPEND | os.O_NONBLOCK)
+    except OSError:
+        return
+    try:
+        os.write(fd, f"\nmemguard: {msg}\n".encode())
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 def stop(target):
-    """Bazel servers are killed outright; a test server gets 3 seconds to close first."""
+    """Bazel servers are killed outright; anything else gets 3 seconds to close first."""
     def send(sig):
         for pid in target.pids:
             try:
                 os.kill(pid, sig)
             except (ProcessLookupError, PermissionError):
                 pass
-    if target.kind != "a Bazel server":
+    if target.step not in (IDLE_BAZEL, BAZEL):
         send(signal.SIGTERM)
-        time.sleep(3)
+        for _ in range(30):
+            if not any((PROC / str(pid)).exists() for pid in target.pids):
+                return
+            time.sleep(0.1)
     send(signal.SIGKILL)
 
 
@@ -131,49 +326,88 @@ def gb(n):
     return f"{n / 2**30:.1f}G"
 
 
-def post(title, text):
+def post(title, text, chat=None, key="memguard"):
     """In the background: on a starved box the inbox can take a minute, and the guard can't wait for it."""
-    subprocess.Popen([sys.executable, str(INBOX), "post", title, "--text", text, "--source", "memguard",
-                      "--key", "memguard"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    argv = [sys.executable, str(INBOX), "post", title, "--text", text, "--source", "memguard", "--key", key]
+    subprocess.Popen(argv + (["--chat", chat] if chat else []), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def stop_and_say(target, why, procs):
+    kind = STEPS[target.step][0]
+    owner = owner_of(target, procs, sessions(procs))
+    msg = f"stopped {kind}, {target.name} ({gb(target.rss)}): {why}"
+    hint = " Start it again through ~/agent-box/bin/heavy, which waits for room." if target.step == BUILD else ""
+    tell(target.pids[0], msg + "." + hint)
+    stop(target)
+    log(msg + (f"; chat {owner}" if owner else ""))
+    post(f"Box memory: stopped {kind}", msg + "." + hint, owner, f"memguard-{owner}" if owner else "memguard")
+
+
+def sample(used, procs):
+    """One line in the memory log: the total, and what holds most of it, same commands added up."""
+    sums = {}
+    for p in procs.values():
+        words = p.cmd.split()
+        name = name_of(p) + (" " + os.path.basename(words[1])[:40] if len(words) > 1 and words[1][0] != "-" else "")
+        total, n = sums.get(name, (0, 0))
+        sums[name] = (total + p.rss, n + 1)
+    top = sorted(sums.items(), key=lambda s: -s[1][0])[:8]
+    if MEMORY_LOG.exists() and MEMORY_LOG.stat().st_size > 5 * 2**20:
+        MEMORY_LOG.replace(MEMORY_LOG.with_suffix(".log.1"))
+    with MEMORY_LOG.open("a") as f:
+        f.write(f"{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')} {gb(used)} "
+                + ", ".join(f"{name} x{n} {gb(total)}" for name, (total, n) in top) + "\n")
 
 
 def main():
-    pct = float(os.environ.get("MEMGUARD_PCT", "0.80"))
+    scale = float(os.environ.get("MEMGUARD_PCT", "1"))  # multiplies every step's share
     poll = float(os.environ.get("MEMGUARD_POLL_SECS", "2"))
-    cooldown = float(os.environ.get("MEMGUARD_COOLDOWN_SECS", "5"))
-    leftover_secs = float(os.environ.get("MEMGUARD_LEFTOVER_SECS", "600"))
+    cooldown = float(os.environ.get("MEMGUARD_COOLDOWN_SECS", "3"))
+    sample_secs = float(os.environ.get("MEMGUARD_SAMPLE_SECS", "30"))
+    grace = float(os.environ.get("MEMGUARD_GRACE_SECS", "120"))
     max_bytes = limit()
     if not max_bytes:
         log("no cgroup memory limit here; nothing to guard")
         while True:  # bin/keepalive would restart it for good if it ended
             time.sleep(3600)
     signal.signal(signal.SIGCHLD, signal.SIG_IGN)  # nobody waits for post()
-    threshold = int(max_bytes * pct)
-    log(f"guarding {gb(max_bytes)}: stops leftover test servers, then Bazel servers, past {gb(threshold)}")
-    warned = False
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    first = min(share for _, share in STEPS.values()) * scale * max_bytes
+    log(f"guarding {gb(max_bytes)}: stops forgotten test servers at any time, others from {gb(first)}")
+    warned, sampled, since, cpu = False, 0, {}, {}
     while True:
         used = memory_used()
-        if used < threshold:
-            warned = warned and used > threshold * 0.9
+        now = time.monotonic()
+        if now - sampled >= sample_secs:
+            sampled = now
+            procs = processes()
+            sample(used, procs)
+            left = forgotten(procs, sessions(procs))
+            since = {pid: since.get(pid, now) for pid in left}
+            for pid, tree in left.items():
+                if now - since[pid] >= grace:
+                    rss = sum(procs[p].rss for p in tree)
+                    stop_and_say(Target(LEFTOVER, procs[pid].cmd[:90], rss, tree),
+                                 "the test or chat that started it is gone", procs)
+        if used < first:
+            warned, cpu = False, {}
             time.sleep(poll)
             continue
         procs = processes()
-        found = targets(procs, leftover_secs)
-        if not found:
-            if not warned:
-                top = ", ".join(f"{p.cmd[:60]} {gb(p.rss)}" for p in sorted(procs.values(), key=lambda p: -p.rss)[:5])
-                msg = f"{gb(used)} of {gb(max_bytes)} and nothing safe to stop; largest: {top}"
-                log(msg)
-                post("Box memory: nearly full", msg)
-                warned = True
-            time.sleep(poll)
+        found = [t for t in targets(procs, forgotten(procs, sessions(procs)), before=cpu)
+                 if used >= STEPS[t.step][1] * scale * max_bytes]
+        cpu = {p.pid: p.cpu for p in procs.values()}
+        if found:
+            stop_and_say(found[0], f"programs held {gb(used)} of the box's {gb(max_bytes)}", procs)
+            time.sleep(cooldown)
             continue
-        target = found[0]
-        stop(target)
-        msg = f"{gb(used)} of {gb(max_bytes)}: stopped {target.name} ({gb(target.rss)}) so the box isn't OOM-killed"
-        log(msg)
-        post(f"Box memory: stopped {target.kind}", msg)
-        time.sleep(cooldown)
+        if used >= 0.85 * scale * max_bytes and not warned:
+            top = ", ".join(f"{p.cmd[:60]} {gb(p.rss)}" for p in sorted(procs.values(), key=lambda p: -p.rss)[:5])
+            msg = f"{gb(used)} of {gb(max_bytes)} and nothing safe to stop; largest: {top}"
+            log(msg)
+            post("Box memory: nearly full", msg)
+            warned = True
+        time.sleep(poll)
 
 
 if __name__ == "__main__":
