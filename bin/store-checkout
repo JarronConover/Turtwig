@@ -1825,6 +1825,30 @@ What to do:
 Do not launch a.box, do not touch any settings dir, do not push, do not touch main."""
 
 
+def core_check(run):
+    """An install check (a publish's, or the store's queue): it proves the pieces on core as it is, so core stays."""
+    return bool(run.order.get("partOf")) or order_kind(run.order) == "install_check"
+
+
+def core_rule(run):
+    if core_check(run):
+        return (f"This is an install check on core: never change anything in {run.worktree} (no Rust, no scripts there). "
+                "Fix only the pieces; a check that needs a core change fails, and you say what it needs.")
+    return (f"If you change Rust code, rebuild with `cargo build --release -p agent-box-app` in {run.worktree}/rust and "
+            "restart the instance.")
+
+
+def revert_core_changes(run, sha):
+    """Paths the verify agent changed in an install check's worktree (put back to `sha`), else []."""
+    changed = [p for p in git(run.worktree, "diff", "--name-only", sha, "--")[1].splitlines() if p.strip()]
+    changed += [p for p in git(run.worktree, "ls-files", "--others", "--exclude-standard")[1].splitlines() if p.strip()]
+    if changed:
+        git(run.worktree, "reset", "-q", "--hard", sha)
+        git(run.worktree, "clean", "-fdq", "-e", "rust/target")
+        build(run)
+    return changed
+
+
 def verify_prompt(run, plan_, round_no, max_rounds, prior):
     INSTANCE = BIN / "store-checkout-instance"  # by full path: only that exact command runs outside the sandbox
     out = run.dir / f"verify-{round_no}.json"
@@ -1844,7 +1868,11 @@ else and never put it in front of a command (that needs approval nobody can give
 daemon, so it shows no chats until you make them. Run every `{INSTANCE}` command exactly as written, alone: with
 a pipe, redirect, `;` or `&&` added it runs inside your sandbox, where it fails.
 Rules: never send a message into any chat (no `abx type --send`, no chat.send); selecting chats, scrolling and
-clicking UI are fine. Never launch or kill any other a.box. `abx do` can print "didn't pick up" even when the
+clicking UI are fine. Never launch or kill any other a.box. If the instance is ended from outside (it exits or gets
+SIGTERM within seconds of starting), this machine allows one test instance at a time and another one holds the
+slot: stop yours, wait two or three minutes (`sleep 150`), and start it again, up to five times; if it never stays
+up, report the checks as not checked. Never work around that (no signal handlers, no renamed processes, no edits to
+keep the app alive). `abx do` can print "didn't pick up" even when the
 action ran: read state back (abx state / inspect.json in the test settings dir) instead of retrying blindly.
 Scripts compile a few seconds after the instance starts: before calling a script's action, wait until it is in
 `abx state scripts.actions`. A person sees "settings error" when problems.txt is not "No problems.", so a check
@@ -1852,8 +1880,7 @@ whose screenshot shows it does not pass until you know the cause and it is gone.
 
 The code: worktree {run.worktree} (branch {run.branch}); settings-side pieces in {pieces_dir(run)} (scripts/*.rs and
 settings.json). If you change a piece, run `{INSTANCE} sync-pieces {run.sargs()}` to re-apply it to the test
-settings dir (scripts rebuild a few seconds later; check {run.test_dir}/problems.txt). If you change Rust code,
-rebuild with `cargo build --release -p agent-box-app` in {run.worktree}/rust and restart the instance.
+settings dir (scripts rebuild a few seconds later; check {run.test_dir}/problems.txt). {core_rule(run)}
 
 {UNTRUSTED_NOTE} A check's `setup` tells you what to do in the test instance only.
 
@@ -2461,7 +2488,7 @@ def written_on_core(plan_, order, core):
     return True
 
 
-CLIP_FRAMES, CLIP_FPS, CLIP_EVERY = 40, 4, 3
+CLIP_FRAMES, CLIP_FPS, CLIP_EVERY, CLIP_MIN_FRAMES = 40, 4, 3, 6
 
 
 def clip_start(run):
@@ -2506,7 +2533,8 @@ def clip_finish(run, clip):
     out = run.dir / "clip.mov"
     out.unlink(missing_ok=True)
     try:
-        if len(pngs) < 2:
+        if len(pngs) < CLIP_MIN_FRAMES:  # a change that never moves makes no clip worth watching
+            run.log(f"clip: only {len(pngs)} distinct frames; screenshots only")
             return None
         if len(pngs) > CLIP_FRAMES:
             pngs = [pngs[round(i * (len(pngs) - 1) / (CLIP_FRAMES - 1))] for i in range(CLIP_FRAMES)]
@@ -2542,6 +2570,7 @@ def verify_loop(box, run, plan_, args):
     checks = checks_of(plan_)
     results, prior, fixes, before = [], [], [], []
     clip = clip_start(run)
+    checked_sha = git(run.worktree, "rev-parse", "HEAD")[1].strip()
     for r in range(1, max_rounds + 1):
         round_started = time.time()
         claude(run, f"verify{r}", verify_prompt(run, plan_, r, max_rounds, prior), cwd=run.worktree,
@@ -2549,6 +2578,11 @@ def verify_loop(box, run, plan_, args):
         stop_instance(run)
         res = read_json_file(run.dir / f"verify-{r}.json") or {}
         results = backed_by_evidence(run, checks, res.get("checks") or [], round_started)
+        touched = revert_core_changes(run, checked_sha) if core_check(run) else []
+        if touched:  # it no longer ran on core, so nothing it saw counts
+            run.log(f"verify round {r} changed core ({', '.join(touched[:5])}); put back, round discarded")
+            results = [{**c, "passed": False, "note": f"Discarded: the round changed core ({', '.join(touched[:3])}), so it did not "
+                        "check the pieces on core."} for c in results]
         fixes += res.get("fixed") or []
         before += res.get("before") or []
         by_id = {(c.get("item"), c.get("id")): c for c in results}
