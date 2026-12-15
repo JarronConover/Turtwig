@@ -5211,6 +5211,7 @@ impl Workspace {
             let ask = json!({"do": "chat.open", "chat": id, "force": true});
             self.run_action(&self.takeover_confirm(&name, ask), window, cx);
             state.update(cx, |s, cx| s.set_value("", window, cx));
+            self.save_drafts(cx);
             return;
         }
         let chat_state = self.chat(id).map(|c| c.state.as_str());
@@ -5229,6 +5230,9 @@ impl Workspace {
         self.jump_to_latest(id);
         self.recall.remove(id);
         state.update(cx, |s, cx| s.set_value("", window, cx));
+        // Now, not at the next second's check: an app that stops in between would come back with the sent text in the box,
+        // where the next message is typed onto it.
+        self.save_drafts(cx);
         cx.notify();
     }
 
