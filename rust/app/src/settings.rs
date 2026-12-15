@@ -549,8 +549,9 @@ mod tests {
                 loads(json!({ section: { k: v } }));
             }
         }
+        // An extension's section is handed on as it is: the extension has its own defaults (rust/ext/terminal/src/settings.rs).
         let s = loads(json!({"terminal": {"font_family": "X"}}));
-        assert_eq!((s.terminal.font_family.as_str(), s.terminal.font_size), ("X", 13.));
+        assert_eq!(s.get("terminal"), Some(&json!({"font_family": "X"})));
         for section in core.as_object().unwrap().keys() {
             loads(json!({ section: null }));
         }
