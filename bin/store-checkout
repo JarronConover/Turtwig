@@ -1301,6 +1301,8 @@ def claude(run, name, prompt, cwd, add_dirs=(), timeout=3600, phase=None):
         run.log(f"agent `{name}` not started: {budget.over(phase)}")
         return None, ""
     (run.dir / f"{name}.prompt.md").write_text(prompt)
+    if not shutil.which("claude"):
+        run.fail("This box's runner can't find the claude CLI on its PATH, so no agent could run")
     env = child_env(for_claude=True, AGENT_BOX_SETTINGS_DIR=run.test_dir)  # a bare `abx` never reaches the real app
     # Not bypassPermissions: it approves every domain the sandbox asks about; acceptEdits keeps the allowlist.
     cmd = ["claude", "-p", "--permission-mode", "acceptEdits", "--output-format", "json",
