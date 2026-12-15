@@ -353,7 +353,7 @@ impl TerminalView {
     /** Presses a key combo ("enter", "ctrl-c", "alt-left", "up"): `terminal.keys` first, then the usual bytes. */
     pub fn press(&mut self, combo: &str) -> bool {
         let combo = normalize_combo(combo);
-        match self.keys.get(&combo).cloned() {
+        match self.bound(&combo) {
             Some(Value::String(text)) => {
                 self.write(text.as_bytes());
                 return true;
@@ -640,6 +640,11 @@ impl TerminalView {
         self.shown = (frame, active);
     }
 
+    /** What `terminal.keys` has for a key press. */
+    fn bound(&self, combo: &str) -> Option<Value> {
+        self.keys.iter().find(|(k, _)| abox_ext::key_matches(k, combo)).map(|(_, v)| v.clone())
+    }
+
     /** Picks up edited `terminal.keys` without reopening the terminal. */
     pub fn set_keys(&mut self, keys: &serde_json::Map<String, Value>) {
         self.keys = keys.iter().map(|(k, v)| (normalize_combo(k), v.clone())).collect();
@@ -664,14 +669,14 @@ impl TerminalView {
         combo.push(k.key.as_str());
         let combo = combo.join("-");
         self.blink_epoch = std::time::Instant::now();
-        if self.look.select && combo == self.look.copy_key {
+        if self.look.select && abox_ext::key_matches(&self.look.copy_key, &combo) {
             if let Some(text) = self.selection_text() {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                 cx.stop_propagation();
                 return;
             }
         }
-        match self.keys.get(&combo).cloned() {
+        match self.bound(&combo) {
             Some(Value::String(text)) => {
                 self.write(text.as_bytes());
                 cx.stop_propagation();
@@ -1102,8 +1107,8 @@ fn modifier_held(m: &Modifiers, name: &str) -> bool {
     }
 }
 
-/** "opt+Left" and "Cmd-Backspace" both become "alt-left" / "cmd-backspace", modifiers in a fixed order. The app's own
-keys (`key_matches` in its main.rs) don't know "opt" or "+"; `terminal.keys` always did. */
+/** "opt+Left" and "Cmd-Backspace" both become "alt-left" / "cmd-backspace", modifiers in a fixed order: `terminal.keys`
+takes more spellings than the app's own keys (`abox_ext::key_matches`). */
 fn normalize_combo(combo: &str) -> String {
     let combo = combo.to_ascii_lowercase();
     // The last one can be the key itself: `cmd--`, `-`.

@@ -187,6 +187,29 @@ fn engine() -> &'static wasmtime::Engine {
     })
 }
 
+/** `wasm` compiled, kept for the next load: a settings change starts every script again, and compiling them all
+anew held the window for seconds. Keeps what the last loads used. */
+fn compiled(wasm: &[u8]) -> Result<wasmtime::Module, String> {
+    static KEPT: std::sync::Mutex<Vec<(u64, wasmtime::Module)>> = std::sync::Mutex::new(Vec::new());
+    const MOST: usize = 64;
+    let hash = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        wasm.hash(&mut h);
+        h.finish()
+    };
+    let mut kept = KEPT.lock().unwrap();
+    let module = match kept.iter().position(|(h, _)| *h == hash) {
+        Some(i) => kept.remove(i).1,
+        None => wasmtime::Module::new(engine(), wasm).map_err(|e| e.to_string())?,
+    };
+    if kept.len() >= MOST {
+        kept.remove(0);
+    }
+    kept.push((hash, module.clone()));
+    Ok(module)
+}
+
 fn sanitize(name: &str) -> String {
     let stem = name.strip_suffix(".rs").unwrap_or(name);
     let s: String = stem.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect();
@@ -282,7 +305,7 @@ impl Scripts {
     }
 
     fn start(&mut self, name: &str, wasm: &[u8], context: Ctx) -> Vec<Value> {
-        let made = wasmtime::Module::new(engine(), wasm).map_err(|e| e.to_string()).and_then(|module| self.instantiate(name, &module, context).map(|live| (module, live)));
+        let made = compiled(wasm).and_then(|module| self.instantiate(name, &module, context).map(|live| (module, live)));
         match made {
             Ok((module, mut live)) => {
                 let index = self.instances.len();
@@ -1077,11 +1100,11 @@ fn init() {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /** Compiles `scripts/quest_rail.rs` to Wasm and verifies live start/select/resolve/refresh delivery. */
+    /** Compiles abox-classic's `scripts/quest_rail.rs` to Wasm and verifies live start/select/resolve/refresh delivery. */
     #[test]
     #[ignore]
     fn quest_rail_script_builds_and_publishes_live_data() {
-        let (mut s, dir) = load_bundled("quest_rail.rs", include_str!("../../../scripts/quest_rail.rs"), &Ctx::text("{}"));
+        let (mut s, dir) = load_bundled("quest_rail.rs", include_str!("../../../packages/abox-classic/scripts/quest_rail.rs"), &Ctx::text("{}"));
         assert!(s.has_action("quest.resolve_need"));
         assert!(s.has_action("quest.refresh"));
         assert!(s.has_action("quest.discuss_need"));
@@ -1146,7 +1169,7 @@ fn init() {
             ], "legs": [{ "id": "L-1", "feature_id": "F-1", "title": "Search", "phase": "building", "phase_since": 1.0, "worktree_path": "/wt/l1", "repo": "redo" }], "needs": [] },
         });
         let ctx = |v: &Value| Ctx::text(&v.to_string());
-        let (mut s, dir) = load_bundled("quest_log.rs", include_str!("../../../scripts/quest_log.rs"), &ctx(&base));
+        let (mut s, dir) = load_bundled("quest_log.rs", include_str!("../../../packages/abox-classic/scripts/quest_log.rs"), &ctx(&base));
         let actions = |out: &[Value]| -> Vec<Value> { out.iter().filter(|m| m["type"] == "do").flat_map(|m| m["action"].as_array().cloned().unwrap_or_else(|| vec![m["action"].clone()])).collect() };
         let did = |out: &[Value], what: &str| actions(out).into_iter().find(|a| a["do"] == what);
         let state_of = |out: &[Value], key: &str| actions(out).into_iter().rev().find(|a| a["do"] == "state.set" && a["key"] == key).map(|a| a["value"].clone());

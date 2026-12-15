@@ -229,3 +229,35 @@ pub fn wake(name: &'static str) {
 pub fn run_soon(action: Value) {
     let _ = wakes().0.send(Wake::Run(action));
 }
+
+/** Whether a key as settings spell it is `pressed` (the app's spelling of a key press): modifiers count in any order, so
+`cmd-alt-]` and `alt-cmd-]` are the same key. */
+pub fn key_matches(spec: &str, pressed: &str) -> bool {
+    const MODS: [&str; 5] = ["fn-", "ctrl-", "alt-", "cmd-", "shift-"];
+    fn parts(mut s: &str) -> (u8, &str) {
+        let mut held = 0;
+        // What's left is the key itself, which can be `-`.
+        while let Some((i, rest)) = MODS.iter().enumerate().find_map(|(i, m)| s.strip_prefix(m).filter(|r| !r.is_empty()).map(|r| (i, r))) {
+            held |= 1 << i;
+            s = rest;
+        }
+        (held, s)
+    }
+    spec == pressed || parts(spec) == parts(pressed)
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::key_matches;
+
+    #[test]
+    fn modifiers_count_in_any_order() {
+        assert!(key_matches("cmd-alt-]", "alt-cmd-]"));
+        assert!(key_matches("shift-cmd-p", "cmd-shift-p"));
+        assert!(key_matches("cmd--", "cmd--"));
+        assert!(key_matches("shift-cmd--", "cmd-shift--"));
+        assert!(!key_matches("cmd-alt-]", "cmd-]"));
+        assert!(!key_matches("cmd-]", "alt-cmd-]"));
+        assert!(!key_matches("cmd-p", "cmd-shift-p"));
+    }
+}

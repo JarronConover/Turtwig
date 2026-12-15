@@ -7,8 +7,10 @@ mod designer;
 mod diff;
 mod dictation;
 mod ext;
+mod first_start;
 mod http_images;
 mod jsonc_edit;
+mod layers;
 mod live_markdown;
 mod logo;
 mod optimistic;
@@ -53,6 +55,8 @@ pub(crate) fn pressed_key(k: &Keystroke) -> String {
     let s = s.replacen("super-", "cmd-", 1);
     s
 }
+
+pub(crate) use abox_ext::key_matches;
 
 /** Settings `window`: title, width, height, traffic_lights {x, y}, appearance ("dark" | "light" | "system"),
 remember_frame, activate_on_start. */
@@ -175,6 +179,9 @@ fn main() {
             std::process::exit(1);
         }
         return;
+    }
+    for problem in first_start::run() {
+        eprintln!("{problem}");
     }
     let app = gpui_kit::application().with_assets(Assets);
     // Clicking the Dock icon (or opening the app again) after closing the window brings it back.
