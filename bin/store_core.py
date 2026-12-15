@@ -650,7 +650,8 @@ def core_side(got):
 
 def prepare_contribution(box, src, tip, base, run_dir):
     """The core part of `base..tip` as commits of its own on `base`: {head, commitShas, paths, rewritten}. A commit that also
-    touches an extension, a template or settings goes along with its core files only, so nothing else leaves this machine."""
+    touches an extension, a template or settings goes along with its core files only, so nothing else leaves this machine.
+    Commits that can't go one by one (a merge settled something, say) go as one. What is sent always ends as `tip` has it."""
     paths, _, mixed = core_side(core(box, "split", "--base", base, "--head", tip, cwd=src, timeout=600))
     if not paths:
         raise CoreError("nothing here changes a.box core itself: extensions and templates go to the store with `store-checkout publish`")
@@ -660,13 +661,37 @@ def prepare_contribution(box, src, tip, base, run_dir):
         return {"head": tip, "commitShas": every, "paths": paths, "rewritten": False}
     wt = scratch(box, "core-contribution")
     try:
-        made = put_on(wt, base, plain, keep=lambda sha, files: core_paths)
+        try:
+            made = put_on(wt, base, plain, keep=lambda sha, files: core_paths)
+            same = made and not core_paths & set(paths_between(box.repo, made[-1], tip))
+        except CoreError:
+            same = False
+        if not same:
+            made = as_one(wt, base, tip, paths, [c for c in plain if core_paths & set(commit_files(src, c))])
         left = set(paths_between(box.repo, base, made[-1])) if made else set()
     finally:
         remove_scratch(box, wt)
     if not made:
         raise CoreError("none of its core changes are left once the rest is taken out")
     return {"head": made[-1], "commitShas": made, "paths": sorted(left), "rewritten": True}
+
+
+def as_one(wt, base, tip, paths, commits):
+    """What `tip` has at these paths, as one commit on `base`, by the author of the last commit that touched them."""
+    in_scratch(wt, "reset", "-q", "--hard")
+    in_scratch(wt, "checkout", "-q", "--detach", "--end-of-options", base)
+    there = set(in_scratch(wt, "--literal-pathspecs", "ls-tree", "-r", "-z", "--name-only", "--full-tree", tip, "--", *paths)[1].split("\0"))
+    for verb, files in ((("checkout", tip), [p for p in paths if p in there]), (("rm", "-q", "--ignore-unmatch"), [p for p in paths if p not in there])):
+        code, out = in_scratch(wt, "--literal-pathspecs", *verb, "--", *files) if files else (0, "")
+        if code:
+            raise CoreError(f"could not put the change together ({last_line(out)})")
+    subjects = [sc.clean_text(in_scratch(wt, "show", "-s", "--format=%s", "--end-of-options", c)[1], 120) for c in commits]
+    text = "\n\n".join([subjects[0] if subjects else "Changes to a.box core", "\n".join(f"- {x}" for x in subjects[1:])]).strip() + "\n"
+    who = in_scratch(wt, "show", "-s", "--format=%an%n%ae%n%aI", "--end-of-options", (commits or [tip])[-1])[1].splitlines()
+    code, out = in_scratch(wt, "commit", "-q", "--no-gpg-sign", f"--author={who[0]} <{who[1]}>", f"--date={who[2]}", "-F", "-", input=text)
+    if code:
+        raise CoreError(f"could not commit the change ({last_line(out)})")
+    return commits_between(wt, base, in_scratch(wt, "rev-parse", "HEAD")[1].strip())
 
 
 def make_bundle(box, base, head, f):
@@ -734,7 +759,8 @@ def contribution(box, store, args, work):
     subjects = sc.git(box.repo, "log", "--reverse", "--format=%s", "--end-of-options", f"{base}..{got['head']}")[1].splitlines()
     body = {"title": sc.clean_text(args.title or subjects[0], 120), "description": (args.description or "").strip()[:8000],
             "summary": sc.clean_text(args.summary or (subjects[0] if len(subjects) == 1 else f"{subjects[0]}, and {len(subjects) - 1} more commits"), 260)}
-    leak = sc.leaked_secret("\n".join([diff, messages, *body.values(), args.whats_new or ""]), store)
+    history = sc.git(box.repo, "log", "-p", "--no-ext-diff", "--format=", "--end-of-options", f"{base}..{got['head']}")[1]  # one a later commit took out again goes along too
+    leak = sc.leaked_secret("\n".join([diff, history, messages, *body.values(), args.whats_new or ""]), store)
     if leak:
         raise CoreError(f"the change contains {leak}; take it out of its commits first")
     if not body["title"] or not body["summary"]:
@@ -743,7 +769,7 @@ def contribution(box, store, args, work):
     gone = [c for c in had if c not in has]
     if gone and not args.major_bump:
         print(f"store-checkout: this takes away {', '.join(gone[:5])}, which holds it until it is sent with --major-bump (or keep the old name too)", file=sys.stderr)
-    people = sc.contributors(box.repo, base, got["head"], got["paths"])
+    people = sc.contributors(box.repo, base, tip, got["paths"])
     body.update(base=base, head=got["head"], commitShas=got["commitShas"], paths=[p for p in got["paths"] if len(p) <= 300][:500],
                 diffStat=sc.git(box.repo, "diff", "--stat", "--end-of-options", base, got["head"], "--")[1][:20_000],
                 capabilities={"added": [c for c in has if c not in had], "removed": gone, "renamed": []}, majorBump=bool(args.major_bump),

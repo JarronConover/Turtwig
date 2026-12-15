@@ -562,6 +562,30 @@ class ContributeTests(CoreCase):
         self.assertEqual((code, self.store.calls), (1, []))
         self.assertIn("no branch --x", sc_error(lambda: core.contribution_source(self.box, mock.Mock(branch="x--x"))).replace("x--x", "--x"))
 
+    def test_a_secret_that_a_later_commit_took_out_still_stops_it(self):
+        self.commit({"rust/app/key.rs": "// glpat-" + "a1B2" * 6 + "\n"}, "A key")
+        self.commit({"rust/app/key.rs": "// none\n"}, "No key")
+        self.assertIn("looks like a credential", self.send()[2])
+        self.assertEqual(self.store.calls, [])
+
+    def test_commits_that_do_not_go_one_by_one_go_as_one(self):
+        """A branch with a merge that settled a conflict, as a fork that moved onto core has."""
+        self.commit({"rust/app/lib.rs": "// mine\n", "rust/app/gone.rs": "x\n", "packages/mine/a": "private\n"}, "Mine")
+        git(self.repo, "checkout", "-q", "-b", "side", "core/main")
+        self.commit({"rust/app/lib.rs": "// side\n", "rust/app/side.rs": "// side\n"}, "Side")
+        git(self.repo, "checkout", "-q", "idea")
+        subprocess.run(["git", "-C", str(self.repo), "merge", "-q", "side"], capture_output=True)
+        (self.repo / "rust/app/lib.rs").write_text("// both\n")
+        (self.repo / "rust/app/gone.rs").unlink()
+        tip = self.commit({}, "Merge side")
+        code, out, err = self.send()
+        self.assertEqual(code, 0, err)
+        head, files = self.files_in_bundle()
+        self.assertEqual(self.body("contribute_core")[0]["commitShas"], [head])
+        self.assertEqual(files, {"rust/app/lib.rs", "rust/app/side.rs"})
+        self.assertEqual(git(self.up, "show", f"{head}:rust/app/lib.rs"), "// both")
+        self.assertEqual(git(self.repo, "rev-parse", "idea"), tip)
+
     def test_uncommitted_work_has_to_be_committed(self):
         self.commit({"rust/app/diff.rs": "// fast\n"})
         (self.repo / "rust/app/diff.rs").write_text("// faster\n")
