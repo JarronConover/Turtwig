@@ -3504,7 +3504,40 @@ def offline_rule(run):
             "too) is not this order's. Do the checks that don't need it as usual.")
 
 
-def verify_prompt(run, plan_, round_no, max_rounds, prior, todo=None):
+def view_rule(run):
+    """The view a check counts in, and the look at the whole of it."""
+    return f"""Every check runs in the box's own default view and settings, the ones the instance starts with: that is what the person
+sees once this is in. A check that fails there has failed, however well it works in another view. Switch a view or a
+setting (state.set, settings.set, a view button, an edit of settings.jsonc) only when that check's own `setup` asks for
+it. Then name the key in the check's `view`, with the words of its `setup` that ask for it, and switch it back before the
+next check. To explain a failure you may look at another view: say what you saw there in `note`, and don't list its
+screenshots. The runner records what is switched while you work. A pass seen with something switched that the `setup`
+doesn't ask for does not count.
+Once everything is in place, look at the box's default view as a whole while what this order adds is showing: take
+`abx shot {run.shots}/{LOOK}.png`, READ it beside the before shots, and go through every title, tab, button, input and
+other control of the box that a person could see or click before. UI of this order that stays over one of them fails, even
+when every check's `expect` is met: name each covered control in `covers`, both in `default_view` and in the check
+whose UI it is. (A menu or popup that the person opens and can close is fine.)"""
+
+
+def failures_note(run, failures, prior):
+    """What failed on this box with the last result, and in this run's earlier rounds. Check agents wrote it about a
+    listing, so it goes inside the untrusted block, which none of it can close."""
+    out = ""
+    if failures:
+        told = [{k: f[k] for k in ("item", "id", "title", "note", "view", "how", "evidence") if f.get(k) not in (None, "", [])} for f in failures]
+        text = json.dumps(told, indent=2)
+        if len(text) > 8000:
+            at = package_file(run, "failures.json", json.dumps(told, indent=2, ensure_ascii=False) + "\n")
+            text = json.dumps({"all of it, as a file": str(at), "failures": [{"item": f.get("item"), "id": f.get("id"), "note_starts": clean_text(f.get("note"), 200)}
+                                                                              for f in told]}, indent=2)
+        out += "Failed on this box with the last result: " + text + "\n"
+    if prior:
+        out += "Earlier rounds found: " + json.dumps(prior, indent=2) + "\n"
+    return out.replace("</", "<\\/")
+
+
+def verify_prompt(run, plan_, round_no, max_rounds, prior, todo=None, failures=()):
     INSTANCE = BIN / "store-checkout-instance"  # by full path: only that exact command runs outside the sandbox
     out = run.dir / f"verify-{round_no}.json"
     before_note = (f"""First, before shots: run `{INSTANCE} start --before {run.sargs()}` (the box as it is
@@ -3514,6 +3547,14 @@ today, settings dir {run.before_dir}), do each screenshot check's setup there wi
 `{INSTANCE} stop {run.sargs()}`.""" if round_no == 1 and (run.box.repo / "rust/target/release/agent-box").exists()
                    else "Skip before shots (already taken or no box build).")
     job = "and report what fails (you fix nothing)" if run.check_only else "and fix what fails"
+    redo = ("""Then, before any other check, redo what failed on this box with the last result (listed above as `Failed on this box with the
+last result`). Do exactly what was done then: the same view and settings, the same setup, the same commands (`how`,
+`evidence`), and look at the same place. Write what you see now in `redone`. A check in that list passes only when its
+`redone` does, with its own screenshot or output from this round. Working in some other way or view proves nothing about it.
+
+""" if failures else "")
+    redone = ('"redone": [{"item": "<slug>", "id": "<check id>", "passed": true|false, "note": "what you saw", "screenshots": ["<abs path>"], "evidence": "..."}],\n'
+              if failures else "")
     return f"""You verify an a.box store checkout in a test instance {job}. Round {round_no} of {max_rounds}.
 
 Test instance: `{INSTANCE} start {run.sargs()}` launches the checkout's build with its own settings
@@ -3539,6 +3580,7 @@ display is off or locked), stop the instance and end at once, with what you have
 the display and runs the checks again. `abx do` can print "didn't pick up" even when the
 action ran: read state back (abx state / inspect.json in the test settings dir) instead of retrying blindly.
 {offline_rule(run)}
+{view_rule(run)}
 Scripts compile a few seconds after the instance starts: before calling a script's action, wait until it is in
 `abx state scripts.actions`. A person sees "settings error" when problems.txt is not "No problems.", so a check
 whose screenshot shows it does not pass until you know the cause and it is gone.
@@ -3552,21 +3594,24 @@ settings dir (scripts rebuild a few seconds later; check {run.test_dir}/problems
 <untrusted_listing_data>
 The plan and its checks: {json.dumps({"summary": plan_.get("summary"), "checks": checks_of(plan_) if todo is None else todo}, indent=2)}
 User notes: {json.dumps([{"item": i.get("slug"), "note": i.get("note")} for i in run.order.get("items") or [] if i.get("note")])}
-</untrusted_listing_data>
-{("Earlier rounds found: " + json.dumps(prior, indent=2)) if prior else ""}
+{failures_note(run, failures, prior)}</untrusted_listing_data>
 
 {FACTS}
 
 {before_note}
 
-Then start the test instance and for each check: do its setup, look (abx state/layout for facts, `abx shot
+{redo}Then start the test instance and for each check: do its setup, look (abx state/layout for facts, `abx shot
 {run.shots}/after-<check id>.png` for screenshot checks, and READ every screenshot you take), and decide
 honestly whether what a person would see matches `expect`. {"When one fails, say what you saw and why it falls short." if run.check_only else "When one fails, find out why, fix the piece or code, and check again."} Be efficient: one long chat usually serves every transcript check, and a check passes on
 what you saw, not on extra exploration. Stop the instance when done.
 
 Keep {out} current: rewrite it after EVERY check (a round can be cut off; what is in the file counts), as
 {{"checks": [{{"item": "<slug>", "id": "<check id>", "passed": true|false, "note": "what you saw",
-"screenshots": ["<abs path>"], "evidence": "the exact abx output (state/layout lines) you decided on"}}],
+"screenshots": ["<abs path>"], "evidence": "the exact abx output (state/layout lines) you decided on",
+"how": "for a check that failed: the view it was in and the exact commands that show it, so that the next one can redo it",
+"view": [{{"key": "<state key or setting you switched>", "setup": "<the words of this check's setup that ask for it>"}}],
+"covers": ["<control of the box its UI covers>"]}}],
+{redone}"default_view": {{"screenshots": ["{run.shots}/{LOOK}.png"], "covers": ["<control of the box it covers>"], "note": "what you saw"}},
 "before": ["<abs path>"], "fixed": [{{"item": "<slug>", "note": "what you changed and why"}}],
 "needs_rebuild": false, "summary": "..."}}
 A check counts as passed only with its evidence: for a screenshot check, the screenshots it lists, taken this round
@@ -4825,6 +4870,9 @@ def verify_loop(box, run, plan_, args):
     prep_test_settings(run, run.before_dir, with_pieces=False)
     prep_test_settings(run, run.test_dir, with_pieces=True)
     results, prior, fixes, before, kept = [], [], [], [], {}
+    failures = last_failures(run)
+    failed_before = {(c["item"], c["id"]): f for c in checks for f in failures if f["id"] == c["id"] and f.get("item") in (None, "", c["item"])}
+    failed_in = {k: f["view"] for k, f in failed_before.items() if isinstance(f.get("view"), list)}
     clip = clip_start(run)
     pieces_at = pieces_digest(run)
     checked_sha = git(run.worktree, "rev-parse", "HEAD")[1].strip()
@@ -4833,14 +4881,21 @@ def verify_loop(box, run, plan_, args):
         wait_for_display(run)
         r += 1
         (run.dir / f"verify-{r}.json").unlink(missing_ok=True)
+        if r > 1 or cut_short:  # as the box is, whatever the last round left switched
+            prep_test_settings(run, run.test_dir, with_pieces=True)
+        views = ViewWatch(run, run.dir / f"verify-{r}.json")
         round_started, went_off = time.time(), watch_display()
         todo = [c for c in checks if (c["item"], c["id"]) not in kept]
-        claude(run, f"verify{r}", verify_prompt(run, plan_, r, max_rounds, prior, todo), cwd=run.worktree,
+        claude(run, f"verify{r}", verify_prompt(run, plan_, r, max_rounds, prior, todo, [f for f in failures if not any(f is failed_before.get(k) for k in kept)]), cwd=run.worktree,
                add_dirs=[run.dir, *order_mirrors(run), run.test_dir, run.before_dir], timeout=args.agent_timeout, phase="verify")
-        went_off = went_off()
+        went_off, views = went_off(), views.end()
         stop_instance(run)
         res = read_json_file(run.dir / f"verify-{r}.json") or {}
-        results = [c for c in backed_by_evidence(run, checks, res.get("checks") or [], round_started) if (c.get("item"), c.get("id")) not in kept]
+        redone = {(c.get("item"), c.get("id")): c for c in res.get("redone") or [] if isinstance(c, dict)}
+        results = [c for c in backed_by_evidence(run, checks, res.get("checks") or [], round_started, views, failed_in, {k: redone.get(k) for k in failed_before})
+                   if (c.get("item"), c.get("id")) not in kept]
+        look = None if any(c.get("look") for c in kept.values()) else looked_over(run, checks, res.get("default_view"), round_started, views)
+        results += [look] if look and (results or kept) else []  # with no report at all, that is what there is to say
         touched = revert_core_changes(run, checked_sha) if core_check(run) else []
         if run.check_only and pieces_digest(run) != pieces_at:
             write_pieces(run, plan_)
@@ -4873,11 +4928,13 @@ def verify_loop(box, run, plan_, args):
                 run.unchecked(f"The Mac's display went off in the middle of {cut_short} check round{'s' if cut_short > 1 else ''}")
             prior.append({"id": "display", "note": "The Mac's display went off during the last round, so what it could not see is not a failure; it is back on"})
         elif run.check_only and (r == max_rounds or run.budget.over("verify") or not (missing or any(c.get("undone") for c in bad))):
-            raise ChecksFailed(results + [{**c, "passed": False, "note": "not checked"} for c in missing],
+            raise ChecksFailed(results + [{"item": c["item"], "id": c["id"], "passed": False, "undone": True, "note": "not checked"} for c in missing],
                                [f"{c.get('id')}: {c.get('note')}" for c in prior])
         elif run.check_only:
             kept = {(c.get("item"), c.get("id")): c for c in results if not c.get("undone")}
             prior = [c for c in prior if (c.get("item"), c.get("id")) not in kept]
+        if not went_off and not touched:
+            failed_in.update({(c.get("item"), c.get("id")): c["seen"] for c in bad if isinstance(c.get("seen"), list)})
         if run.budget.over("verify"):
             commit_all(run, f"Fixes from verifying store order {run.short}")
             run.report["checks"] = report_checks(run, results)
@@ -4899,28 +4956,231 @@ def verify_loop(box, run, plan_, args):
     out = clip_finish(run, clip)
     if out:
         run.report["clip"] = str(out)
-    return results, fixes, list(dict.fromkeys(before))
+    return [c for c in results if not c.get("look")], fixes, list(dict.fromkeys(before))
 
 
-def backed_by_evidence(run, checks, results, since):
+LOOK = "default-view"  # the look at the box as a whole: it can fail a result, and is no check of the listing
+
+
+class ViewWatch:
+    """What an agent has switched in its test instance, recorded from outside while it works: the box's view (each `state` key its
+    settings start with, and each switch in its ui-state.json) and its other settings, against how the round began."""
+
+    def __init__(self, run, report):
+        self.run, self.report = run, report
+        self.files = [run.test_dir / "ui-state.json", run.test_dir / "settings.jsonc"]
+        try:
+            core = jsonc_load((run.worktree / "rust/app/default-settings.jsonc").read_text()).get("state")
+        except (OSError, ValueError, AttributeError):
+            core = None
+        self.core = core if isinstance(core, dict) else {}
+        self.begun, self.log, self.passed_in = self.now() or ({}, {}), [(0, {})], {}
+        self.stamps, self.ended = self.stamp(), threading.Event()
+        self.thread = threading.Thread(target=self.watch, daemon=True)
+        self.thread.start()
+
+    def stamp(self):
+        return [f.stat().st_mtime_ns if f.exists() else 0 for f in (*self.files, self.report)]
+
+    def now(self):
+        """(view, other settings) as they are, or None while a file is half written."""
+        ui, conf = {}, {}
+        try:
+            ui = json.loads(self.files[0].read_text()) if self.files[0].exists() else {}
+            conf = jsonc_load(self.files[1].read_text()) if self.files[1].exists() else {}
+            start = {**self.core, **(conf.pop("state", None) or {})}
+            return ({**{k: v for k, v in ui.items() if isinstance(v, bool) and ":" not in k}, **{k: ui.get(k, v) for k, v in start.items()}},
+                    {".".join(map(str, path)): v for path, v in flatten_leaves(conf)})
+        except (OSError, ValueError, AttributeError, TypeError):
+            return None
+
+    def switched(self):
+        """{key: what it is now} for what differs from the start; None when that can't be read now. Sizes don't count, nor
+        in a run that may fix the pieces, what its pieces set."""
+        now = self.now()
+        if not now:
+            return None
+        size = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)  # noqa: E731
+        view = {k: now[0].get(k) for k, v in self.begun[0].items() if now[0].get(k) != v and not (size(v) and size(now[0].get(k)))}
+        other = {k: now[1].get(k) for k in {**self.begun[1], **now[1]} if now[1].get(k) != self.begun[1].get(k)}
+        if other and not self.run.check_only:
+            mine = {".".join(json.loads(k[5:])) for k in piece_units(load_pieces(self.run))[0] if k.startswith("leaf:")}
+            other = {k: v for k, v in other.items() if k != "patch" and k not in mine}
+        return {**view, **other}
+
+    def look(self):
+        stamps = self.stamp()
+        if stamps[:2] != self.stamps[:2]:
+            s = self.switched()
+            if s is None:
+                return  # the next look reads it
+            if s != self.log[-1][1]:
+                self.log.append((max(n for n, o in zip(stamps[:2], self.stamps) if n != o), s))
+        if stamps[2] != self.stamps[2]:
+            for c in (read_json_file(self.report) or {}).get("checks") or []:
+                if isinstance(c, dict) and c.get("passed"):
+                    self.passed_in.setdefault((c.get("item"), c.get("id")), self.log[-1][1])
+        self.stamps = stamps
+
+    def watch(self):
+        while not self.ended.wait(0.2):
+            try:
+                self.look()
+            except (OSError, RuntimeError, ValueError) as e:
+                self.run.log(f"could not read the test instance's view: {e}")
+
+    def end(self):
+        self.ended.set()
+        self.thread.join(30)
+        self.look()
+        return self
+
+    def at(self, shots, key=None):
+        """What was switched when each of these screenshots was taken, or without any, when the report first had the check
+        passed."""
+        when = [s.stat().st_mtime_ns for s in shots]
+        return [next(s for t, s in reversed(self.log) if t <= w) for w in when] or [self.passed_in.get(key, self.log[-1][1])]
+
+
+def switched_by(pieces):
+    """The state keys a listing's own actions and scripts set: one that is switched may be its doing, not the agent's."""
+    keys, todo = set(), [p.get("entries") or p.get("value") for p in pieces if p.get("kind") != "script"]
+    while todo:
+        v = todo.pop()
+        if isinstance(v, dict):
+            if str(v.get("do")) in ("state.set", "state.toggle", "state.cycle") and isinstance(v.get("key"), str):
+                keys.add(v["key"])
+            todo += v.values()
+        elif isinstance(v, list):
+            todo += v
+    for p in pieces:
+        if p.get("kind") == "script":
+            src = str(p.get("source") or "")
+            keys |= set(re.findall(r'"state\.(?:set|toggle|cycle)"[^{}]{0,80}?"key"\s*:\s*"([^"]+)"', src)) | set(re.findall(r'\bab::set\(\s*"([^"]+)"', src))
+    return keys
+
+
+def not_asked_for(check, said, switched, failed_in=None):
+    """The keys of `switched` that the check's own `setup` doesn't ask for. It asks by naming the key, or in the words the agent
+    quotes in `view`; but when the check was seen failing (`failed_in`: what was switched then), not for more than that."""
+    setup = " ".join(str(check.get("setup") or "").split()).casefold()
+    quoted = {str(v.get("key")) for v in said if isinstance(v, dict) and len(w := " ".join(str(v.get("setup") or "").split()).casefold()) >= 8 and w in setup} \
+        if isinstance(said, list) else set()
+    return [k for k in switched if not re.search(rf"(?<!\w){re.escape(k.casefold())}(?!\w)", setup)
+            and not (k in quoted and (failed_in is None or k in failed_in))]
+
+
+def fresh_shots(run, c, since):
+    shots = [Path(s) for s in c.get("screenshots") or [] if isinstance(s, str)]
+    return [s for s in shots if s.is_file() and s.resolve().parent == run.shots.resolve() and s.stat().st_mtime >= since - 5]
+
+
+def backed_by_evidence(run, checks, results, since, views=None, failed_in=None, again=None):
     """A pass the verify agent claims counts only when what it recorded backs it. `blocked` (it needs the internet) is
     never a pass, and means nothing where test copies have the internet. `undone` marks an answer that says nothing about
-    the check: the agent couldn't do it (`not_done`), or claims a pass that nothing shows."""
-    wants_shot = {(c["item"], c["id"]): bool(c.get("screenshot")) for c in checks}
-    out, online = [], test_internet(run.box)
-    for c in (x for x in results if isinstance(x, dict)):
+    the check: the agent couldn't do it (`not_done`), claims a pass that nothing shows, or saw it with something switched
+    (`views`) that the check doesn't ask for. `failed_in` is what was switched where a check failed before, and `again` has
+    {check: what the agent saw redoing it} for those that failed with the last result: they pass only when that does."""
+    wanted, failed_in = {(c["item"], c["id"]): c for c in checks}, failed_in or {}
+    own = {} if views is None else {i: switched_by([p for p in load_pieces(run) if p.get("item") == i]) for i in {c["item"] for c in checks}}
+    online = test_internet(run.box)
+
+    def judged(c, key):
+        check, was = wanted.get(key) or {}, str(c.get("note") or "")
         if c.get("blocked"):
             c = {**c, "passed": False, "blocked": not online}
         c = {**c, "undone": c.get("not_done") is True, **({"passed": False} if c.get("not_done") else {})}
-        if c.get("passed"):
-            shots = [Path(s) for s in c.get("screenshots") or [] if isinstance(s, str)]
-            fresh = [s for s in shots if s.is_file() and s.resolve().parent == run.shots.resolve() and s.stat().st_mtime >= since - 5]
-            if wants_shot.get((c.get("item"), c.get("id"))) and not fresh:
-                c = {**c, "passed": False, "undone": True, "note": f"Claimed to pass without a screenshot taken this round ({c.get('note') or ''})"[:500]}
-            elif not fresh and not str(c.get("evidence") or "").strip():
-                c = {**c, "passed": False, "undone": True, "note": f"Claimed to pass without recorded evidence ({c.get('note') or ''})"[:500]}
+        fresh = fresh_shots(run, c, since)
+        if not c.get("passed"):
+            if fresh and views and not c["undone"]:  # where it was seen failing: the box's own view when that is among them
+                c["seen"] = sorted(min(views.at(fresh), key=len))
+            return c
+        if check.get("screenshot") and not fresh:
+            return {**c, "passed": False, "undone": True, "note": f"Claimed to pass without a screenshot taken this round ({was})"[:500]}
+        if not fresh and not str(c.get("evidence") or "").strip():
+            return {**c, "passed": False, "undone": True, "note": f"Claimed to pass without recorded evidence ({was})"[:500]}
+        if c.get("covers"):
+            return {**c, "passed": False, "note": f"Its UI covers controls of the box: {covered_words(c['covers'])}. {was}"[:2000]}
+        other = {k: s[k] for s in (views.at(fresh, key) if views else []) for k in not_asked_for(check, c.get("view"), s, failed_in.get(key)) if k not in own.get(key[0], ())}
+        if other:
+            return {**c, "passed": False, "undone": True, "note": f"Passed only with {switched_words(other)}, which is not how this box is set and not what the "
+                    f"check's setup asks for, so it says nothing about the box's own view ({was})"[:900]}
+        return c
+    out = []
+    for c in (x for x in results if isinstance(x, dict)):
+        key = (c.get("item"), c.get("id"))
+        c = judged(c, key)
+        if c.get("passed") and key in (again or {}):
+            redone = again[key] and judged(again[key], key)
+            if not redone:
+                c = {**c, "passed": False, "undone": True, "note": f"It failed on your box with the last result, and nothing shows that was done again ({c.get('note') or ''})"[:900]}
+            elif not redone.get("passed"):
+                c = {**c, "passed": False, "undone": redone["undone"], "seen": redone.get("seen"), "screenshots": redone.get("screenshots") or c.get("screenshots"),
+                     "note": f"Done again as it failed with the last result: {redone.get('note') or 'it still fails'}"[:2000]}
         out.append(c)
     return out
+
+
+def covered_words(covers):
+    return clean_text("; ".join(map(str, covers)) if isinstance(covers, list) else covers, 600)
+
+
+def switched_words(keys):
+    return clean_text(", ".join(f"`{k}` switched to {json.dumps(v)[:60]}" for k, v in keys.items()), 400)
+
+
+def looked_over(run, checks, look, since, views):
+    """The look at the box's default view with everything in place, as a result of its own: nothing this order adds may stay
+    over a control of the box. None when no check needs the screen."""
+    if not any(c.get("screenshot") for c in checks):
+        return None
+    look, slugs = look if isinstance(look, dict) else {}, [c["item"] for c in checks]
+    out = {"item": look.get("item") if look.get("item") in slugs else slugs[0], "id": LOOK, "look": True, "passed": False, "undone": True,
+           "screenshots": look.get("screenshots") if isinstance(look.get("screenshots"), list) else []}
+    fresh = fresh_shots(run, out, since)
+    own = switched_by(load_pieces(run))
+    other = {k: v for s in views.at(fresh) for k, v in s.items() if k not in own} if fresh else {}
+    if look.get("covers"):
+        return {**out, "undone": False, "note": f"What it adds covers controls of the box: {covered_words(look['covers'])}. {_txt(look.get('note'), 1000) or ''}".strip()}
+    if not fresh:
+        return {**out, "note": "Nobody looked at the box's default view with everything in place (no screenshot of it from this round)"}
+    if other:
+        return {**out, "note": f"The look at the box's default view was with {switched_words(other)}"}
+    return {**out, "passed": True, "undone": False, "note": _txt(look.get("note"), 1000)}
+
+
+def failures_file(run):
+    """What failed on this box with the order's last result: beside the run folders, as each result starts a clean one, and
+    where no agent writes."""
+    return run.box.runs / "failures" / f"{run.short}.json"
+
+
+def last_failures(run):
+    """The failures this box kept for the order; without any, those its fix round came with."""
+    kept = read_json_file(failures_file(run)) or {}
+    if kept.get("order") == run.id and isinstance(kept.get("failures"), list):
+        return kept["failures"]
+    return [f for f in (run.order.get("fix") or {}).get("failures") or [] if isinstance(f, dict) and f.get("id")]
+
+
+def keep_failures(run, results, checks):
+    """Keeps what failed in this check on the box for the next one here: which check, its note, and how to see it. One that
+    could not be done this time keeps what it failed with before."""
+    before = {(f.get("item"), f.get("id")): f for f in last_failures(run)}
+    defs, out = {(c["item"], c["id"]): c for c in checks}, []
+    for c in results:
+        key = (c.get("item"), c.get("id"))
+        if c.get("passed"):
+            continue
+        if c.get("undone"):
+            out += [before[key]] if key in before else []
+            continue
+        d = defs.get(key) or {}
+        out.append({"item": key[0], "id": key[1], "title": d.get("title"), "note": _txt(c.get("note"), 2000), "view": c.get("seen"),
+                    "how": _txt(c.get("how"), 2000), "evidence": _txt(c.get("evidence"), 2000),
+                    **({"check": {k: d[k] for k in ("id", "title", "setup", "expect", "screenshot") if k in d}} if d else {})})
+    if out:
+        write_json(failures_file(run), {"order": run.id, "at": now(), "failures": out})
 
 
 def report_checks(run, results):
@@ -5538,6 +5798,7 @@ def send_fix(run, results, message):
     run.report["checks"] = checks
     stop_instance(run)
     if status == "failed":
+        failures_file(run).unlink(missing_ok=True)
         run.set("failed", f"{message}. It still failed after the runner's fixes; nothing in your box changed.", local=True)
     else:
         to = clean_text((r.get("order") or {}).get("runnerName") or run.report.get("ranOn") or "its runner", 80)  # the fallback when its own is gone
@@ -5582,6 +5843,11 @@ def cmd_apply(box, run, args):
         todo, ran, failed, skipped, still_run, unproven = remote_checks(run, {**result, "pieces": pieces}, brought, own_runner(box, got))
     except Refused as e:
         run.fail(f"The result from {runner_name} names a check this box refuses ({e}). Nothing in your box changed.")
+    for f in last_failures(run):  # a check of the runner's own that failed here isn't gone because the new result leaves it out
+        c, slug = f.get("check") or {}, f.get("item")
+        if c.get("id") and brought.get(slug) and c["id"] not in {x["id"] for x in (*todo, *ran, *skipped)}:
+            run.log(f"check {c['id']} failed on this box before and the new result leaves it out; it runs again")
+            todo.append({"item": slug, **c})
     run.report["skipped"] = skipped  # what this box accepts, over whatever the runner reported
     for cid, why in still_run.items():
         run.log(f"{runner_name} skipped check {cid}, but it runs here: {why}")
@@ -5627,6 +5893,8 @@ def cmd_apply(box, run, args):
         try:
             results, _, before = verify_loop(box, run, plan_, args)
         except ChecksFailed as e:
+            keep_failures(run, e.results, todo)
+            e.results = [{**c, "note": f"{c.get('note') or ''} How to see it: {_txt(c['how'], 600)}"} if c.get("how") and not c.get("passed") else c for c in e.results]
             results = [{**c, "note": f"{c.get('note') or ''} (your skip did not hold: {still_run[c['id']]})"} if c.get("id") in still_run else c
                        for c in e.results]
             send_fix(run, report_checks(run, results), f"{len(e.reasons)} check(s) failed on your box: " + "; ".join(e.reasons)[:600])
@@ -5646,6 +5914,7 @@ def cmd_apply(box, run, args):
     run.report["verified"] = True
     run.save("report.json", run.report)
     run.save("pieces.final.json", load_pieces(run))  # what a later update or remove goes by
+    failures_file(run).unlink(missing_ok=True)
     cmd_adopt(box, run, args)
 
 
