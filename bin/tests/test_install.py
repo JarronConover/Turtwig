@@ -22,7 +22,7 @@ class Install(unittest.TestCase):
             d.mkdir(parents=True)
         for f in ("install", "abxcfg.py", "env.sh"):
             shutil.copy2(BIN / f, self.repo / "bin" / f)
-        (self.repo / "rust/app/bundle.sh").write_text(f"#!/bin/sh\necho built >> {self.tmp}/did\n")
+        (self.repo / "rust/app/bundle.sh").write_text(f"#!/bin/sh\necho built >> {self.tmp}/did\nmkdir -p {self.repo}/rust/target/release && : > {self.repo}/rust/target/release/agent-box\n")
         (self.repo / "rust/app/bundle.sh").chmod(0o755)
         for name, body in {"uname": "echo Darwin", "xcode-select": "echo /clt", "cargo": ":", "rustc": f"echo {self.tmp}/rust", "cmake": ":",
                            "open": f"echo opened >> {self.tmp}/did"}.items():
@@ -86,6 +86,20 @@ class Install(unittest.TestCase):
         code, out = self.run_it("--yes")
         self.assertEqual((code, self.did()), (0, ["built", "opened"]), out)
         self.assertEqual((self.settings / "settings.jsonc").read_text(), '{ "theme": {} } // mine\n')
+
+    def test_an_a_box_built_somewhere_its_settings_do_not_say(self):
+        """Core cloned to the usual place, next to a fork that is kept elsewhere."""
+        usual = self.home / "dev/agent-box"
+        usual.parent.mkdir()
+        shutil.copytree(self.repo, usual)
+        (self.home / "Applications/a.box.app").mkdir(parents=True)
+        code, out = self.run_it(repo=usual)
+        self.assertEqual((code, self.did()), (1, []), out)
+        self.assertIn("built from another folder", out)
+        self.assertIn("core move plan --from THAT_FOLDER", out)
+        (usual / "rust/target/release").mkdir(parents=True)
+        (usual / "rust/target/release/agent-box").touch()
+        self.assertEqual(self.run_it(repo=usual)[0], 0, "its own build: again, to rebuild")
 
     def test_not_on_a_mac(self):
         self.tool("uname", "echo Linux")

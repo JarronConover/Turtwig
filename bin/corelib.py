@@ -337,6 +337,25 @@ def layers_in(box, wt):
             sc.sh(sc.cargo("metadata", "--format-version", "1", "--offline"), cwd=Path(wt) / "rust", timeout=300)
 
 
+def source_of(settings):
+    """The checkout a.box is built from: `app.source_dir` in the person's settings, else ~/dev/agent-box (settings.rs `source_dir`)."""
+    try:
+        app = sc.jsonc_load((Path(settings) / "settings.jsonc").read_text()).get("app")
+        said = app.get("source_dir") if isinstance(app, dict) else None
+    except (OSError, ValueError, AttributeError):
+        said = None
+    return Path(said if isinstance(said, str) and said else "~/dev/agent-box").expanduser().resolve()
+
+
+def need_own_app(box):
+    """Building a checkout on a Mac replaces the one installed app. Refuses when that is another checkout's: core cloned next to
+    a fork to move it, say."""
+    theirs = source_of(box.settings)
+    if sys.platform == "darwin" and theirs != Path(box.repo).resolve() and git_ok(theirs, "rev-parse", "--git-dir") and sc.is_abox(theirs, "HEAD"):
+        raise Refused("not_your_box", f"Your a.box is built from {theirs}, not from {box.repo}, and this would replace its app. Nothing was changed. "
+                      f"Use {theirs}/bin/core. If {box.repo} is the one you want, set app.source_dir to it in {box.settings}/settings.jsonc first.")
+
+
 def stop_daemon(repo):
     """Ends the daemon built in this checkout, by what it runs, so no other daemon on the machine is touched (Linux)."""
     built = str(Path(repo).resolve() / "rust/target/release/agent-boxd")

@@ -28,7 +28,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from corelib import (  # noqa: E402
     BIN, GENERATED_RE, LOCKFILE, OLD_DEFAULTS, Box, GitError, Refused, build_and_check, classify, contains, extensions_in, git, git_ok, last_line,
-    manifest_text, merge_base, now, plural, read_json, rebuild, restart_pending, rev, say, sc, shown_url, write_json)
+    manifest_text, merge_base, need_own_app, now, plural, read_json, rebuild, restart_pending, rev, say, sc, shown_url, write_json)
 
 HELD = "refs/core/held"  # the core you undid: a.box's own updater leaves your main alone until core moves on (UPDATE_SCRIPT)
 
@@ -265,6 +265,8 @@ def store_updates(box):
 
 
 def update(box, args):
+    if not args.no_adopt and not args.no_rebuild:
+        need_own_app(box)
     with box.lock():
         box.ready_for_change()
         newest = box.core_main(fetch=True)
@@ -345,6 +347,7 @@ def update(box, args):
 
 
 def undo(box, args):
+    need_own_app(box)
     with box.lock():
         box.ready_for_change()
         rows = [r for r in records(box) if r.get("status") == "adopted" and (not args.to or (len(args.to) >= 7 and r["previousMainSha"].startswith(args.to)))]

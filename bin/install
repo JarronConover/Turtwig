@@ -64,10 +64,13 @@ had=
 for f in "$settings/settings.jsonc" "$settings/ui-state.json" "$settings/box.json" "$HOME/Applications/a.box.app" "$HOME/Applications/Agent Box.app"; do
   if [ -e "$f" ]; then had=1; fi
 done
-if [ -n "$had" ] && [ "$theirs" != "$dir" ] && [ -z "$yes" ]; then
-  echo "There is an a.box on this Mac already, built from $theirs."
+from="$theirs"
+# Settings that don't name a checkout mean ~/dev/agent-box. When that is this one and it was never built, the app here came from another.
+if [ "$theirs" = "$dir" ] && [ ! -e "$dir/rust/target/release/agent-box" ]; then from="another folder"; fi
+if [ -n "$had" ] && [ "$from" != "$dir" ] && [ -z "$yes" ]; then
+  echo "There is an a.box on this Mac already, built from $from."
   echo "To move it onto core with your changes and settings (look first, nothing changes until you say so):"
-  echo "  $dir/bin/core move plan --from $theirs"
+  if [ "$from" = "$theirs" ]; then echo "  $dir/bin/core move plan --from $theirs"; else echo "  $dir/bin/core move plan --from THAT_FOLDER"; fi
   if [ ! -t 0 ]; then
     echo "Nothing was changed. To replace that app with this checkout's anyway: $dir/bin/install --yes"
     exit 1

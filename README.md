@@ -52,8 +52,9 @@ their history are never touched.
 
 ## Updates
 
-a.box updates itself: it fetches core's `main` every minute, builds, and restarts once you've left it alone for
-a while. Commits of your own stay on top. If one clashes with core, nothing changes and you get a note.
+a.box updates itself: it fetches core's `main` every minute, builds, and restarts once you've left it alone for a while. Connected
+to the store, it takes core from there instead, once it's been checked. Commits of your own stay on top. If one clashes with
+core, nothing changes and you get a note.
 
 ```bash
 bin/core status     # which core you're on, how far behind, what is yours
