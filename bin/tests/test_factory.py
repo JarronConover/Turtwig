@@ -447,6 +447,39 @@ class FactoryDetailAndBridgeTests(unittest.TestCase):
 
 
 
+class QuestBriefTests(unittest.TestCase):
+    def test_card_says_paused_only_while_the_quest_is_listed(self):
+        mod = load_script("quest-brief")
+        with tempfile.TemporaryDirectory() as tmp:
+            mod.DESIGNS = mod.LEDGER = Path(tmp)
+            mod.PAUSE_FILE = Path(tmp) / "factory-paused"
+            f = {"id": "ade-store", "name": "ADE Store", "slug": "ade-store"}
+            before = mod.card(f)
+            mod.PAUSE_FILE.write_text("ade-store\na-room\n")
+            paused = mod.card(f)
+            self.assertTrue(paused["paused"])
+            self.assertNotIn("paused", mod.card({**f, "id": "ade"}))
+            self.assertNotEqual(paused["sig"], before["sig"])
+            mod.PAUSE_FILE.write_text("a-room\n")
+            self.assertEqual(mod.card(f), before)
+
+    def test_progress_never_slips_back_without_an_added_part(self):
+        progress = load_script("quest-brief").progress
+        leg = lambda i, phase, *past, detail="": {"id": i, "phase": phase, "detail": detail, "history": [{"phase": p} for p in past]}
+        first = progress([leg("a", "done"), leg("b", "ci")], None, 1000)
+        self.assertEqual((first["value"], first["added"]), (0.85, 0))
+        back = progress([leg("a", "done"), leg("b", "fixing", "ci")], first, 1100)
+        self.assertEqual(back["value"], 0.85)
+        grown = progress([leg("a", "done"), leg("b", "ci"), leg("c", "queued")], back, 1200)
+        self.assertEqual((grown["value"], grown["added"]), (0.567, 1))
+        self.assertEqual(progress([leg("a", "done"), leg("b", "ci"), leg("c", "queued")], grown, 1200 + 3 * 86400)["added"], 0)
+        live = progress([leg("a", "done"), leg("b", "deployed"), leg("x", "queued", detail="canceled")], first, 1300)
+        self.assertEqual(live["value"], 1.0)
+        self.assertLess(progress([leg("a", "done"), leg("b", "fixing")], live, 1400)["value"], 1.0)
+        self.assertLess(progress([leg(str(i), "done") for i in range(99)] + [leg("z", "deploying")], None, 1)["value"], 0.98)
+        self.assertEqual(progress([leg("a", "needs_you", "verifying", "drift")], None, 1)["value"], 0.5)
+        self.assertIsNone(progress([leg("x", "queued", detail="canceled")], None, 1))
+
 
 if __name__ == "__main__":
     unittest.main()

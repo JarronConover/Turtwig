@@ -5,6 +5,10 @@
   reward         only a value someone wrote down: the design's Reward or Impact line, an estimate in its
                  Problem, or the sizing on the ticket
   titles         the short part names the dispatcher keeps
+  paused         true while TJ lists the quest in ~/.local/state/redo/factory-paused
+  subtitle       what the work is, for the list: ~/.local/state/redo/quest-subtitles.json, else the
+                 quest's own `subtitle`, else the first sentence of its summary
+  progress       how far along it is (see `progress`)
 
 Writes the feature's `quest_card` meta only when it changed. No model calls; factory-ingest runs it each pass.
 
@@ -16,6 +20,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -79,6 +84,65 @@ def describe(title, name):
 
 
 LEDGER = Path.home() / ".local/state/redo/ship-feature"
+PAUSE_FILE = Path.home() / ".local/state/redo/factory-paused"
+
+
+def is_paused(fid):
+    try:
+        return fid in PAUSE_FILE.read_text().split()
+    except OSError:
+        return False
+
+
+SUBTITLES = Path.home() / ".local/state/redo/quest-subtitles.json"
+
+
+def subtitle(f, summary):
+    try:
+        given = json.loads(SUBTITLES.read_text()).get(f["id"])
+    except (OSError, ValueError):
+        given = None
+    quest = f.get("quest") or {}
+    return given or quest.get("subtitle") or first_sentence(quest.get("summary") or summary or "", 10_000)
+
+
+# How far along a part is at each stage. Only a live part counts as whole.
+STAGES = {"queued": 0.0, "building": 0.2, "fixing": 0.4, "verifying": 0.5, "in_review": 0.6, "ci": 0.7,
+          "for_your_review": 0.8, "awaiting_approval": 0.8, "ready_to_merge": 0.9, "deploying": 0.95,
+          "deployed": 1.0, "done": 1.0}
+NOT_LIVE_MAX = 0.97
+ADDED_SHOWN_SECS = 2 * 86400
+
+
+def canceled(leg):
+    return leg["phase"] == "queued" and "cancel" in (leg.get("detail") or "").lower()
+
+
+def stage(leg):
+    """A part waiting on TJ or broken is as far along as the last stage it worked through."""
+    worked = [leg["phase"]] + [h["phase"] for h in reversed(leg.get("history") or [])]
+    s = next((STAGES[p] for p in worked if p in STAGES), STAGES["building"])
+    return s if STAGES.get(leg["phase"]) == 1.0 else min(s, STAGES["deploying"])
+
+
+def progress(legs, before, now):
+    """`value` is 0 to 1 across the parts. It only goes down when parts were added, and `added` then says
+    how many for two days, so the bar never slips back without a reason on screen."""
+    parts = {l["id"]: stage(l) for l in legs if not canceled(l)}
+    if not parts:
+        return None
+    raw = sum(parts.values()) / len(parts)
+    before = before or {}
+    new = set(parts) - set(before["parts"]) if before else set()
+    recent = now - before.get("added_at", 0) < ADDED_SHOWN_SECS
+    added, added_at = (before.get("added", 0), before.get("added_at", 0)) if recent else (0, 0)
+    if new:
+        added, added_at = added + len(new), now
+    elif before:
+        raw = max(raw, before["value"])
+    if min(parts.values()) < 1.0:
+        raw = min(raw, NOT_LIVE_MAX)
+    return {"value": round(raw, 3), "parts": parts, "added": added, "added_at": added_at}
 
 
 def short_titles(fid):
@@ -120,7 +184,7 @@ def stated_reward(md, problem, f):
     return None, ""
 
 
-def card(f):
+def card(f, legs=(), now=None):
     p = design_file(f.get("slug"))
     md = p.read_text(errors="replace") if p else ""
     title = re.search(r"^#\s+(.+)$", md, re.M)
@@ -131,7 +195,10 @@ def card(f):
     why = first_sentence(problem, 240) if problem else ""
     summary = " ".join(x for x in [(lead.rstrip(".") + ".") if lead else "", why] if x)
     q = {"what": what, "summary": summary, "reward": {"value": reward, "basis": basis} if reward else None,
-         "design": str(p) if p else None, "titles": short_titles(f["id"])}
+         "design": str(p) if p else None, "titles": short_titles(f["id"]), "subtitle": subtitle(f, summary),
+         "progress": progress(legs, (f.get("quest_card") or {}).get("progress"), now or time.time())}
+    if is_paused(f["id"]):
+        q["paused"] = True
     q["sig"] = hashlib.sha1(json.dumps(q, sort_keys=True).encode()).hexdigest()[:16]
     return q
 
@@ -144,7 +211,7 @@ def main(argv):
     for f in snap.get("features", []):
         if only and f["id"] not in only:
             continue
-        q = card(f)
+        q = card(f, [l for l in snap.get("legs", []) if l["feature_id"] == f["id"]])
         if (f.get("quest_card") or {}).get("sig") == q["sig"] and not only:
             continue
         print(json.dumps({f["id"]: q}))
