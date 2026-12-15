@@ -3496,7 +3496,7 @@
       "style": { "height": "full", "grow": 1, "min_width": 0, "align": "stretch" },
       "children": [
         {
-          "if": ".data.questlog.pages[.state.quest_view[(.props.chat // \"\")] // \"\"] == null and (((((.props.chat // \"\") as $me | .data.questlog.strips[.data.questlog.of[(.props.chat // \"\")] // \"\"].tabs // [] | map(select(.open or .id == $me))) | length) as $n | $n > 1 and (.props.w // 9999) < 560) | not)",
+          "if": ".data.questlog.pages[.state.quest_view[(.props.chat // \"\")] // \"\"] == null and (((((.props.chat // \"\") as $me | .data.questlog.strips[.data.questlog.of[(.props.chat // \"\")] // \"\"].tabs // [] | map(select(.open or .id == $me))) | length) as $n | $n > 1 and (.props.w // 1100) < 130 + $n * 150) | not)",
           "id": "quest-tabs-scroll",
           "type": "scroll",
           "props": { "axis": "x", "handle": "quest_tabs:{{ (.props.tile // \"\") }}" },
@@ -3629,7 +3629,7 @@
           ]
         },
         {
-          "if": ".data.questlog.pages[.state.quest_view[(.props.chat // \"\")] // \"\"] == null and ((((.props.chat // \"\") as $me | .data.questlog.strips[.data.questlog.of[(.props.chat // \"\")] // \"\"].tabs // [] | map(select(.open or .id == $me))) | length) as $n | $n > 1 and (.props.w // 9999) < 560)",
+          "if": ".data.questlog.pages[.state.quest_view[(.props.chat // \"\")] // \"\"] == null and ((((.props.chat // \"\") as $me | .data.questlog.strips[.data.questlog.of[(.props.chat // \"\")] // \"\"].tabs // [] | map(select(.open or .id == $me))) | length) as $n | $n > 1 and (.props.w // 1100) < 130 + $n * 150)",
           "id": "quest-tabs-menu",
           "type": "row",
           "style": { "gap": 5, "padding": [0, 6], "align": "center", "font_size": 12, "cursor": "pointer", "shrink": 1, "min_width": 0, "color": "@text", "hover": { "background": "@hover" } },
