@@ -600,6 +600,10 @@
     "StoreNode": [
       { "if": ".n.t == \"box\" and .n.a == null", "type": "box", "style": "{{ .n.s }}", "children": [{ "for": ".n.c[]", "as": "n", "type": "StoreNode" }] },
       { "if": ".n.t == \"text\" and .n.a == null", "type": "text", "style": "{{ .n.s }}", "props": "{{ .n.p }}" },
+      { "if": ".n.a != null or (.n.t | IN(\"box\", \"text\") | not)", "type": "StorePart" }
+    ],
+    // The rarer ones, apart: a page is mostly boxes and texts, and each `if` is worked out for each node.
+    "StorePart": [
       {
         "if": ".n.a != null and .n.t != \"button\"", "type": "box", "id": "{{ \"store-do-\" + .n.a }}", "style": "{{ .n.s }}",
         "on": { "click": { "do": "store.screen.do", "act": "{{ .n.a }}" } },
