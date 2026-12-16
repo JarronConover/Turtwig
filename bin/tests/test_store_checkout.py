@@ -6064,6 +6064,55 @@ class ScriptCrateTests(CombinedCase):
         self.assertIn("Sticky prompt can't be built here: its Cargo files ask for code from https://e.example/x", run.report["message"])
 
 
+@unittest.skipUnless(shutil.which("cargo"), "needs cargo")
+class SeedTests(unittest.TestCase):
+    """An order's build starts from the box's, and still is the order's."""
+
+    def checkout(self, name):
+        root = self.tmp / name
+        for f, text in {"Cargo.toml": '[workspace]\nmembers = ["app", "dep"]\nresolver = "2"\n',
+                        "app/Cargo.toml": '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\ndep = { path = "../dep" }\n',
+                        "app/src/main.rs": 'fn main() { println!("{}", dep::WHO) }\n', "dep/Cargo.toml": '[package]\nname = "dep"\nversion = "0.1.0"\nedition = "2021"\n',
+                        "dep/src/lib.rs": f'pub const WHO: &str = "{name}";\n'}.items():
+            (root / "rust" / f).parent.mkdir(parents=True, exist_ok=True)
+            (root / "rust" / f).write_text(text)
+        return root
+
+    def build(self, root):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("CARGO_TARGET")}
+        subprocess.run(["cargo", "build", "-q", "--release", "--offline"], cwd=root / "rust", env=env, check=True)
+        return subprocess.run([root / "rust/target/release/app"], capture_output=True, text=True, check=True).stdout.strip()
+
+    def test_a_crate_the_box_built_meanwhile_never_passes_for_the_orders(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="sc-seed-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        order = self.checkout("order")
+        time.sleep(0.1)
+        box = self.checkout("box")  # built after the order's checkout was made, as by an update
+        self.assertEqual(self.build(box), "box")
+        rel, copy = order / "rust/target/release", lambda cmd, **_: (0, subprocess.run(["cp", "-a", *cmd[2:]], check=True) and "")
+        run = types.SimpleNamespace(box=types.SimpleNamespace(repo=box), worktree=order)
+        with mock.patch.object(sc, "sh", copy):  # -c is macOS's
+            with mock.patch.object(sc, "forget_own_crates"):
+                sc.seed_release(run, rel)
+            self.assertEqual(self.build(order), "box", "cargo tells them apart now: forget_own_crates may go")
+            shutil.rmtree(order / "rust/target")
+            sc.seed_release(run, rel)
+            self.assertEqual(self.build(order), "order")
+
+    def test_only_a_boxs_own_crates_are_forgotten(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="sc-seed-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        rel, lock = self.tmp / "release", self.tmp / "Cargo.lock"
+        lock.write_text('version = 4\n\n[[package]]\nname = "agent-box-app"\nversion = "0.1.0"\n\n[[package]]\nname = "serde"\nversion = "1.0.0"\nsource = "registry+x"\n')
+        for d in ("agent-box-app-0123456789abcdef", "agent-box-app-fedcba9876543210", "serde-0123456789abcdef", "agent-box-app-kit-0123456789abcdef"):
+            (rel / ".fingerprint" / d).mkdir(parents=True)
+        sc.forget_own_crates(rel, lock, self.tmp / "none")
+        self.assertEqual(sorted(d.name for d in (rel / ".fingerprint").iterdir()), ["agent-box-app-kit-0123456789abcdef", "serde-0123456789abcdef"])
+        sc.forget_own_crates(rel, self.tmp / "none")
+        self.assertFalse(rel.exists(), "without a list of them nothing is reused")
+
+
 @unittest.skipUnless(shutil.which("cargo") and (sc.SANDBOX_EXEC.exists() or sc.sandbox_ready()[0]), "needs cargo and a sandbox")
 class CrateFetchTests(BoxCase):
     """review 6a D1, with the real cargo: a manifest an agent or a test copy wrote names a server, and nothing gets there."""

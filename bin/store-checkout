@@ -2979,7 +2979,28 @@ def seed_release(run, rel):
         if src.is_dir() and not src.is_symlink() and src != rel:
             rel.parent.mkdir(parents=True, exist_ok=True)
             sh(["cp", "-cR", str(src), str(rel)], timeout=1800)
+            forget_own_crates(rel, src.parents[1] / "Cargo.lock", run.worktree / "rust/Cargo.lock")
             return
+
+
+def forget_own_crates(rel, *locks):
+    """Makes cargo compile a.box's own crates again in a copied release folder; crates from outside stay as they are. Cargo tells
+    its own crates apart by file times only: one the box built after this checkout was made would pass for this checkout's."""
+    names = set()
+    for lock in locks:
+        try:
+            for package in lock.read_text().split("[[package]]")[1:]:
+                if not re.search(r"^source = ", package, re.M):  # no source: a folder of the checkout
+                    names |= set(re.findall(r'^name = "([A-Za-z0-9_-]+)"', package, re.M))
+        except OSError:
+            continue
+    notes = rel / ".fingerprint"
+    if not names or notes.is_symlink() or not notes.is_dir():
+        shutil.rmtree(rel, ignore_errors=True)  # can't tell them apart, so nothing is reused
+        return
+    for d in notes.iterdir():
+        if re.sub(r"-[0-9a-f]{16}$", "", d.name) in names:
+            shutil.rmtree(d)
 
 
 def mark_builds(run):
