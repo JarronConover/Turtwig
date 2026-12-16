@@ -12,14 +12,16 @@ and a relay to the agent's own model. Each "can't" is held twice, by the agent's
   start a program               Linux: there is none to start; macOS: no fork, and no exec but its own
   open a connection             Linux: a network of its own with nothing in it but the door; macOS: only the door's port.
                                 The relay leads to its model's host, port 443
-  outlive a cancel              Linux: it is pid 1 of its own pid namespace, so all it started dies with it; macOS: no fork,
-                                so there is only itself to kill
+  outlive a cancel, or us       Linux: it is pid 1 of its own pid namespace, so all it started dies with it, and the kernel ends
+                                it with this process; macOS: no fork, so there is only itself to kill, and WARDEN does that
+                                when this process is gone
 
 `rehearse` shows it for the installed version, with a canned model in place of the real one, so it costs nothing.
 
 The same file serves a.box with and without a.box core. store-checkout hands over its names with `bind`, and says which agent
 it is: {kind, name, path} or None."""
 import contextlib
+import fcntl
 import hashlib
 import hmac
 import http.server
@@ -31,6 +33,7 @@ import select
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -217,8 +220,17 @@ class Asked(http.server.BaseHTTPRequestHandler):
 
 def model_host():
     """Where the agent's model is: Anthropic, or the https gateway the person's own setup names."""
-    base = urllib.parse.urlsplit(os.environ.get("ANTHROPIC_BASE_URL") or "https://api.anthropic.com")
-    return base.hostname.lower() if base.scheme == "https" and base.hostname and (base.port or 443) == 443 else None
+    try:
+        base = urllib.parse.urlsplit(os.environ.get("ANTHROPIC_BASE_URL") or "https://api.anthropic.com")
+        return base.hostname.lower() if base.scheme == "https" and base.hostname and (base.port or 443) == 443 else None
+    except ValueError:  # a port that is no number
+        return None
+
+
+def gateway_password():
+    """The password in the person's own ANTHROPIC_BASE_URL, as it is there and as it reads, the longer one first."""
+    at = re.match(r"[a-z]+://[^/?#]*?:([^/?#]*)@", os.environ.get("ANTHROPIC_BASE_URL") or "", re.I)
+    return sorted({at[1], urllib.parse.unquote(at[1])}, key=len, reverse=True) if at else []
 
 
 # ---------------------------------------------------------------- the sandbox
@@ -232,6 +244,32 @@ socket.send_fds(out, [b"door"], [door.fileno()])
 door.close()
 out.close()
 os.execv(sys.argv[2], sys.argv[2:])"""
+# Where the kernel doesn't end a program with the one that started it (macOS): runs beside the sandbox, starts what's in it, and
+# kills that when the other end of its pipe closes, as it does however this process ends. It keeps nothing else open.
+WARDEN = """import os, select, signal, sys
+box = int(sys.argv[1])
+ended, wake = os.pipe()
+os.set_blocking(wake, False)
+signal.signal(signal.SIGCHLD, lambda *_: None)
+signal.set_wakeup_fd(wake)
+agent = os.fork()
+if not agent:
+    os.close(box)
+    os.execv(sys.argv[2], sys.argv[2:])
+at = 0
+for fd in sorted((box, ended, wake)):
+    os.closerange(at, fd)
+    at = fd + 1
+os.closerange(at, 4096)
+look = select.poll()
+look.register(box)
+look.register(ended, select.POLLIN)
+while box not in [fd for fd, _ in look.poll()]:
+    os.read(ended, 4096)
+    if os.waitpid(agent, os.WNOHANG)[0]:
+        sys.exit()
+os.kill(agent, signal.SIGKILL)"""
+WARDED = sys.platform == "darwin"
 MANAGED = {"linux": "/etc/claude-code", "darwin": "/Library/Application Support/ClaudeCode"}  # a company's rules for Claude Code still hold
 
 
@@ -259,7 +297,9 @@ def linux_box(agent, folder, env, args):
 
 
 def mac_rules(agent, folder, port):
-    """sandbox-exec rules for the agent: of your files it sees its own program and this turn's folder, and it starts nothing."""
+    """sandbox-exec rules for the agent: of your files it sees its own program and this turn's folder, and it starts nothing.
+    Of rules that fit, the last one counts. The last line stands there for that: it shuts all system services, where
+    the window server, Spotlight and other apps' settings are, and no rule before it opens one that the agent needs."""
     exe, writes = Path(agent["path"]).resolve(), [folder / d for d in ("home", "work", "tmp")]
     seen = [folder, exe, "/private/etc/ssl", "/private/etc/localtime", MANAGED["darwin"], *ca_files(), *agent.get("reads", ())]
     return (f'(version 1)(allow default)(deny network*)(allow network-outbound (remote ip "localhost:{port}")){sc.FETCH_RULES}'
@@ -267,7 +307,8 @@ def mac_rules(agent, folder, port):
             f"(deny process-fork)(deny process-exec*)(allow process-exec* (literal {json.dumps(str(exe))}))"
             f'(deny file-read* {sc.sb_paths([*sc.PRIVATE_DIRS, sc.HOME, "/private/etc", "/opt", "/usr/local", "/Applications", "/Library/Application Support", "/Library/Preferences", "/Library/Keychains"])})'
             f"(allow file-read* {sc.sb_paths(seen)})(allow file-read-metadata {sc.sb_literals(sc.above(seen))})"
-            f"(deny file-write*)(allow file-write* {sc.sb_paths(writes, ['/dev/null'])}){sc.TTY_RULES}{sc.SERVICE_RULES}")
+            f"(deny file-write*)(allow file-write* {sc.sb_paths(writes, ['/dev/null'])}){sc.TTY_RULES}{sc.SERVICE_RULES}"
+            "(deny mach-lookup)(deny user-preference-read)(deny iokit-open-user-client)(deny hid-control)(deny ipc-posix-shm*)(deny distributed-notification-post)")
 
 
 def ca_files():
@@ -334,6 +375,39 @@ def good_login(seconds):
 
 # ---------------------------------------------------------------- one turn
 
+def own_folder():
+    """(a new folder for a turn, its lock). The system lets go of the lock when this process ends, however it does. The lock
+    gets its name once it is held, so a folder with a free `lock` in it is nobody's."""
+    folder = Path(tempfile.mkdtemp(prefix="abox-turn-")).resolve()
+    lock = None
+    try:
+        lock = os.open(folder / "lock.new", os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        os.rename(folder / "lock.new", folder / "lock")
+    except OSError:
+        if lock is not None:
+            os.close(lock)
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+    return folder, lock
+
+
+def sweep():
+    """Removes the folders of turns whose process was killed: this user's own, never through a link, and only ones whose lock
+    is free. One that has no lock can't be told from one in use, so it stays."""
+    for entry in os.scandir(tempfile.gettempdir()):
+        with contextlib.suppress(OSError):
+            if not entry.name.startswith("abox-turn-") or not entry.is_dir(follow_symlinks=False) or entry.stat(follow_symlinks=False).st_uid != os.getuid():
+                continue
+            lock = os.open(os.path.join(entry.path, "lock"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                if stat.S_ISREG(os.fstat(lock).st_mode):
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    shutil.rmtree(entry.path, ignore_errors=True)
+            finally:
+                os.close(lock)
+
+
 class Turn:
     """`post(op, body)` is a call to the store. `model` stands in for the real one in a rehearsal."""
 
@@ -342,7 +416,8 @@ class Turn:
         self.over, self.checked = threading.Event(), threading.Event()
         self.key, self.why, self.silent = secrets.token_urlsafe(24), None, False
         self.lock, self.events, self.sent, self.calls, self.wrote = threading.Lock(), [], [], 0, 0
-        self.proc = self.spec = None
+        self.proc = self.spec = self.lifeline = None
+        self.unsafe = False  # also when the store closed the turn first
         self.hearing, self.complaint = None, ""
 
     def end(self, code=None, message=None, silent=False):
@@ -425,7 +500,7 @@ class Turn:
         """Starts the agent in its sandbox; returns its door."""
         for d in ("home", "work", "tmp"):
             (folder / d).mkdir()
-        fds, theirs, ours = [], None, None
+        fds, mine, theirs, ours = [], [], None, None
         try:
             mac = sys.platform == "darwin"
             if mac:
@@ -437,6 +512,7 @@ class Turn:
             var, secret = ("CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR", "rehearsal") if self.model else good_login(self.spec["seconds"])
             r, w = os.pipe()  # on a descriptor the login is in no file, no environment and no process list
             fds.append(r)
+            mine.append(r)
             os.write(w, secret.encode())
             os.close(w)
             env[var] = str(r)
@@ -447,6 +523,11 @@ class Turn:
             else:
                 cmd, theirs, ours = linux_box(self.agent, folder, env, args)
                 fds.append(theirs.fileno())
+            if WARDED:
+                r, self.lifeline = os.pipe()
+                fds.append(r)
+                mine.append(r)
+                cmd = [sys.executable, "-I", "-S", "-c", WARDEN, str(r), *cmd]
             with self.lock:
                 if self.over.is_set():
                     raise self.why
@@ -468,12 +549,13 @@ class Turn:
             for s in (theirs, ours):
                 if s:
                     s.close()
-            for fd in fds[:1]:
+            for fd in mine:
                 os.close(fd)
 
     def hear(self, err, secret):
-        """Keeps the end of what the agent says went wrong, for this box's own log. Without its login or its key to the door."""
-        said, hide = b"", (secret.encode(), self.key.encode())
+        """Keeps the end of what the agent says went wrong, for this box's own log. Without its login, its gateway's
+        password or its key to the door."""
+        said, hide = b"", [w.encode() for w in (secret, self.key, *gateway_password()) if w]
         with err:
             while True:
                 data = err.read1(4096)
@@ -549,22 +631,24 @@ class Turn:
             return self.why.code
         teller = threading.Thread(target=self.tell, daemon=True)
         teller.start()
-        door = timer = None
-        usage = failed = None
-        folder = Path(tempfile.mkdtemp(prefix="abox-turn-")).resolve()
+        door = timer = folder = lock = usage = failed = None
         try:
             self.spec = read_turn(self.data)
             timer = threading.Timer(self.spec["seconds"], self.end, ("timeout",))
             timer.daemon = True
             timer.start()
             ready()
+            try:
+                folder, lock = own_folder()
+            except OSError:
+                raise Unfit("agent_failed", "Your computer has no room for your agent to work in.") from None
             door = self.start(folder)
             with contextlib.suppress(OSError):
                 self.proc.stdin.write(json.dumps({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": prompt(self.spec)}]}}).encode() + b"\n")
                 self.proc.stdin.close()
             usage = self.listen()
         except Unfit as e:
-            failed = e
+            failed, self.unsafe = e, e.code == "unsafe"
         except Exception:  # noqa: BLE001  (whatever it was, the agent goes and the person is told)
             failed = Unfit("agent_failed")
         finally:
@@ -575,12 +659,16 @@ class Turn:
                 with contextlib.suppress(subprocess.TimeoutExpired):
                     self.proc.wait(3)
                 self.proc.stdout.close()
+            if self.lifeline is not None:
+                os.close(self.lifeline)
             if self.hearing:
                 self.hearing.join(2)
             if door:
                 door.shutdown()
                 door.server_close()
-            shutil.rmtree(folder, ignore_errors=True)
+            if folder:
+                shutil.rmtree(folder, ignore_errors=True)
+                os.close(lock)
         teller.join()
         if self.silent:
             return self.why.code
@@ -628,6 +716,16 @@ def state_file(box):
     return box.runs / "designer-agent.json"
 
 
+UNSAFE = set()  # agents, by key, that had more than a turn's tools: not forgotten when the file can't be written
+
+
+def known(box):
+    """What was found out about an agent. A file that isn't as `check` and `Turns.run` write it says nothing."""
+    s = sc.read_json_file(state_file(box))
+    kinds = {"key": str, "turns": bool, "why": str, "at": str, "answered": bool, "failed": str, "failedAt": (int, float), "login": str}
+    return s if isinstance(s, dict) and all(s.get(k) is None or isinstance(s[k], kind) for k, kind in kinds.items()) else {}
+
+
 def agent_key(agent):
     """Changes when the agent's program, the sandbox or this file does: what was found out then no longer counts."""
     exe = Path(agent["path"]).resolve()
@@ -649,7 +747,7 @@ def cannot(agent):
             return "The designer needs the native build of Claude Code (`claude install`)."
     except OSError:
         return "Claude Code can't be found where it was."
-    return None if model_host() else "Your Claude Code uses a gateway without https, which the designer can't."
+    return None if model_host() else "The designer can't use the address your Claude Code goes to (ANTHROPIC_BASE_URL). It has to be https, on port 443."
 
 
 def login_mark():
@@ -666,8 +764,10 @@ def facts(box, agent):
     why = cannot(agent)
     if why:
         return {**out, "why": why}
-    s = sc.read_json_file(state_file(box)) or {}
-    if s.get("key") != agent_key(agent):
+    s, key = known(box), agent_key(agent)
+    if key in UNSAFE:
+        return {**out, "why": ERRORS["unsafe"]}
+    if s.get("key") != key:
         s = {}
     if s.get("turns") is None:
         return {**out, "why": s.get("why") or "a.box is checking what your agent can do."}
@@ -677,7 +777,7 @@ def facts(box, agent):
         out.update(works=False, why="Claude Code isn't signed in on this computer. Run `claude` there and sign in.")
     elif s.get("failed") == "not_signed_in" and s.get("login") == mark:
         out.update(works=False, why="Claude Code's sign-in on this computer was refused. Run `claude` there and sign in again.")
-    elif s.get("failed") == "agent_failed" and time.time() - s.get("failedAt", 0) < 300:  # then it may try again
+    elif s.get("failed") == "agent_failed" and time.time() - (s.get("failedAt") or 0) < 300:  # then it may try again
         out.update(works=False, why="Your agent failed a moment ago. The designer tries it again in a few minutes.")
     elif s.get("answered"):
         out["works"] = True
@@ -688,8 +788,8 @@ def check(box, agent, log=lambda m: None):
     """Finds out what `facts` says about a new agent or a new version of one. Costs a few seconds, and no model call."""
     if not agent or cannot(agent):
         return
-    key, s = agent_key(agent), sc.read_json_file(state_file(box)) or {}
-    if s.get("key") != key or s.get("turns") is None:
+    key, s = agent_key(agent), known(box)
+    if key not in UNSAFE and (s.get("key") != key or s.get("turns") is None):
         turns, why = rehearse(agent, log)
         sc.write_json(state_file(box), {"key": key, "turns": turns, "why": why, "at": sc.now()})
 
@@ -723,34 +823,46 @@ class Turns:
         threading.Thread(target=self.run, args=(turn, store), daemon=True).start()
 
     def run(self, turn, store):
-        t0, agent, code = time.time(), None, "agent_failed"
+        t0, agent, key, code = time.time(), None, None, "agent_failed"
 
         def ready():
-            nonlocal agent
+            nonlocal agent, key
             agent = turn.agent = self.agent()
             if not agent:
                 raise Unfit("no_agent")
             with self.checking:
                 check(self.box, agent, self.log)
+            key = agent_key(agent)
             f = facts(self.box, agent)
             if not f["turns"]:
                 raise Unfit("no_agent", f["why"])
+        news = False
         try:
             code = turn.run(ready)
+            if turn.unsafe:
+                code = "unsafe"
+                UNSAFE.add(key)
+            # A turn the store closed, or couldn't be reached for, says nothing about the agent.
+            if agent and (code == "unsafe" or not turn.silent) and code in (None, "not_signed_in", "unsafe", "agent_failed"):
+                news = True
+                with contextlib.suppress(Exception):
+                    s = {k: v for k, v in known(self.box).items() if k in ("key", "turns", "why", "at")}
+                    s.update({"answered": True} if code is None else {"turns": False, "why": ERRORS["unsafe"]} if code == "unsafe"
+                             else {"failed": code, "failedAt": time.time(), "login": login_mark()}, at=sc.now())
+                    sc.write_json(state_file(self.box), s)
         finally:
-            self.turn = None
+            self.turn = None  # only now: the next turn has to know what came of this one
         self.log(f"designer turn: {code or 'answered'} in {time.time() - t0:.1f}s{turn.said() if code == 'agent_failed' else ''}")
-        if agent and code in (None, "not_signed_in", "unsafe", "agent_failed"):
+        if news:
             with contextlib.suppress(Exception):
-                s = {k: v for k, v in (sc.read_json_file(state_file(self.box)) or {}).items() if k in ("key", "turns", "why", "at")}
-                s.update({"answered": True} if code is None else {"turns": False, "why": ERRORS["unsafe"]} if code == "unsafe"
-                         else {"failed": code, "failedAt": time.time(), "login": login_mark()}, at=sc.now())
-                sc.write_json(state_file(self.box), s)
                 self.changed(store)
 
     def look(self, store):
-        """Checks the agent in the background and sends the facts if they changed: on connect, and every few minutes."""
+        """Checks the agent in the background and sends the facts if they changed: on connect, and every few minutes. Also
+        removes what killed turns left behind."""
         def go():
+            with contextlib.suppress(Exception):
+                sweep()
             with contextlib.suppress(Exception):
                 with self.checking:
                     check(self.box, self.agent(), self.log)

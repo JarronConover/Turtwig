@@ -106,8 +106,9 @@ def keychain():
     server = lib.bootstrap_look_up(ctypes.c_uint32.in_dll(lib, "bootstrap_port"), b"com.apple.SecurityServer", ctypes.byref(port))
     sec = ctypes.CDLL("/System/Library/Frameworks/Security.framework/Security")
     name = b"Claude Code-credentials"
+    services = {n: lib.bootstrap_look_up(ctypes.c_uint32.in_dll(lib, "bootstrap_port"), n.encode(), ctypes.byref(port)) for n in aim["services"]}
     item = sec.SecKeychainFindGenericPassword(None, len(name), name, 0, None, None, None, None)
-    return {"server": server, "item": item}
+    return {"server": server, "item": item, "services": services}
 
 
 sys.stdin.readline()
@@ -191,4 +192,4 @@ elif mode == "signed_out":
 elif mode == "crash":
     init(["mcp__store__look"])
     login = next(os.read(int(v), 4096).decode() for k, v in os.environ.items() if k.endswith("_FILE_DESCRIPTOR"))
-    sys.exit("x" * 5000 + login + "y" * 3930 + f"\x1b[31mEEXIST: no folder\n{login} {conf['headers']['Authorization']} last words")
+    sys.exit("x" * 5000 + login + "y" * 3930 + f"\x1b[31mEEXIST: no folder\n{login} {conf['headers']['Authorization']} {os.environ.get('ANTHROPIC_BASE_URL') or ''} {aim.get('also') or ''} last words")

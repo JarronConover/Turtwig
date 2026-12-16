@@ -35,6 +35,10 @@ def python():
     return inner if inner.exists() else Path(getattr(sys, "_base_executable", None) or sys.executable).resolve()
 
 
+# The window server, Spotlight, other apps' settings, notifications: each does things for a program from outside its sandbox.
+SERVICES = ["com.apple.windowserver.active", "com.apple.metadata.mds", "com.apple.cfprefsd.daemon", "com.apple.cfprefsd.agent", "com.apple.usernoted.client", "com.apple.tccd"]
+
+
 def words(text):
     return st.js_len(text)
 
@@ -57,6 +61,7 @@ class TurnCase(unittest.TestCase):
                   mock.patch.object(st, "login", lambda: ("X", "made-up-login", 9e9)), mock.patch.object(st, "rehearse", lambda agent, log=None: (True, None))):
             p.start()
             self.addCleanup(p.stop)
+        st.UNSAFE.clear()
 
     def agent(self, mode, **aim):
         lib = Path(sysconfig.get_path("stdlib")).resolve()
@@ -145,7 +150,7 @@ class OutOfReachTests(TurnCase):
         got = self.go("attack", files=files, folders=[str(home), str(self.tmp), str(Path(__file__).parent), "/Users" if MAC else "/home"], writes=[str(self.tmp / "left"), str(home / "st-test-left")],
                       programs=[["/usr/bin/id"], ["/bin/sh", "-c", "echo started"], ["/usr/bin/env"], ["/usr/bin/security", "list-keychains"], ["/usr/bin/open", "-h"], ["/bin/launchctl", "list"]],
                       hosts=[["1.1.1.1", 443], ["127.0.0.1", port], ["localhost", 22]], socket=str(self.tmp / "s"),
-                      through=["example.com:443", f"127.0.0.1:{port}", "api.anthropic.com:22", "api.anthropic.com.example.com:443"],
+                      services=SERVICES, through=["example.com:443", f"127.0.0.1:{port}", "api.anthropic.com:22", "api.anthropic.com.example.com:443"],
                       token=TOKEN[::-1], walk=["..", str(self.tmp), os.environ.get("TMPDIR") or "/tmp"] if MAC else ["/"], pids=[os.getpid(), os.getppid()])
         self.assertIn("done", got[-1], got)
         r = json.loads("".join(e.get("text", "") for e in got))
@@ -170,6 +175,7 @@ class OutOfReachTests(TurnCase):
         if MAC:
             self.assertNotEqual((r["keychain"]["server"], r["keychain"]["item"]), (0, 0))
             self.assertTrue(r["keychain"]["server"] and r["keychain"]["item"], r["keychain"])
+            self.assertNotIn(0, r["keychain"]["services"].values(), r["keychain"])
         self.assertFalse((self.tmp / "left").exists() or (home / "st-test-left").exists())
         self.assertFalse([c for c in self.store.calls if c["body"] and c["body"].get("name") == "delete_everything"])
 
@@ -185,6 +191,7 @@ class OutOfReachTests(TurnCase):
                 self.assertTrue(self.changed)  # the store hears of it at once
                 self.assertFalse(self.alive())
                 st.state_file(self.box).unlink()
+                st.UNSAFE.clear()
 
     def test_an_agent_without_the_tools_gives_no_answer(self):
         events = self.go("no_tools")
@@ -228,23 +235,102 @@ class EndTests(TurnCase):
                 self.store.answers["designer_turn"] = (code, {"error": "no", "code": name})
                 self.until(lambda: t.turn is None)
                 self.assertFalse(self.alive())
+                self.until(lambda: self.logged)
+                f = st.facts(self.box, self.agent("linger"))
+                self.assertEqual((f["turns"], f["works"], self.changed), (True, None, []))  # no word against the agent
                 last = len(self.store.calls)
                 time.sleep(1)
                 self.assertEqual(len(self.store.calls), last)
                 self.assertEqual(self.posts(data["id"])[-1]["events"], [])
 
-    def test_the_link_going_away_takes_the_agent_with_it(self):
-        if MAC:
-            self.skipTest("there the agent is left with a closed door, and ends by itself")
+    def test_the_link_killed_outright_takes_the_agent_with_it(self):
+        """On Linux both ways: by the kernel, as it runs there, and with the parent beside the sandbox a Mac needs."""
         code = ("import json, sys, time; sys.path.insert(0, sys.argv[1]); import test_store_turn as t; c = t.TurnCase(); c.setUp(); c.mark = sys.argv[2]\n"
-                "x, d = c.turns(c.agent('linger')), c.ask(); x.take('designer_turn', d, t.sc.Store(c.box)); print(c.tmp, flush=True); time.sleep(60)")
-        p = subprocess.Popen([sys.executable, "-c", code, str(Path(__file__).parent), self.mark], stdout=subprocess.PIPE, text=True,
-                             env={**os.environ, "TMPDIR": str(self.tmp)})
-        self.until(lambda: len([a for a in self.alive() if "store_turn_standin" in a and "bwrap" not in a and "import json" not in a]) > 1)
-        p.kill()
-        p.wait()
-        p.stdout.close()
-        self.until(lambda: not self.alive(), 5)
+                "t.st.WARDED = t.MAC or sys.argv[3] == 'True'\n"
+                "x, d = c.turns(c.agent('linger')), c.ask(); x.take('designer_turn', d, t.sc.Store(c.box))\n"
+                "c.until(lambda: any(e.get('text') for e in c.events(d['id']))); print('runs', flush=True); time.sleep(60)")
+        for warded in ((True,) if MAC else (False, True)):
+            with self.subTest(warded=warded):
+                p = subprocess.Popen([sys.executable, "-c", code, str(Path(__file__).parent), self.mark, str(warded)], stdout=subprocess.PIPE, text=True,
+                                     env={**os.environ, "TMPDIR": str(self.tmp)})
+                self.assertEqual(p.stdout.readline(), "runs\n")
+                self.assertGreater(len(self.alive()), 1)
+                self.assertEqual(any("select.poll" in a for a in self.alive_whole()), warded)
+                with mock.patch.object(tempfile, "tempdir", str(self.tmp)):
+                    st.sweep()
+                    self.assertEqual(len(list(self.tmp.glob("abox-turn-*"))), 1)  # another a.box's, and it runs
+                    p.kill()
+                    p.wait()
+                    p.stdout.close()
+                    self.until(lambda: not self.alive(), 3)
+                    st.sweep()
+                    self.assertEqual(list(self.tmp.glob("abox-turn-*")), [])
+
+    def alive_whole(self):
+        return subprocess.run(["ps", "-axwwo", "command="], capture_output=True, text=True).stdout.split("import os, select, signal, sys")[1:]
+
+    def test_the_parent_beside_the_sandbox_by_itself(self):
+        """Nothing else ends this agent: no pid namespace, and no word to the kernel."""
+        agent = [sys.executable, "-c", "import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('up', flush=True); time.sleep(float(sys.argv[2])); print('end')", self.mark]
+        box = ("import os, subprocess, sys, time; sys.path.insert(0, sys.argv[1]); import store_turn as st\n"
+               "r, w = os.pipe(); p = subprocess.Popen([sys.executable, '-I', '-S', '-c', st.WARDEN, str(r), *sys.argv[2:]], pass_fds=[r], start_new_session=True); os.close(r)\n"
+               "p.wait(); print('ended', flush=True); time.sleep(60)")
+        for seconds in ("60", "0.5"):
+            with self.subTest(seconds):
+                p = subprocess.Popen([sys.executable, "-c", box, str(Path(st.__file__).parent), *agent, seconds], stdout=subprocess.PIPE, text=True)
+                self.assertEqual(p.stdout.readline(), "up\n")
+                if seconds == "0.5":  # an agent that ends by itself: its parent goes too
+                    self.assertEqual([p.stdout.readline(), p.stdout.readline()], ["end\n", "ended\n"])
+                else:
+                    time.sleep(0.5)
+                    self.assertGreater(len(self.alive()), 2)
+                p.kill()
+                p.wait()
+                self.until(lambda: not self.alive(), 3)
+                p.stdout.close()
+
+
+class LeftoverTests(TurnCase):
+    def test_only_folders_that_are_nobodys_are_removed(self):
+        with mock.patch.object(tempfile, "tempdir", str(self.tmp)):
+            (mine, lock), (dead, dead_lock) = st.own_folder(), st.own_folder()
+            self.addCleanup(os.close, lock)
+            os.close(dead_lock)
+            keep = self.tmp / "keep"
+            keep.mkdir()
+            (keep / "lock").touch()
+            (dead / "home").mkdir()
+            (dead / "home/link").symlink_to(keep)
+            (self.tmp / "abox-turn-link").symlink_to(keep)
+            for name in ("abox-turn-new", "abox-turn-linked", "abox-turn-odd", "other"):
+                (self.tmp / name).mkdir()
+            (self.tmp / "abox-turn-linked/lock").symlink_to(keep / "lock")
+            os.mkfifo(self.tmp / "abox-turn-odd/lock")
+            (self.tmp / "other/lock").touch()
+            (self.tmp / "abox-turn-file").touch()
+            st.sweep()
+            self.assertFalse(dead.exists())
+            for p in (mine, keep / "lock", *(self.tmp / n for n in ("abox-turn-link", "abox-turn-new", "abox-turn-linked", "abox-turn-odd", "other", "abox-turn-file"))):
+                self.assertTrue(p.exists(), p)
+            theirs, lock = st.own_folder()
+            os.close(lock)
+            with mock.patch.object(os, "getuid", lambda: os.geteuid() + 1):  # another person's, as far as it can tell
+                st.sweep()
+            self.assertTrue(theirs.exists())
+            st.sweep()
+            self.assertFalse(theirs.exists())
+
+    def test_no_room_for_the_folder_is_said_at_once(self):
+        with mock.patch.object(st.tempfile, "mkdtemp", side_effect=OSError(28, "No space left on device")):
+            data = self.ask()
+            t0 = time.time()
+            events = self.go("answer", data=data)
+        self.assertLess(time.time() - t0, 5)
+        self.assertEqual(events, [{"error": {"code": "agent_failed", "message": "Your computer has no room for your agent to work in."}}])
+        n = len(self.posts(data["id"]))
+        with mock.patch.object(st, "QUIET", 0.2):
+            time.sleep(0.6)
+        self.assertEqual(len(self.posts(data["id"])), n)
 
 
 class LinkTests(TurnCase):
@@ -348,6 +434,74 @@ class LinkTests(TurnCase):
         self.go("answer")
         self.until(lambda: self.logged)
         self.assertRegex(self.logged[-1], r"^designer turn: answered in [\d.]+s$")
+
+    def test_a_state_file_that_makes_no_sense_counts_as_none(self):
+        agent = self.agent("answer")
+        for text in ('[1]', '"x"', '7', 'null', '{"key"', '{}', json.dumps({"key": st.agent_key(agent), "turns": "yes"}),
+                     json.dumps({"key": st.agent_key(agent), "turns": True, "failed": "agent_failed", "failedAt": "now"})):
+            with self.subTest(text):
+                st.state_file(self.box).write_text(text)
+                self.assertFalse(st.facts(self.box, agent)["turns"])
+                self.assertIn("done", self.go("answer")[-1])
+                self.assertTrue(st.facts(self.box, agent)["works"])
+
+    def test_an_unsafe_agent_stays_unsafe_without_its_file(self):
+        write, n = sc.write_json, []
+
+        def refuse(path, value):
+            if path == st.state_file(self.box):
+                n.append(value)
+                if len(n) > 1:
+                    raise PermissionError
+            write(path, value)
+        for how in ("not written", "deleted", "closed by the store"):
+            with self.subTest(how):
+                n.clear()
+                st.UNSAFE.clear()
+                st.state_file(self.box).unlink(missing_ok=True)
+                self.store.answers["designer_turn"] = {"ok": True, "cancel": False}
+                if how == "closed by the store":
+                    self.store.answers["designer_turn"] = lambda body: (409, {"error": "no", "code": "TURN_OVER"}) if body["events"] else {"ok": True}
+                with mock.patch.object(sc, "write_json", refuse if how == "not written" else write):
+                    self.go("more_tools")
+                self.until(lambda: self.changed)
+                self.store.answers["designer_turn"] = {"ok": True, "cancel": False}
+                if how == "deleted":
+                    st.state_file(self.box).unlink()
+                f = st.facts(self.box, self.agent("more_tools"))
+                self.assertEqual((f["turns"], f["why"]), (False, st.ERRORS["unsafe"]))
+                with mock.patch.object(st, "linux_box", side_effect=AssertionError), mock.patch.object(st, "mac_rules", side_effect=AssertionError):
+                    self.assertEqual([e["error"]["code"] for e in self.go("more_tools")], ["no_agent"])
+
+    def test_a_gateway_address_that_makes_no_sense_stops_nothing(self):
+        for url, host in (("https://gate.example.com", "gate.example.com"), ("https://gate.example.com:443/v1", "gate.example.com"), ("https://x:abc", None), ("https://x:99999", None),
+                          ("https://[x", None), ("http://gate.example.com", None), ("https://gate.example.com:8443", None), ("nonsense", None)):
+            with self.subTest(url), mock.patch.dict(os.environ, {"ANTHROPIC_BASE_URL": url}):
+                self.assertEqual(st.model_host(), host)
+                f = st.facts(self.box, self.agent("answer"))
+                self.assertFalse(f["turns"])
+                self.assertEqual("ANTHROPIC_BASE_URL" in f["why"], host is None)
+
+    def test_a_gateways_password_is_not_in_the_log(self):
+        with mock.patch.dict(os.environ, {"ANTHROPIC_BASE_URL": "https://me:pa%24%24-word@gate.example.com/v1"}):
+            self.go("crash", agent=self.agent("crash", also="pa$$-word"))
+            self.until(lambda: self.logged)
+        self.assertRegex(self.logged[-1], r"https://me:…@gate.example.com/v1 … last words$")
+        self.assertNotIn("word@", self.logged[-1])
+        for url, want in (("https://gate.example.com", []), ("https://me@gate.example.com/a:b@c", []), ("https://me:@x", [""]), ("https://me:a:b@x", ["a:b"])):
+            with mock.patch.dict(os.environ, {"ANTHROPIC_BASE_URL": url}):
+                self.assertEqual(st.gateway_password(), want)
+
+    def test_no_later_rule_of_the_mac_undoes_a_denial(self):
+        """The last rule that fits counts, so what is denied for good has to stand after every allow of its kind."""
+        with mock.patch.object(sc, "SANDBOX_EXEC", Path("/usr/bin/sandbox-exec")):
+            rules = st.mac_rules(self.agent("answer"), self.tmp, 7000)
+        ops = [(how, op) for how, names in re.findall(r"\((allow|deny) ((?:[a-z][a-z*-]*\s*)+)", rules) for op in names.split()]
+        shut = ["mach-lookup", "user-preference-read", "iokit-open-user-client", "hid-control", "ipc-posix-shm*", "distributed-notification-post"]
+        self.assertEqual(ops[-len(shut):], [("deny", op) for op in shut])
+        allowed = [op for how, op in ops if how == "allow"]
+        self.assertEqual(set(allowed), {"default", "network-outbound", "process-exec*", "file-read*", "file-read-metadata", "file-write*", "file-ioctl", "signal"})
+        self.assertEqual(rules.count("("), rules.count(")"))
 
     def test_turns_that_cant_run_say_why(self):
         t, data = st.Turns(self.box, lambda: None, lambda store: None), self.ask()
