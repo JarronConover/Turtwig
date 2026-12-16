@@ -411,6 +411,10 @@ pub(crate) fn dispatch(ws: &mut Workspace, name: &str, a: &Map<String, Value>, w
                     (_, _, Some(d)) => state.scroll_by(px(d)),
                     _ => {}
                 }
+                // Nothing the list's region reads has changed, so it has to be told.
+                if let Some(b) = ws.lists_built.get(&target) {
+                    ws.notify_owner(&b.owner, cx);
+                }
             } else if let Some(h) = ws.scroll_handles.get(&target).cloned() {
                 let max = h.max_offset();
                 let mut o = h.offset();

@@ -77,7 +77,7 @@ pub(crate) struct ListBuilt {
     path: String,
     ctx: Val,
     /** The region (or "" the window) that drew it, and in which frame. */
-    owner: String,
+    pub(super) owner: String,
     frame: u64,
 }
 

@@ -617,7 +617,7 @@
         // The file is here once bin/store_screens.py has fetched and checked it; until then, or without one, its words.
         "if": ".n.t == \"image\"", "type": "box", "style": "{{ .n.s }}",
         "children": [
-          { "if": ".data.store_pics[.n.p.pic // \"\"]", "type": "image", "style": { "width": "full", "height": "full", "radius": "{{ .n.s.radius }}", "overflow": "hidden" },
+          { "if": ".data.store_pics[.n.p.pic // \"\"]", "type": "image", "style": { "position": "absolute", "top": 0, "left": 0, "width": "full", "height": "full", "radius": "{{ .n.s.radius }}", "overflow": "hidden" },
             "props": { "src": "{{ .data.store_pics[.n.p.pic] }}", "fit": "{{ .n.p.fit }}" } },
           { "if": ".data.store_pics[.n.p.pic // \"\"] == null", "type": "column", "style": { "align": "center", "gap": 8, "padding": 16, "max_width": "full" }, "children": [
             { "type": "icon", "props": { "name": "image", "size": 18, "color": "@text_faint" } },
