@@ -13,18 +13,32 @@ struct Builtin {
     files: &'static [(&'static str, &'static str)],
 }
 
-const BUILTIN: &[Builtin] = &[Builtin {
-    name: CLASSIC,
-    files: &[
-        ("package.json", include_str!("../../../packages/abox-classic/package.json")),
-        ("settings.jsonc", include_str!("../../../packages/abox-classic/settings.jsonc")),
-        ("scripts/quest_rail.rs", include_str!("../../../packages/abox-classic/scripts/quest_rail.rs")),
-        ("scripts/quest_log.rs", include_str!("../../../packages/abox-classic/scripts/quest_log.rs")),
-    ],
-}];
+const BUILTIN: &[Builtin] = &[
+    Builtin {
+        name: CLASSIC,
+        files: &[
+            ("package.json", include_str!("../../../packages/abox-classic/package.json")),
+            ("settings.jsonc", include_str!("../../../packages/abox-classic/settings.jsonc")),
+            ("scripts/quest_rail.rs", include_str!("../../../packages/abox-classic/scripts/quest_rail.rs")),
+            ("scripts/quest_log.rs", include_str!("../../../packages/abox-classic/scripts/quest_log.rs")),
+        ],
+    },
+    Builtin {
+        name: "store-tools",
+        files: &[
+            ("package.json", include_str!("../../../packages/store-tools/package.json")),
+            ("settings.jsonc", include_str!("../../../packages/store-tools/settings.jsonc")),
+            ("scripts/store_publish.rs", include_str!("../../../packages/store-tools/scripts/store_publish.rs")),
+        ],
+    },
+];
 
 /** What every a.box was before layers: chats, worktrees, the sidebar. */
 pub const CLASSIC: &str = "abox-classic";
+
+/** What a box in use before layers has until its settings say otherwise: all it could do then. bin/abxcfg.py (`IN_USE`)
+and bin/ext say the same. */
+pub const IN_USE: &[&str] = &[CLASSIC, "store-tools"];
 
 /** One layer as loaded. */
 #[derive(Debug, Clone)]
@@ -174,8 +188,8 @@ pub fn take_patch(v: &mut Value) -> Vec<Value> {
 }
 
 #[cfg(test)]
-pub fn builtin_classic() -> Layer {
-    load(CLASSIC, None).expect("abox-classic loads").expect("abox-classic is built in")
+pub fn built_in(name: &str) -> Layer {
+    load(name, None).expect("it loads").expect("it is built in")
 }
 
 #[cfg(test)]
@@ -246,8 +260,11 @@ mod tests {
 
     /** The built-in copies name every file the package does, so the app is whole away from its checkout. */
     #[test]
-    fn the_built_in_classic_layer_is_complete() {
-        let l = builtin_classic();
+    fn the_built_in_layers_are_complete() {
+        let tools = built_in("store-tools");
+        assert_eq!((tools.scripts.len(), &tools.problems), (1, &vec![]));
+        assert_eq!(tools.settings, json!({}), "a box in use looks as it did");
+        let l = built_in(CLASSIC);
         // It says which extension this build lacks; a file it lacks would be a fault.
         let lacks = |e: &str| !crate::ext::exts().iter().any(|x| x.name() == e);
         assert_eq!(l.problems, ["terminal"].into_iter().filter(|e| lacks(e)).map(|e| format!("layer `abox-classic` needs the extension `{e}`, which this app was built without")).collect::<Vec<_>>());

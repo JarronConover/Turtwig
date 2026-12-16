@@ -78,10 +78,11 @@ Check it from a terminal, as an agent would: `bin/abx click counter`, then `bin/
 ## A template
 
 A template is pieces published in the store, so others can install them with one click and undo that with another. Connect
-your box first (⌘K, "Connect to store"). Then ⌘K, "Publish my settings changes to the store", or for the changes of a
-branch:
+your box first (⌘K, "Connect to store"). What sends things to the store isn't core: it's the layer `packages/store-tools`,
+and you turn it on once (a box from before core has it on already). Then ⌘K, "Publish my settings changes to the store", or for the changes of a branch:
 
 ```bash
+bin/store-checkout turn-on store-tools
 bin/store-checkout publish --branch my-counter --dry-run   # shows what it would send
 bin/store-checkout publish --branch my-counter
 ```
@@ -262,7 +263,7 @@ bin/testbox stop try --delete
 ```
 
 The folder says what the box is made of: put `"layers": []` in its `settings.jsonc` for core alone (without `layers` it counts
-as a box from before core, which has `abox-classic`). It runs the newest build in `rust/target` (`cargo build -p agent-box-app -p agent-boxd` in `rust/`). Without `--settings` it is
+as a box from before core, which has `abox-classic` and `store-tools`). It runs the newest build in `rust/target` (`cargo build -p agent-box-app -p agent-boxd` in `rust/`). Without `--settings` it is
 core as a new person sees it. Every example on this page was tried this way.
 
 ## Sending a change to core
@@ -273,8 +274,10 @@ app is a template, however good. When in doubt, it's a template. `core-paths.txt
 1. Start from the newest core: `bin/core update`.
 2. Make a branch, and keep changes to core in commits of their own.
 3. See how it sorts: `bin/core split --base origin/main --head my-branch` names commits that mix core with something else.
-4. Run the tests: `python3 -m unittest discover -s bin/tests`, and for Rust `cargo test` in `rust/`.
+4. Run the tests: `python3 -m unittest discover -s bin/tests`, then the same with `-s packages/store-tools/tests` (and any other
+   `packages/*/tests`), and for Rust `cargo test` in `rust/`.
 5. Send it, either as a merge request on [core's project](https://gitlab.com/redo/redoapp/internal/ade/core), or from a box
-   that is connected to the store: `bin/store-checkout contribute --branch my-branch`.
+   that is connected to the store: `bin/store-checkout turn-on store-tools` once, then
+   `bin/store-checkout contribute --branch my-branch`.
 
 Until it's in, it stays on your box as a commit on top of core. Once it is, the next update notices and drops yours.

@@ -806,9 +806,13 @@ def app_settings_dir():
     return Path(os.environ["AGENT_BOX_SETTINGS_DIR"]) if os.environ.get("AGENT_BOX_SETTINGS_DIR") else Path.home() / ".agent-box/state/settings"
 
 
+# What a box in use before layers has until its settings say otherwise: all it could do then (rust/app/src/layers.rs, bin/ext).
+IN_USE = ["abox-classic", "store-tools"]
+
+
 def box_layers(settings_dir=None):
     """The layers a box has, in order: `layers` in its settings.jsonc. Without the key, a box in use before layers
-    (box.json says so, or there is none yet) has abox-classic, and a new one has none."""
+    (box.json says so, or there is none yet) has those of IN_USE, and a new one has none."""
     folder = Path(settings_dir or app_settings_dir())
     try:
         settings = jsonc((folder / "settings.jsonc").read_text())
@@ -820,7 +824,7 @@ def box_layers(settings_dir=None):
             used = json.loads((folder / "box.json").read_text())["existing"]
         except (OSError, ValueError, KeyError, TypeError):
             used = any((folder / f).exists() for f in ("settings.jsonc", "ui-state.json", "designer-session"))
-        return ["abox-classic"] if used else []
+        return list(IN_USE) if used else []
     return [x for x in got if isinstance(x, str)] if isinstance(got, list) else []
 
 

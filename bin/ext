@@ -34,6 +34,7 @@ NAME = re.compile(r"[a-z][a-z0-9_-]*")
 # What every a.box was before layers, and what that needs when its package isn't in this checkout.
 CLASSIC = "abox-classic"
 CLASSIC_EXTS = ["terminal"]
+IN_USE = [CLASSIC, "store-tools"]  # what a box in use before layers has (bin/abxcfg.py)
 
 
 def read():
@@ -164,8 +165,8 @@ def folders():
 
 def layers():
     """This box's layers; None when nothing here says. In order: ABOX_LAYERS, the person's settings, what their app last told the
-    daemon here, and whether the settings folder was in use before there were layers: such a box has what is now the
-    classic one until `layers` says otherwise (rust/app/src/first_start.rs)."""
+    daemon here, and whether the settings folder was in use before there were layers: such a box has those of
+    IN_USE until `layers` says otherwise (rust/app/src/first_start.rs)."""
     if "ABOX_LAYERS" in os.environ:
         return os.environ["ABOX_LAYERS"].split()
     home, settings = folders()
@@ -175,7 +176,7 @@ def layers():
             return found
     box = object_in(settings / "box.json")
     used = box.get("existing", any((settings / f).exists() for f in ("settings.jsonc", "ui-state.json", "designer-session")))
-    return [CLASSIC] if used else [] if box else None
+    return IN_USE if used else [] if box else None
 
 
 def with_layers(exts, unknown=()):

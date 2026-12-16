@@ -110,12 +110,17 @@ class Whole(MoveCase):
         self.assertEqual(plan["cantPlace"], [])
         self.assertEqual((self.main(), self.git(self.fork, "status", "--porcelain")), (self.core, ""))
         self.assertEqual(self.looks(self.fork), was)
-        self.assertEqual(jsonc_load((self.settings / "settings.jsonc").read_text())["layers"], ["abox-classic"])
+        self.assertEqual(jsonc_load((self.settings / "settings.jsonc").read_text())["layers"], ["abox-classic", "store-tools"])
         self.assertIn("// Brand in capitals.", (self.settings / "settings.jsonc").read_text())
         self.assertEqual(self.git(self.fork, "remote", "get-url", "origin"), str(self.core_url))
         self.assertEqual(self.git(self.fork, "remote", "get-url", "fork"), str(self.old_url))
         s = self.run_core(self.fork, "status")
-        self.assertEqual((s["coreSha"], s["behind"], s["localCommits"], s["layers"]), (self.core, 0, [], ["abox-classic"]))
+        self.assertEqual((s["coreSha"], s["behind"], s["localCommits"], s["layers"]), (self.core, 0, [], ["abox-classic", "store-tools"]))
+
+    def test_layers_of_your_own_stay_as_they_are(self):
+        (self.settings / "settings.jsonc").write_text('{ "layers": ["abox-classic"] }\n')
+        self.there_and_back()
+        self.assertEqual((self.settings / "settings.jsonc").read_text(), '{ "layers": ["abox-classic"] }\n')
 
     def test_settings_only_changes_become_settings_of_your_own(self):
         d = edited(theme={**DEFAULTS["theme"], "accent": "#ff8800"}, keys=[*DEFAULTS["keys"], {"key": "cmd-j", "do": "note.new"}])

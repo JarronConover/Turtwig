@@ -1104,6 +1104,15 @@ fn init() {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /** Compiles store-tools' `scripts/store_publish.rs` to Wasm. */
+    #[test]
+    #[ignore]
+    fn store_publish_script_builds() {
+        let (s, dir) = load_bundled("store_publish.rs", include_str!("../../../packages/store-tools/scripts/store_publish.rs"), &Ctx::text("{}"));
+        assert!(s.has_action("store.publish"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /** Compiles abox-classic's `scripts/quest_rail.rs` to Wasm and verifies live start/select/resolve/refresh delivery. */
     #[test]
     #[ignore]

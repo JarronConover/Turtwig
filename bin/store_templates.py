@@ -14,7 +14,6 @@ sc = core.sc
 MOST = 20
 HOURS = 2  # for all of them: a person's own order waits for an update, and a maintainer for a check
 USD = 5  # for each, inside what the box spends in a day (`store.budget`)
-SLUG_LEN = 120
 NOT_RUN_LEN = 1000
 
 
@@ -24,28 +23,6 @@ def short(n):
 
 def row(kind, slug, title, revision, pieces, checks, why=None):
     return {"itemType": kind, "slug": slug, "title": sc.clean_text(title, 160) or slug, "revision": revision, "pieces": pieces, "checks": checks, "why": why}
-
-
-def sent(raw):
-    """The templates a core check came with, every value checked. One this box can't run keeps its place and says why."""
-    if raw is None:
-        return []
-    if not isinstance(raw, list) or len(raw) > 50:
-        raise sc.Refused("the templates to check are not a list this box can read")
-    out = []
-    for t in raw[:MOST]:
-        kind, slug, rev = (t.get("itemType"), t.get("slug"), t.get("revision")) if isinstance(t, dict) else (None, None, None)
-        if kind not in ("feature", "engine_update") or not isinstance(slug, str) or len(slug) > SLUG_LEN or not sc.LISTING_SLUG_RE.match(slug) \
-                or not isinstance(rev, str) or not 1 <= len(rev) <= 64 or sc.clean_text(rev, 64) != rev:
-            raise sc.Refused("a template to check has no name this box can read")
-        inst = t.get("install") if isinstance(t.get("install"), dict) else {}
-        refused = []
-        pieces = sc.checked_pieces(inst.get("pieces") if isinstance(inst.get("pieces"), list) else [], refused)
-        why = (f"This box refuses part of it: {refused[0]}" if refused else
-               "It brings code for a.box itself, which needs a build of its own" if any(p.get("kind") == "commits" for p in pieces) else
-               "It has nothing to put in a box" if not pieces else None)
-        out.append(row(kind, slug, t.get("title"), rev, pieces, sc.plan_checks(inst.get("behaviorChecks")), why))
-    return out
 
 
 def installed(box):
