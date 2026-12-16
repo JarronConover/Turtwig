@@ -61,10 +61,10 @@ class LayerTests(unittest.TestCase):
 
     def test_turning_one_on_keeps_the_rest_of_the_file(self):
         f = self.settings / "settings.jsonc"
-        f.write_text('{\n  // mine\n  "theme": { "accent": "#fff" }\n}\n')  # in use from before layers, so it has the classic one
+        f.write_text('{\n  // mine\n  "theme": { "accent": "#fff" }\n}\n')  # in use from before layers, so it has those of abxcfg.IN_USE
         layers.turn_on(self.settings, "extra")
         self.assertIn("// mine", f.read_text())
-        self.assertEqual(layers.abxcfg.box_layers(self.settings), ["abox-classic", "extra"])
+        self.assertEqual(layers.abxcfg.box_layers(self.settings), ["abox-classic", "store-tools", "extra"])
         before = f.read_text()
         self.assertIn("already", layers.turn_on(self.settings, "extra"))
         self.assertEqual(f.read_text(), before)

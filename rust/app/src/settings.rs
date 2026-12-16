@@ -182,7 +182,7 @@ fn layer_names() -> (Vec<String>, Vec<String>) {
         return (vec![layers::CLASSIC.into()], vec![]);
     }
     match std::fs::read_to_string(path()).ok().and_then(|t| layers::named_in(&t)) {
-        None if crate::first_start::had_classic() => (vec![layers::CLASSIC.into()], vec![]),
+        None if crate::first_start::was_in_use() => (layers::IN_USE.iter().map(|n| n.to_string()).collect(), vec![]),
         setting => layers::names(setting.as_ref()),
     }
 }
@@ -559,10 +559,10 @@ mod tests {
         }
     }
 
-    /** Core with abox-classic on it: the a.box everyone had before layers. */
+    /** Core with what a box in use gets on it: the a.box everyone had before layers. */
     fn classic() -> serde_json::Value {
         let core = serde_json_lenient::from_str(super::DEFAULTS).unwrap();
-        let (merged, problems) = super::layers::defaults(core, &[super::layers::builtin_classic()]);
+        let (merged, problems) = super::layers::defaults(core, &super::layers::IN_USE.iter().map(|n| super::layers::built_in(n)).collect::<Vec<_>>());
         assert_eq!(problems, Vec::<String>::new());
         merged
     }

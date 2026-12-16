@@ -121,6 +121,7 @@ class BoxCase(unittest.TestCase):
         self.settings = self.tmp / "settings"
         self.settings.mkdir()
         (self.settings / "settings.jsonc").write_text("{\n}\n")
+        (self.settings / "box.json").write_text('{"version": 1, "existing": false}')  # core alone, no layer on
         self.store = FakeStore()
         self.addCleanup(self.store.close)
         self.addCleanup(shutil.rmtree, self.tmp, True)

@@ -31,7 +31,6 @@ from corelib import (CORE_NAME_RE, LOCKFILE, Box, GitError, Refused, build_and_c
                      manifest_text, merge_base, now, plural, read_json, rebuild, rev, say, sc, shown_url, write_json)
 from jsonc import jsonc_load, top_insert, value_span, write_settings
 
-CLASSIC = "abox-classic"  # the layer that is a.box as it was before core
 ABOX_NAME_RE = re.compile(r"(^|[/:])tj15/a\.box(\.git)?/?$")  # the repo forks came from before core had its own
 FIRST_START_KEYS = ("layers", "agent")  # what a.box itself writes into settings.jsonc the first time it starts on core
 NOTE = "From your fork: your edits to a.box's default settings"
@@ -276,10 +275,11 @@ def defaults_at(s, tree, layers):
 
 
 def new_layers(s, tree, mine):
-    """The layers the box has afterwards: its own, or a.box as it was when it never had any."""
+    """The layers the box has afterwards: its own, or when it never had any those for all it could do (abxcfg.IN_USE)."""
     if isinstance(mine.get("layers"), list):
         return mine["layers"], False
-    return ([CLASSIC], True) if git_ok(s.path, "cat-file", "-e", f"{tree}:packages/{CLASSIC}/package.json") else ([], False)
+    there = [n for n in abxcfg.IN_USE if git_ok(s.path, "cat-file", "-e", f"{tree}:packages/{n}/package.json")]
+    return there, bool(there)
 
 
 def port_defaults(a, s):
@@ -296,7 +296,7 @@ def port_defaults(a, s):
     a["layers"], a["set_layers"] = new_layers(s, a["tip"], mine)
     a["port"], a["settings"] = None, mine
     edited = a["edited"] = sorted({x for c in (a["main"], a["wip"]) if c for x in c.defaults})
-    had = mine.get("layers") if isinstance(mine.get("layers"), list) else [CLASSIC]  # on a tree from before layers these are left out
+    had = mine.get("layers") if isinstance(mine.get("layers"), list) else abxcfg.IN_USE  # on a tree from before layers these are left out
     try:
         new = defaults_at(s, a["tip"], a["layers"])
         old = defaults_at(s, a["disk"], had)

@@ -779,7 +779,7 @@ class TestCopyTests(base.BoxCase):
 
     def test_every_agent_of_a_classic_box_is_a_stub(self):
         run, layers, got = self.copy(settings_jsonc=self.MINE)
-        self.assertEqual(layers, ["abox-classic"])
+        self.assertEqual(layers, abxcfg.IN_USE)
         known = abxcfg.app_defaults(self.repo, layers)["daemon"]["agents"]
         self.assertLessEqual({"claude", "codex", "agy"}, set(known))
         self.assertEqual(set(got["daemon"]["agents"]), {*known, "mine"})

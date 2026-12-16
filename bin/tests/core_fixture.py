@@ -157,6 +157,7 @@ class CoreCase(unittest.TestCase):
             "rust/app/default-settings.jsonc": None, "rust/app/core-settings.jsonc": jsonc(empty, "What every box has."),
             "packages/abox-classic/settings.jsonc": jsonc(IN_CLASSIC, "a.box as it was."),
             "packages/abox-classic/package.json": json.dumps({"name": "abox-classic", "settings": "settings.jsonc", "scripts": ["scripts/quest_rail.rs"]}),
+            "packages/store-tools/settings.jsonc": "{}\n", "packages/store-tools/package.json": json.dumps({"name": "store-tools", "settings": "settings.jsonc"}),
             "scripts/quest_rail.rs": None, "packages/abox-classic/scripts/quest_rail.rs": "fn init() {\n    draw_the_quest_rail();\n}\n",
             "rust/app/src/terminal.rs": None, "rust/ext/terminal/Cargo.toml": '[package]\nname = "abox-ext-terminal"\n',
             "rust/ext/terminal/src/lib.rs": "//! The terminal, as an extension.\n\npub mod screen;\n\n" + TERMINAL[CUT:],

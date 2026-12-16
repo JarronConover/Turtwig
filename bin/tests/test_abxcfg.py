@@ -415,7 +415,7 @@ class Layers(unittest.TestCase):
 
     def test_core_and_classic_merge_as_the_app_merges_them(self):
         """The same hash the app's own test pins (settings.rs, core_and_classic_are_together_what_they_were)."""
-        merged = abxcfg.app_defaults(layers=["abox-classic"])
+        merged = abxcfg.app_defaults(layers=abxcfg.IN_USE)
         text = json.dumps(merged, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         now = 0xcbf29ce484222325
         for b in text.encode():
@@ -423,21 +423,25 @@ class Layers(unittest.TestCase):
         pinned = re.search(r"PINNED: u64 = (\w+);", (BIN.parent / "rust/app/src/settings.rs").read_text())
         self.assertEqual(hex(now), pinned.group(1))
 
-    def test_a_box_names_its_layers_and_one_from_before_layers_has_classic(self):
+    def test_a_box_names_its_layers_and_one_from_before_layers_has_what_it_could_do(self):
         with tempfile.TemporaryDirectory() as d:
             self.assertEqual(abxcfg.box_layers(d), [])
             (Path(d) / "settings.jsonc").write_text('{ "theme": {} }')
-            self.assertEqual(abxcfg.box_layers(d), ["abox-classic"])
+            self.assertEqual(abxcfg.box_layers(d), ["abox-classic", "store-tools"])
             (Path(d) / "box.json").write_text('{"version": 1, "existing": false}')
             self.assertEqual(abxcfg.box_layers(d), [])
             (Path(d) / "box.json").write_text('{"version": 1, "existing": true}')
-            self.assertEqual(abxcfg.box_layers(d), ["abox-classic"])
+            self.assertEqual(abxcfg.box_layers(d), ["abox-classic", "store-tools"])
             (Path(d) / "settings.jsonc").write_text('{ "layers": [] }')
             self.assertEqual(abxcfg.box_layers(d), [])
+            (Path(d) / "settings.jsonc").write_text('{ "layers": ["abox-classic"] }')
+            self.assertEqual(abxcfg.box_layers(d), ["abox-classic"])
             (Path(d) / "settings.jsonc").write_text('{ "layers": ["one", 2, "two"] }')
             self.assertEqual(abxcfg.box_layers(d), ["one", "two"])
         bare = abxcfg.app_defaults(layers=["not-here", "../packages/abox-classic"])
         self.assertNotIn("sidebar", bare)
+        for f, has in ("rust/app/src/layers.rs", 'IN_USE: &[&str] = &[CLASSIC, "store-tools"]'), ("bin/ext", 'IN_USE = [CLASSIC, "store-tools"]'):
+            self.assertIn(has, (BIN.parent / f).read_text(), "the app, bin/ext and bin/abxcfg.py agree on abxcfg.IN_USE")
         self.assertIn("designer", bare)
 
 
