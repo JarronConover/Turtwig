@@ -179,6 +179,17 @@ class Agent(unittest.TestCase):
         self.assertIsNone(self.ok("keep")["kept"])
         self.assertFalse(self.file.exists())
 
+    def test_only_claude_code_as_it_comes_can_answer_on_the_stores_website(self):
+        path = {"PATH": os.environ["PATH"]}  # store-checkout starts git and the sandbox
+        self.assertIsNone(self.ok("check", "--slot", "store", **path))
+        self.claude()
+        for args, kind in ((("claude",), "claude"), (("--command", f"{self.claude('own/claude')} --model haiku"), "command"),
+                           (("--command", self.program("codex", "codex-cli 0.156.1")), "codex")):
+            self.ok("connect", *args, "--slot", "store")
+            out = self.ok("check", "--slot", "store", **path)
+            self.assertEqual((out["kind"], out["turns"], out["works"]), (kind, False, None))  # this Claude Code is a script, no native build
+            self.assertIn("Claude Code", out["why"])
+
 
 if __name__ == "__main__":
     unittest.main()

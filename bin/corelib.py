@@ -388,7 +388,7 @@ def rebuild(box, old, new, log, relaunch=True):
         (box.runs / "restart-pending.json").write_text(json.dumps({"order": "core", "at": now(), "command": "true"}) + "\n")
         return stand_in[0], last_line(stand_in[1]), ["app"]
     if sys.platform != "darwin":
-        if not any(c.startswith(sc.DAEMON_PATHS) for c in git(box.repo, "diff", "--name-only", old, new).splitlines()):
+        if not sc.touches(git(box.repo, "diff", "--name-only", old, new).splitlines(), sc.DAEMON_PATHS):
             return True, "", []
         ok, out = build_daemon(box, box.repo)
         log.write_text(out)

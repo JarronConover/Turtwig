@@ -242,11 +242,20 @@
                   "tooltip": "{{ if .state[\"collapsed:projects\"] then \"Show\" else \"Hide\" end }} projects",
                   "on": { "click": { "do": "state.toggle", "key": "collapsed:projects" } },
                   "menu": [
+                    { "label": "Add a project…", "icon": "folder-plus", "do": "project.add" },
+                    { "separator": true },
                     { "label": "Sort by recent activity", "checked": ".state.sidebar_order == \"recent\"", "do": { "do": "state.set", "key": "sidebar_order", "value": "recent" } },
                     { "label": "Sort manually", "checked": ".state.sidebar_order != \"recent\"", "do": { "do": "state.set", "key": "sidebar_order", "value": "manual" } },
                     { "separator": true },
                     { "label": "{{ if .state[\"collapsed:projects\"] then \"Show\" else \"Hide\" end }} projects", "do": { "do": "state.toggle", "key": "collapsed:projects" } }
                   ]
+                },
+                {
+                  "if": "(.app.default_repo or .state[\"collapsed:projects\"]) | not",
+                  "id": "add-first-project",
+                  "type": "row",
+                  "style": { "padding": [6, 8] },
+                  "children": [{ "type": "SetupButton", "props": { "text": "Add a project…", "icon": "folder-plus", "do": "project.add" } }]
                 },
                 {
                   "if": ".state[\"collapsed:projects\"] | not",
@@ -2635,7 +2644,7 @@
     },
 
     "LegActionBar": {
-      "about": "Compact visual strip of clickable link buttons and status badges for a factory leg (LGTM MR, Linear, Cursor, CI, Review, Stacked Base, After Merge, Notes). props: leg.",
+      "about": "Compact visual strip of clickable link buttons and status badges for a factory leg (merge request, Linear, Cursor, CI, Review, Stacked Base, After Merge, Notes). props: leg.",
       "if": ".props.leg.has_action_bar",
       "type": "row",
       "style": { "gap": 4, "align": "center", "wrap": true, "padding": [1, 0, 0, 0] },
@@ -4535,11 +4544,12 @@
     { "label": "New chat here", "if": ".selected.worktree", "do": { "do": "chat.new", "dir": "{{ .selected.worktree.path }}" } },
     { "label": "New Codex chat here", "if": ".selected.worktree", "do": { "do": "chat.new", "dir": "{{ .selected.worktree.path }}", "agent": "codex" } },
     { "label": "New Antigravity chat here", "if": ".selected.worktree", "do": { "do": "chat.new", "dir": "{{ .selected.worktree.path }}", "agent": "agy" } },
-    { "label": "New orchestrator chat in redo", "do": { "do": "chat.new", "repo": "redo", "kind": "orchestrator" } },
-    { "label": "New feature chat in redo…", "do": { "do": "prompt", "title": "Branch name", "then": { "do": "chat.new", "repo": "redo", "kind": "feature", "branch": "{{ .input }}" } } },
+    { "label": "New orchestrator chat in {{ .app.default_repo }}", "if": ".app.default_repo", "do": { "do": "chat.new", "repo": "{{ .app.default_repo }}", "kind": "orchestrator" } },
+    { "label": "New feature chat in {{ .app.default_repo }}…", "if": ".app.default_repo", "do": { "do": "prompt", "title": "Branch name", "then": { "do": "chat.new", "repo": "{{ .app.default_repo }}", "kind": "feature", "branch": "{{ .input }}" } } },
     { "label": "New section…", "do": "section.new" },
     { "label": "Sidebar: sort by recent activity", "if": ".state.sidebar_order != \"recent\"", "do": { "do": "state.set", "key": "sidebar_order", "value": "recent" } },
     { "label": "Sidebar: sort manually", "if": ".state.sidebar_order == \"recent\"", "do": { "do": "state.set", "key": "sidebar_order", "value": "manual" } },
+    { "label": "Add a project…", "do": "project.add" },
     { "label": "Restore removed projects", "if": ".app.removed_projects | length > 0", "do": "project.restore" },
     { "label": "Sidebar: list chats under worktrees", "if": ".state.sidebar_rows != \"chats\"", "do": { "do": "state.set", "key": "sidebar_rows", "value": "chats" } },
     { "label": "Sidebar: worktrees only", "if": ".state.sidebar_rows == \"chats\"", "do": { "do": "state.set", "key": "sidebar_rows", "value": "worktrees" } },
@@ -4810,7 +4820,7 @@
   // The command palette.
   "palette": { "placeholder": "Type a command or a worktree…", "worktrees": true, "worktree_label": "Go to {title}" },
   "app": {
-    "path": ["~/.local/bin", "~/.cargo/bin", "~/.super.engineering/bin", "~/dev/redo-monorepo-worktrees/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+    "path": ["~/.local/bin", "~/.cargo/bin", "~/.super.engineering/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
   },
 
   // The setup guide a fresh install opens with (components.Setup; the palette's "Set up a.box…" reopens
@@ -4846,8 +4856,8 @@
     ]
   },
 
-  // worktree.new without repo / host (default_host null: app.default_host); select: show it once made.
-  "worktree": { "default_repo": "redo", "default_host": null, "select": true },
+  // worktree.new without repo / host (default_repo null: daemon.default_repo, default_host null: app.default_host); select: show it once made.
+  "worktree": { "default_repo": null, "default_host": null, "select": true },
 
   // project.open_remote's page for a remote: {host} and {path} (group/repo).
   "project": { "remote_url_template": "https://{host}/{path}" },
@@ -4918,8 +4928,12 @@
   // toggle to its quest log in the same pane. Off: projects and worktrees, as usual. The command palette has both ("Sidebar: …").
   "quest_journal": {
     "enabled": false,
-    // What the branches of new quests start with, such as "me/".
+    // What the branches of new quests start with, as "me/"; quest names leave it out.
     "branch_prefix": "",
+    // Which quest a loose worktree belongs in, when its links (its chats, commits it shares) point at several: the
+    // one with a word of its branch. [{quest: a feature's id or a section's name, repo, words: [..], about: what the
+    // quest's log says it is}].
+    "known": [],
     "font": "@font_ui",
     "label_font": "@font_ui",
     // Headings, rules, links and the open quest.
@@ -4997,7 +5011,7 @@
     // (from the sidebar; the project menu shows them again), "remove" (the folder goes and wt frees its
     // slot; the branch keeps its commits) or "delete" (also its bazel cache and local branch).
     "move_leftovers": "hide",
-    "move_sync_paths": ["~/.local/state/redo/", "~/.factory/", "~/.config/redo/"],
+    "move_sync_paths": [],
     "move_note_kinds": ["orchestrator"], "move_note_match": "(?i)ship.feature|orchestrat",
     "move_note": "a.box moved this chat from the {from} to the {to}, with its section {section}. Worktree paths changed: {paths}. Your ledger files were copied over and point at the new paths. Pick up where you left off, and re-arm any loop or wakeup you had scheduled.",
     "terminal_mouse": false,             // tmux mouse mode on terminal shells (wheel scrolls tmux history)
@@ -5012,7 +5026,12 @@
     // /ship-feature lock in dispatcher_ledger (its newest <PARENT>.lock), it sends resume_dispatcher_note
     // ({parent}) once the prompt is up, unless that parent's ledger digest has every leg done.
     "resume_dispatchers": true, "resume_dispatcher_note": "/ship-feature {parent}",
-    "dispatcher_ledger": "~/.local/state/redo/ship-feature",
+    "dispatcher_ledger": null,           // null: ship-feature in factory.state_dir
+    // The factory (bin/factory-*, idle until its ship-feature skill is installed): where it and its skills keep
+    // their records, where its links open ({url}: a GitLab page, {ticket}: a ticket's id; null: the page itself,
+    // and no ticket link), and what the place they open is called.
+    "factory": { "state_dir": "~/.local/state/a.box", "link_url": null, "link_name": null, "ticket_url": null },
+    "user_name": null,                   // who the agents work for, as their instructions say it (null: "the user")
     "sync_transcript_max_mb": 95, "sync_bundle_warn_mb": 50, "sync_lock_wait_secs": 600,
     // Each sessions backup builds on the last one pushed, so a push sends only what changed; after
     // sessions_chain_hours the backup starts a fresh history (one full upload) to keep it short.
@@ -5033,9 +5052,7 @@
       "box": {
         "sc_store": "sc.json",
         "supervise": true,
-        "sync_transcripts": "all", "stacks": false,
-        // No stacks here: plain git worktrees for redo (wt would hold a slot per worktree).
-        "repos": { "redo": { "worktree_tool": null, "copy_files": ["conf.sh", ".secrets.sh", ".bazelrc.user"] } }
+        "sync_transcripts": "all", "stacks": false
       },
       "mac": {
         "sc_store": "sc-mac.json",
@@ -5049,21 +5066,11 @@
     // origin's host), forge_project (default: origin's path), worktree_tool ({bin, bin_paths, create, remove,
     // delete, list, start: argv templates with {bin} {branch} {path} {name} {primary} {worktrees_base} {force};
     // env}; none: git worktree, then copy_files copied in from the primary). A repo not listed is keyed by its folder name with a hue from it.
-    "repos": {
-      "redo": { "primary": "~/dev/redo", "worktrees": "~/dev/redo-worktrees/{branch_slug}", "hue": 210, "forge_project": "redo/redoapp/product/redo",
-                "worktree_tool": { "bin": "wt", "bin_paths": ["~/redo-monorepo-worktrees/bin/wt", "~/dev/redo-monorepo-worktrees/bin/wt"],
-                                   "create": ["{bin}", "{branch}", "--no-start"], "adopt": ["{bin}", "adopt", "{path}", "--no-start"],
-                                   "remove": ["{bin}", "remove", "{path}", ["{force}"]],
-                                   "delete": ["{bin}", "remove", "{path}", "--force", "--purge-cache"], "list": ["{bin}", "list"],
-                                   "start": ["{bin}", "start", "{branch}", "-d"], "partial_note": "run `wt adopt {path}` before starting its stack",
-                                   "env": { "WT_PRIMARY": "{primary}", "WT_BASE": "{worktrees_base}" } } },
-      "internal-tools": { "primary": "~/dev/redotech-internal-tools", "worktrees": "~/dev/redotech-internal-tools-worktrees/{name}", "hue": 120,
-                          "forge_project": "redo/redoapp/internal/redotech-internal-tools", "names": ["redotech-internal-tools", "internal-tools"] },
-      "redo-data": { "primary": "~/dev/redo-data", "worktrees": "~/dev/redo-data-worktrees/{name}", "hue": 30, "forge_project": "redo/redoapp/product/redo-data" }
-    },
-    "default_repo": "redo", "default_base": "main", "forge": null, "forge_cmd": null,
+    "repos": {},
+    // The repo a new chat or worktree goes in when nothing says which (null: the first one).
+    "default_repo": null, "default_base": "main", "forge": null, "forge_cmd": null,
     // Folders that are the same checkout on each host ({host: path}, or [mac path, box path]).
-    "path_aliases": [{ "mac": "~/dev/redo", "box": "~/project" }],
+    "path_aliases": [],
     "sessions_branch": "sessions/{host}",
     // New chats: kinds, the kinds that get a worktree of their own (orchestrator_branch: {slug} {id4}), what a
     // fork of each kind becomes; sc worktree create's default folder name ({hex6}).
@@ -5085,13 +5092,10 @@
         { "path": "~/.agents/skills/", "two_way": true, "deletes": true, "exclude": [".git", "__pycache__"] },
         { "path": "~/.claude/CLAUDE.md", "two_way": true },
         { "path": "~/.agent-box/uploads/" },
-        { "path": "~/.config/redo/cursor-environments.json" },
-        { "path": "~/.config/redo/cursor-typecheck-agents.json" },
-        { "path": "~/.claude/hooks/block-squash.py", "replace": true },
         { "path": "~/.agent-box/sidebar-order.json" }
       ],
       "memory": true, "memory_deletes": true, "max_deletes": 25, "skills_link": true,
-      "hooks_match": { "matcher": "mcp__.+__save_issue", "command": "block-squash" }
+      "hooks_match": null
     },
     "logs": {
       "supervisor": "~/.agent-box/log/supervisor.log",

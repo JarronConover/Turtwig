@@ -282,6 +282,8 @@ fn publish(ctx: &Value) {
     let factory = &ctx["factory"];
     let ctx_now = ctx["now"].as_f64().unwrap_or(0.0);
     let empty_vec: Vec<Value> = vec![];
+    let default_repo = ctx["settings"]["worktree"]["default_repo"].as_str().or(ctx["app"]["default_repo"].as_str()).unwrap_or("");
+    let in_links = ctx["settings"]["daemon"]["factory"]["link_name"].as_str().map(|n| format!(" in {n}")).unwrap_or_default();
     let raw_features = factory["features"].as_array().unwrap_or(&empty_vec);
     let raw_legs = factory["legs"].as_array().unwrap_or(&empty_vec);
     let raw_needs = factory["needs"].as_array().unwrap_or(&empty_vec);
@@ -563,7 +565,7 @@ fn publish(ctx: &Value) {
                 } else {
                     " · ready"
                 };
-                format!("Open {mr_text} in LGTM{state_tag}")
+                format!("Open {mr_text}{in_links}{state_tag}")
             } else {
                 String::new()
             };
@@ -591,7 +593,7 @@ fn publish(ctx: &Value) {
                 _ => ("gitlab", "@text_muted"),
             };
             let ci_tooltip = if has_ci_url {
-                format!("CI: {ci_str} · click to open pipeline in LGTM")
+                format!("CI: {ci_str} · click to open pipeline{in_links}")
             } else {
                 format!("CI: {ci_str}")
             };
@@ -647,13 +649,9 @@ fn publish(ctx: &Value) {
                 String::new()
             };
 
-            let repo_str = l["repo"].as_str().unwrap_or("redo");
-            let is_other_repo = !repo_str.is_empty() && repo_str != "redo";
-            let repo_short = match repo_str {
-                "internal-tools" => "tools",
-                "redo-data" => "data",
-                other => other,
-            };
+            let repo_str = l["repo"].as_str().unwrap_or("");
+            let is_other_repo = !repo_str.is_empty() && repo_str != default_repo;
+            let repo_short = ctx["settings"]["daemon"]["repos"][repo_str]["short"].as_str().unwrap_or(repo_str);
             let has_action_bar = has_lgtm || has_linear || has_cursor || has_ci || has_review
                 || is_stacked || has_after_merge || has_notes || is_other_repo;
 

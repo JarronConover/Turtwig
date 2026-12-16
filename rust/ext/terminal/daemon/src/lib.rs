@@ -169,6 +169,44 @@ mod tests {
         (host.clone(), Terms { conn: Conn::new(|_| true), tmux: Tmux { host }, open: Mutex::default() })
     }
 
+    /** What a daemon with `tmux_tmpdir` says when asked for a terminal, and what its tmux was called with. In a process of its
+    own, because tmux goes by the environment, and with no real tmux on its PATH. */
+    fn opened(name: &str, tmux_tmpdir: bool) -> (String, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("abox-term-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tmux, log, folder) = (dir.join("tmux"), dir.join("log"), dir.join("folder"));
+        std::fs::write(&tmux, format!("#!/bin/sh\necho \"$@\" >> '{}'\n", log.display())).unwrap();
+        std::fs::set_permissions(&tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if tmux_tmpdir {
+            std::fs::create_dir_all(&folder).unwrap();
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::open_one", "--ignored", "--nocapture"])
+            .env("PATH", &dir).env("TMUX_TMPDIR", &folder).output().unwrap();
+        let ran = std::fs::read_to_string(&log).unwrap_or_default();
+        std::fs::remove_dir_all(&dir).unwrap();
+        (String::from_utf8_lossy(&out.stdout).into_owned(), ran)
+    }
+
+    #[test]
+    #[ignore = "opened() runs it, in a process of its own"]
+    fn open_one() {
+        let (_, t) = terms();
+        println!("said {:?}", t.request("open", json!({"session": "chat-x", "cols": 80, "rows": 24})).map(|_| ()));
+        std::thread::sleep(Duration::from_millis(500));
+    }
+
+    #[test]
+    fn without_its_tmux_folder_it_attaches_to_nothing() {
+        let (said, ran) = opened("gone", false);
+        assert!(said.contains("said Err(\"no tmux folder"), "{said}");
+        assert_eq!(ran, "", "tmux would have used the person's own server");
+        let (said, ran) = opened("there", true);
+        assert!(said.contains("said Ok"), "{said}");
+        assert!(ran.contains("attach -t =chat-x"), "{ran}");
+    }
+
     #[test]
     fn old_and_new_names_reach_the_same_terminal() {
         let (host, t) = terms();

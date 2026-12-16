@@ -17,8 +17,8 @@ boxd="$AGENT_BOX_DIR/rust/target/release/agent-boxd"
 build_daemon() {
   [ -d "$AGENT_BOX_DIR/rust/daemon" ] || return 1
   [ -x "$boxd" ] && [ -z "$(find "$AGENT_BOX_DIR/rust/daemon" "$AGENT_BOX_DIR/rust/protocol" \
-    "$AGENT_BOX_DIR/rust/ext" "$AGENT_BOX_DIR/rust/ext-daemon" "$AGENT_BOX_DIR/rust/extensions.toml" \
-    \( -name '*.rs' -o -name '*.toml' \) -newer "$boxd" | head -1)" ] && return 1
+    "$AGENT_BOX_DIR/rust/ext" "$AGENT_BOX_DIR/rust/ext-daemon" "$AGENT_BOX_DIR/rust/extensions.toml" "$AGENT_BOX_DIR/packages" \
+    \( -name '*.rs' -o -name '*.toml' -o -name package.json \) -newer "$boxd" 2> /dev/null | head -1)" ] && return 1
   if PATH="$HOME/.cargo/bin:$PATH" "$AGENT_BOX_DIR/bin/ext" cargo build --release -q -p agent-boxd \
     >> "$AGENT_HOME/log/boxd-build.log" 2>&1; then
     touch "$boxd" # cargo leaves it alone when what changed was an extension's app half
@@ -121,6 +121,14 @@ done < <(b '.git_insteadof // {} | to_entries[] | .key as $to | .value[] | [$to,
 while IFS=$'\t' read -r key value; do
   [ -n "$key" ] && git config --global "$key" "$value"
 done < <(b '.git_config // {} | to_entries[] | [.key, (.value | tostring)] | @tsv')
+
+# Every cargo build on the box shares one limit on compilers (bin/rustc-slot). A copy, so that builds still work
+# while this checkout changes.
+if [ "$AGENT_HOST" = box ] && [ -d "$HOME/.cargo/bin" ]; then
+  install -m 755 "$AGENT_BOX_DIR/bin/rustc-slot" "$HOME/.cargo/bin/rustc-slot"
+  grep -qs rustc-wrapper "$HOME/.cargo/config.toml" ||
+    printf '[build]\nrustc-wrapper = "%s"\n' "$HOME/.cargo/bin/rustc-slot" >> "$HOME/.cargo/config.toml"
+fi
 
 # Lines ~/.bazelrc must hold.
 while IFS= read -r line; do

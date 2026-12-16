@@ -1,4 +1,5 @@
 """`core move`: an a.box fork onto core and back, on real git repos (core_fixture)."""
+import fcntl
 import json
 import os
 import subprocess
@@ -350,6 +351,15 @@ class Trouble(MoveCase):
         for k in was:
             if k not in ("settings/settings.jsonc", "refs"):
                 self.assertEqual(was[k], now[k], k)
+
+    def test_one_step_at_a_time(self):
+        self.state.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.state.parent / "move.lock", "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            self.assertEqual(self.step("apply", ok=2)["error"], "busy")
+            self.assertFalse(self.state.exists())
+            self.step("plan")
+        self.assertEqual(self.step("apply")["status"], "ready")
 
     def test_what_has_to_be_finished_first(self):
         self.git(self.fork, "checkout", "-q", "-b", "idea")

@@ -749,6 +749,10 @@ pub struct Worktree {
     /** Its upstream branch (`origin/x`). */
     #[serde(default)]
     pub upstream: Option<String>,
+    /** The oldest commit on its branch that the base branch doesn't have: worktrees that share it grew from the same
+    work. Empty when it has none; None until it has been looked up. */
+    #[serde(default)]
+    pub root: Option<String>,
 }
 
 fn default_host() -> String {

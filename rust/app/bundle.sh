@@ -6,7 +6,11 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
 # With the extensions this box's layers need, so an update never takes one away (bin/ext).
-../bin/ext cargo build --release -p agent-box-app -p agent-boxd
+../bin/ext cargo build --release -p agent-box-app -p agent-boxd || {
+  # The app stays the one you have. An updater from before extensions may have left a daemon without them, though.
+  ../bin/ext cargo build --release -p agent-boxd && ../bin/ext renew-daemon
+  exit 1
+}
 app="$HOME/Applications/a.box.app"
 # The app was called Agent Box before; the bundle id (and so its notification permission) stays the same.
 rm -rf "$app" "$HOME/Applications/Agent Box.app"

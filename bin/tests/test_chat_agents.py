@@ -64,6 +64,67 @@ class StateCommitTests(unittest.TestCase):
         chat.commit_state("again")
         self.assertEqual(run("rev-list", "--count", "HEAD").strip(), "1")
 
+    def test_a_pull_never_swaps_the_apps_settings_for_the_other_machines_copy(self):
+        """A pull was a rebase: it put the other machine's settings on disk for a moment, and the app showed them."""
+        base = Path(tempfile.mkdtemp(dir=HOME))
+        state, other, origin = chat.STATE_DIR, base / "other", base / "origin.git"
+        shutil.rmtree(state, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, state, True)
+        git = lambda d, *a: subprocess.run(["git", "-C", str(d), *a], capture_output=True, text=True, check=True).stdout.strip()  # noqa: E731
+
+        def write(root, **files):
+            for name, text in files.items():
+                path = root / name.replace("__", "/")
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "state", str(origin)], check=True)
+        subprocess.run(["git", "clone", "-q", str(origin), str(state)], check=True, capture_output=True)
+        for k, v in (("user.email", "t@example.invalid"), ("user.name", "T")):
+            git(state, "config", k, v)
+        write(state, settings__settings="old", settings__docs="old", registry__a="1", registry__b="1", registry__gone="1", cache__x="1")
+        (state / ".gitignore").write_text("cache/\n")
+        git(state, "add", "-A")
+        git(state, "add", "-f", "cache/x")
+        git(state, "commit", "-q", "-m", "base")
+        git(state, "push", "-q", "origin", "HEAD:state")
+        subprocess.run(["git", "clone", "-q", "-b", "state", str(origin), str(other)], check=True)
+        for k, v in (("user.email", "o@example.invalid"), ("user.name", "O")):
+            git(other, "config", k, v)
+        write(other, settings__docs="theirs", registry__b="theirs", registry__new="theirs")
+        (other / "registry/gone").unlink()
+        git(other, "rm", "-q", "--cached", "cache/x")
+        git(other, "add", "-A")
+        git(other, "commit", "-q", "-m", "theirs")
+        git(other, "push", "-q", "origin", "HEAD:state")
+
+        # Both sides changed `docs` and `b`; `settings` has a change that isn't committed yet, and so does `b`.
+        write(state, settings__settings="new", settings__docs="ours", registry__a="ours", registry__b="ours", registry__gone="ours")
+        git(state, "add", "-A")
+        git(state, "commit", "-q", "-m", "ours")
+        write(state, settings__settings="newer", registry__b="ours, later")
+        seen = {f: (state / "settings" / f).stat() for f in ("settings", "docs")}
+        with mock.patch.object(chat, "app_runs_here", lambda: True), mock.patch.object(chat.abxcfg, "state_repo_url", lambda: str(origin)):
+            chat.pull_state(force=True)
+            read = lambda f: (state / f).read_text() if (state / f).exists() else None  # noqa: E731
+            self.assertEqual([read(f) for f in ("settings/settings", "settings/docs")], ["newer", "ours"])
+            for f, was in seen.items():
+                now = (state / "settings" / f).stat()
+                self.assertEqual((now.st_ino, now.st_mtime_ns), (was.st_ino, was.st_mtime_ns), f"{f} was written")
+            self.assertEqual([read(f"registry/{f}") for f in ("a", "b", "new", "gone")], ["ours", "theirs", "theirs", None])
+            self.assertEqual((read("cache/x"), git(state, "ls-files", "cache")), ("1", ""))  # ignored now: kept on disk
+            chat.commit_state("after")
+        self.assertEqual(git(state, "status", "--porcelain"), "")
+        self.assertEqual(git(origin, "rev-parse", "state"), git(state, "rev-parse", "HEAD"))
+
+        # The machine the app doesn't run on takes the settings, and has nothing of its own left to send.
+        shutil.rmtree(state)
+        shutil.copytree(other, state)
+        with mock.patch.object(chat, "app_runs_here", lambda: False), mock.patch.object(chat.abxcfg, "state_repo_url", lambda: str(origin)):
+            chat.pull_state(force=True)
+        self.assertEqual((state / "settings/settings").read_text(), "newer")
+        self.assertEqual(git(state, "rev-parse", "HEAD"), git(origin, "rev-parse", "state"))
+
 
 def register(entry):
     chat.REGISTRY.mkdir(parents=True, exist_ok=True)
@@ -208,7 +269,7 @@ class Generic(unittest.TestCase):
 
 class Dispatchers(unittest.TestCase):
     """dispatcher_parent: which /ship-feature parent a relaunched chat resumes, from its locks and ledger."""
-    LEDGER = Path(HOME, ".local", "state", "redo", "ship-feature")
+    LEDGER = Path(HOME, ".local", "state", "a.box", "ship-feature")
 
     def setUp(self):
         shutil.rmtree(self.LEDGER, ignore_errors=True)
@@ -222,29 +283,29 @@ class Dispatchers(unittest.TestCase):
         (self.LEDGER / f"{parent}.json").write_text(json.dumps({"events": events}))
 
     def test_the_newest_lock_the_session_owns(self):
-        self.lock("ABC-1", "s1", 100)
-        self.lock("ABC-2", "s1", 200)
-        self.lock("ABC-3", "s2", 300)
-        self.lock("ABC-9.feature", "s1", 900)
-        self.lock("ABC-9.watch", "s1", 900)
-        for p in ("ABC-1", "ABC-2", "ABC-3"):
-            self.ledger(p, ("ABC-5=verifying ABC-6=your review | ", 1))
-        self.assertEqual(chat.dispatcher_parent("s1"), "ABC-2")
+        self.lock("APP-1", "s1", 100)
+        self.lock("APP-2", "s1", 200)
+        self.lock("APP-3", "s2", 300)
+        self.lock("APP-9.feature", "s1", 900)
+        self.lock("APP-9.watch", "s1", 900)
+        for p in ("APP-1", "APP-2", "APP-3"):
+            self.ledger(p, ("APP-5=verifying APP-6=your review | ", 1))
+        self.assertEqual(chat.dispatcher_parent("s1"), "APP-2")
         self.assertIsNone(chat.dispatcher_parent("s3"))
         self.assertIsNone(chat.dispatcher_parent(None))
 
     def test_a_finished_or_unknown_feature_is_left_alone(self):
-        self.lock("ABC-1", "s1", 100)
+        self.lock("APP-1", "s1", 100)
         self.assertIsNone(chat.dispatcher_parent("s1"))
-        self.ledger("ABC-1", ("ABC-5=done ABC-6=done | ", 1))
+        self.ledger("APP-1", ("APP-5=done APP-6=done | ", 1))
         self.assertIsNone(chat.dispatcher_parent("s1"))
         # The newer of printed and paused counts.
-        self.ledger("ABC-1", ("ABC-5=done ABC-6=done | ", 1), ("6=hold | fixcap", 2))
-        self.assertEqual(chat.dispatcher_parent("s1"), "ABC-1")
-        self.ledger("ABC-1", ("ABC-5=done ABC-6=merged/deploying |", 1))
-        self.assertEqual(chat.dispatcher_parent("s1"), "ABC-1")
-        self.ledger("ABC-1")
-        self.assertEqual(chat.dispatcher_parent("s1"), "ABC-1")
+        self.ledger("APP-1", ("APP-5=done APP-6=done | ", 1), ("6=hold | fixcap", 2))
+        self.assertEqual(chat.dispatcher_parent("s1"), "APP-1")
+        self.ledger("APP-1", ("APP-5=done APP-6=merged/deploying |", 1))
+        self.assertEqual(chat.dispatcher_parent("s1"), "APP-1")
+        self.ledger("APP-1")
+        self.assertEqual(chat.dispatcher_parent("s1"), "APP-1")
 
 
 class IdleStop(unittest.TestCase):
@@ -297,9 +358,9 @@ class Permissions(unittest.TestCase):
         self.db.execute("DROP TABLE IF EXISTS events")
         self.db.execute("CREATE TABLE events (seq INTEGER PRIMARY KEY, at REAL, event TEXT, session_id TEXT, payload TEXT)")
         self.addCleanup(self.db.close)
-        self.restarts, self.waits = [], []
+        self.restarts, self.waits, self.left = [], [], 0
         for name, fake in {"tmux_alive": lambda n: True, "launch": self.launch, "after_launch": lambda c: None,
-                           "run": lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""),
+                           "run": self.run_cmd,
                            "background": lambda *a: self.waits.append(a) if a[0] == "_restart_when_idle" else None}.items():
             patched = mock.patch.object(chat, name, fake)
             patched.start()
@@ -309,7 +370,13 @@ class Permissions(unittest.TestCase):
         c.pop("restart_when_idle", None)
         self.restarts.append(c["skip_permissions"])
 
+    def run_cmd(self, cmd, **kw):
+        out = json.dumps({"working": self.left, "watching": 0}) if cmd[1:2] == ["background"] else ""  # agent-boxd's answer
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+
     def hook(self, event, **payload):
+        if event == "Stop":
+            self.left = sum(t["status"] == "running" for t in payload["background_tasks"])
         self.db.execute("INSERT INTO events (at, event, session_id, payload) VALUES (0, ?, ?, ?)", (event, self.chat["id"], json.dumps(payload)))
         self.db.commit()
 
