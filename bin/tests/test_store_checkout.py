@@ -4096,7 +4096,7 @@ class DisplayTests(CombinedCase):
         with mock.patch.object(sc, "spawn_detached") as spawn:
             self.assertIsNone(sc.next_work(self.box, sc.Store(self.box), facts=False)["started"])
         spawn.assert_not_called()
-        self.assertEqual(self.sent("/runner/claim"), [{"installChecks": False}])
+        self.assertEqual(self.sent("/runner/claim"), [{"installChecks": False, "pressed": []}])
         self.assertIn("release_install_check", [b["action"] for b in self.sent("/cart_and_checkout")])
 
     def test_a_publish_is_not_told_a_check_failed(self):
@@ -5333,7 +5333,7 @@ class YieldTests(CombinedCase):
             r = self.poll()
             self.assertEqual((r["started"], r["busy"]), (None, True))
             self.assertIsNone(check.poll())
-        self.assertEqual([c["body"] for c in self.store.calls if c["path"].endswith("/claim")], [{}, {"installChecks": False}, {"installChecks": False}])
+        self.assertEqual([c["body"] for c in self.store.calls if c["path"].endswith("/claim")], [{"pressed": []}, *[{"installChecks": False, "pressed": []}] * 2])
         released = [c["body"]["checkId"] for c in self.store.calls if c["body"] and c["body"].get("action") == "release_install_check"]
         self.assertEqual(released, [second["check"]["id"]])
         self.every, asked = 60, len(self.store.calls)  # the live link asks every second while it waits
