@@ -28,8 +28,11 @@ fn with_git_slot<T>(f: impl FnOnce() -> T) -> T {
     cv.notify_one();
     out
 }
+const MIN_MR_TTL_SECS: u64 = 300;
+
 fn mr_ttl() -> Duration {
-    crate::config::secs("mr_ttl_secs", 90)
+    crate::config::secs("mr_ttl_secs", MIN_MR_TTL_SECS)
+        .max(Duration::from_secs(MIN_MR_TTL_SECS))
 }
 
 /** The host a registry chat without one is on (`registry_default_host`; chats from before hosts were named). */
@@ -231,23 +234,73 @@ fn github_mr(project: &str, branch: &str) -> Option<MergeRequest> {
     })
 }
 
-/** The newest MR for a branch, as bin/dashboard's `_mr` reads it. */
-fn gitlab_mr(project: &str, branch: &str) -> Option<MergeRequest> {
-    // bin/glabc: the machine's shared GitLab read cache, fresh on each MR's stage cadence.
-    let glabc = util::agent_box_dir().join("bin").join("glabc");
-    let cmd = if glabc.exists() { glabc.to_string_lossy().into_owned() } else { "glab".to_string() };
-    let glab_json = |p: &str| json_of(&cmd, &["api", p]);
+fn gitlab_polling_paused() -> bool {
+    if let Ok(explicit) = std::env::var("GITLAB_POLL_PAUSE_FILE") {
+        let p = explicit.trim();
+        if !p.is_empty() {
+            return std::path::Path::new(p).exists();
+        }
+    }
+    let dir = crate::config::get("factory")
+        .and_then(|v| v.get("state_dir").and_then(Value::as_str).map(str::to_string))
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| util::home().join(".local").join("state").join("factory"));
+    dir.join("gitlab-fetch").join("paused").exists()
+}
+
+fn encode_uri_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn gitlab_mr_pipelines_path(project: &str, iid: u64) -> String {
     let pid = project.replace('/', "%2F");
+    format!("projects/{pid}/merge_requests/{iid}/pipelines?per_page=1")
+}
+
+fn build_gitlab_mr<F>(project: &str, branch: &str, mut glab_json: F) -> Option<MergeRequest>
+where
+    F: FnMut(&str) -> Option<Value>,
+{
+    let pid = project.replace('/', "%2F");
+    let q_branch = encode_uri_component(branch);
     let list = glab_json(&format!(
-        "projects/{pid}/merge_requests?source_branch={branch}&order_by=updated_at&per_page=1"
+        "projects/{pid}/merge_requests?source_branch={q_branch}&order_by=updated_at&per_page=1&state=all"
     ))?;
-    let first = list.as_array()?.first()?.clone();
-    let iid = first.get("iid")?.as_u64()?;
-    let m = glab_json(&format!("projects/{pid}/merge_requests/{iid}")).unwrap_or(first);
-    let state = m.get("state").and_then(|v| v.as_str()).unwrap_or("opened");
-    let draft = m.get("draft").and_then(|v| v.as_bool()).unwrap_or(false);
-    let pipe = m.get("head_pipeline").and_then(|p| p.get("status")).and_then(|v| v.as_str()).unwrap_or("");
-    let checks = match pipe {
+    let m = list.as_array()?.first()?.clone();
+    let iid = m.get("iid")?.as_u64()?;
+    let state = m.get("state").and_then(Value::as_str).unwrap_or("opened");
+    let draft = m
+        .get("draft")
+        .and_then(Value::as_bool)
+        .or_else(|| m.get("work_in_progress").and_then(Value::as_bool))
+        .unwrap_or(false);
+    let mut pipe_status = m
+        .pointer("/head_pipeline/status")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let mut pipe_url = m
+        .pointer("/head_pipeline/web_url")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    // List endpoints omit head_pipeline; query the cheap single-item pipelines endpoint only for active open non-draft MRs.
+    if pipe_status.is_empty() && state == "opened" && !draft {
+        if let Some(pipes) = glab_json(&gitlab_mr_pipelines_path(project, iid)) {
+            if let Some(first_pipe) = pipes.as_array().and_then(|a| a.first()) {
+                pipe_status = first_pipe.get("status").and_then(Value::as_str).unwrap_or("").to_string();
+                pipe_url = first_pipe.get("web_url").and_then(Value::as_str).map(str::to_string);
+            }
+        }
+    }
+    let checks = match pipe_status.as_str() {
         "success" => Some("passing"),
         "failed" => Some("failing"),
         "running" | "pending" | "created" => Some("pending"),
@@ -255,12 +308,23 @@ fn gitlab_mr(project: &str, branch: &str) -> Option<MergeRequest> {
     };
     Some(MergeRequest {
         number: iid,
-        url: m.get("web_url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        url: m.get("web_url").and_then(Value::as_str).unwrap_or("").to_string(),
         state: if draft && state == "opened" { "draft".into() } else { state.into() },
         checks: checks.map(|s| s.into()),
         title: m.get("title").and_then(Value::as_str).map(str::to_string),
-        pipeline_url: m.pointer("/head_pipeline/web_url").and_then(Value::as_str).map(str::to_string),
+        pipeline_url: pipe_url,
     })
+}
+
+/** The newest MR for a branch, using list + /pipelines?per_page=1 only (never single-MR GET). */
+fn gitlab_mr(project: &str, branch: &str) -> Option<MergeRequest> {
+    if gitlab_polling_paused() {
+        return None;
+    }
+    // bin/glabc: the machine's shared GitLab read cache, fresh on each MR's stage cadence.
+    let glabc = util::agent_box_dir().join("bin").join("glabc");
+    let cmd = if glabc.exists() { glabc.to_string_lossy().into_owned() } else { "glab".to_string() };
+    build_gitlab_mr(project, branch, |p| json_of(&cmd, &["api", p]))
 }
 
 fn sc(args: &[&str]) -> Value {
@@ -657,6 +721,23 @@ pub fn live_sessions() -> Vec<String> {
         .collect()
 }
 
+/** A chat's registry file, parsed again only when it changed: there are hundreds, read on every poll. */
+fn registry_file(path: &std::path::Path) -> Option<std::sync::Arc<Value>> {
+    type Read = (std::time::SystemTime, u64, std::sync::Arc<Value>);
+    static READ: OnceLock<Mutex<HashMap<std::path::PathBuf, Read>>> = OnceLock::new();
+    let map = READ.get_or_init(Default::default);
+    let meta = std::fs::metadata(path).ok()?;
+    let (at, len) = (meta.modified().ok()?, meta.len());
+    if let Some((t, l, v)) = map.lock().unwrap().get(path) {
+        if (*t, *l) == (at, len) {
+            return Some(v.clone());
+        }
+    }
+    let v = std::sync::Arc::new(serde_json::from_str::<Value>(&std::fs::read_to_string(path).ok()?).ok()?);
+    map.lock().unwrap().insert(path.to_path_buf(), (at, len, v.clone()));
+    Some(v)
+}
+
 fn chats(states: &ChatStates) -> Vec<Chat> {
     let dir = util::agent_home().join("state").join("registry").join("chats");
     let here = hosts::here();
@@ -670,10 +751,13 @@ fn chats(states: &ChatStates) -> Vec<Chat> {
         if p.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        let Some(v) = std::fs::read_to_string(&p).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) else {
-            continue;
-        };
+        let Some(v) = registry_file(&p) else { continue };
         let s = |k: &str| v.get(k).and_then(|x| x.as_str()).map(|x| x.to_string());
+        // Before anything that looks at the chat's folder: another machine's folder isn't here, and on a Mac
+        // just asking about /home/... wakes the automounter, for every such chat, every poll.
+        if s("host").unwrap_or_else(registry_default_host) != here {
+            continue;
+        }
         let status = s("status").unwrap_or_default();
         // Archived chats stay listed as closed in their worktree (closing a Mac tab archives it), so only
         // those whose folder still exists.
@@ -681,10 +765,6 @@ fn chats(states: &ChatStates) -> Vec<Chat> {
             continue;
         }
         let id = s("id").unwrap_or_default();
-        let host = s("host").unwrap_or_else(registry_default_host);
-        if host != here {
-            continue;
-        }
         let tmux = util::chat_session(&id);
         let is_alive = alive.contains(&tmux);
         // A stopped chat another tool here still runs (super.engineering, on the Mac): starting it takes it over.
@@ -730,7 +810,7 @@ fn chats(states: &ChatStates) -> Vec<Chat> {
             id,
             name,
             kind: s("kind").unwrap_or_else(|| "primary".into()),
-            host,
+            host: here.clone(),
             status,
             dir,
             branch: s("branch"),
@@ -1060,5 +1140,61 @@ mod tests {
         assert!(track_activity("t1", None).is_none());
         let c = track_activity("t1", read(500., "↓ 2k tokens")).unwrap();
         assert!(c.since.unwrap() < a.since.unwrap() - 400.);
+    }
+
+    #[test]
+    fn mr_ttl_enforces_five_minute_floor() {
+        assert!(super::mr_ttl() >= std::time::Duration::from_secs(300));
+        assert!(super::MIN_MR_TTL_SECS >= 300);
+    }
+
+    #[test]
+    fn gitlab_mr_uses_list_and_pipelines_never_single_mr_get() {
+        let mut seen = Vec::new();
+        let mr = super::build_gitlab_mr("org/repo", "feat/batch-mr", |path| {
+            seen.push(path.to_string());
+            if path.contains("merge_requests?source_branch=") {
+                Some(json!([{
+                    "iid": 42,
+                    "state": "opened",
+                    "draft": false,
+                    "title": "Batch polling",
+                    "web_url": "https://gitlab.com/org/repo/-/merge_requests/42"
+                }]))
+            } else if path.ends_with("/merge_requests/42/pipelines?per_page=1") {
+                Some(json!([{
+                    "id": 9001,
+                    "status": "success",
+                    "web_url": "https://gitlab.com/org/repo/-/pipelines/9001"
+                }]))
+            } else {
+                panic!("unexpected GitLab API call: {path}");
+            }
+        }).expect("MR parsed");
+        assert_eq!(mr.number, 42);
+        assert_eq!(mr.state, "opened");
+        assert_eq!(mr.checks.as_deref(), Some("passing"));
+        assert_eq!(mr.pipeline_url.as_deref(), Some("https://gitlab.com/org/repo/-/pipelines/9001"));
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].contains("merge_requests?source_branch=feat%2Fbatch-mr&order_by=updated_at&per_page=1&state=all"));
+        assert_eq!(seen[1], "projects/org%2Frepo/merge_requests/42/pipelines?per_page=1");
+        assert!(!seen.iter().any(|p| p.ends_with("/merge_requests/42")));
+
+        // Merged and draft MRs never query /pipelines?per_page=1.
+        for (state, draft) in [("merged", false), ("opened", true), ("closed", false)] {
+            let mut calls = Vec::new();
+            let got = super::build_gitlab_mr("org/repo", "feat/inactive", |path| {
+                calls.push(path.to_string());
+                Some(json!([{
+                    "iid": 77,
+                    "state": state,
+                    "draft": draft,
+                    "title": "Inactive",
+                    "web_url": "https://gitlab.com/org/repo/-/merge_requests/77"
+                }]))
+            }).expect("MR parsed");
+            assert_eq!(got.number, 77);
+            assert_eq!(calls.len(), 1, "expected no /pipelines call for state={state} draft={draft}: {calls:?}");
+        }
     }
 }

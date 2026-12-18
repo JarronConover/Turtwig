@@ -4987,7 +4987,7 @@
     "send_paste_wait_ms": 150, "send_enter_tries": 4, "send_enter_wait_ms": 350,
     "prompt_char": "❯",                  // Claude's input prompt ("" skips Enter retries); other agents set theirs in `agents`
     "escape_marks_idle": true,           // stop (Esc) marks the chat idle
-    "git_ttl_secs": 90, "git_at_once": 2, "mr_ttl_secs": 90,
+    "git_ttl_secs": 90, "git_at_once": 2, "mr_ttl_secs": 300,
     "hook_states": {},                   // {hook event: state, or null to ignore}, over the built-in map
     "waiting_notification_types": ["permission_prompt", "elicitation_dialog"],
     "idle_notification_prefix": "Claude is waiting for your input",

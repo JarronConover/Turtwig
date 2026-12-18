@@ -22,6 +22,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -40,6 +41,13 @@ HANDOFFS_DIR = FACTORY_DIR / "handoffs"
 CH_STATE_DIR = FACTORY_DIR / "cursor-handoff"
 REVIEWS_DIR = Path.home() / ".factory/reviews"
 STATE_FILE = FACTORY_DIR / "factory-ingest/state.json"
+GITLAB_PAUSE_FILE = FACTORY_DIR / "gitlab-fetch/paused"
+
+POLL_INTERVAL_ACTIVE_S = 300.0  # 5 min minimum poll interval (never hammer GitLab)
+POLL_INTERVAL_IDLE_S = 420.0    # 7 min when no active work
+POLL_BACKOFF_MAX_S = 900.0      # exponential backoff cap on 429/5xx errors
+BATCH_MR_CHUNK_SIZE = 50
+RATE_LIMIT_RE = re.compile(r"\b(429|500|502|503|504)\b|too many requests|rate limit", re.I)
 
 TICKET_RE = re.compile(r"^[A-Z][A-Z0-9]*-\d+$")
 AM_TASK_RE = re.compile(r"^After Merge \d+ \(")
@@ -47,8 +55,78 @@ _STATUS_MOD = None
 LABELS_TIMEOUT_S = 180  # ship.py labels waits on Cursor, GitLab and a.box: ~20s when quiet, over 60s on a loaded box
 LABELS_TIMEOUTS_TO_HEAL = 3  # this many in a row on one feature is a hang, not load
 _LABELS_TIMEOUTS = {}  # feature id -> labels timeouts in a row
+_GITLAB_ERRORS = 0  # consecutive GitLab API / 429 / 5xx errors for backoff
 
 WAKE_EVENT = threading.Event()
+
+
+def gitlab_polling_paused():
+    explicit = os.environ.get("GITLAB_POLL_PAUSE_FILE")
+    if explicit:
+        return Path(explicit).expanduser().exists()
+    return GITLAB_PAUSE_FILE.exists()
+
+
+def poll_interval_secs(any_active, consecutive_errors=0):
+    """Default loop poll interval (>= 300s) with exponential backoff on 429/5xx errors."""
+    base = POLL_INTERVAL_ACTIVE_S if any_active else POLL_INTERVAL_IDLE_S
+    if consecutive_errors and consecutive_errors > 0:
+        return min(POLL_BACKOFF_MAX_S, base * (2 ** min(int(consecutive_errors), 3)))
+    return base
+
+
+def _glab_bin():
+    glabc = BIN_DIR / "glabc"
+    return str(glabc) if glabc.exists() else "glab"
+
+
+def _parse_mr_url(url):
+    m = re.fullmatch(r"https://gitlab\.com/(.+?)/-/merge_requests/(\d+)/?", url if isinstance(url, str) else "")
+    return (m.group(1), m.group(2)) if m else None
+
+
+def _gitlab_api_json(path, timeout=20):
+    global _GITLAB_ERRORS
+    try:
+        r = subprocess.run([_glab_bin(), "api", path], capture_output=True, text=True, timeout=timeout)
+        if r.returncode == 0 and r.stdout.strip():
+            _GITLAB_ERRORS = 0
+            return json.loads(r.stdout)
+        err_text = f"{r.stderr}\n{r.stdout}"
+        if r.returncode != 0 and RATE_LIMIT_RE.search(err_text):
+            _GITLAB_ERRORS = min(_GITLAB_ERRORS + 1, 5)
+    except Exception:
+        pass
+    return None
+
+
+def _fetch_gitlab_mrs_batch(urls):
+    """Batch-fetch GitLab MRs via projects/<id>/merge_requests?iids[]=...&scope=all&state=all."""
+    by_proj = {}
+    url_map = {}
+    for url in urls or []:
+        parsed = _parse_mr_url(url)
+        if not parsed:
+            continue
+        proj, iid = parsed
+        by_proj.setdefault(proj, []).append(iid)
+        url_map[(proj, iid)] = url
+    out = {}
+    for proj, iids in by_proj.items():
+        enc = urllib.parse.quote(proj, safe="")
+        uniq = sorted(set(iids), key=int)
+        for i in range(0, len(uniq), BATCH_MR_CHUNK_SIZE):
+            chunk = uniq[i:i + BATCH_MR_CHUNK_SIZE]
+            qs = "&".join(f"iids[]={iid}" for iid in chunk)
+            data = _gitlab_api_json(f"projects/{enc}/merge_requests?{qs}&scope=all&state=all&per_page=100")
+            items = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                orig = url_map.get((proj, str(item.get("iid") or "")))
+                if orig:
+                    out[orig] = item
+    return out
 
 
 def log(msg):
@@ -758,10 +836,13 @@ def main():
 
     last_refresh_req = 0.0
     while True:
+        if gitlab_polling_paused():
+            time.sleep(POLL_INTERVAL_ACTIVE_S)
+            continue
         any_active, refresh_req = run_pass(only_feature=a.feature)
         last_refresh_req = max(last_refresh_req, refresh_req)
-        # Adaptive sleep: fast when active, quiet when idle; wakes immediately on manual Refresh or webhook!
-        interval = 20.0 if any_active else 90.0
+        # Slow poll (5-7 min, with exponential backoff on 429/5xx); still wakes on manual Refresh or webhook.
+        interval = poll_interval_secs(any_active, _GITLAB_ERRORS)
         deadline = time.time() + interval
         while time.time() < deadline:
             if WAKE_EVENT.wait(timeout=2.0):

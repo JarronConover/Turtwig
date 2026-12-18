@@ -126,6 +126,8 @@ pub fn run_with(cmd: &str, args: &[&str], envs: &[(&str, &str)], unset: &[&str],
     if let Some(d) = cwd {
         c.current_dir(d);
     }
+    // Its own process group, so running out of time ends what it started too (a grep under a shell).
+    std::os::unix::process::CommandExt::process_group(&mut c, 0);
     let mut child = match c.spawn() {
         Ok(ch) => ch,
         Err(e) => return Output { ok: false, code: 127, stdout: String::new(), stderr: format!("{cmd}: {e}") },
@@ -159,7 +161,8 @@ pub fn run_with(cmd: &str, args: &[&str], envs: &[(&str, &str)], unset: &[&str],
             Ok(Some(s)) => break Some(s),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
             _ => {
-                let _ = child.kill();
+                // SAFETY: a signal to the group made above; its leader hasn't been waited for, so the id is still its.
+                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
                 let _ = child.wait();
                 break None;
             }

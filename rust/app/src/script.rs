@@ -617,9 +617,13 @@ pub fn build(b: &Build, o: &Options) -> Result<Vec<u8>, String> {
     let target = o.build_dir.join("target");
     let run = || {
         let mut cmd = std::process::Command::new("cargo");
+        // Parallel wasm32 script builds use `incremental = true` (uncacheable by sccache)
+        // and can hang in `sccache rustc -vV` when spawned concurrently from the app.
         cmd.args(["build", "--release", "--quiet", "--target", "wasm32-unknown-unknown", "--message-format", "short", "--manifest-path"])
             .arg(dir.join("Cargo.toml"))
             .env("CARGO_TARGET_DIR", &target)
+            .env("RUSTC_WRAPPER", "")
+            .env("CARGO_BUILD_RUSTC_WRAPPER", "")
             .env("PATH", &o.path);
         run_output(cmd, None, Some(Duration::from_secs(600)))
     };

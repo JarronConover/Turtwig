@@ -420,11 +420,13 @@ class DeadClaimTakeoverTests(unittest.TestCase):
 class FactoryDetailAndBridgeTests(unittest.TestCase):
     def test_lgtm_linear_blocked_mapping_and_notes(self):
         ingest = load_script("factory-ingest")
-        self.assertEqual(
-            ingest.lgtm_url("https://gitlab.com/redo/redoapp/product/redo/-/merge_requests/101"),
-            "https://lgtm.redo.builders/open?url=https%3A%2F%2Fgitlab.com%2Fredo%2Fredoapp%2Fproduct%2Fredo%2F-%2Fmerge_requests%2F101",
-        )
-        self.assertEqual(ingest.linear_ticket_url("ABC-3@internal-tools"), "https://linear.app/redo/issue/ABC-3")
+        opts = json.dumps({"factory": {"link_url": "https://review.example.com/open?url={url}", "ticket_url": "https://linear.app/acme/issue/{ticket}"}})
+        with mock.patch.dict(os.environ, {"AGENT_BOX_OPTIONS": opts}):
+            self.assertEqual(
+                ingest.lgtm_url("https://gitlab.com/acme/app/-/merge_requests/101"),
+                "https://review.example.com/open?url=https%3A%2F%2Fgitlab.com%2Facme%2Fapp%2F-%2Fmerge_requests%2F101",
+            )
+            self.assertEqual(ingest.linear_ticket_url("ABC-3@tools"), "https://linear.app/acme/issue/ABC-3")
         self.assertEqual(ingest.map_ship_stage("blocked (fix, cached): findings: F3 not_fixed"), "needs_you")
         self.assertEqual(ingest.map_ship_stage("ready: for your review"), "for_your_review")
         self.assertEqual(ingest.map_ship_stage("ready: approval requested"), "awaiting_approval")
@@ -561,6 +563,127 @@ class QuestBriefTests(unittest.TestCase):
         self.assertLess(progress([leg(str(i), "done") for i in range(99)] + [leg("z", "deploying")], None, 1)["value"], 0.98)
         self.assertEqual(progress([leg("a", "needs_you", "verifying", "drift")], None, 1)["value"], 0.5)
         self.assertIsNone(progress([leg("x", "queued", detail="canceled")], None, 1))
+
+
+class GitLabPollingAndCoreSyncTests(unittest.TestCase):
+    def test_factory_ingest_poll_interval_defaults_at_least_300s_with_backoff(self):
+        mod = load_script("factory-ingest")
+        self.assertGreaterEqual(mod.POLL_INTERVAL_ACTIVE_S, 300.0)
+        self.assertGreaterEqual(mod.POLL_INTERVAL_IDLE_S, 300.0)
+        self.assertGreaterEqual(mod.poll_interval_secs(True, 0), 300.0)
+        self.assertGreaterEqual(mod.poll_interval_secs(False, 0), 300.0)
+        self.assertGreater(mod.poll_interval_secs(True, 1), mod.poll_interval_secs(True, 0))
+        self.assertLessEqual(mod.poll_interval_secs(True, 10), mod.POLL_BACKOFF_MAX_S)
+
+    def test_factory_ingest_gitlab_polling_paused_and_batch_fetch(self):
+        mod = load_script("factory-ingest")
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "paused"
+            with mock.patch.dict(os.environ, {"GITLAB_POLL_PAUSE_FILE": str(p)}):
+                self.assertFalse(mod.gitlab_polling_paused())
+                p.write_text("paused\n")
+                self.assertTrue(mod.gitlab_polling_paused())
+        calls = []
+
+        def fake_run(cmd, **_kw):
+            calls.append(cmd[-1])
+            return mock.Mock(returncode=0, stdout=json.dumps([
+                {"iid": 10, "state": "opened"},
+                {"iid": 20, "state": "merged"},
+            ]), stderr="")
+
+        urls = [
+            "https://gitlab.com/org/repo/-/merge_requests/10",
+            "https://gitlab.com/org/repo/-/merge_requests/20",
+        ]
+        with mock.patch.object(mod.subprocess, "run", side_effect=fake_run):
+            got = mod._fetch_gitlab_mrs_batch(urls)
+        self.assertEqual(set(got.keys()), set(urls))
+        self.assertEqual(calls, ["projects/org%2Frepo/merge_requests?iids[]=10&iids[]=20&scope=all&state=all&per_page=100"])
+
+    def test_glabc_ttls_at_least_300s_and_backoff_on_429(self):
+        mod = load_script("glabc")
+        self.assertGreaterEqual(mod.MIN, 300)
+        self.assertGreaterEqual(mod.FAIL_TTL, 300)
+        self.assertGreaterEqual(mod.BACKOFF_TTL, 600)
+        for emoji, secs in mod.TIER.items():
+            self.assertGreaterEqual(secs, 300, f"glabc tier {emoji} must be >= 300s")
+        life, _ = mod.ttl(
+            "projects/org%2Frepo/merge_requests?iids[]=1&iids[]=2&scope=all&state=all",
+            {"out": json.dumps([{"iid": 1, "state": "opened"}, {"iid": 2, "state": "opened"}])},
+            {},
+        )
+        self.assertEqual(life, 300)
+        life_m, _ = mod.ttl(
+            "projects/org%2Frepo/merge_requests?iids[]=1&scope=all&state=all",
+            {"out": json.dumps([{"iid": 1, "state": "merged"}])},
+            {},
+        )
+        self.assertEqual(life_m, 86400)
+
+    def test_dashboard_mr_uses_list_and_pipelines_with_300s_cache(self):
+        mod = load_script("dashboard")
+        self.assertGreaterEqual(mod.MRS.ttl, 300)
+        seen = []
+
+        def fake_glab_json(path):
+            seen.append(path)
+            if "source_branch=" in path:
+                return [{"iid": 55, "state": "opened", "draft": False, "web_url": "https://gitlab.com/org/repo/-/merge_requests/55"}]
+            if path.endswith("/merge_requests/55/pipelines?per_page=1"):
+                return [{"id": 77, "status": "success"}]
+            raise AssertionError(f"Unexpected path: {path}")
+
+        with (
+            mock.patch.object(mod.abxcfg, "repos", return_value={"r": {"forge_project": "org/repo"}}),
+            mock.patch.object(mod, "glab_json", side_effect=fake_glab_json),
+        ):
+            res = mod._mr(("r", "feat/x"))
+        self.assertEqual(res, {
+            "state": "opened",
+            "number": 55,
+            "url": "https://gitlab.com/org/repo/-/merge_requests/55",
+            "checks": {"status": "passing"},
+        })
+        self.assertEqual(seen, [
+            "projects/org%2Frepo/merge_requests?source_branch=feat%2Fx&order_by=updated_at&per_page=1&state=all",
+            "projects/org%2Frepo/merge_requests/55/pipelines?per_page=1",
+        ])
+
+    def test_boot_skips_disabled_services(self):
+        boot = (BIN_DIR / "boot").read_text()
+        self.assertIn('disabled-services/$name', boot)
+
+    def test_agent_bridge_keeps_skip_permissions_on_read_only_agy(self):
+        mod = load_script("agent-bridge")
+        argv = mod.build_argv("agy", "/usr/bin/agy", "inspect repo", model="gemini-4-neon-high", read_only=True)
+        self.assertIn("--dangerously-skip-permissions", argv)
+        self.assertIn("--mode", argv)
+        self.assertIn("plan", argv)
+
+    def test_chat_find_existing_scoped_chat_skips_factory_orch_ids(self):
+        import sqlite3
+        mod = load_script("chat")
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            db = home / "boxd.db"
+            conn = sqlite3.connect(str(db))
+            conn.execute("CREATE TABLE factory_features (id TEXT PRIMARY KEY, orch_chat_id TEXT)")
+            conn.execute("INSERT INTO factory_features VALUES ('f1', 'orch-1')")
+            conn.commit()
+            conn.close()
+            chats = [
+                {"id": "orch-1", "name": "Orchestrator · Frost alerts", "kind": "primary", "host": mod.HOST, "scope": "feature:f1", "status": "running", "created_at": "2"},
+                {"id": "main-1", "name": "Main · Frost alerts", "kind": "feature", "host": mod.HOST, "scope": "feature:f1", "status": "running", "created_at": "1"},
+            ]
+            with (
+                mock.patch.object(mod, "AGENT_HOME", home),
+                mock.patch.object(mod, "all_chats", return_value=chats),
+                mock.patch.object(mod, "tmux_alive", return_value=True),
+            ):
+                picked = mod.find_existing_scoped_chat("feature:f1")
+            self.assertIsNotNone(picked)
+            self.assertEqual(picked["id"], "main-1")
 
 
 if __name__ == "__main__":

@@ -5122,9 +5122,10 @@ impl Workspace {
         }
     }
 
-    /** Before quitting: drafts and everything else still queued go to disk on this thread. */
+    /** Before quitting: drafts, queued messages, and everything else still queued go to disk on this thread. */
     fn flush_for_quit(&mut self, cx: &mut Context<Self>) {
         self.save_drafts(cx);
+        self.save_queue();
         crate::persist::flush_pending();
     }
 

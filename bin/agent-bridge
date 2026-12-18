@@ -158,11 +158,11 @@ def build_argv(agent, binary, prompt, model=None, session_id=None, read_only=Fal
         return argv
 
     if agent == "agy":
-        argv = [binary, "-p", prompt, "--output-format", "json"]
+        # Non-interactive agy -p calls still block on workspace-outside reads unless
+        # --dangerously-skip-permissions is present; --mode plan enforces read-only.
+        argv = [binary, "-p", prompt, "--output-format", "json", "--dangerously-skip-permissions"]
         if read_only:
             argv += ["--mode", "plan"]
-        else:
-            argv += ["--dangerously-skip-permissions"]
         if model:
             argv += ["--model", model]
         if session_id:

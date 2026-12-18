@@ -1370,6 +1370,10 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, req_id: u64, call: Call) -> Re
             return Ok(serde_json::to_value(factory::snapshot(&db, util::now())).unwrap_or(Value::Null));
         }
         Call::FactoryUpsertFeature { id, name, slug, section_id, orch_chat_id, orch_state, orch_log_entry, meta } => {
+            factory::validate_orch_chat_id(
+                &util::agent_home().join("state").join("registry").join("chats"),
+                orch_chat_id.as_deref(),
+            )?;
             let db = db::open().map_err(|e| e.to_string())?;
             let rev = factory::upsert_feature(
                 &db,

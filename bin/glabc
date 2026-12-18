@@ -10,25 +10,50 @@ share each GitLab fetch instead of each polling every MR on its own clock.
 
 Any other glab arguments (a write: -X, -f, --method...) run uncached and drop that project's cached reads.
 
-How long a read stays fresh follows the MR's stage: CI 90 s; human review 4 min; the owner's final look
-10 min; ready to merge 30 min; a merged MR a day. Stages where the change comes from our own tools (implementing,
-verifying, parked) hold reads up to 6 h: those tools' own reads (`--max-age`) refresh the cache. After a stage
-changes, polling starts at 90 s and backs off to the stage's interval (a third of the time spent in it), so bot
-review comments right after CI are seen. An MR with no recorded stage follows its own state: pipeline running
-90 s, open 4 min, draft 10 min, closed 1 h, merged a day. A branch's MR list: 6 h once it has one, else 30 min.
+How long a read stays fresh follows the MR's stage (minimum 5 min = 300 s): CI / review / waiting 5 min; the owner's
+final look 10 min; ready to merge 30 min; a merged MR a day. Stages where the change comes from our own tools
+(implementing, verifying, parked) hold reads up to 6 h: those tools' own reads (`--max-age`) refresh the cache.
+Batched MR list reads (`iids[]=...&scope=all&state=all`) and branch MR lookups refresh on the 5 min cadence (or
+longer when every MR in the batch is merged/closed). Failures back off for 5 min (10 min on 429/5xx).
 """
 import fcntl, hashlib, json, os, random, re, subprocess, sys, time, urllib.parse
 from pathlib import Path
 
+BIN_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(BIN_DIR))
+try:
+    import abxcfg  # noqa: E402
+except Exception:
+    abxcfg = None
+
 DIR = Path(os.environ.get("GLABC_DIR") or Path.home() / ".agent-box" / "glab-cache")
 STAGES = DIR / "stages.json"
-MIN, DAY = 90, 86400
-TIER = {"🧪": 90, "👀": 240, "🙋": 240, "🧐": 600, "🟢": 1800, "🚀": 600}
+MIN, DAY = 300, 86400
+TIER = {"🧪": 300, "👀": 300, "🙋": 300, "🧐": 600, "🟢": 1800, "🚀": 600}
 QUIET = 6 * 3600  # stages our own tools move (🛠 🔍 ⏳ ✋ 🏁 ...)
 STAGE_STALE = DAY  # a stage the labels pass hasn't re-recorded in this long is forgotten
-FAIL_TTL = 60
+FAIL_TTL = 300
+BACKOFF_TTL = 600
+RATE_LIMIT_RE = re.compile(r"\b(429|500|502|503|504)\b|too many requests|rate limit", re.I)
 MR_PATH = re.compile(r"^projects/([^/?]+)/merge_requests/(\d+)(?:[/?]|$)")
 LIST_PATH = re.compile(r"^projects/([^/?]+)/merge_requests\?")
+
+
+def pause_file():
+    explicit = os.environ.get("GITLAB_POLL_PAUSE_FILE")
+    if explicit:
+        return Path(explicit).expanduser()
+    if abxcfg is not None:
+        try:
+            return abxcfg.factory_dir() / "gitlab-fetch" / "paused"
+        except Exception:
+            pass
+    return None
+
+
+def is_paused():
+    p = pause_file()
+    return bool(p and p.exists())
 
 
 def key_of(project, iid):
@@ -86,7 +111,24 @@ def mr_ttl(project, iid, st):
         return 3600, 0
     if ((m.get("head_pipeline") or {}).get("status") or "") in ("running", "pending", "created", "preparing"):
         return MIN, 0
-    return (600 if m.get("draft") else 240), 0
+    return (600 if m.get("draft") else MIN), 0
+
+
+def list_ttl(path, entry):
+    try:
+        items = json.loads(entry["out"])
+    except (ValueError, TypeError, KeyError):
+        items = None
+    if isinstance(items, list) and items:
+        states = {m.get("state") for m in items if isinstance(m, dict)}
+        if states == {"merged"}:
+            return DAY, 0
+        if states <= {"merged", "closed"}:
+            return 3600, 0
+        return MIN, 0
+    if "iids[]=" in path or "iids%5B%5D=" in path or "scope=created_by_me" in path:
+        return MIN, 0
+    return 1800, 0
 
 
 def ttl(path, entry, st):
@@ -94,16 +136,12 @@ def ttl(path, entry, st):
     if m:
         return mr_ttl(m.group(1), m.group(2), st)
     if LIST_PATH.match(path):
-        try:
-            found = bool(json.loads(entry["out"]))
-        except (ValueError, TypeError, KeyError):
-            found = False
-        return (QUIET if found else 1800), 0
+        return list_ttl(path, entry)
     if "/repository/merge_base?" in path:  # two fixed commits: never changes
         return DAY, 0
     if "/deployments?" in path or "/repository/tags/" in path or re.search(r"/pipelines/\d+/(jobs|bridges)", path):
         return 600, 0
-    return 60, 0
+    return MIN, 0
 
 
 def fresh(path, entry, max_age):
@@ -111,7 +149,7 @@ def fresh(path, entry, max_age):
         return False
     age = time.time() - entry["at"]
     if entry.get("code"):
-        return age < FAIL_TTL
+        return age < float(entry.get("backoff") or FAIL_TTL)
     if max_age is not None:
         return age < max_age
     life, since = ttl(path, entry, stages())
@@ -130,13 +168,27 @@ def cached_get(path, paginate, max_age):
     entry = load(p)
     if fresh(path, entry, max_age):
         return emit(entry)
+    if is_paused():
+        if entry and not entry.get("code"):
+            return emit(entry)
+        sys.stderr.write("glabc: GitLab polling paused\n")
+        return 1
     with open(p.with_suffix(".lock"), "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)  # one fetch per read: the others wait and take its result
         entry = load(p)
         if not fresh(path, entry, max_age):
             r = subprocess.run(["glab", "api", *(["--paginate"] if paginate else []), path],
                                capture_output=True, text=True)
-            entry = {"at": time.time(), "path": path, "code": r.returncode, "out": r.stdout, "err": r.stderr}
+            err_text = f"{r.stderr}\n{r.stdout}" if r.returncode else ""
+            backoff = BACKOFF_TTL if (r.returncode and RATE_LIMIT_RE.search(err_text)) else FAIL_TTL
+            entry = {
+                "at": time.time(),
+                "path": path,
+                "code": r.returncode,
+                "out": r.stdout,
+                "err": r.stderr,
+                "backoff": backoff,
+            }
             save(p, entry)
     if random.random() < 0.01:
         prune()

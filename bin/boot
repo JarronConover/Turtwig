@@ -38,6 +38,9 @@ ensure_services() {
   while IFS=$'\t' read -r name build restart cmd; do
     [ -n "$name" ] || continue
     [ -n "$restart_only" ] && [ "$restart" != true ] && continue
+    if [ -f "$AGENT_HOME/disabled-services/$name" ]; then
+      continue
+    fi
     cmd=${cmd//\{agent_box_dir\}/$AGENT_BOX_DIR}
     cmd=${cmd//\{agent_home\}/$AGENT_HOME}
     cmd=${cmd//\{boxd\}/$boxd}

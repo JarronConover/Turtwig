@@ -918,14 +918,42 @@ def chat_kinds():
     return list(option("chat_kinds", ["orchestrator", "feature", "primary"]))
 
 
+def _factory_orch_ids():
+    """Return orch_chat_id values from local boxd.db so idempotent scope lookup never reuses an orchestrator."""
+    db_path = AGENT_HOME / "boxd.db"
+    if not db_path.exists():
+        return set()
+    try:
+        import sqlite3
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
+        try:
+            rows = conn.execute("SELECT orch_chat_id FROM factory_features WHERE orch_chat_id IS NOT NULL AND orch_chat_id != ''").fetchall()
+            return {r[0] for r in rows if r and r[0]}
+        finally:
+            conn.close()
+    except Exception:
+        return set()
+
+
+def _is_feature_orch(chat, orch_ids):
+    if chat.get("kind") == "orchestrator":
+        return True
+    cid = chat.get("id") or ""
+    if cid not in orch_ids:
+        return False
+    name = chat.get("name") or ""
+    return name.startswith("Orchestrator · ") or (chat.get("kind") != "primary" and not name.startswith("Main · "))
+
+
 def find_existing_scoped_chat(scope):
     """Find an existing non-orchestrator chat on this host subscribed to `scope` (for idempotent creation)."""
     want = (scope or "").strip()
     if not want:
         return None
+    orch_ids = _factory_orch_ids()
     matches = []
     for c in all_chats():
-        if c.get("host") != HOST or c.get("kind") == "orchestrator":
+        if c.get("host") != HOST or _is_feature_orch(c, orch_ids):
             continue
         parts = [p.strip() for p in (c.get("scope") or "").split(",") if p.strip()]
         if want in parts:

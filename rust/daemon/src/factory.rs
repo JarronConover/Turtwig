@@ -10,6 +10,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::Read;
+use std::path::{Path, PathBuf};
 
 use crate::{db, util};
 
@@ -213,17 +214,69 @@ where
     }
 }
 
+fn registry_chats_dir() -> PathBuf {
+    util::agent_home().join("state").join("registry").join("chats")
+}
+
+/** True when `chat_id` exists in `chats_dir` as a non-archived user-facing Main chat (never an orchestrator). */
+pub fn is_user_main_chat_in(chats_dir: &Path, chat_id: &str) -> bool {
+    if chat_id.is_empty() {
+        return false;
+    }
+    let path = chats_dir.join(format!("{chat_id}.json"));
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("");
+    if s("status") == "archived" {
+        return false;
+    }
+    let kind = s("kind");
+    let name = s("name");
+    if kind == "orchestrator" || name.starts_with("Orchestrator · ") {
+        return false;
+    }
+    let scope = s("scope");
+    kind == "primary"
+        || name.starts_with("Main · ")
+        || name == "Meta Main"
+        || scope.split(',').any(|p| {
+            let p = p.trim();
+            p == "*" || p.starts_with("feature:")
+        })
+}
+
+pub fn validate_orch_chat_id(chats_dir: &Path, orch_chat_id: Option<&str>) -> Result<(), String> {
+    if let Some(cid) = orch_chat_id.filter(|s| !s.is_empty()) {
+        if is_user_main_chat_in(chats_dir, cid) {
+            return Err(format!("refusing to set orch_chat_id to user-facing main chat {cid}"));
+        }
+    }
+    Ok(())
+}
+
 pub fn upsert_feature(conn: &Connection, f: &FeatureUpsert, now: f64) -> rusqlite::Result<i64> {
+    upsert_feature_with_chats_dir(conn, f, now, &registry_chats_dir())
+}
+
+pub fn upsert_feature_with_chats_dir(conn: &Connection, f: &FeatureUpsert, now: f64, chats_dir: &Path) -> rusqlite::Result<i64> {
+    let incoming_orch = f.orch_chat_id.filter(|cid| !cid.is_empty() && !is_user_main_chat_in(chats_dir, cid));
     with_immediate_tx(conn, |conn| {
-    let existing: Option<(String, u32, Option<f64>, String, String)> = conn
+    let existing: Option<(Option<String>, String, u32, Option<f64>, String, String)> = conn
         .query_row(
-            "SELECT orch_state, orch_passes, orch_last_at, orch_log_json, meta_json FROM factory_features WHERE id = ?1",
+            "SELECT orch_chat_id, orch_state, orch_passes, orch_last_at, orch_log_json, meta_json FROM factory_features WHERE id = ?1",
             params![f.id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )
         .optional()?;
-    let (old_state, mut passes, mut last_at, old_log, old_meta) =
-        existing.unwrap_or_else(|| ("dormant".into(), 0, None, "[]".into(), "{}".into()));
+    let (old_orch, old_state, mut passes, mut last_at, old_log, old_meta) =
+        existing.unwrap_or_else(|| (None, "dormant".into(), 0, None, "[]".into(), "{}".into()));
+    let next_orch = incoming_orch.map(str::to_string).or_else(|| {
+        old_orch.filter(|cid| !cid.is_empty() && !is_user_main_chat_in(chats_dir, cid))
+    });
     let mut log: Vec<String> = serde_json::from_str(&old_log).unwrap_or_default();
     if let Some(entry) = f.orch_log_entry.filter(|s| !s.is_empty()) {
         log.push(entry.to_string());
@@ -244,14 +297,14 @@ pub fn upsert_feature(conn: &Connection, f: &FeatureUpsert, now: f64) -> rusqlit
            name = excluded.name,
            slug = COALESCE(excluded.slug, factory_features.slug),
            section_id = COALESCE(excluded.section_id, factory_features.section_id),
-           orch_chat_id = COALESCE(excluded.orch_chat_id, factory_features.orch_chat_id),
+           orch_chat_id = excluded.orch_chat_id,
            orch_state = excluded.orch_state,
            orch_passes = excluded.orch_passes,
            orch_last_at = COALESCE(excluded.orch_last_at, factory_features.orch_last_at),
            orch_log_json = excluded.orch_log_json,
            meta_json = excluded.meta_json,
            updated_at = excluded.updated_at",
-        params![f.id, f.name, f.slug, f.section_id, f.orch_chat_id, state, passes, last_at, log_json, meta_json, now],
+        params![f.id, f.name, f.slug, f.section_id, next_orch, state, passes, last_at, log_json, meta_json, now],
     )?;
     bump_rev(conn)
     })
@@ -611,6 +664,10 @@ pub fn request_refresh(conn: &Connection, clear_reload: bool, now: f64) -> rusql
 /** Build the complete deterministic FactorySnapshot, deriving every feature's aggregate status
 directly from its legs and open needs so section and leg state can never drift. */
 pub fn snapshot(conn: &Connection, now: f64) -> FactorySnapshot {
+    snapshot_with_chats_dir(conn, now, &registry_chats_dir())
+}
+
+pub fn snapshot_with_chats_dir(conn: &Connection, now: f64, chats_dir: &Path) -> FactorySnapshot {
     let rev = current_rev(conn);
     let pending_reload = meta_get(conn, "pending_reload").as_deref() == Some("1");
     let pending_reload_note = meta_get(conn, "pending_reload_note").filter(|s| !s.is_empty());
@@ -898,6 +955,19 @@ pub fn snapshot(conn: &Connection, now: f64) -> FactorySnapshot {
             .collect();
     }
 
+    // Self-heal any legacy DB row where orch_chat_id points to a user-facing Main chat.
+    for feat in &mut features {
+        if let Some(ref cid) = feat.orch_chat_id {
+            if is_user_main_chat_in(chats_dir, cid) {
+                let _ = conn.execute(
+                    "UPDATE factory_features SET orch_chat_id = NULL WHERE id = ?1 AND orch_chat_id = ?2",
+                    params![feat.id, cid],
+                );
+                feat.orch_chat_id = None;
+            }
+        }
+    }
+
     FactorySnapshot {
         features,
         legs,
@@ -938,6 +1008,10 @@ pub fn cli(args: &[String]) -> i32 {
                 eprintln!("factory upsert-feature: needs id and name");
                 return 2;
             };
+            if let Err(e) = validate_orch_chat_id(&registry_chats_dir(), s("orch_chat_id")) {
+                eprintln!("factory upsert-feature: {e}");
+                return 2;
+            }
             match upsert_feature(
                 &conn,
                 &FeatureUpsert {
@@ -1396,5 +1470,98 @@ mod tests {
         delete_feature(&c, "ABC-1").unwrap();
         let snap2 = snapshot(&c, 40.0);
         assert_eq!(snap2.feature_order, vec!["ABC-9"]);
+    }
+
+    #[test]
+    fn orch_chat_id_rejects_and_heals_user_main_chat_collision() {
+        let c = mem_db();
+        let dir = std::env::temp_dir().join(format!("abx-factory-orch-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let main_id = "e7aa07f3-2846-4d27-ac1b-3581cf7a2b54";
+        let orch_id = "11111111-2222-3333-4444-555555555555";
+        std::fs::write(
+            dir.join(format!("{main_id}.json")),
+            json!({
+                "id": main_id,
+                "name": "Main · Frost alerts",
+                "kind": "feature",
+                "scope": "feature:frost-alerts",
+                "status": "running"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(format!("{orch_id}.json")),
+            json!({
+                "id": orch_id,
+                "name": "Orchestrator · Frost alerts",
+                "kind": "primary",
+                "scope": "feature:frost-alerts",
+                "status": "running"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        assert!(is_user_main_chat_in(&dir, main_id));
+        assert!(!is_user_main_chat_in(&dir, orch_id));
+        assert!(validate_orch_chat_id(&dir, Some(main_id)).is_err());
+        assert!(validate_orch_chat_id(&dir, Some(orch_id)).is_ok());
+
+        // upsert_feature_with_chats_dir must drop colliding main_id, and snapshot_with_chats_dir heals legacy DB rows.
+        upsert_feature_with_chats_dir(
+            &c,
+            &FeatureUpsert {
+                id: "frost-alerts",
+                name: "Frost alerts",
+                slug: None,
+                section_id: None,
+                orch_chat_id: Some(main_id),
+                orch_state: Some("working"),
+                orch_log_entry: None,
+                meta: None,
+            },
+            10.0,
+            &dir,
+        )
+        .unwrap();
+        let snap1 = snapshot_with_chats_dir(&c, 11.0, &dir);
+        assert_eq!(snap1.features[0].orch_chat_id, None);
+
+        c.execute(
+            "UPDATE factory_features SET orch_chat_id = ?1 WHERE id = 'frost-alerts'",
+            params![main_id],
+        )
+        .unwrap();
+        let snap2 = snapshot_with_chats_dir(&c, 12.0, &dir);
+        assert_eq!(snap2.features[0].orch_chat_id, None);
+        let stored: Option<String> = c
+            .query_row("SELECT orch_chat_id FROM factory_features WHERE id = 'frost-alerts'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored, None);
+
+        // A genuine live orchestrator chat ("Orchestrator · ...") is preserved.
+        upsert_feature_with_chats_dir(
+            &c,
+            &FeatureUpsert {
+                id: "frost-alerts",
+                name: "Frost alerts",
+                slug: None,
+                section_id: None,
+                orch_chat_id: Some(orch_id),
+                orch_state: Some("live"),
+                orch_log_entry: None,
+                meta: None,
+            },
+            13.0,
+            &dir,
+        )
+        .unwrap();
+        let snap3 = snapshot_with_chats_dir(&c, 14.0, &dir);
+        assert_eq!(snap3.features[0].orch_chat_id.as_deref(), Some(orch_id));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
