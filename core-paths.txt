@@ -25,6 +25,7 @@
 /web/
 /docs/
 /scripts/store_orders.rs
+/scripts/store_screen.rs
 
 /README.md
 /core-paths.txt

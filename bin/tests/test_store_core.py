@@ -595,7 +595,7 @@ class AgentTests(CoreCase):
         self.connected({"error": "no_agent"}, 3)
         self.store.answers["claim"] = {"order": None}
         sc.claim_work(self.box, sc.Store(self.box))
-        self.assertEqual(next(c["body"] for c in self.store.calls if c["path"].endswith("/claim")), {"installChecks": False})
+        self.assertEqual(next(c["body"] for c in self.store.calls if c["path"].endswith("/claim")), {"installChecks": False, "pressed": []})
         run = sc.Run(self.box, {**self.order(), "kind": "install_check", "localOnly": True}, None)
         with self.assertRaises(SystemExit):
             sc.claude(run, "plan1", "x", cwd=run.dir)

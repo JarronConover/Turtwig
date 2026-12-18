@@ -52,11 +52,11 @@ pub const NODE_TYPES: &[(&str, &str)] = &[
     ("scroll", "A scrolling container. `props.axis`: y (default) | x | both. `props.scrollbar`: never (default) | scrolling | hover | always. `props.handle` names it for `ui.scroll` (default: its id). `props.virtual`: true builds only the children on screen (each `for` item is one row), for long lists; then `props.align` top | bottom (rows sit at the bottom when they don't fill it), `props.follow` (stay at the end as rows are added), `props.overdraw` (points drawn past each edge, 400); each row is a `region` unless `props.region_rows` is false."),
     ("text", "Text. `props.text` (templates allowed); a plain string node is shorthand for this. `props.selectable`: true lets it be selected and copied."),
     ("icon", "A Lucide icon. `props.name` (e.g. git-branch, panel-left, plus), `props.size` (points), `props.spin` (bool)."),
-    ("image", "A picture, animated GIF/WebP, or video (mp4, mov, m4v, webm; muted, looping): `props.src` (a file: absolute, ~/, or relative to the settings folder; or an http(s) URL) and `props.fit` (cover, contain, fill, scale_down, none). Size it with `style`; settings `background` puts one behind the whole window. Pictures off screen are let go after `perf.image_idle_s` (15), or sooner, oldest first, past `perf.image_cache_mb` (96)."),
+    ("image", "A picture, animated GIF/WebP, or video (mp4, mov, m4v, webm; muted, looping): `props.src` (a file: absolute, ~/, or relative to the settings folder; or an http(s) URL) and `props.fit` (cover, contain, fill, scale_down, none). Size it with `style`, whose `radius` rounds the picture too; settings `background` puts one behind the whole window. Pictures off screen are let go after `perf.image_idle_s` (15), or sooner, oldest first, past `perf.image_cache_mb` (96)."),
     ("logo", "The app's logo (settings `logo`) at `props.size` (24). Any `logo` key in props overrides it for this node, e.g. `{\"tile\": null}` for bare art."),
     ("spacer", "Takes the remaining space (grow 1)."),
     ("divider", "A 1-point line. `props.axis`: x (default, horizontal) | y."),
-    ("markdown", "Rendered Markdown. `props.text`, `props.id` for a stable identity, `props.selectable` (default `chat.selectable`). Looks like settings `markdown` (same keys as `chat.markdown`, which it defaults to), with `props.markdown` over it."),
+    ("markdown", "Rendered Markdown. `props.text`, `props.id` for a stable identity, `props.selectable` (default `chat.selectable`). Looks like settings `markdown` (same keys as `chat.markdown`, which it defaults to), with `props.markdown` over it; `props.markdown.untrusted`: true for text other people wrote: HTML and pictures in it aren't drawn, so it can't load anything. With `on.link` a link runs that action with `.url` instead of opening."),
     ("select", "A dropdown: a button showing the chosen option that opens a menu of `props.options` ([values] or [{value, label}]) bound to `props.state` (or `props.value`), `props.placeholder` when nothing is chosen, `props.icon` (chevron-down). `on.change` gets `.value`. Look: `theme.select` and `style`. Agents: `ui.menu {id, item}` or `ui.click {id: \"ID:VALUE\"}`."),
     ("transcript", "The built-in chat transcript. `props.chat` (chat id; default the selected chat). Look: settings `chat`."),
     ("composer", "The built-in message box for a chat. `props.chat`, `props.placeholder` (a template, re-read whenever the context changes, so it can follow the chat's state; else `chat.placeholder`; Claude's suggested next prompt still shows over it while the chat is idle)."),
@@ -76,9 +76,17 @@ pub(crate) struct ListBuilt {
     region_rows: bool,
     path: String,
     ctx: Val,
+    /** The region (or "" the window) that drew it, and in which frame. */
+    pub(super) owner: String,
+    frame: u64,
 }
 
 impl ListBuilt {
+    /** Whether the list is still on screen, given the regions that are: one the window draws itself is drawn every frame. */
+    pub(crate) fn on_screen(&self, placed: &std::collections::HashSet<String>, frame: u64) -> bool {
+        if self.owner.is_empty() { self.frame + 1 >= frame } else { placed.contains(&self.owner) }
+    }
+
     /** Whether a build now would give the same rows. The very same context always does (a region drawn again
     without being placed afresh keeps its own); another one is compared only within a generation, where all
     but a few small values are shared, so it costs a pointer each. */
@@ -420,7 +428,7 @@ impl Workspace {
                 // props: src (a file or URL), fit (cover | contain | fill | scale_down | none). Size it with style.
                 let src = props.get("src").map(value_text).unwrap_or_default();
                 let fit = props.get("fit").and_then(Value::as_str).unwrap_or("cover").to_string();
-                if src.is_empty() { vec![] } else { vec![crate::workspace::media_element(&src, &fit)] }
+                if src.is_empty() { vec![] } else { vec![crate::workspace::media_element(&src, &fit, st.get("radius").and_then(Value::as_f64).unwrap_or(0.) as f32)] }
             }
             "logo" => {
                 let size = props.get("size").and_then(Value::as_f64).unwrap_or(24.) as f32;
@@ -1056,10 +1064,12 @@ impl Workspace {
                 entry.1 = keys;
             }
             entry.2 = std::rc::Rc::new(rows);
-            self.lists_built.insert(id.to_string(), ListBuilt { generation, children: children.clone(), region_rows, path: path.to_string(), ctx: ctx.clone() });
+            self.lists_built.insert(id.to_string(), ListBuilt { generation, children: children.clone(), region_rows, path: path.to_string(), ctx: ctx.clone(), owner: super::region::owner(), frame: self.render_generation });
             self.perf.borrow_mut().list_built(id, t.elapsed());
         } else {
             self.perf.borrow_mut().list_reused(id);
+            let frame = self.render_generation;
+            self.lists_built.get_mut(id).into_iter().for_each(|b| b.frame = frame);
         }
         if self.refresh_now || self.list_generations.insert(id.to_string(), generation) != Some(generation) {
             state.remeasure_items(0..entry.2.len());
@@ -1663,7 +1673,7 @@ mod virtual_list_tests {
     }
 
     fn built(ctx: &Val) -> ListBuilt {
-        ListBuilt { generation: (1, 1), children: list(), region_rows: true, path: "p".into(), ctx: ctx.clone() }
+        ListBuilt { generation: (1, 1), children: list(), region_rows: true, path: "p".into(), ctx: ctx.clone(), owner: String::new(), frame: 1 }
     }
 
     fn keys(ctx: &Val) -> Vec<String> {
@@ -1723,6 +1733,16 @@ mod virtual_list_tests {
     }
 
     #[test]
+    fn a_list_off_the_screen_is_let_go() {
+        let placed: std::collections::HashSet<String> = ["sidebar".to_string()].into();
+        let in_region = |owner: &str| ListBuilt { owner: owner.into(), ..built(&context(vec![])) };
+        assert!(in_region("sidebar").on_screen(&placed, 90), "its region may be drawn from its cache for many frames");
+        assert!(!in_region("closed").on_screen(&placed, 2));
+        // The window draws its own lists in every frame.
+        assert!(built(&context(vec![])).on_screen(&placed, 2) && !built(&context(vec![])).on_screen(&placed, 3));
+    }
+
+    #[test]
     fn shared_parts_compare_by_reference() {
         let a = to_val(&json!({"x": [1, 2], "y": "s"}));
         assert!(same_ref(&a, &a.clone()));
@@ -1742,7 +1762,7 @@ mod virtual_list_tests {
         let node = json!([{"for": ".data.items", "as": "it", "key": ".it.id", "type": "row", "on": {"click": {"do": "state.set", "key": "x", "value": "{{ .it.id }}"}},
             "children": (0..12).map(|n| json!({"type": "text", "props": {"text": format!("{{{{ .it.title }}}} {n}")}, "style": {"color": "@text", "padding": [2, 4]}})).collect::<Vec<_>>()}]);
         let exprs = Exprs::default();
-        let b = ListBuilt { generation: (1, 1), children: node.clone(), region_rows: true, path: "p".into(), ctx: ctx.clone() };
+        let b = ListBuilt { generation: (1, 1), children: node.clone(), region_rows: true, path: "p".into(), ctx: ctx.clone(), owner: String::new(), frame: 1 };
         let time = |what: &str, f: &dyn Fn() -> usize| {
             f();
             let mut ms: Vec<f64> = (0..200).map(|_| {

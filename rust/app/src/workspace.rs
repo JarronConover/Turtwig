@@ -1172,6 +1172,9 @@ impl Workspace {
         if !custom(&scripts_map, "store_orders.rs") && self.settings.get("store.orders").and_then(Value::as_bool) != Some(false) {
             scripts_map.insert("store_orders.rs".into(), Value::String(include_str!("../../../scripts/store_orders.rs").into()));
         }
+        if !custom(&scripts_map, "store_screen.rs") && self.settings.get("store.orders").and_then(Value::as_bool) != Some(false) {
+            scripts_map.insert("store_screen.rs".into(), Value::String(include_str!("../../../scripts/store_screen.rs").into()));
+        }
         self.scripts = crate::script::Scripts::load(&scripts_map, self.script_options(), self.script_generation);
         if let Some(s) = self.scripts.as_mut() {
             held.into_iter().for_each(|m| s.hold(m));
@@ -4616,7 +4619,7 @@ impl Workspace {
             div()
                 .absolute()
                 .inset_0()
-                .child(div().size_full().opacity(opacity).child(media_element(src, fit)))
+                .child(div().size_full().opacity(opacity).child(media_element(src, fit, 0.)))
                 .when_some(dim, |d, c| d.child(div().absolute().inset_0().bg(c)))
                 .into_any_element(),
         )
@@ -6695,6 +6698,7 @@ impl Render for Workspace {
         if size != self.window_size {
             self.window_size = size;
             self.ctx_rev += 1;
+            self.pending_events.push(("window.resized".into(), [("width".to_string(), json!(size.0)), ("height".to_string(), json!(size.1))].into_iter().collect()));
         }
         let texts: Vec<(String, String)> = self.composers.iter().map(|(k, c)| (k.clone(), c.read(cx).value().to_string())).collect();
         for (k, v) in texts {
@@ -6710,7 +6714,7 @@ impl Render for Workspace {
         let t = std::time::Instant::now();
         let body = self.render_view("main", &ctx, window, cx);
         // Panels drawn from settings views instead of the built-in ones, over everything.
-        let shown: Vec<&str> = [("palette", self.palette_view.is_some()), ("dialog", self.dialog.as_ref().is_some_and(|d| d.view)), ("settings", self.settings_sheet)]
+        let shown: Vec<&str> = [("over", true), ("palette", self.palette_view.is_some()), ("dialog", self.dialog.as_ref().is_some_and(|d| d.view)), ("settings", self.settings_sheet)]
             .into_iter()
             .filter(|(name, on)| *on && self.settings.views.contains_key(*name))
             .map(|(name, _)| name)
@@ -7374,7 +7378,7 @@ pub(crate) fn waiting_options(w: &Value, settings: &Settings) -> (Vec<String>, V
 /** A picture from a file (absolute, ~/, or relative to the settings folder) or a URL, fit "cover" |
 "contain" | "fill" | "scale_down" | "none". */
 /** A picture, an animated GIF/WebP, or (on macOS) a video, muted and looping: by the source's extension. */
-pub(crate) fn media_element(src: &str, fit: &str) -> AnyElement {
+pub(crate) fn media_element(src: &str, fit: &str, radius: f32) -> AnyElement {
     #[cfg(target_os = "macos")]
     if crate::video::is_video(src) {
         let path = if src.starts_with("http://") || src.starts_with("https://") {
@@ -7392,7 +7396,7 @@ pub(crate) fn media_element(src: &str, fit: &str) -> AnyElement {
         };
         return crate::video::element(&path, fit);
     }
-    image_element(src, fit).size_full().into_any_element()
+    image_element(src, fit).size_full().rounded(px(radius)).into_any_element()
 }
 
 pub(crate) fn image_element(src: &str, fit: &str) -> Img {

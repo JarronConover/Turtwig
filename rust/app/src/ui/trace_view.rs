@@ -429,8 +429,10 @@ impl Workspace {
     /** Markdown drawn with `md` (the shape of `chat.markdown`; None: the built-in look). */
     pub(crate) fn markdown_with(&self, key: &str, text: &str, md: Option<&Map<String, Value>>, selectable: bool, theme: &Map<String, Value>) -> TextView {
         let angles = md.and_then(|m| m.get("show_angle_brackets")).and_then(Value::as_bool) != Some(false);
-        let text = if angles { show_angle_brackets(text) } else { text.to_string() };
+        let text = if angles && md.and_then(|m| m.get("untrusted")) != Some(&Value::Bool(true)) { show_angle_brackets(text) } else { text.to_string() };
         let view = TextView::markdown(SharedString::from(key.to_string()), text).selectable(selectable);
+        let untrusted = md.and_then(|m| m.get("untrusted")).and_then(Value::as_bool) == Some(true);
+        let view = if untrusted { view.markdown_extensions(gpui_kit::base::MarkdownExtensions::default().untrusted(true)) } else { view };
         let view = match self.code_copy_button(theme) {
             Some(button) => view.code_block_actions(move |block, _, _| button(block)),
             None => view,

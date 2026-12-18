@@ -3909,6 +3909,7 @@ class DisplayTests(CombinedCase):
             self.assertEqual(sc.cmd_instance(self.box, mock.Mock(cmd="instance", op="start", order=run.short, before=False)), 1)
         start.assert_not_called()
 
+
     def lock_is_free(self):
         lock = sc.take_lock(self.box)
         if lock:

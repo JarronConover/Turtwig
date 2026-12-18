@@ -481,7 +481,8 @@ def ignore_store_files(state, settings="settings", shared=False):
     state = Path(state)
     if not (state / ".git").exists():
         return
-    rules = ["store-cache/", "store-checkouts/", "store-backups/", f"{settings}/store.json", f"{settings}/.store.json.*"]
+    rules = ["store-cache/", "store-checkouts/", "store-backups/", f"{settings}/store.json", f"{settings}/.store.json.*",
+             f"{settings}/store-presses.json", f"{settings}/.store-presses.*"]
     r = subprocess.run(["git", "-C", str(state), "rev-parse", "--git-path", "info/exclude"], capture_output=True, text=True)
     files = [state / r.stdout.strip()] if r.returncode == 0 and r.stdout.strip() else []
     for f in files + ([state / ".gitignore"] if shared else []):

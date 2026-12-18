@@ -81,7 +81,7 @@ Those of core and of `abox-classic` together: a section a box has no layer for d
 | --- | --- |
 | `layers` | This box's layers, by name, in order. Only your settings file can say (a layer or a store listing can't). See Layers. |
 | `patch` | Edits to default nodes by `id` (move, set, insert, replace, remove). **Prefer this to copying a component**: a copy freezes it, so later improvements to the defaults stop reaching you. See Patch. |
-| `views` | Root nodes by name. `views.main` is the window. |
+| `views` | Root nodes by name. `views.main` is the window; `views.over` is drawn over it, whatever `main` is (give it an `if`). |
 | `components` | Reusable nodes; use one as `{"type": "Name", "props": {...}}` and read props inside as `.props.x`. |
 | `theme` | Named values referenced as `@name` in styles (colors, fonts) and readable as `.theme.name`. `animations: false` turns animation off. `light`: token overrides used while the window's appearance is light (`window.appearance` light, or system with macOS light), merged over the rest key by key (`null` removes a token); `.theme` and every `@name` then read the light values, and they switch back live. |
 | `state` | UI state and starting values. Read as `.state.key`; change with `state.set` / `state.toggle` / `state.cycle`. |
@@ -302,6 +302,7 @@ Examples:
 | --- | --- | --- |
 | `app.start` | the window opened | |
 | `app.focus` / `app.blur` | the window came to the front / went behind | |
+| `window.resized` | the window has another size | `.width`, `.height` |
 | `app.updated` | auto-update pulled a new build | `.what`, `.restarting` (an app build: it restarts once nothing would be lost; `.app.update_ready` says one waits) |
 | `app.snapshot_done` | `app.snapshot` finished | `.path`, `.ok` |
 | `settings.reloaded` | settings saved and applied | |
@@ -324,6 +325,15 @@ Examples:
 | `designer.finished` | the designer replied | |
 | `url` | the system opened an `abox://` link in a.box (or `app.open_url` ran); `abox://store/connect?...` is the store's (built-in `store_orders.rs` connects) | `.url {url, host, path, query}` |
 | any `emit` / `ab.emit` name | raised by settings or a script | `.payload` |
+
+## ADE Store
+
+The **ADE Store** (`https://abox.redo.builders`) shares templates, themes, scripts, and tools across a.box installations.
+
+- **Browse natively inside a.box:** run action `store.open` (toolbar Store button or command palette **"Open the store"**), or `store.browse` to open the store in a browser. Built-in `scripts/store_screen.rs` fetches server-driven screens via `bin/store-checkout screen` and renders them in `views.over` (`StoreView`).
+- **Connect a box:** click Connect on the store website (`abox://store/connect?...` deep link) or run **"Connect to store"** in the palette. Connecting writes `store.json` (mode `600`, holding the store URL and tokens) in the settings folder and starts the live link (`bin/store-checkout listen`). `settings.store.url` defaults to `https://abox.redo.builders`, while `store.json`'s `url` always takes precedence (including local preview URLs).
+- **Install & Undo:** checking out a listing runs `bin/store-checkout`, verifies it on a hidden copy, adopts it live, and supports one-click Undo from the store or command palette (**"Undo store checkout"**).
+- **Publish changes:** share a branch or worktree's changes with teammates via `bin/store-checkout publish` (packages the diff vs core, checks it on core, and submits a draft listing to the store).
 "##;
 
 const RECIPES: &str = r##"
