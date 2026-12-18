@@ -3733,6 +3733,59 @@ class NoEngineUpdateTests(ListingRecordCase):
         self.assertEqual((self.repo / "rust/app/lib.rs").read_text(), lib)
         self.assertIn("newer", self.state()[1]["three.rs"])
 
+    def test_undo_of_settings_only_order_under_later_main_commits(self):
+        """A settings/scripts-only order makes an empty adopt commit; undoing it under later commits on main must still restore settings and remove scripts."""
+        mine = self.settings / "settings.jsonc"
+        mine.write_text(json.dumps({"font": 14}, indent=2) + "\n")
+        before = self.state()
+
+        def agent(run, name, prompt, **k):
+            sc.write_json(run.dir / f"{name.replace('verify', 'verify-')}.json",
+                          {"checks": [{"item": "asys", "id": "asys-shows", "passed": True, "note": "ok", "evidence": "x"}]})
+
+        with mock.patch.object(sc, "verify_loop", real_verify_loop), mock.patch.object(sc, "claude", side_effect=agent):
+            self.items = [self.item("asys", pieces=[
+                {"kind": "script", "name": "asystem.rs", "source": "fn init() {}\n"},
+                {"kind": "settings_merge", "value": {"asys": {"enabled": True}}},
+            ])]
+            run = sc.Run(self.box, self.order(id="2" + ORDER_ID[1:]), None)
+            self.addCleanup(shutil.rmtree, run.worktree, True)
+            sc.cmd_run(self.box, run, self.args())
+
+        self.assertEqual(self.status(run), "adopted")
+        self.assertIn("asystem.rs", self.state()[1])
+        self.assertEqual(self.state()[2], {"font": 14, "asys": {"enabled": True}})
+        sha = sc.find_stack_commit(self.box, run.order["id"])
+        self.assertTrue(sha)
+        self.assertEqual(sc.git(self.repo, "diff", "--quiet", f"{sha}^", sha)[0], 0)
+        self.mine()
+        head_before = git(self.repo, "rev-parse", "HEAD")
+
+        self.undo(run)
+        self.assertEqual(self.status(run), "undone")
+        self.assertEqual(self.state(), before)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), head_before)
+
+    def test_undo_of_order_below_an_empty_store_order_keeps_empty_commit(self):
+        """Replaying an empty settings-only store commit above a dropped order keeps the empty commit on main so it stays undoable."""
+        first = self.install()
+
+        def agent(run, name, prompt, **k):
+            sc.write_json(run.dir / f"{name.replace('verify', 'verify-')}.json",
+                          {"checks": [{"item": "asys", "id": "asys-shows", "passed": True, "note": "ok", "evidence": "x"}]})
+
+        with mock.patch.object(sc, "verify_loop", real_verify_loop), mock.patch.object(sc, "claude", side_effect=agent):
+            self.items = [self.item("asys", pieces=[{"kind": "script", "name": "asystem.rs", "source": "fn init() {}\n"}])]
+            second = sc.Run(self.box, self.order(id="3" + ORDER_ID[1:]), None)
+            self.addCleanup(shutil.rmtree, second.worktree, True)
+            sc.cmd_run(self.box, second, self.args())
+
+        self.assertEqual(self.status(second), "adopted")
+        self.undo(first)
+        self.assertIsNotNone(sc.find_stack_commit(self.box, second.order["id"]))
+        self.undo(second)
+        self.assertNotIn("asystem.rs", self.state()[1])
+
 
 class DisplayTests(CombinedCase):
     """With the Mac's display off or locked no screenshot can be taken: the runner waits, and no check fails for it."""

@@ -541,14 +541,15 @@
           "style": { "grow": 1, "align": "center", "justify": "center", "gap": 14, "padding": 32 },
           "children": [
             { "type": "icon", "props": { "name": "store", "size": 28, "color": "@text_faint" } },
-            { "type": "text", "props": { "text": "{{ if .data.store_view.why == \"not_connected\" then \"This box isn't connected to the ADE Store yet. Connect your box to browse and install templates, themes, and tools here — or open the store in your browser.\" else .data.store_view.text end }}" }, "style": { "font_size": 14, "line_height": 1.5, "max_width": 440, "text_align": "center", "color": "@text_muted" } },
+            { "type": "text", "props": { "text": "{{ if .data.store_view.why == \"not_connected\" then \"Sign in once with your Redo account to browse and install templates, paradigms, and features inside a.box.\" else .data.store_view.text end }}" }, "style": { "font_size": 14, "line_height": 1.5, "max_width": 440, "text_align": "center", "color": "@text_muted" } },
             {
               "if": ".data.store_view.why == \"not_connected\" or .data.store_view.why == \"refused\"",
               "type": "row",
               "style": { "gap": 8, "align": "center" },
               "children": [
-                { "type": "Pill", "id": "store-connect", "props": { "text": "Connect", "do": "store.connect" } },
-                { "type": "Pill", "id": "store-browser-open", "props": { "text": "Open in browser", "do": "store.browse" } }
+                { "type": "Pill", "id": "store-connect", "props": { "text": "Sign in to ADE Store", "do": "store.sign_in" } },
+                { "type": "Pill", "id": "store-browser-open", "props": { "text": "Open in browser", "do": "store.browse" } },
+                { "type": "Pill", "id": "store-enter-code", "props": { "text": "Enter code", "do": "store.connect" } }
               ]
             },
             { "if": ".data.store_view.why == \"none\"", "type": "Pill", "id": "store-browser", "props": { "text": "Open in your browser", "do": "store.browse" } },

@@ -34,7 +34,7 @@ thread_local! {
 
 const ACTIVE: [&str; 9] = ["queued", "claimed", "planning", "plan_ready", "applying", "adapting", "verifying", "adopting", "undoing"];
 const QUIET_TICKS: u32 = 12; // a minute of refreshes
-const DEVICE_TITLE: &str = "Connect to the store";
+const DEVICE_TITLE: &str = "Sign in to ADE Store";
 
 fn env(name: &str) -> String {
     ab::call_sync("env", json!({ "name": name })).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
@@ -322,8 +322,8 @@ fn on_connect_line(line: &str, link: Option<String>) {
         ab::run(json!({
             "do": "confirm",
             "title": DEVICE_TITLE,
-            "text": format!("Your code is {}. Press Connect in the store page that just opened; this box connects on its own.", s(&d["userCode"])),
-            "confirm": "Open the store again", "cancel": "Close",
+            "text": format!("Click Sign in in the browser tab that just opened (code {}). You only need to do this once.", s(&d["userCode"])),
+            "confirm": "Open browser again", "cancel": "Close",
             "then": { "do": "open", "url": url }
         }));
     } else if let Some(c) = v.get("connected") {
@@ -421,11 +421,12 @@ fn init() {
                 "id": "store-orders-pill", "type": "Pill",
                 "if": ".data.store_orders.active != null",
                 "props": { "text": "{{ .data.store_orders.active.label }}", "icon": "download",
-                           "tooltip": "{{ .data.store_orders.active.message }}" }
+                           "tooltip": "{{ .data.store_orders.active.message }}", "do": "store.open" }
             },
             "after": "status-pill"
         }]));
         // Palette entries are settings overlay, which a script can only add once it has started.
+        ab::command("Sign in to ADE Store", json!({ "do": "store.sign_in" }), json!({ "if": ".data.store_orders.connected != true" }));
         ab::command("Connect to store", json!({ "do": "store.connect" }), json!({}));
         ab::command("Disconnect from store", json!({
             "do": "confirm", "title": "Disconnect this box from the store?",
@@ -457,6 +458,13 @@ fn init() {
     ab::action("store.connect_link", |a, _| {
         let Some(url) = a["url"].as_str().map(str::to_string) else { return };
         connect(if a["yes"] == true { "--yes" } else { "" }, json!({}), Some(url));
+    });
+    ab::action("store.sign_in", |_, _| {
+        let Some(store) = store_url().or_else(default_store) else {
+            ab::run(json!({ "do": "store.connect" }));
+            return;
+        };
+        connect("", json!({ "ABOX_STORE": store }), None);
     });
     ab::action("store.connect", |_, _| {
         let store = store_url().or_else(default_store).unwrap_or_default();

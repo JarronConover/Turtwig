@@ -6623,7 +6623,7 @@ def replay(box, onto, upstream, tip):
     code, out = git(wt, "checkout", "-q", "--detach", "--end-of-options", tip)
     if code:
         return None, (out.strip().splitlines() or ["checkout failed"])[-1][:200]
-    code, out = git(wt, "rebase", "-q", "--onto", onto, upstream)
+    code, out = git(wt, "rebase", "-q", "--empty=keep", "--onto", onto, upstream)
     if code:
         conflicts, stopped = unmerged(wt), git(wt, "rev-parse", "-q", "--verify", "REBASE_HEAD")[1].strip()
         git(wt, "rebase", "--abort")
@@ -6864,16 +6864,28 @@ def undo_settings_part(box, run, undo):
     return undone, kept
 
 
+def revert_stack_commit(box, sha, mainline=None, done_msg="the code is reverted"):
+    """Reverts one commit on main; an empty (settings-only) or already-reverted commit succeeds without making a no-op commit."""
+    parent = f"{sha}^1" if mainline else f"{sha}^"
+    if git(box.repo, "diff", "--quiet", "--end-of-options", parent, sha)[0] == 0:
+        return "it had no code changes", None
+    cmd = ["revert", *(["-m", str(mainline)] if mainline else []), "--no-edit", "--end-of-options", sha]
+    code, out = git(box.repo, *cmd)
+    if code:
+        conflicts = unmerged(box.repo)
+        if not conflicts and ("nothing to commit" in out or "nothing added to commit" in out):
+            git(box.repo, "revert", "--quit")
+            return "its code was already out", None
+        git(box.repo, "revert", "--abort")
+        return None, (f"main changed the same lines since: {', '.join(conflicts[:4])}" if conflicts else (out.strip().splitlines() or [str(code)])[-1][:300])
+    return done_msg, None
+
+
 def take_out_code(box, run, undo):
     """Drops this order's commit from the stack (or, under commits of yours, reverts it). Returns (how, None) or (None, why)."""
     if undo.get("mode") != "stack":
         merge = undo.get("mergeCommitSha") or undo.get("mergeCommit")
-        code, out = git(box.repo, "revert", "-m", "1", "--no-edit", "--end-of-options", merge)
-        if code:
-            conflicts = unmerged(box.repo)
-            git(box.repo, "revert", "--abort")
-            return None, (f"main changed the same lines since: {', '.join(conflicts[:4])}" if conflicts else (out.strip().splitlines() or [str(code)])[-1][:300])
-        return "the code is reverted", None
+        return revert_stack_commit(box, merge, mainline=1, done_msg="the code is reverted")
     if order_kind(run.order) != "remove" and code_is_out(box, undo["orderId"]):
         return "its code was out already", None
     sha = find_stack_commit(box, undo["orderId"])
@@ -6900,12 +6912,7 @@ def take_out_code(box, run, undo):
             return None, f"your uncommitted changes touch the same files ({(out.strip().splitlines() or [''])[-1][:200]})"
         refresh_stack_shas(box)
         return "its commit is gone from your main", None
-    code, out = git(box.repo, "revert", "--no-edit", "--end-of-options", sha)
-    if code:
-        conflicts = unmerged(box.repo)
-        git(box.repo, "revert", "--abort")
-        return None, (f"main changed the same lines since: {', '.join(conflicts[:4])}" if conflicts else (out.strip().splitlines() or [str(code)])[-1][:300])
-    return "the code is reverted (commits of yours sit on top of it)", None
+    return revert_stack_commit(box, sha, done_msg="the code is reverted (commits of yours sit on top of it)")
 
 
 def cmd_undo(box, run, args):
