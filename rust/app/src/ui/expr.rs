@@ -12,11 +12,11 @@ use std::rc::Rc;
 type Filter = jaq_core::Filter<data::JustLut<Val>>;
 
 /** Actions whose `then` runs later with what they produced (`.input`, `.inputs`, `.output`, `.path`),
-so its templates wait until then; every other action resolves at once. */
+so its templates wait until then, as a native extension's always do; every other action resolves at once. */
 pub const LAZY_THEN: &[&str] = &["prompt", "form", "shell", "box", "http", "after", "clipboard.read", "worktree.new", "app.snapshot"];
 
 fn lazy_then(o: &serde_json::Map<String, Value>) -> bool {
-    o.get("do").and_then(Value::as_str).is_some_and(|d| LAZY_THEN.contains(&d))
+    o.get("do").and_then(Value::as_str).is_some_and(|d| LAZY_THEN.contains(&d) || crate::ext::has_action(d))
 }
 
 #[derive(Default)]
@@ -236,6 +236,26 @@ pub fn first_field(base: &Val, key: &str) -> Val {
         Val::Obj(m) => m.get(&Val::from(key.to_string())).cloned().unwrap_or(Val::Null),
         _ => Val::Null,
     }
+}
+
+/** Whether two values are one and the same (shared, or an equal scalar). */
+pub fn same_ref(a: &Val, b: &Val) -> bool {
+    match (a, b) {
+        (Val::Arr(x), Val::Arr(y)) => Rc::ptr_eq(x, y),
+        (Val::Obj(x), Val::Obj(y)) => Rc::ptr_eq(x, y),
+        (Val::Arr(_) | Val::Obj(_), _) | (_, Val::Arr(_) | Val::Obj(_)) => false,
+        _ => a == b,
+    }
+}
+
+/** Whether two values are equal, looking inside only the parts they don't share. */
+pub fn same(a: &Val, b: &Val) -> bool {
+    same_ref(a, b)
+        || match (a, b) {
+            (Val::Arr(x), Val::Arr(y)) => x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| same(p, q)),
+            (Val::Obj(x), Val::Obj(y)) => x.len() == y.len() && x.iter().all(|(k, p)| y.get(k).is_some_and(|q| same(p, q))),
+            _ => false,
+        }
 }
 
 /** The context with extra named values (loop items, component props) added at the top level.

@@ -463,7 +463,7 @@ pub fn apply<E: Target>(mut el: E, style: &Map<String, Value>, theme: &Map<Strin
                 .rounded_br(px(radius[2]))
                 .rounded_bl(px(radius[3]))
                 .overflow_hidden()
-                .child(div().size_full().opacity(opacity).child(crate::workspace::media_element(src, fit)))
+                .child(div().size_full().opacity(opacity).child(crate::workspace::media_element(src, fit, 0.)))
                 .when_some(dim, |d, c| d.child(div().absolute().inset_0().bg(c)))
                 .into_any_element(),
         );

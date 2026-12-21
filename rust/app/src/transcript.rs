@@ -222,12 +222,13 @@ pub fn tool_display_name(name: &str) -> String {
 #[derive(Debug, Clone)]
 pub enum Item {
     User { text: String },
-    /** An image the user attached (its bytes, decoded from the base64 Claude Code stores). */
-    Image { media_type: String, data: std::sync::Arc<[u8]> },
+    /** An image you attached, or one the agent sent you (`agent`); its bytes, decoded from base64. */
+    Image { media_type: String, data: std::sync::Arc<[u8]>, agent: bool, name: Option<String> },
     Assistant { text: String },
     Thinking { text: String },
     Tool { id: String, name: String, summary: String, input: Value, result: Option<String>, is_error: bool },
-    Notice { text: String },
+    /** A line between messages: something broke (`error`), or just news (a task finished, the agent switched). */
+    Notice { text: String, error: bool },
     /** Where the agent starts a turn on its own (a subagent or background task reporting back): the
     transcript folds such turns (`chat.fold_background`). Draws nothing. */
     Wake,
@@ -269,6 +270,9 @@ pub struct Transcript {
     last_prompt: Option<(String, Option<String>, Option<usize>)>,
     /** An SDK chat's reply as it's written: where its items start, and the message so far. */
     pub(crate) live: Option<(usize, Value)>,
+    /** Bounded tail of raw JSONL entries for local disk caching (start line + entries). */
+    raw_start: usize,
+    raw_entries: std::collections::VecDeque<Value>,
 }
 
 /** Something a chat started that's still running: a background shell or a subagent. */
@@ -307,6 +311,10 @@ impl Transcript {
             }
             self.lines = from;
         }
+        const MAX_CACHED_RAW: usize = 250;
+        if self.raw_entries.is_empty() {
+            self.raw_start = self.lines;
+        }
         for e in entries {
             self.lines += 1;
             // The file's copy of a reply replaces the live one; a live reply still being written stays last.
@@ -315,6 +323,11 @@ impl Transcript {
                 self.truncate_live(*start);
             }
             self.push_timed(e);
+            self.raw_entries.push_back(e.clone());
+            if self.raw_entries.len() > MAX_CACHED_RAW {
+                self.raw_entries.pop_front();
+                self.raw_start += 1;
+            }
             let same = live.as_ref().is_some_and(|(_, m)| m.pointer("/message/id").is_some() && m.pointer("/message/id") == e.pointer("/message/id"));
             if let (Some((_, m)), false) = (live, same) {
                 self.set_live(Some(&m));
@@ -344,6 +357,15 @@ impl Transcript {
         self.times.retain(|i, _| *i < start);
         self.tool_index.retain(|_, i| *i < start);
         self.echoes.retain(|(_, i)| *i < start);
+    }
+
+    /** Returns a copy of the bounded raw tail `(start_line, entries)` for local disk caching. */
+    pub fn raw_tail(&self) -> Option<(usize, Vec<Value>)> {
+        if self.raw_entries.is_empty() {
+            None
+        } else {
+            Some((self.raw_start, self.raw_entries.iter().cloned().collect()))
+        }
     }
 
     /** Adds a line's items, each message stamped with the line's `timestamp`. */
@@ -377,7 +399,7 @@ impl Transcript {
     ended without a reply or with a quiet one. */
     pub fn woke_quietly(&self) -> bool {
         let at = |f: fn(&Item) -> bool| self.items.iter().rposition(f);
-        at(|i| matches!(i, Item::Wake)) > at(|i| matches!(i, Item::User { .. } | Item::Image { .. }))
+        at(|i| matches!(i, Item::Wake)) > at(|i| matches!(i, Item::User { .. } | Item::Image { agent: false, .. }))
             && !matches!(self.items.last(), Some(Item::Assistant { text }) if !is_quiet(text))
     }
 
@@ -588,7 +610,7 @@ impl Transcript {
                     content.as_array().into_iter().flatten().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n")
                 });
                 if !text.trim().is_empty() {
-                    self.items.push(Item::Notice { text });
+                    self.items.push(Item::Notice { text, error: false });
                 }
             }
             return;
@@ -642,7 +664,7 @@ impl Transcript {
                                 use base64::Engine as _;
                                 if let Some(data) = b["source"]["data"].as_str().and_then(|d| base64::engine::general_purpose::STANDARD.decode(d).ok()) {
                                     let media_type = b["source"]["media_type"].as_str().unwrap_or("image/png").to_string();
-                                    self.items.push(Item::Image { media_type, data: data.into() });
+                                    self.items.push(Item::Image { media_type, data: data.into(), agent: false, name: None });
                                 }
                             }
                             Some("tool_result") => self.tool_result(b),
@@ -671,7 +693,9 @@ impl Transcript {
                         Some("tool_use") => {
                             let id = b["id"].as_str().unwrap_or("").to_string();
                             let name = b["name"].as_str().unwrap_or("tool").to_string();
-                            let input = b["input"].clone();
+                            let mut input = b["input"].clone();
+                            // Images a file-sending call carries (the daemon adds them): drawn after the step, not in it.
+                            let sent = input.as_object_mut().and_then(|o| o.remove("_images"));
                             // A message to a teammate that went idle gives it work again.
                             if let Some(to) = input.get("to").and_then(Value::as_str).filter(|_| options().message_tools.contains(&name)) {
                                 self.finished.remove(to);
@@ -693,6 +717,14 @@ impl Transcript {
                                 result: None,
                                 is_error: false,
                             });
+                            for img in sent.as_ref().and_then(Value::as_array).into_iter().flatten() {
+                                use base64::Engine as _;
+                                if let Some(data) = img["data"].as_str().and_then(|d| base64::engine::general_purpose::STANDARD.decode(d).ok()) {
+                                    let media_type = img["media_type"].as_str().unwrap_or("image/png").to_string();
+                                    let name = img["name"].as_str().filter(|n| !n.is_empty()).map(str::to_string);
+                                    self.items.push(Item::Image { media_type, data: data.into(), agent: true, name });
+                                }
+                            }
                         }
                         _ => {}
                     }
@@ -700,8 +732,9 @@ impl Transcript {
             }
             "system" => {
                 if let Some(t) = e.get("content").and_then(Value::as_str) {
-                    if opts.errors && e.get("level").and_then(Value::as_str) == Some("error") {
-                        self.items.push(Item::Notice { text: t.to_string() });
+                    let handoff = e.get("subtype").and_then(Value::as_str) == Some("handoff");
+                    if handoff || (opts.errors && e.get("level").and_then(Value::as_str) == Some("error")) {
+                        self.items.push(Item::Notice { text: t.to_string(), error: !handoff });
                     }
                 }
             }
@@ -711,6 +744,18 @@ impl Transcript {
 
     fn user_text(&mut self, text: &str) {
         let t = text.trim();
+        // Cross-agent handoff prompt (bin/chat handoff): a collapsed step, not something you typed.
+        if t.starts_with("This conversation started in ") && t.contains("/handoffs/") {
+            self.items.push(Item::Tool {
+                id: format!("handoff:{}", self.lines),
+                name: "Handoff".into(),
+                summary: String::new(),
+                input: serde_json::json!({}),
+                result: Some(t.to_string()),
+                is_error: false,
+            });
+            return;
+        }
         // A slash command shows as what was typed ("/loop /ship-feature X"), not its markup.
         if let Some(name) = between(t, "<command-name>", "</command-name>") {
             let args = between(t, "<command-args>", "</command-args>").unwrap_or("");
@@ -757,7 +802,7 @@ impl Transcript {
             match opts.task_notifications.as_str() {
                 "hidden" => self.items.push(Item::Wake),
                 "message" => self.items.push(Item::User { text: t.to_string() }),
-                _ => self.items.extend([Item::Wake, Item::Notice { text: summary }]),
+                _ => self.items.extend([Item::Wake, Item::Notice { text: summary, error: false }]),
             }
             return;
         }
@@ -767,7 +812,7 @@ impl Transcript {
         }
         if t.starts_with("<command-") || t.starts_with("<local-command") || t.starts_with("<system-reminder") {
             if opts.wrappers {
-                self.items.push(Item::Notice { text: t.to_string() });
+                self.items.push(Item::Notice { text: t.to_string(), error: false });
             }
             return;
         }
@@ -917,6 +962,19 @@ mod compaction_tests {
             other => panic!("expected a step, got {other:?}"),
         }
         assert!(matches!(&t.items[1], Item::User { text } if text == "next question"));
+    }
+
+    #[test]
+    fn handoff_divider_is_a_notice_and_prompt_is_a_step() {
+        let mut t = Transcript::default();
+        t.append(0, &[
+            json!({"type": "system", "subtype": "handoff", "content": "Switched from Claude to Antigravity · Gemini 4 Neon"}),
+            json!({"type": "user", "message": {"content": [{"type": "text", "text": "This conversation started in Claude, and you're taking it over. The transcript so far is in /Users/me/.agent-box/handoffs/abc.md."}]}}),
+            json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Caught up."}]}}),
+        ]);
+        assert!(matches!(&t.items[0], Item::Notice { text, error: false } if text.contains("Gemini 4 Neon")));
+        assert!(matches!(&t.items[1], Item::Tool { name, .. } if name == "Handoff"));
+        assert!(matches!(&t.items[2], Item::Assistant { text } if text == "Caught up."));
     }
 }
 
@@ -1105,7 +1163,7 @@ mod options_tests {
         set_options(&json!({}));
         let mut t = Transcript::default();
         t.append(0, &lines);
-        assert!(matches!(t.items.as_slice(), [Item::Wake, Item::Notice { text }] if text == "done"));
+        assert!(matches!(t.items.as_slice(), [Item::Wake, Item::Notice { text, error: false }] if text == "done"));
         set_options(&json!({"show": {"meta": true, "wrappers": true, "task_notifications": "hidden"}, "labels": {"activity_thinking": "Pondering"}}));
         let mut t = Transcript::default();
         t.append(0, &lines);
@@ -1149,6 +1207,16 @@ mod finished_call_tests {
             {"type": "tool_result", "tool_use_id": "exec-1", "content": "hi\n", "is_error": false}
         ]}})]);
         assert!(matches!(t.items.as_slice(), [Item::Tool { result: Some(r), .. }] if r == "hi\n"));
+    }
+
+    #[test]
+    fn images_a_tool_sent_show_as_the_agents_after_the_step() {
+        let mut t = Transcript::default();
+        t.append(0, &[json!({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "f1", "name": "SendUserFile", "input": {"files": ["/x/a.png"], "_images": [{"media_type": "image/png", "name": "a.png", "data": "iVBORw=="}]}}
+        ]}})]);
+        assert!(matches!(&t.items[0], Item::Tool { input, .. } if input.get("_images").is_none()));
+        assert!(matches!(&t.items[1], Item::Image { agent: true, data, .. } if data.len() == 4));
     }
 
     #[test]

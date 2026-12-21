@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""disk-guard: clears idle build folders before this machine's disk runs low.
+
+Every DISKGUARD_EVERY_SECS, while less than DISKGUARD_LOW_GB (40) is free, it removes one build folder at a time,
+idle longest first, until DISKGUARD_OK_GB (50) is free. A build folder is:
+
+- Cargo's `target*` folder in a linked worktree: ignored by git, with nothing tracked in it, not written to for
+  DISKGUARD_IDLE_HOURS (3), and used by no process. A repo's main checkout keeps its own.
+- Bazel's output folder of a worktree that no longer exists, with no Bazel server running.
+
+Never a worktree, an uncommitted file, a chat, or a cache that builds share. Each removal goes to the log.
+
+  disk-guard          run for good (a box service)
+  disk-guard --list   what it could remove now, and why not the rest; removes nothing
+"""
+import os, shutil, stat, subprocess, sys, time
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import abxcfg  # noqa: E402
+
+PROC = Path("/proc")
+LOG = Path.home() / ".agent-box" / "log" / "agent-box.log"
+BAZEL = Path.home() / ".cache" / "bazel"
+GB = 2**30
+
+
+def log(msg):
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    with LOG.open("a") as f:
+        f.write(f"{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')} [disk-guard] {msg}\n")
+
+
+def git(folder, *args):
+    return subprocess.run(["git", "-C", str(folder), *args], capture_output=True, text=True, timeout=60)
+
+
+def worktrees():
+    """Every linked worktree of the repos this machine knows, and of a.box itself."""
+    mains = {Path(__file__).resolve().parent.parent, *filter(None, map(abxcfg.primary, abxcfg.repos()))}
+    found = set()
+    for main in mains:
+        for line in git(main, "worktree", "list", "--porcelain").stdout.splitlines():
+            path = Path(line.partition("worktree ")[2])
+            if line.startswith("worktree ") and (path / ".git").is_file():  # a main checkout's .git is a folder
+                found.add(path)
+    return sorted(found)
+
+
+def measure(folder):
+    """(bytes, when anything in it was last written)."""
+    size, newest, seen = 0, 0, set()
+    for root, _, files in os.walk(folder):
+        newest = max(newest, os.lstat(root).st_mtime)
+        for name in files:
+            try:
+                s = os.lstat(os.path.join(root, name))
+            except OSError:
+                continue
+            newest = max(newest, s.st_mtime)
+            if s.st_ino not in seen:  # cargo hard-links its outputs
+                seen.add(s.st_ino)
+                size += s.st_blocks * 512
+    return size, newest
+
+
+def used(folder):
+    """Whether a process runs from this folder, has a file in it open, or names it."""
+    inside = str(folder) + "/"
+    for d in PROC.iterdir():
+        if not d.name.isdigit() or int(d.name) == os.getpid():
+            continue
+        paths = []
+        try:
+            fds = [d / "fd" / fd for fd in os.listdir(d / "fd")]
+        except OSError:
+            fds = []
+        for link in (d / "cwd", d / "exe", *fds):
+            try:
+                paths.append(os.readlink(link))
+            except OSError:
+                pass
+        if any((p + "/").startswith(inside) for p in paths):
+            return True
+        for name in ("cmdline", "environ"):
+            try:
+                if os.fsencode(folder) in (d / name).read_bytes():
+                    return True
+            except OSError:
+                pass
+    return False
+
+
+def building(worktree):
+    """Whether a build runs in this worktree now, whichever folder it names."""
+    for d in PROC.iterdir():
+        try:
+            name = os.path.basename((d / "cmdline").read_bytes().split(b"\0")[0])
+            if name in (b"cargo", b"rustc") and (os.readlink(d / "cwd") + "/").startswith(str(worktree) + "/"):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def why_not(folder, worktree, newest, idle_secs):
+    """What keeps a build folder, or None when it can go."""
+    if folder.is_symlink():
+        return "a link"
+    if time.time() - newest < idle_secs:
+        return "written to lately"
+    if git(worktree, "check-ignore", "-q", str(folder)).returncode != 0:
+        return "not ignored by git"
+    tracked = git(worktree, "ls-files", "--", str(folder))
+    if tracked.returncode != 0 or tracked.stdout:
+        return "git tracks files in it"
+    if used(folder) or building(worktree):
+        return "in use"
+    return None
+
+
+def orphaned(base):
+    """Whether a Bazel output folder's worktree is gone and no server runs for it."""
+    try:
+        worktree = (base / "DO_NOT_BUILD_HERE").read_text().strip()
+        if not worktree or Path(worktree).exists():
+            return False
+    except OSError:
+        return False
+    return not used(base)
+
+
+def candidates(idle_secs):
+    """(last written, bytes, folder, why it stays or None), idle longest first."""
+    out = []
+    for worktree in worktrees():
+        for folder in {*worktree.glob("target*"), *worktree.glob("*/target*")}:
+            if folder.is_dir() and ((folder / "CACHEDIR.TAG").is_file() or (folder / ".rustc_info.json").is_file()):
+                size, newest = measure(folder)
+                out.append((newest, size, folder, why_not(folder, worktree, newest, idle_secs)))
+    for base in BAZEL.glob("*/") if BAZEL.is_dir() else ():
+        if orphaned(base):
+            size, newest = measure(base)
+            out.append((newest, size, base, None if time.time() - newest >= idle_secs else "written to lately"))
+    return sorted(out, key=lambda c: c[0])
+
+
+def remove(folder):
+    def writable(func, path, _):  # Bazel's folders are read-only
+        os.chmod(os.path.dirname(path), stat.S_IRWXU)
+        if os.path.isdir(path) and not os.path.islink(path):
+            os.chmod(path, stat.S_IRWXU)
+        func(path)
+    shutil.rmtree(folder, onerror=writable)
+
+
+def free():
+    return shutil.disk_usage(Path.home()).free
+
+
+def clear(low, enough, idle_secs, free=free):
+    """One pass. Returns the folders it removed."""
+    if free() >= low:
+        return []
+    removed = []
+    for newest, size, folder, why in candidates(idle_secs):
+        if free() >= enough:
+            break
+        if why or used(folder):  # checked again: measuring the others took a while
+            continue
+        before = free()
+        try:
+            remove(folder)
+        except OSError as e:
+            log(f"couldn't remove {folder}: {e}")
+            continue
+        removed.append(folder)
+        log(f"removed build folder {folder} ({size / GB:.1f}G, idle {(time.time() - newest) / 3600:.0f}h): "
+            f"{before / GB:.0f}G was free, now {free() / GB:.0f}G")
+    return removed
+
+
+def main():
+    low = float(os.environ.get("DISKGUARD_LOW_GB", "40")) * GB
+    enough = float(os.environ.get("DISKGUARD_OK_GB", "50")) * GB
+    idle_secs = float(os.environ.get("DISKGUARD_IDLE_HOURS", "3")) * 3600
+    every = float(os.environ.get("DISKGUARD_EVERY_SECS", "600"))
+    if "--list" in sys.argv[1:]:
+        for newest, size, folder, why in candidates(idle_secs):
+            print(f"{size / GB:5.1f}G  idle {(time.time() - newest) / 3600:4.0f}h  {'keep: ' + why if why else 'could go'}  {folder}")
+        return
+    os.nice(19)
+    said = False
+    while True:
+        try:
+            clear(low, enough, idle_secs)
+            if free() < low / 2 and not said:
+                log(f"only {free() / GB:.0f}G free and no idle build folder left to remove")
+                subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "inbox"), "post", "Box disk: nearly full",
+                                "--text", f"{free() / GB:.0f} GB free, and no idle build folder left to clear.",
+                                "--source", "disk-guard", "--key", "disk-guard"], capture_output=True, timeout=60)
+            said = free() < low / 2
+        except (OSError, subprocess.SubprocessError) as e:
+            log(f"pass failed: {e}")
+        time.sleep(every)
+
+
+if __name__ == "__main__":
+    main()

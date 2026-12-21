@@ -5,12 +5,14 @@ built-in defaults that reproduce the original setup (a Coder workspace "box" and
 
 This machine's host id: AGENT_BOX_HOST, else ~/.agent-box/host (one line), else the first `hosts` entry
 whose `detect` matches ({env: VAR} set, {os: darwin|linux}, {hostname: regex}; all given must match),
-else "box" when CODER_AGENT_URL is set, else "mac".
+else "mac" on macOS and "box" anywhere else.
 
   abxcfg.py shell                  sh exports env.sh evals (AGENT_HOST, SESSIONS_BRANCH, GIT_AUTHOR_*, ...)
   abxcfg.py agent-env              sh code bin/agent-env evals before it runs an agent
   abxcfg.py get KEY [HOST]         a value as JSON: host.KEY (this or HOST's), repos, or an option
   abxcfg.py resolved               every resolved value, as JSON (the daemon's config_get)
+  abxcfg.py ignore-store DIR       keep the a.box store's files out of the state repo at DIR (in its info/exclude)
+  abxcfg.py app-defaults [LAYER...]  the app's default settings with this box's layers (or these) on them, as JSON
   abxcfg.py aliases FROM TO FROM_HOME TO_HOME   path pairs to rewrite FROM's paths for TO, longest first
 """
 
@@ -22,6 +24,8 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
+import urllib.parse
 from pathlib import Path
 
 HOME = Path.home()
@@ -29,7 +33,8 @@ AGENT_HOME = HOME / ".agent-box"
 
 
 def agent_home():
-    return Path.home() / ".agent-box"
+    """The daemon's home, as agent-boxd finds it: AGENT_BOX_HOME (a test instance's own), else ~/.agent-box."""
+    return Path(os.environ["AGENT_BOX_HOME"]) if os.environ.get("AGENT_BOX_HOME") else Path.home() / ".agent-box"
 
 
 AGENT_BOX_DIR = Path(__file__).resolve().parent.parent
@@ -54,18 +59,18 @@ AGENT_ENV = {
 }
 
 BOX_BOOT = {
-    "kill_patterns": ["^agentapi server"],
     "packages": ["tmux", "rsync", "jq", "ttyd"],
     "install": "sudo apt-get update -qq > /dev/null 2>&1; "
                "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq {packages} > /dev/null 2>&1",
     "claude_onboarding": True,
-    "git_insteadof": {"https://gitlab.com/": ["git@gitlab.com:", "ssh://git@gitlab.com/"]},
     # agent-box-gc runs one gc at a time instead.
     "git_config": {"maintenance.auto": "false", "gc.auto": "0"},
+    # Every worktree runs its own Bazel server; idle ones exit after 15 minutes instead of 3 hours.
+    "bazelrc": ["startup --max_idle_secs=900"],
     "bashrc_hook": True,
     "tmux_status_off": True,
     "services": [
-        {"name": "agent-box", "cmd": "{agent_box_dir}/bin/chat supervise 2>&1 | tee -a {agent_home}/log/supervisor.log"},
+        {"name": "agent-box", "restart": True, "cmd": "{agent_box_dir}/bin/chat supervise 2>&1 | tee -a {agent_home}/log/supervisor.log"},
         {"name": "agent-box-web", "cmd": "{agent_box_dir}/bin/dashboard --port 8790 2>&1 | tee -a {agent_home}/log/dashboard.log"},
         {"name": "agent-box-tty", "cmd": "ttyd -i 127.0.0.1 -p 8791 -W -a -t fontSize=13 -t 'fontFamily=ui-monospace,SF Mono,Menlo,monospace' "
                                          "-t 'theme={\"background\":\"#1e1e1f\",\"foreground\":\"#d6d6d8\",\"cursor\":\"#d6d6d8\",\"selectionBackground\":\"#3a4252\"}' "
@@ -76,20 +81,33 @@ BOX_BOOT = {
         {"name": "agent-box-ts", "cmd": "mkdir -p {agent_home}/ts && tailscaled --tun=userspace-networking --statedir={agent_home}/ts "
                                         "--socket={agent_home}/ts/tailscaled.sock --port=0 2>&1 | tee -a {agent_home}/log/ts.log"},
         {"name": "agent-box-gc", "cmd": "{agent_box_dir}/bin/git-gc"},
+        # Without it one runaway job OOM-kills the box, so it comes back like the two below.
+        {"name": "agent-box-memguard", "restart": True, "cmd": "{agent_box_dir}/bin/memguard"},
+        {"name": "agent-box-diskguard", "restart": True, "cmd": "{agent_box_dir}/bin/disk-guard"},
+        # The Quest Rail's deterministic sync: restarted on exit (bin/keepalive) and recreated by `chat supervise`.
+        {"name": "agent-box-factory", "restart": True,
+         "cmd": "{agent_box_dir}/bin/factory-ingest --loop --webhook-port 8795 2>&1 | tee -a {agent_home}/log/factory-ingest.log"},
+        # Mac reachability (bin/macstate.py): Mac-hosted work waits while the laptop is closed, resumes when it's back.
+        {"name": "agent-box-mac-watch", "restart": True,
+         "cmd": "{agent_box_dir}/bin/mac-watch --loop 2>&1 | tee -a {agent_home}/log/mac-watch.log"},
+        # A store checkout runner installed here (`store-checkout runner install`); ends at once when there is none,
+        # so it is not "restart": it loops by itself when there is one.
+        {"name": "abox-runner", "cmd": "{agent_box_dir}/bin/store-checkout runner supervise"},
     ],
+}
+
+# Boot steps only a Coder workspace needs: its template runs a claude of its own, and its git login is https only.
+CODER_BOOT = {
+    "kill_patterns": ["^agentapi server"],
+    "git_insteadof": {"https://gitlab.com/": ["git@gitlab.com:", "ssh://git@gitlab.com/"]},
 }
 
 HOSTS = {
     "box": {
         "label": "box", "detect": {"env": "CODER_AGENT_URL"}, "ssh": None, "agent_box_dir": "~/agent-box",
         "sc_store": "sc.json", "supervise": True, "relay_app_actions": True, "sync_transcripts": "all", "stacks": False,
-        # No stacks run here, so redo worktrees skip wt (a slot per worktree) for plain `git worktree`.
-        "repos": {"redo": {"worktree_tool": None, "copy_files": ["conf.sh", ".secrets.sh", ".bazelrc.user"]}},
-        "foreign_sessions": False, "build_unwatched": True, "env": {"REDO_GITLAB_USER_AUTH": "1"},
-        "agent_env": {"path_prepend": ["{agent_box_dir}/shim", "~/redo-monorepo-worktrees/bin", "~/.local/bin"],
-                      "set": {"WT_PRIMARY": "~/dev/redo", "WT_BASE": "~/dev/redo-worktrees"}},
-        "claude_settings": {"enableAllProjectMcpServers": True, "permissions": {"defaultMode": "bypassPermissions"},
-                            "skipDangerousModePermissionPrompt": True},
+        "foreign_sessions": False, "build_unwatched": True, "env": {},
+        "agent_env": {"path_prepend": ["{agent_box_dir}/shim", "~/.local/bin"]}, "claude_settings": {},
         "agent_bin_dirs": [], "boot": BOX_BOOT,
     },
     "mac": {
@@ -100,6 +118,12 @@ HOSTS = {
     },
 }
 
+# What the box laid over ~/.claude/settings.json until this became the person's to say (`hosts.box.claude_settings`).
+# rust/app/src/first_start.rs writes the same into the settings of a box in use before; until that app has sent them,
+# a machine its older version configured goes on with this.
+OLD_CLAUDE_SETTINGS = {"enableAllProjectMcpServers": True, "permissions": {"defaultMode": "bypassPermissions"},
+                       "skipDangerousModePermissionPrompt": True}
+
 # A host the defaults don't know.
 HOST_FALLBACK = {
     "ssh": None, "agent_box_dir": "~/agent-box", "supervise": False, "relay_app_actions": True,
@@ -107,27 +131,9 @@ HOST_FALLBACK = {
     "agent_env": {}, "claude_settings": {}, "agent_bin_dirs": [], "boot": {},
 }
 
-WT_TOOL = {
-    "bin": "wt", "bin_paths": ["~/redo-monorepo-worktrees/bin/wt", "~/dev/redo-monorepo-worktrees/bin/wt"],
-    "create": ["{bin}", "{branch}", "--no-start"],
-    "adopt": ["{bin}", "adopt", "{path}", "--no-start"],
-    "remove": ["{bin}", "remove", "{path}", ["{force}"]],
-    "delete": ["{bin}", "remove", "{path}", "--force", "--purge-cache"],
-    "list": ["{bin}", "list"],
-    "start": ["{bin}", "start", "{branch}", "-d"],
-    "partial_note": "run `wt adopt {path}` before starting its stack",
-    "env": {"WT_PRIMARY": "{primary}", "WT_BASE": "{worktrees_base}"},
-}
-
-REPOS = {
-    "redo": {"primary": "~/dev/redo", "worktrees": "~/dev/redo-worktrees/{branch_slug}", "hue": 210,
-             "forge_project": "redo/redoapp/product/redo", "names": ["redo"], "worktree_tool": WT_TOOL},
-    "internal-tools": {"primary": "~/dev/redotech-internal-tools", "worktrees": "~/dev/redotech-internal-tools-worktrees/{name}",
-                       "hue": 120, "forge_project": "redo/redoapp/internal/redotech-internal-tools",
-                       "names": ["redotech-internal-tools", "internal-tools"]},
-    "redo-data": {"primary": "~/dev/redo-data", "worktrees": "~/dev/redo-data-worktrees/{name}", "hue": 30,
-                  "forge_project": "redo/redoapp/product/redo-data", "names": ["redo-data"]},
-}
+# The factory (bin/factory-*): where it and its skills keep their records, and where its links go ({url}: a GitLab
+# page, {ticket}: a ticket's id; null: the page itself, and no ticket link) and what the place they open is called.
+FACTORY = {"state_dir": "~/.local/state/a.box", "link_url": None, "link_name": None, "ticket_url": None}
 
 # Logs the daemon's log_tail may read, by name.
 LOGS = {
@@ -135,6 +141,7 @@ LOGS = {
     "supervisor": "~/.agent-box/log/supervisor.log", "boxd-build": "~/.agent-box/log/boxd-build.log",
     "dashboard": "~/.agent-box/log/dashboard.log", "ttyd": "~/.agent-box/log/ttyd.log",
     "phone": "~/.agent-box/log/phone.log", "ts": "~/.agent-box/log/ts.log",
+    "mac-watch": "~/.agent-box/log/mac-watch.log",
 }
 
 ENV_PUSH = {
@@ -144,15 +151,12 @@ ENV_PUSH = {
         {"path": "~/.agents/skills/", "two_way": True, "deletes": True, "exclude": [".git", "__pycache__"]},
         {"path": "~/.claude/CLAUDE.md", "two_way": True},
         {"path": "~/.agent-box/uploads/"},
-        {"path": "~/.config/redo/cursor-environments.json"},
-        {"path": "~/.config/redo/cursor-typecheck-agents.json"},
-        {"path": "~/.claude/hooks/block-squash.py", "replace": True},
         {"path": "~/.agent-box/sidebar-order.json"},
     ],
     "memory": True, "memory_deletes": True, "max_deletes": 25,
     "skills_link": True,
     # PreToolUse hooks copied over (the remote's copies of them replaced): this exact matcher, or a command matching this regex.
-    "hooks_match": {"matcher": "mcp__.+__save_issue", "command": "block-squash"},
+    "hooks_match": None,
 }
 
 
@@ -217,6 +221,27 @@ def hosts():
     return merged(HOSTS, option("hosts", {}))
 
 
+def user():
+    """Who the agents work for, as their instructions say it (option user_name)."""
+    return option("user_name") or "the user"
+
+
+def factory():
+    return {**FACTORY, **(option("factory", {}) or {})}
+
+
+def factory_dir():
+    return Path(expand(factory()["state_dir"]))
+
+
+def link_url(url):
+    """Where a GitLab page opens (factory.link_url), else the page."""
+    template = factory()["link_url"]
+    if template and url.startswith("https://gitlab.com/"):
+        return subst(template, {"url": urllib.parse.quote(url, safe="")})
+    return url
+
+
 def _detects(rule):
     if not isinstance(rule, dict) or not rule:
         return False
@@ -243,7 +268,7 @@ def host_id():
     for hid, h in hosts().items():
         if _detects((h or {}).get("detect")):
             return hid
-    return "box" if os.environ.get("CODER_AGENT_URL") else "mac"
+    return "mac" if sys.platform == "darwin" else "box"
 
 
 def host(hid=None):
@@ -255,6 +280,10 @@ def host(hid=None):
     h["ssh"] = ssh_of(hid, h)
     h["sessions_branch"] = h.get("sessions_branch") or subst(option("sessions_branch", "sessions/{host}"), {"host": hid})
     h["sc_store"] = h.get("sc_store") or f"sc-{hid}.json"
+    sent = (option("hosts", {}) or {}).get("box")
+    # An older app sent `hosts.box` without the key; this one's defaults have it, empty. A new machine has neither.
+    if hid == "box" and isinstance(sent, dict) and "detect" in sent and "claude_settings" not in sent:
+        h["claude_settings"] = OLD_CLAUDE_SETTINGS
     if "sync_transcripts" not in h:
         h["sync_transcripts"] = "registry"
     return h
@@ -301,8 +330,8 @@ def agent_box_dir(hid=None):
 
 
 def repos():
-    """REPOS, then the `repos` option, then this host's own `repos` (an entry's null key removes it)."""
-    out = merged(REPOS, option("repos", {}))
+    """The `repos` option, then this host's own `repos` (an entry's null key removes it)."""
+    out = merged({}, option("repos", {}))
     for key, over in (host().get("repos") or {}).items():
         if over is None:
             out.pop(key, None)
@@ -315,7 +344,7 @@ def repos():
 
 def default_repo():
     names = list(repos())
-    want = option("default_repo", "redo")
+    want = option("default_repo")
     return want if want in names else (names[0] if names else None)
 
 
@@ -333,12 +362,28 @@ def repo_of(directory):
     return None
 
 
+def checkout_of(directory):
+    """(primary checkout, its repo's key) of the repo a folder is in, listed or not; (None, None) outside git."""
+    out = subprocess.run(["git", "-C", str(directory), "worktree", "list", "--porcelain"], capture_output=True, text=True)
+    first = out.stdout.split("\n", 1)[0]
+    if out.returncode or not first.startswith("worktree "):
+        return None, None
+    top = Path(first[9:])
+    return top, repo_of(top) or top.name
+
+
 def repo_for_folder(name):
     """A repo key for a checkout folder name: a repo's key or one of its `names`, else the name itself."""
     for key, r in repos().items():
         if name == key or name in (r.get("names") or []) or (r.get("primary") and Path(expand(r["primary"])).name == name):
             return key
     return name
+
+
+def folder_repos():
+    """{checkout folder name: repo key}, for every name repo_for_folder knows."""
+    return {n: key for key, r in repos().items()
+            for n in [key, *(r.get("names") or []), *([Path(expand(r["primary"])).name] if r.get("primary") else [])]}
 
 
 def hue(repo):
@@ -405,6 +450,14 @@ def default_base(checkout=None):
     return option("default_base", "main")
 
 
+def start_point(checkout, base):
+    """What a new branch from `base` starts at: origin's, else the local one, else (a repo with neither) HEAD."""
+    for ref in (f"refs/remotes/origin/{base}", f"refs/heads/{base}"):
+        if subprocess.run(["git", "-C", str(checkout), "rev-parse", "-q", "--verify", ref], capture_output=True).returncode == 0:
+            return ref.removeprefix("refs/remotes/").removeprefix("refs/heads/")
+    return "HEAD"
+
+
 def state_branch():
     return option("state_branch", "state")
 
@@ -418,6 +471,54 @@ def state_repo_url():
 
 NO_BACKUP = ("no backup repo: set daemon.state_repo_url in settings to a private git repo to back up chats "
              "and move them between machines")
+
+
+def ignore_store_files(state, settings="settings", shared=False):
+    """Keeps what the a.box store writes beside the settings out of their git repo, which is committed whole and pushed:
+    tokens (store.json), run folders with copies of the settings, backups and old caches. In this clone's info/exclude,
+    which is never a change to commit; with `shared`, in .gitignore too, for the machines that pull it. Rules do nothing
+    for a file git already tracks, so a tracked store.json is taken out of the repo (it stays on disk)."""
+    state = Path(state)
+    if not (state / ".git").exists():
+        return
+    rules = ["store-cache/", "store-checkouts/", "store-backups/", f"{settings}/store.json", f"{settings}/.store.json.*",
+             f"{settings}/store-presses.json", f"{settings}/.store-presses.*"]
+    r = subprocess.run(["git", "-C", str(state), "rev-parse", "--git-path", "info/exclude"], capture_output=True, text=True)
+    files = [state / r.stdout.strip()] if r.returncode == 0 and r.stdout.strip() else []
+    for f in files + ([state / ".gitignore"] if shared else []):
+        text = f.read_text() if f.exists() else ""
+        missing = [x for x in rules if x not in text.splitlines()]
+        if missing:
+            f.parent.mkdir(parents=True, exist_ok=True)
+            with open(f, "a") as out:
+                out.write(("" if not text or text.endswith("\n") else "\n") + "\n".join(["# The a.box store's tokens, run folders and caches.", *missing]) + "\n")
+    untrack(state, f"{settings}/store.json")
+
+
+def untrack(repo, path):
+    """Takes a file out of a git repo in a commit of its own and leaves it on disk. It is committed, not just staged: a pull
+    that stashes a staged removal puts the old file back, or drops this machine's copy when another one removed it too."""
+    def git(*a, **env):
+        return subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, env={**os.environ, **env})
+    if not git("ls-files", "--", path).stdout.strip() and not git("ls-tree", "HEAD", "--", path).stdout.strip():
+        return
+    gitdir = Path(git("rev-parse", "--absolute-git-dir").stdout.strip())
+    if any((gitdir / n).exists() for n in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply")):
+        return  # a commit now would end it with only this machine's files: the next run takes the file out
+    git("rm", "-q", "--cached", "--ignore-unmatch", "--", path)
+    if not git("ls-tree", "HEAD", "--", path).stdout.strip():
+        return  # it was only staged
+    name, email = git_author()
+    with tempfile.TemporaryDirectory() as d:  # an index of its own, so nothing else that is staged goes along
+        env = {"GIT_INDEX_FILE": f"{d}/index", "GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email, "GIT_COMMITTER_NAME": name, "GIT_COMMITTER_EMAIL": email}
+        git("read-tree", "HEAD", **env)
+        git("rm", "-q", "--cached", "--", path, **env)
+        r = git("commit", "-q", "--no-verify", "-m", f"Stop tracking {path}", **env)
+    if r.returncode:
+        print(f"abxcfg: could not take {path} out of {repo}: {r.stderr.strip()[-300:]}", file=sys.stderr)
+    else:
+        print(f"abxcfg: {path} was tracked in {repo} and no longer is. Its tokens are still in the history: connect to the store again "
+              "to get new ones", file=sys.stderr)
 
 
 def git_author():
@@ -439,10 +540,10 @@ def foreign_tools():
 
 
 def path_aliases():
-    """[{host: path}]: folders that are the same checkout on each host (the box's ~/project is the Mac's
-    ~/dev/redo). A 2-list is [mac path, box path]."""
+    """[{host: path}]: folders that are the same checkout on each host (the box's ~/work is the Mac's
+    ~/dev/work). A 2-list is [mac path, box path]."""
     out = []
-    for a in option("path_aliases", [{"mac": "~/dev/redo", "box": "~/project"}]) or []:
+    for a in option("path_aliases", []) or []:
         if isinstance(a, list) and len(a) == 2:
             a = {"mac": a[0], "box": a[1]}
         if isinstance(a, dict):
@@ -525,6 +626,13 @@ def shell():
     return "\n".join(f"export {k}={shlex.quote(str(v))}" for k, v in values.items())
 
 
+def boot(h):
+    """What `boot` does on a host; the built-in steps take CODER_BOOT's on a Coder workspace."""
+    steps = h.get("boot") or {}
+    coder = os.environ.get("CODER_AGENT_URL") or os.environ.get("CODER")
+    return {**steps, **CODER_BOOT} if coder and steps == BOX_BOOT else {**steps}
+
+
 def get(key, hid=None):
     h = host(hid)
     special = {
@@ -532,7 +640,8 @@ def get(key, hid=None):
         "agent_env": lambda: agent_env(h), "foreign_tools": foreign_tools, "path_aliases": path_aliases,
         "logs": lambda: {**LOGS, **(option("logs", {}) or {})},
         "env_push": lambda: {**ENV_PUSH, **(option("env_push", {}) or {})},
-        "boot": lambda: {**(h.get("boot") or {})},
+        "boot": lambda: boot(h),
+        "factory": factory, "user": user,
         "git_author": lambda: dict(zip(("name", "email"), git_author())),
         "state_repo_url": state_repo_url, "state_branch": state_branch, "default_repo": default_repo,
     }
@@ -551,6 +660,200 @@ def resolved():
             "logs": get("logs")}
 
 
+# ---------------------------------------------------------------- The app's settings: core's defaults and the box's layers
+
+def jsonc(text):
+    """JSON with comments and trailing commas, parsed."""
+    out = []
+    for m in re.finditer(r'"(?:[^"\\]|\\.)*"|//[^\n]*|/\*.*?\*/|\s+|[^\s"/]|/', text, re.S):
+        part = m.group()
+        if part.isspace() or part.startswith(("//", "/*")):
+            continue
+        if part in "}]" and out and out[-1] == ",":
+            out.pop()
+        out.append(part)
+    return json.loads("".join(out) or "{}")
+
+
+def _same_entry(name, a, b):
+    a, b = (x if isinstance(x, dict) else {} for x in (a, b))
+    if "id" in a and "id" in b:
+        return a["id"] == b["id"]
+    if name == "keys":
+        return "key" in a and a["key"] == b.get("key") and a.get("if") == b.get("if")
+    return name == "commands" and "label" in a and a["label"] == b.get("label")
+
+
+def merge_settings(base, over, path="", layer=False):
+    """`over` laid on `base` (changed in place) as the app does it (settings.rs `merge`): objects key by key, null removes,
+    `keys` and `commands` entry by entry, an event's handler list adds to the one below it, anything else replaces. In a
+    `layer`, a null with nothing to remove stays: it is that setting's default."""
+    name = path.rsplit(".", 1)[-1]
+    if isinstance(over, list) and path.startswith("events.") and len(path) > 7 and base is not None:
+        out = base if isinstance(base, list) else [base]
+        for item in over:
+            at = next((i for i, x in enumerate(out) if _same_entry("", x, item)), None)
+            if at is None:
+                out.append(item)
+            else:
+                out[at] = item
+        return out
+    if isinstance(base, dict) and isinstance(over, dict):
+        for k, v in over.items():
+            if k == "$schema":
+                continue
+            if v is None:
+                if base.pop(k, None) is None and layer:
+                    base[k] = None
+            else:
+                base[k] = merge_settings(base.get(k), v, f"{path}.{k}" if path else k, layer)
+        return base
+    if isinstance(base, list) and isinstance(over, list) and name in ("keys", "commands"):
+        place = None
+        for item in over:
+            if isinstance(item, dict) and list(item) == ["before"]:
+                want = item["before"]
+                place = next((i for i, x in enumerate(base) if want is not None and isinstance(x, dict)
+                              and want in (x.get("id"), x.get("key"), x.get("label"))), None)
+                continue
+            at = next((i for i, x in enumerate(base) if _same_entry(name, x, item)), None)
+            if at is not None:
+                base[at] = item
+            elif place is None:
+                base.append(item)
+            else:
+                base.insert(place, item)
+                place += 1
+        return base
+    return over
+
+
+def _with_id(v, nid):
+    """The first object in `v` with this id, and the list it is in (as (list, index)) when it is in one."""
+    if isinstance(v, dict) and v.get("id") == nid:
+        return v
+    kids = [v[k] for k in sorted(v)] if isinstance(v, dict) else v if isinstance(v, list) else []
+    return next((hit for x in kids if (hit := _with_id(x, nid)) is not None), None)
+
+
+def _in_list(v, nid):
+    if isinstance(v, list):
+        at = next((i for i, x in enumerate(v) if isinstance(x, dict) and x.get("id") == nid), None)
+        if at is not None:
+            return v, at
+    kids = [v[k] for k in sorted(v)] if isinstance(v, dict) else v if isinstance(v, list) else []
+    return next((hit for x in kids if (hit := _in_list(x, nid)) is not None), None)
+
+
+def patch_settings(root, ops):
+    """Runs `patch` ops on merged settings, as the app does (ui/patch.rs); returns what didn't apply."""
+    def set_on(node, over):
+        for k, v in over.items():
+            if v is None:
+                node.pop(k, None)
+            elif isinstance(v, dict):
+                node[k] = set_on(node[k] if isinstance(node.get(k), dict) else {}, v)
+            else:
+                node[k] = v
+        return node
+
+    def need(hit, nid):
+        if hit is None:
+            raise ValueError(f"no node with id `{nid}`")
+        return hit
+
+    def place(node, dest):
+        if isinstance(dest.get("into"), str):
+            parent = need(_with_id(root, dest["into"]), dest["into"])
+            kids = parent.setdefault("children", [])
+            if not isinstance(kids, list):
+                kids = parent["children"] = [kids]
+            at = dest["at"] if isinstance(dest.get("at"), int) else len(kids)
+            kids.insert(max(len(kids) + at + 1, 0) if at < 0 else at, node)
+            return
+        want = dest.get("before") or dest.get("after")
+        if not want:
+            raise ValueError("a destination needs into, before, or after")
+        kids, at = need(_in_list(root, want), want)
+        kids.insert(at if dest.get("before") else at + 1, node)
+
+    problems = []
+    for n, op in enumerate(ops):
+        try:
+            nid = op.get("id")
+            if "insert" in op:
+                place(op["insert"], op)
+            elif not nid:
+                raise ValueError("needs an `id` (or `insert`)")
+            elif "set" in op:
+                set_on(need(_with_id(root, nid), nid), op["set"])
+            elif "replace" in op:
+                node = need(_with_id(root, nid), nid)
+                node.clear()
+                node.update({"id": nid, **op["replace"]})
+            elif op.get("remove") is True or "move" in op:
+                kids, at = need(_in_list(root, nid), nid)
+                node = kids.pop(at)
+                if "move" in op:
+                    place(node, op["move"])
+            else:
+                raise ValueError("needs one of set, replace, remove, move, insert")
+        except ValueError as e:
+            problems.append(f"patch[{n}]: {e}")
+    return problems
+
+
+def app_settings_dir():
+    return Path(os.environ["AGENT_BOX_SETTINGS_DIR"]) if os.environ.get("AGENT_BOX_SETTINGS_DIR") else Path.home() / ".agent-box/state/settings"
+
+
+# What a box in use before layers has until its settings say otherwise: all it could do then (rust/app/src/layers.rs, bin/ext).
+IN_USE = ["abox-classic", "store-tools"]
+
+
+def box_layers(settings_dir=None):
+    """The layers a box has, in order: `layers` in its settings.jsonc. Without the key, a box in use before layers
+    (box.json says so, or there is none yet) has those of IN_USE, and a new one has none."""
+    folder = Path(settings_dir or app_settings_dir())
+    try:
+        settings = jsonc((folder / "settings.jsonc").read_text())
+    except (OSError, ValueError):
+        settings = {}
+    got = settings.get("layers") if isinstance(settings, dict) else None
+    if got is None:
+        try:
+            used = json.loads((folder / "box.json").read_text())["existing"]
+        except (OSError, ValueError, KeyError, TypeError):
+            used = any((folder / f).exists() for f in ("settings.jsonc", "ui-state.json", "designer-session"))
+        return list(IN_USE) if used else []
+    return [x for x in got if isinstance(x, str)] if isinstance(got, list) else []
+
+
+def app_defaults(root=None, layers=(), read=None):
+    """Core's default settings with these layers on them, as the app has them before a person's own. In a checkout from
+    before layers rust/app/default-settings.jsonc is all of that. `root`: the checkout (default this one); `read`: gets a
+    file's text by its path in the checkout instead (one commit's, say). A layer that isn't there is left out."""
+    read = read or (lambda path: (Path(root or AGENT_BOX_DIR) / path).read_text())
+    try:
+        core = read("rust/app/core-settings.jsonc")
+    except OSError:
+        core = read("rust/app/default-settings.jsonc")
+    out, ops = jsonc(core), []
+    for name in layers:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name):
+            continue
+        try:
+            package = jsonc(read(f"packages/{name}/package.json"))
+            layer = jsonc(read(f"packages/{name}/{package.get('settings') or 'settings.jsonc'}"))
+        except OSError:
+            continue
+        ops += layer.pop("patch", None) or []
+        layer.pop("layers", None)
+        merge_settings(out, layer, layer=True)
+    patch_settings(out, (out.pop("patch", None) or []) + ops)
+    return out
+
+
 def main(argv):
     if not argv or argv[0] in ("-h", "--help"):
         print(__doc__)
@@ -564,6 +867,10 @@ def main(argv):
         print(json.dumps(get(argv[1], argv[2] if len(argv) > 2 else None)))
     elif cmd == "resolved":
         print(json.dumps(resolved()))
+    elif cmd == "ignore-store" and len(argv) == 2:
+        ignore_store_files(argv[1])
+    elif cmd == "app-defaults":
+        print(json.dumps(app_defaults(layers=argv[1:] or box_layers()), ensure_ascii=False))
     elif cmd == "aliases" and len(argv) == 5:
         for a, b in alias_pairs(*argv[1:5]):
             print(f"{a}\t{b}")

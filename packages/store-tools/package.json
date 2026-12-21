@@ -1,0 +1,8 @@
+{
+  "name": "store-tools",
+  "title": "Store tools",
+  "about": "For people who send things to the store: publish a template, send a change to a.box core, check listings, and run orders for boxes elsewhere.",
+  "settings": "settings.jsonc",
+  "scripts": ["scripts/store_publish.rs"],
+  "store": { "code": "store_tools.py", "commands": ["publish", "contribute", "install-check", "runner", "core-job"], "alone": ["runner"] }
+}

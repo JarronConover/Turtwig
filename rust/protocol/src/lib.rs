@@ -3,8 +3,12 @@ Requests get a `Response` with the same `id`; the daemon pushes `Event`s at any 
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 
 pub const PROTOCOL_VERSION: u32 = 1;
+
+/** `Configure.host_exec` from an app that answers `Event::HostExecOffer` with `Call::HostExecAck`. */
+pub const HOST_EXEC_ACKS: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {
@@ -46,10 +50,24 @@ pub enum Call {
         /** `name` is a placeholder: the chat takes its agent's own title (auto_title). */
         #[serde(default)]
         auto_name: bool,
+        /** Optional Main Session scope subscription (`leg:<id>`, `feature:<id>`, or `*`). */
+        #[serde(default)]
+        scope: Option<String>,
+        /** When true with `scope`, reuse/restart an existing non-orchestrator chat for that scope instead of creating a duplicate. */
+        #[serde(default)]
+        idempotent_scope: bool,
     },
     ChatStart { chat_id: String },
     /** A new chat in the same folder that starts with a copy of this one's conversation; replies like ChatNew. */
     ChatFork { chat_id: String },
+    /** Run the chat on another model of its agent: saved, and a running chat restarts on it (resumed). */
+    ChatModel { chat_id: String, model: String },
+    /** Toggle whether the chat skips tool permission prompts: saved, and a running chat restarts on it (resumed). */
+    ChatPermissions { chat_id: String, skip: bool },
+    /** Switch the chat to another agent: a new chat in its folder that carries the conversation over (an
+    empty one is just replaced), on `model` (None: the agent's default); replies like ChatNew, with the
+    source chat stopped. */
+    ChatHandoff { chat_id: String, agent: String, #[serde(default)] model: Option<String> },
     ChatStop { chat_id: String },
     ChatArchive { chat_id: String },
     /** Type text into the chat and submit it. */
@@ -80,22 +98,35 @@ pub enum Call {
     /** Run a shell command on this host (bash -lc, in bin/agent-env): `{code, stdout, stderr}`. For scripts that
     add host-side abilities; off when the `exec_allowed` option is false. */
     Exec { cmd: String, cwd: Option<String>, timeout_secs: Option<u64> },
+    /** Run a shell command on ANY connected host (`mac`, `box`, or local host id). When targeting a remote
+    host without direct SSH (e.g. box -> mac), relays seamlessly over the live `a.box` app connection. */
+    HostExec {
+        host: String,
+        cmd: String,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+        #[serde(default)]
+        env: Option<HashMap<String, String>>,
+    },
+    /** An app can take the offered `req_id` (`Event::HostExecOffer`); the daemon then sends it the request. */
+    HostExecAck { req_id: String },
+    /** Reply from `a.box.app` carrying the completed result of an `Event::HostExecRequest`. */
+    HostExecReply {
+        req_id: String,
+        ok: bool,
+        code: i32,
+        stdout: String,
+        stderr: String,
+        #[serde(default)]
+        duration_ms: u64,
+        #[serde(default)]
+        error: Option<String>,
+    },
     ProjectMove { repo: String, index: usize },
     /** `{diff, base, from, truncated}`: unified diff text; `base` "uncommitted" (default) or "branch". */
     WorktreeDiff { path: String, base: Option<String> },
-    /** Attach to a tmux session: a chat's, or the shell of `cwd` when `session` is None. */
-    /** With `cwd`: `name` picks one of the folder's shells (none: the first), and `command` runs in a new
-    one instead of a login shell. */
-    TermOpen {
-        session: Option<String>,
-        cwd: Option<String>,
-        cols: u16,
-        rows: u16,
-        #[serde(default)]
-        name: Option<String>,
-        #[serde(default)]
-        command: Option<String>,
-    },
     /** The app's `daemon` settings for this host's daemon and scripts (timings, limits, parsing); sent on
     connect and whenever settings change. `own` is what that app's user set themselves and `app` names the
     app, so several apps on one daemon merge instead of each replacing the others' (see config.rs). */
@@ -105,20 +136,20 @@ pub enum Call {
         own: Option<Value>,
         #[serde(default)]
         app: Option<String>,
+        /** `HOST_EXEC_ACKS` from an app that answers `Event::HostExecOffer`; 0 from older apps. */
+        #[serde(default)]
+        host_exec: u32,
     },
-    /** Scrolls a terminal's tmux history without tmux mouse mode: positive lines go back (entering copy
-    mode), negative come forward; 0 leaves copy mode. */
-    TermScroll { session: String, lines: i32 },
     /** Token usage of every Claude Code session on this machine (see the daemon's usage.rs). */
     Usage,
-    /** Ends a terminal's tmux session (closing a terminal tab). */
-    TermKill { session: String },
+    /** CPU, memory and disk on this machine (see the daemon's system.rs); `detail` adds the busiest processes. */
+    System {
+        #[serde(default)]
+        detail: bool,
+    },
     /** The Mac app's view of itself for agents on this machine: a file of the settings folder
     (inspect.json, activity.log, problems.txt, snapshot.png), base64. */
     AppFile { name: String, data: String },
-    TermInput { term_id: u64, data: String },
-    TermResize { term_id: u64, cols: u16, rows: u16 },
-    TermClose { term_id: u64 },
     /** Past chats, newest first: `{chats: [{id, name, dir, host, agent, kind, branch, last_activity, closed}]}`.
     `ChatStart` reopens any of them. */
     History { limit: Option<usize> },
@@ -155,6 +186,9 @@ pub enum Call {
     },
     /** Snapshot every queued worktree and push this host's sessions branch now (bin/sync-worker, detached). */
     SyncNow,
+    /** The model, built now (so it shows calls that just returned), without subscribing: for scripts on this
+    machine (`abx state` off the Mac), which must not receive the app's relayed actions. */
+    Model,
     /** WIP snapshots on every host's sessions branch (one worktree's with `path`): `{wips: [{host, key, path,
     branch, head, at}]}`. */
     WipList {
@@ -199,12 +233,6 @@ pub enum Call {
         #[serde(default)]
         all: bool,
     },
-    /** Terminal shells (tmux sessions `sh-*`), of one folder with `cwd`: `{terms: [{session, name, cwd, attached,
-    created, command}]}`. */
-    TermList {
-        #[serde(default)]
-        cwd: Option<String>,
-    },
     /** The branch a worktree targets (its merge request's target, the diff base). */
     WorktreeSetTarget { path: String, branch: String },
     SectionCollapse { id: String, collapsed: bool },
@@ -239,6 +267,124 @@ pub enum Call {
         #[serde(default)]
         host: Option<String>,
     },
+    /** Current deterministic factory status snapshot (features, legs, open needs, claims, reload state). */
+    FactorySnapshot,
+    /** Create or update a tracked feature/section record in the factory store. */
+    FactoryUpsertFeature {
+        id: String,
+        name: String,
+        #[serde(default)]
+        slug: Option<String>,
+        #[serde(default)]
+        section_id: Option<String>,
+        #[serde(default)]
+        orch_chat_id: Option<String>,
+        #[serde(default)]
+        orch_state: Option<String>,
+        #[serde(default)]
+        orch_log_entry: Option<String>,
+        #[serde(default)]
+        meta: Option<Value>,
+    },
+    /** Create or update a ticket leg; stamps `phase_since` automatically when `phase` changes. */
+    FactoryUpsertLeg {
+        id: String,
+        feature_id: String,
+        title: String,
+        #[serde(default)]
+        worktree_path: Option<String>,
+        #[serde(default)]
+        branch: Option<String>,
+        #[serde(default)]
+        repo: Option<String>,
+        phase: String,
+        #[serde(default)]
+        round: Option<u32>,
+        #[serde(default)]
+        mr_number: Option<u64>,
+        #[serde(default)]
+        mr_url: Option<String>,
+        #[serde(default)]
+        ci: Option<String>,
+        #[serde(default)]
+        worker: Option<String>,
+        #[serde(default)]
+        detail: Option<String>,
+        #[serde(default)]
+        scenarios_done: Option<u32>,
+        #[serde(default)]
+        scenarios_total: Option<u32>,
+        #[serde(default)]
+        note: Option<String>,
+        #[serde(default)]
+        meta: Option<Value>,
+    },
+    /** Persist the person's own feature card order in the Quest Rail (empty vec resets to urgency order). */
+    FactoryReorderFeatures {
+        #[serde(default)]
+        order: Vec<String>,
+    },
+    /** Remove a leg from active factory tracking. */
+    FactoryDeleteLeg { id: String },
+    /** Remove a finished feature (and its legs/needs/claims/transitions) from active factory tracking. */
+    FactoryDeleteFeature { id: String },
+    /** Post or update an open Needs-you decision on a leg. */
+    FactoryNeedPost {
+        id: String,
+        leg_id: String,
+        feature_id: String,
+        title: String,
+        #[serde(default)]
+        problem: Option<String>,
+        #[serde(default)]
+        options: Vec<FactoryNeedOption>,
+        #[serde(default)]
+        recommend: Option<String>,
+    },
+    /** Resolve an open Needs-you decision (and optionally advance the leg's phase atomically). */
+    FactoryNeedResolve {
+        id: String,
+        resolution: String,
+        #[serde(default)]
+        next_phase: Option<String>,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    /** Record which single Main Session chat proactively raised this Needs-you item. */
+    FactoryNeedMarkRaised { id: String, chat_id: String },
+    /** Atomically claim a leg for a worker/orchestrator pass (replaces feature-level locks). */
+    FactoryClaimLeg {
+        leg_id: String,
+        owner: String,
+        kind: String,
+        #[serde(default)]
+        ttl_secs: Option<f64>,
+    },
+    /** Release a leg claim (if `owner` is Some, only when owned by that owner). */
+    FactoryReleaseLeg {
+        leg_id: String,
+        #[serde(default)]
+        owner: Option<String>,
+    },
+    /** Flag (or clear) pending self-healed/rebuilt changes awaiting the person's click on Load changes. */
+    FactorySetReload {
+        pending: bool,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    /** Request an immediate refresh/sync from the box ingester (and clear pending_reload if requested). */
+    FactoryRefresh {
+        #[serde(default)]
+        feature_id: Option<String>,
+        #[serde(default)]
+        clear_reload: bool,
+    },
+    /** Set or clear a Main Session chat's subscription scope (`leg:<id>`, `feature:<id>`, `*`, etc.). */
+    ChatSetScope {
+        chat_id: String,
+        #[serde(default)]
+        scope: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -255,6 +401,25 @@ pub struct Response {
 pub enum ServerMessage {
     Response(Response),
     Event(Event),
+    Ext(ExtEvent),
+}
+
+/** A request that isn't core's: a native extension's `ext.NAME.METHOD`, or the name it had when it was core's. The
+same JSON line as a `Request`. */
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtRequest {
+    pub id: u64,
+    pub method: String,
+    #[serde(default)]
+    pub params: Value,
+}
+
+/** An event that isn't core's: `ext.NAME.EVENT`, or an old name. The same JSON line as an `Event`. */
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtEvent {
+    pub event: String,
+    #[serde(default)]
+    pub data: Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -268,11 +433,23 @@ pub enum Event {
     /** An SDK chat's reply as it's written: the assistant message so far, shaped like a transcript entry, with
     `live: true`; null once the turn ends. The transcript file gets the finished message a moment later. */
     ChatLive { chat_id: String, message: Option<Value> },
-    /** Terminal output, base64. */
-    TermOutput { term_id: u64, data: String },
-    TermExit { term_id: u64 },
     /** An action an agent on this machine asked the app to run (its settings folder's run.json). */
     AppAction { action: Value },
+    /** Asks an app whether it can take request `req_id`, before the command itself goes to one app only. Sent
+    only to apps that answer it (`Configure.host_exec`). */
+    HostExecOffer { req_id: String },
+    /** Cross-host command execution request relayed through the connected `a.box` app. */
+    HostExecRequest {
+        req_id: String,
+        target_host: String,
+        cmd: String,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+        #[serde(default)]
+        env: Option<HashMap<String, String>>,
+    },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -292,6 +469,214 @@ pub struct Model {
     /** The unread items of this host's inbox, newest first. */
     #[serde(default)]
     pub inbox: Vec<InboxItem>,
+    /** Request IDs of mutations already reflected in this snapshot (per-connection). Older daemons omit this. */
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub applied_req_ids: Vec<u64>,
+    /** Monotonic per-daemon snapshot revision for linearizable stale-snapshot fencing (0 = older daemon). */
+    #[serde(default)]
+    pub model_rev: u64,
+    /** Deterministic factory status (features, legs, phase_since clocks, open needs, reload flag). */
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub factory: Option<FactorySnapshot>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct FactorySnapshot {
+    #[serde(default)]
+    pub features: Vec<FactoryFeature>,
+    #[serde(default)]
+    pub legs: Vec<FactoryLeg>,
+    #[serde(default)]
+    pub needs: Vec<FactoryNeed>,
+    #[serde(default)]
+    pub pending_reload: bool,
+    #[serde(default)]
+    pub pending_reload_note: Option<String>,
+    #[serde(default)]
+    pub last_sync_at: f64,
+    #[serde(default)]
+    pub refresh_requested_at: f64,
+    #[serde(default)]
+    pub feature_order: Vec<String>,
+    #[serde(default)]
+    pub rev: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct FactoryFeatureLegNode {
+    pub id: String,
+    pub title: String,
+    pub phase: String,
+    pub phase_label: String,
+    pub icon: String,
+    pub tone: String,
+    pub step: u8,
+    pub phase_since: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct FactoryFeature {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub slug: Option<String>,
+    #[serde(default)]
+    pub section_id: Option<String>,
+    #[serde(default)]
+    pub linear_url: Option<String>,
+    #[serde(default)]
+    pub orch_chat_id: Option<String>,
+    #[serde(default)]
+    pub orch_state: String,
+    #[serde(default)]
+    pub orch_passes: u32,
+    #[serde(default)]
+    pub orch_last_at: Option<f64>,
+    #[serde(default)]
+    pub orch_log: Vec<String>,
+    /** Derived aggregate section status (e.g. "Needs decision (1)", "Not started", "In flight", "Ready to ship", "Shipped"). */
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub icon: String,
+    #[serde(default)]
+    pub tone: String,
+    #[serde(default)]
+    pub ready_count: u32,
+    #[serde(default)]
+    pub active_count: u32,
+    #[serde(default)]
+    pub needs_count: u32,
+    #[serde(default)]
+    pub total_count: u32,
+    #[serde(default)]
+    pub status_since: f64,
+    #[serde(default)]
+    pub leg_nodes: Vec<FactoryFeatureLegNode>,
+    /** The quest journal's text, written by the orchestrator: `{at, title, summary, status, yours, next, done, names, subs, log}`. */
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quest: Option<Value>,
+    /** What `bin/quest-brief` reads from the design file: `{what, summary, reward: {value, basis} | null, titles, sig}`. */
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quest_card: Option<Value>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct FactoryTransition {
+    pub step: u8,
+    pub phase: String,
+    pub at: f64,
+    #[serde(default)]
+    pub duration_secs: Option<f64>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct FactoryLeg {
+    pub id: String,
+    pub feature_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub repo: Option<String>,
+    /** Canonical phase key: queued | building | fixing | verifying | in_review | ci | needs_you | ready_to_merge | deploying | done | drift */
+    pub phase: String,
+    #[serde(default)]
+    pub phase_label: String,
+    #[serde(default)]
+    pub icon: String,
+    #[serde(default)]
+    pub tone: String,
+    pub phase_since: f64,
+    pub created_at: f64,
+    pub step: u8,
+    #[serde(default)]
+    pub round: u32,
+    #[serde(default)]
+    pub mr_number: Option<u64>,
+    #[serde(default)]
+    pub mr_url: Option<String>,
+    #[serde(default)]
+    pub lgtm_url: Option<String>,
+    #[serde(default)]
+    pub linear_url: Option<String>,
+    #[serde(default)]
+    pub linear_status: Option<String>,
+    #[serde(default)]
+    pub cursor_url: Option<String>,
+    #[serde(default)]
+    pub ci: Option<String>,
+    #[serde(default)]
+    pub ci_url: Option<String>,
+    #[serde(default)]
+    pub base_branch: Option<String>,
+    #[serde(default)]
+    pub mr_draft: bool,
+    #[serde(default)]
+    pub mr_approved: bool,
+    #[serde(default)]
+    pub review_verdict: Option<String>,
+    #[serde(default)]
+    pub review_stale: bool,
+    #[serde(default)]
+    pub open_decides: u32,
+    #[serde(default)]
+    pub proxies_open: u32,
+    #[serde(default)]
+    pub after_merge_open: u32,
+    #[serde(default)]
+    pub after_merge_total: u32,
+    #[serde(default)]
+    pub notes: Vec<String>,
+    #[serde(default)]
+    pub worker: Option<String>,
+    #[serde(default)]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub scenarios_done: u32,
+    #[serde(default)]
+    pub scenarios_total: u32,
+    #[serde(default)]
+    pub history: Vec<FactoryTransition>,
+    #[serde(default)]
+    pub claim_owner: Option<String>,
+    #[serde(default)]
+    pub claim_kind: Option<String>,
+    #[serde(default)]
+    pub claim_at: Option<f64>,
+    pub updated_at: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct FactoryNeedOption {
+    pub key: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct FactoryNeed {
+    pub id: String,
+    pub leg_id: String,
+    pub feature_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub problem: Option<String>,
+    #[serde(default)]
+    pub options: Vec<FactoryNeedOption>,
+    #[serde(default)]
+    pub recommend: Option<String>,
+    pub created_at: f64,
+    pub updated_at: f64,
+    #[serde(default)]
+    pub raised_chat: Option<String>,
+    #[serde(default)]
+    pub resolved_at: Option<f64>,
+    #[serde(default)]
+    pub resolution: Option<String>,
 }
 
 /** Something waiting for the user: posted by an agent, a script, or a chat that needs them. `rev` grows on every
@@ -374,6 +759,10 @@ pub struct Worktree {
     /** Its upstream branch (`origin/x`). */
     #[serde(default)]
     pub upstream: Option<String>,
+    /** The oldest commit on its branch that the base branch doesn't have: worktrees that share it grew from the same
+    work. Empty when it has none; None until it has been looked up. */
+    #[serde(default)]
+    pub root: Option<String>,
 }
 
 fn default_host() -> String {
@@ -448,6 +837,15 @@ pub struct Chat {
     /** Its agent shows a screen of its own (a menu like Claude Code's /artifacts) in place of its input box. */
     #[serde(default)]
     pub screen: bool,
+    /** Stopped for sitting idle (`idle_stop_secs`), not by you: its tab stays, and using it resumes it. */
+    #[serde(default)]
+    pub paused: bool,
+    /** Whether the chat skips tool permission prompts (turbo / bypass mode). */
+    #[serde(default)]
+    pub skip_permissions: bool,
+    /** Main Session subscription scope (`leg:<id>`, `feature:<id>`, `*`, or comma-separated scopes). */
+    #[serde(default)]
+    pub scope: Option<String>,
     /** How its agent runs: "tui" (the interactive CLI in tmux, driven by keys) or "sdk" (Claude Code's
     stream-json mode, driven by messages and control requests). */
     #[serde(default = "default_transport")]

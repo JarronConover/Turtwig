@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""factory-worker: detached, independent per-leg worker launcher with atomic claims.
+
+Workers run in their own session (`start_new_session=True`), completely decoupled from the
+orchestrator's lifecycle: putting an orchestrator to sleep or closing its chat never kills
+any running worker. Each worker:
+  1. Acquires an atomic per-leg claim via `bin/factory claim <leg> pid:<pid>@<host> <kind>`
+  2. Updates the leg's phase/worker/detail in `boxd.db` (pushing live UI updates immediately)
+  3. Runs either an explicit `--cmd` or a headless `claude -p` worker turn
+  4. Releases its claim on exit (finally) and wakes `bin/factory-orch wake <feature>`
+"""
+import argparse
+import json
+import os
+import re
+import shlex
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+BIN_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(BIN_DIR))
+import abxcfg  # noqa: E402
+import macstate  # noqa: E402
+
+WORKER_TIMEOUT_SECS = 6 * 60 * 60
+CLAIM_TTL_SECS = 7200
+CLAIM_RENEW_SECS = 600
+FACTORY_BIN = BIN_DIR / "factory"
+ORCH_BIN = BIN_DIR / "factory-orch"
+PAUSE_FILE = abxcfg.factory_dir() / "factory-paused"
+LOG_DIR = abxcfg.factory_dir() / "factory-workers"
+
+
+def factory_cmd(*args):
+    return subprocess.run([str(FACTORY_BIN), *args], capture_output=True, text=True, timeout=30)
+
+
+def failed_on_offline_mac(spec):
+    """The Mac is offline and the run failed on it: a bridge timeout in its log, or it ran in a Mac path."""
+    if not macstate.offline():
+        return False
+    if (spec.get("cwd") or "").startswith(("/Users/", "/private/")):
+        return True
+    try:
+        with open(spec["log_path"], "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 65536))
+            tail = f.read().decode("utf-8", "replace")
+    except (OSError, KeyError):
+        return False
+    return bool(macstate.BRIDGE_DOWN_RE.search(tail))
+
+
+def host_tag():
+    return os.environ.get("AGENT_HOST") or socket.gethostname().split(".")[0]
+
+
+def launch_block(feature):
+    """Why this quest can't start a worker now, or None. Two workers on one leg are stopped by the claim in `_run`."""
+    try:
+        if feature in PAUSE_FILE.read_text().split():
+            return f"{abxcfg.user()} paused this quest. Don't launch or retry; end your pass."
+    except OSError:
+        pass
+    return None
+
+
+def cmd_launch(args):
+    """Spawn `_run` fully detached (`start_new_session=True`) and return immediately."""
+    if not args.force:
+        why = launch_block(args.feature)
+        if why:
+            print(json.dumps({"ok": False, "leg": args.leg, "error": why}))
+            return 1
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    ts = time.strftime("%Y%m%d-%H%M%S")
+    log_path = LOG_DIR / f"{args.leg}-{args.kind}-{ts}.log"
+
+    spec = {
+        "feature": args.feature,
+        "leg": args.leg,
+        "title": args.title or args.leg,
+        "kind": args.kind,
+        "phase": args.phase,
+        "worktree": args.worktree,
+        "branch": args.branch,
+        "repo": args.repo,
+        "cwd": args.cwd or args.worktree or os.getcwd(),
+        "prompt": args.prompt,
+        "prompt_file": args.prompt_file,
+        "agent": args.agent,
+        "model": args.model,
+        "cmd": args.cmd,
+        "log_path": str(log_path),
+        "wake_orch": not args.no_wake,
+    }
+    spec_path = LOG_DIR / f"{args.leg}-{args.kind}-{ts}.spec.json"
+    spec_path.write_text(json.dumps(spec, indent=2))
+
+    with open(log_path, "ab") as lf:
+        proc = subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "_run", str(spec_path)],
+            stdin=subprocess.DEVNULL,
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    print(json.dumps({"ok": True, "pid": proc.pid, "log": str(log_path), "spec": str(spec_path)}))
+    return 0
+
+
+def renew_claim(stop, leg, owner, kind):
+    """Renews this worker's claim until `stop` is set. The daemon lets the same owner claim again."""
+    while not stop.wait(CLAIM_RENEW_SECS):
+        try:
+            factory_cmd("claim", leg, owner, kind, "--ttl", str(CLAIM_TTL_SECS))
+        except (OSError, subprocess.SubprocessError) as e:
+            print(f"factory-worker: couldn't renew the claim on {leg}: {e}", flush=True)
+
+
+def release_dead_claim(leg, conflict):
+    """Frees `leg` when the worker that holds it was on this host and is gone, as after a restart. True when freed."""
+    m = re.search(r"claimed by (pid:(\d+)@([^\s\"]+))", conflict or "")
+    # A claim carries AGENT_HOST or the hostname, depending on the shell that launched the worker. Both are this host.
+    if not m or m.group(3) not in (host_tag(), socket.gethostname().split(".")[0]):
+        return False
+    try:
+        cmdline = Path(f"/proc/{m.group(2)}/cmdline").read_bytes()
+    except OSError:
+        # No /proc (a Mac) or no such process: ask the kernel.
+        try:
+            os.kill(int(m.group(2)), 0)
+            return False
+        except ProcessLookupError:
+            cmdline = b""
+        except OSError:
+            return False
+    if b"factory-worker" in cmdline:
+        return False
+    print(f"factory-worker: {m.group(1)} held {leg} but is gone; taking over", flush=True)
+    return factory_cmd("release", leg, "--owner", m.group(1)).returncode == 0
+
+
+def cmd_run(args):
+    spec_path = Path(args.spec)
+    spec = json.loads(spec_path.read_text())
+    leg = spec["leg"]
+    feature = spec["feature"]
+    title = spec["title"]
+    kind = spec["kind"]
+    phase = spec["phase"]
+    owner = f"pid:{os.getpid()}@{host_tag()}"
+
+    # 1. Atomic per-leg claim (replaces feature-level locks).
+    r = factory_cmd("claim", leg, owner, kind, "--ttl", str(CLAIM_TTL_SECS))
+    if r.returncode == 3 and release_dead_claim(leg, r.stdout):
+        r = factory_cmd("claim", leg, owner, kind, "--ttl", str(CLAIM_TTL_SECS))
+    if r.returncode == 3:
+        print(f"factory-worker: leg {leg} already claimed ({r.stdout.strip()}); skipping", flush=True)
+        return 3
+    if r.returncode != 0:
+        print(f"factory-worker: failed to claim {leg}: {r.stderr.strip() or r.stdout.strip()}", flush=True)
+        return r.returncode
+
+    # The claim expires on its own, so keep it alive while this worker runs. Without this a run longer than the
+    # TTL looks unclaimed, and whoever checks the leg next starts a second worker in the same worktree.
+    stop_renewing = threading.Event()
+    renewer = threading.Thread(target=renew_claim, args=(stop_renewing, leg, owner, kind), daemon=True)
+    renewer.start()
+
+    exit_code = 1
+    try:
+        ul = ["upsert-leg", leg, feature, title, "--phase", phase, "--worker", f"{kind} ({owner})"]
+        if spec.get("worktree"):
+            ul += ["--worktree", spec["worktree"]]
+        if spec.get("branch"):
+            ul += ["--branch", spec["branch"]]
+        if spec.get("repo"):
+            ul += ["--repo", spec["repo"]]
+        ul += ["--detail", f"Running {kind}"]
+        factory_cmd(*ul)
+
+        cwd = spec.get("cwd") or os.getcwd()
+        if spec.get("cmd"):
+            argv = spec["cmd"]
+            print(f"factory-worker: running {shlex.join(argv)} in {cwd}", flush=True)
+            proc = subprocess.run(argv, cwd=cwd)
+            exit_code = proc.returncode
+        else:
+            prompt = spec.get("prompt") or ""
+            if not prompt and spec.get("prompt_file"):
+                prompt = Path(spec["prompt_file"]).read_text()
+            if not prompt:
+                print("factory-worker: neither --cmd nor --prompt provided", flush=True)
+                return 2
+            agent_name = (spec.get("agent") or "claude").strip().lower()
+            bridge_path = BIN_DIR / "agent-bridge"
+            if bridge_path.exists() and agent_name != "claude" or os.environ.get("AGENT_BRIDGE_WORKERS") == "1":
+                argv = [sys.executable, str(bridge_path), "run", "--agent", agent_name]
+                if spec.get("model"):
+                    argv += ["--model", spec["model"]]
+                # The bridge stops a run at 10 minutes by default; a worker's build or fix takes far longer.
+                argv += ["--timeout", str(WORKER_TIMEOUT_SECS), "--cwd", cwd, prompt]
+                print(f"factory-worker: launching headless {kind} ({agent_name}) worker in {cwd}", flush=True)
+                proc = subprocess.run(argv, cwd=cwd)
+                exit_code = proc.returncode
+            else:
+                claude = os.environ.get("CLAUDE_BIN") or "claude"
+                argv = [claude, "-p", "--permission-mode", "bypassPermissions"]
+                if spec.get("model"):
+                    argv += ["--model", spec["model"]]
+                argv.append(prompt)
+                print(f"factory-worker: launching headless {kind} agent in {cwd}", flush=True)
+                proc = subprocess.run(argv, cwd=cwd)
+                exit_code = proc.returncode
+
+        if exit_code != 0 and failed_on_offline_mac(spec):
+            # The Mac is unreachable and this run needed it: it waits for the Mac, not a failure or a retry.
+            factory_cmd("upsert-leg", leg, feature, title, "--phase", phase,
+                        "--detail", f"{macstate.WAITING} ({kind} needs it)")
+        elif exit_code != 0:
+            factory_cmd(
+                "upsert-leg", leg, feature, title,
+                "--phase", "drift",
+                "--detail", f"Worker {kind} exited {exit_code} (see {spec['log_path']})",
+            )
+    finally:
+        stop_renewing.set()
+        renewer.join()  # a renewal in flight must not land after the release
+        factory_cmd("release", leg, "--owner", owner)
+        if spec.get("wake_orch") and ORCH_BIN.exists():
+            subprocess.Popen(
+                [str(ORCH_BIN), "wake", feature, "--reason",
+                 f"worker {kind} on {leg} finished (rc={exit_code})"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+    return exit_code
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="factory-worker")
+    sub = ap.add_subparsers(dest="sub", required=True)
+
+    la = sub.add_parser("launch")
+    la.add_argument("--force", action="store_true", help="launch even if the quest is paused")
+    la.add_argument("--feature", required=True)
+    la.add_argument("--leg", required=True)
+    la.add_argument("--title")
+    la.add_argument("--kind", required=True, help="implement | fix | review | local-verify | self-heal")
+    la.add_argument("--phase", default="building")
+    la.add_argument("--worktree")
+    la.add_argument("--branch")
+    la.add_argument("--repo")
+    la.add_argument("--cwd")
+    la.add_argument("--prompt")
+    la.add_argument("--prompt-file")
+    la.add_argument("--agent", default="claude", help="Agent CLI / subscription: claude | opus | neon | agy | codex")
+    la.add_argument("--model")
+    la.add_argument("--no-wake", action="store_true")
+    la.add_argument("--cmd", nargs=argparse.REMAINDER, help="Explicit command argv instead of headless claude")
+
+    rn = sub.add_parser("_run")
+    rn.add_argument("spec")
+
+    a = ap.parse_args()
+    if a.sub == "launch":
+        return cmd_launch(a)
+    if a.sub == "_run":
+        return cmd_run(a)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

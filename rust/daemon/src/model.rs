@@ -28,8 +28,11 @@ fn with_git_slot<T>(f: impl FnOnce() -> T) -> T {
     cv.notify_one();
     out
 }
+const MIN_MR_TTL_SECS: u64 = 300;
+
 fn mr_ttl() -> Duration {
-    crate::config::secs("mr_ttl_secs", 90)
+    crate::config::secs("mr_ttl_secs", MIN_MR_TTL_SECS)
+        .max(Duration::from_secs(MIN_MR_TTL_SECS))
 }
 
 /** The host a registry chat without one is on (`registry_default_host`; chats from before hosts were named). */
@@ -49,6 +52,7 @@ pub struct GitInfo {
     pub behind_count: u32,
     pub upstream: Option<String>,
     pub last_commit: Option<f64>,
+    pub root: Option<String>,
 }
 
 /** Git and GitLab facts refreshed in background threads, so building the model never waits. */
@@ -124,9 +128,31 @@ fn git_info(path: &str) -> GitInfo {
         info.uncommitted = lines.count() as u32;
         parse_head(head, &mut info);
     }
-    let log = util::run("git", &["-C", path, "log", "-1", "--format=%ct"], &[], None, git_wait() / 3);
-    info.last_commit = log.stdout.trim().parse().ok();
+    let log = util::run("git", &["-C", path, "log", "-1", "--format=%ct %H"], &[], None, git_wait() / 3);
+    let mut said = log.stdout.split_whitespace();
+    info.last_commit = said.next().and_then(|t| t.parse().ok());
+    info.root = said.next().map(|head| branch_root(path, head));
     info
+}
+
+/** `Worktree::root`. Read once per commit: in a large repo it takes about half a second. */
+fn branch_root(path: &str, head: &str) -> String {
+    static ROOTS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    let roots = ROOTS.get_or_init(Default::default);
+    if let Some(r) = roots.lock().unwrap().get(head) {
+        return r.clone();
+    }
+    // A repo with no remote compares with its own base branch.
+    let base = config::text("default_base", "main");
+    for base in [format!("^origin/{base}"), format!("^{base}")] {
+        let out = util::run("git", &["-C", path, "rev-list", "--no-merges", head, &base], &[], None, git_wait());
+        if out.ok {
+            let root = out.stdout.lines().last().unwrap_or("").to_string();
+            roots.lock().unwrap().insert(head.to_string(), root.clone());
+            return root;
+        }
+    }
+    String::new()
 }
 
 fn forge_wait() -> Duration {
@@ -208,20 +234,73 @@ fn github_mr(project: &str, branch: &str) -> Option<MergeRequest> {
     })
 }
 
-/** The newest MR for a branch, as bin/dashboard's `_mr` reads it. */
-fn gitlab_mr(project: &str, branch: &str) -> Option<MergeRequest> {
-    let glab_json = |p: &str| json_of("glab", &["api", p]);
+fn gitlab_polling_paused() -> bool {
+    if let Ok(explicit) = std::env::var("GITLAB_POLL_PAUSE_FILE") {
+        let p = explicit.trim();
+        if !p.is_empty() {
+            return std::path::Path::new(p).exists();
+        }
+    }
+    let dir = crate::config::get("factory")
+        .and_then(|v| v.get("state_dir").and_then(Value::as_str).map(str::to_string))
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| util::home().join(".local").join("state").join("factory"));
+    dir.join("gitlab-fetch").join("paused").exists()
+}
+
+fn encode_uri_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn gitlab_mr_pipelines_path(project: &str, iid: u64) -> String {
     let pid = project.replace('/', "%2F");
+    format!("projects/{pid}/merge_requests/{iid}/pipelines?per_page=1")
+}
+
+fn build_gitlab_mr<F>(project: &str, branch: &str, mut glab_json: F) -> Option<MergeRequest>
+where
+    F: FnMut(&str) -> Option<Value>,
+{
+    let pid = project.replace('/', "%2F");
+    let q_branch = encode_uri_component(branch);
     let list = glab_json(&format!(
-        "projects/{pid}/merge_requests?source_branch={branch}&order_by=updated_at&per_page=1"
+        "projects/{pid}/merge_requests?source_branch={q_branch}&order_by=updated_at&per_page=1&state=all"
     ))?;
-    let first = list.as_array()?.first()?.clone();
-    let iid = first.get("iid")?.as_u64()?;
-    let m = glab_json(&format!("projects/{pid}/merge_requests/{iid}")).unwrap_or(first);
-    let state = m.get("state").and_then(|v| v.as_str()).unwrap_or("opened");
-    let draft = m.get("draft").and_then(|v| v.as_bool()).unwrap_or(false);
-    let pipe = m.get("head_pipeline").and_then(|p| p.get("status")).and_then(|v| v.as_str()).unwrap_or("");
-    let checks = match pipe {
+    let m = list.as_array()?.first()?.clone();
+    let iid = m.get("iid")?.as_u64()?;
+    let state = m.get("state").and_then(Value::as_str).unwrap_or("opened");
+    let draft = m
+        .get("draft")
+        .and_then(Value::as_bool)
+        .or_else(|| m.get("work_in_progress").and_then(Value::as_bool))
+        .unwrap_or(false);
+    let mut pipe_status = m
+        .pointer("/head_pipeline/status")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let mut pipe_url = m
+        .pointer("/head_pipeline/web_url")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    // List endpoints omit head_pipeline; query the cheap single-item pipelines endpoint only for active open non-draft MRs.
+    if pipe_status.is_empty() && state == "opened" && !draft {
+        if let Some(pipes) = glab_json(&gitlab_mr_pipelines_path(project, iid)) {
+            if let Some(first_pipe) = pipes.as_array().and_then(|a| a.first()) {
+                pipe_status = first_pipe.get("status").and_then(Value::as_str).unwrap_or("").to_string();
+                pipe_url = first_pipe.get("web_url").and_then(Value::as_str).map(str::to_string);
+            }
+        }
+    }
+    let checks = match pipe_status.as_str() {
         "success" => Some("passing"),
         "failed" => Some("failing"),
         "running" | "pending" | "created" => Some("pending"),
@@ -229,12 +308,23 @@ fn gitlab_mr(project: &str, branch: &str) -> Option<MergeRequest> {
     };
     Some(MergeRequest {
         number: iid,
-        url: m.get("web_url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        url: m.get("web_url").and_then(Value::as_str).unwrap_or("").to_string(),
         state: if draft && state == "opened" { "draft".into() } else { state.into() },
         checks: checks.map(|s| s.into()),
         title: m.get("title").and_then(Value::as_str).map(str::to_string),
-        pipeline_url: m.pointer("/head_pipeline/web_url").and_then(Value::as_str).map(str::to_string),
+        pipeline_url: pipe_url,
     })
+}
+
+/** The newest MR for a branch, using list + /pipelines?per_page=1 only (never single-MR GET). */
+fn gitlab_mr(project: &str, branch: &str) -> Option<MergeRequest> {
+    if gitlab_polling_paused() {
+        return None;
+    }
+    // bin/glabc: the machine's shared GitLab read cache, fresh on each MR's stage cadence.
+    let glabc = util::agent_box_dir().join("bin").join("glabc");
+    let cmd = if glabc.exists() { glabc.to_string_lossy().into_owned() } else { "glab".to_string() };
+    build_gitlab_mr(project, branch, |p| json_of(&cmd, &["api", p]))
 }
 
 fn sc(args: &[&str]) -> Value {
@@ -244,7 +334,28 @@ fn sc(args: &[&str]) -> Value {
     let refs: Vec<&str> = all.iter().map(|s| s.as_str()).collect();
     let home = util::home();
     let o = util::run("python3", &refs, &[], Some(&home.to_string_lossy()), config::secs("sc_list_timeout_secs", 60));
-    serde_json::from_str(&o.stdout).unwrap_or(Value::Null)
+    serde_json::from_str(&o.stdout).unwrap_or_else(|_| {
+        let err = o.stderr.trim();
+        let tail = err.char_indices().rev().nth(400).map_or(err, |(i, _)| &err[i..]);
+        eprintln!("sc {}: {} {tail}", args.join(" "), if o.ok { "no JSON" } else { "failed" });
+        Value::Null
+    })
+}
+
+/** `sc`'s answer, or its last good one when this call fails: one failed read would otherwise send a sidebar
+with no worktrees, and every chat on this machine would vanish from the app until the next build. */
+fn sc_or_last(args: &[&str]) -> Value {
+    static LAST: Mutex<Option<HashMap<String, Value>>> = Mutex::new(None);
+    let v = sc(args);
+    let key = args.join(" ");
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let last = last.get_or_insert_with(HashMap::new);
+    if v.is_object() && v.get("kind").and_then(Value::as_str) != Some("error") {
+        last.insert(key, v.clone());
+        return v;
+    }
+    eprintln!("sc {key} failed ({}); keeping its last answer", if v.is_null() { "no JSON".to_string() } else { v.to_string() });
+    last.get(&key).cloned().unwrap_or(v)
 }
 
 /** Chat state from its latest hook: (state, waiting_on). */
@@ -288,7 +399,8 @@ pub fn state_for_event(event: &str) -> Option<String> {
         }
     }
     match event {
-        "UserPromptSubmit" | "PreToolUse" | "PostToolUse" => Some("working"),
+        // PreInvocation: Antigravity's, before each model call (it has no prompt-submit event).
+        "UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "PreInvocation" => Some("working"),
         "Stop" => Some("idle"),
         "Notification" | "PermissionRequest" => Some("waiting"),
         "SessionEnd" => Some("stopped"),
@@ -418,27 +530,83 @@ fn track_activity(id: &str, read: Option<(String, Option<f64>, Option<String>, V
 }
 
 /** Whether the pane shows a screen of the agent's own instead of its input box (the agent's `input_box`:
-a line starting with `prompt` right under a `rule` line). None: the agent has no `input_box`. */
+a line starting with `prompt` right under a `rule` line; with `bottom_rule: true`, a closing `rule` must also
+sit at the bottom of the pane so past user messages in scrollback don't match). None: the agent has no `input_box`. */
 fn own_screen(pane: &str, agent: &str) -> Option<bool> {
     let shape = crate::agents::get(agent, "input_box")?;
     let (rule, prompt) = (shape.get("rule")?.as_str()?, shape.get("prompt")?.as_str()?);
+    let bottom_rule = shape.get("bottom_rule").and_then(Value::as_bool).unwrap_or(false);
     let text = strip_ansi(pane);
     let lines: Vec<&str> = text.lines().map(str::trim_start).collect();
-    Some(!lines.windows(2).any(|w| w[0].starts_with(rule) && w[1].starts_with(prompt)))
+    let has_box = if bottom_rule {
+        let non_empty: Vec<&str> = lines.into_iter().filter(|l| !l.is_empty()).collect();
+        let floor = non_empty.len().saturating_sub(2);
+        // The input box ends with a closing rule right above the single-line footer; when background
+        // tasks are running, their tray sits under the input box with one more closing rule below it.
+        non_empty[floor..].iter().rposition(|l| l.starts_with(rule)).is_some_and(|off| {
+            let mut close = floor + off;
+            for _ in 0..2 {
+                let Some(open) = non_empty[..close].iter().rposition(|l| l.starts_with(rule)) else { return false };
+                if open + 1 < close && non_empty[open + 1].starts_with(prompt) {
+                    return true;
+                }
+                close = open;
+            }
+            false
+        })
+    } else {
+        lines.windows(2).any(|w| w[0].starts_with(rule) && w[1].starts_with(prompt))
+    };
+    Some(!has_box)
 }
 
-/** Whether a chat is on its own screen: once it has been for `screen_after_ms`, so a redraw or the agent
-starting up doesn't flash it. */
+/** Whether the chat shows a screen of the agent's own: a blank pane is the agent still starting (on a
+loaded box it draws nothing for over a second), not a menu, so the app keeps the chat view. */
+fn on_own_screen(pane: &str, agent: &str) -> Option<bool> {
+    if strip_ansi(pane).trim().is_empty() {
+        return Some(false);
+    }
+    own_screen(pane, agent)
+}
+
+/** Whether the agent has drawn its input box, so what's pasted now lands in it: its `input_box` when it has
+one, else a line starting with its prompt. */
+pub(crate) fn input_ready(pane: &str, agent: &str, prompt: &str) -> bool {
+    match own_screen(pane, agent) {
+        Some(own) => !own,
+        None => prompt.is_empty() || typed_input(pane, prompt).is_some(),
+    }
+}
+
+static EXPECTED_SCREEN: Mutex<Option<HashMap<String, f64>>> = Mutex::new(None);
+
+/** A slash command was just sent to `id` (e.g. `/mcp`, `/model`): show its own screen immediately on
+the first check instead of waiting for `screen_after_ms`. */
+pub(crate) fn expect_screen(id: &str) {
+    EXPECTED_SCREEN.lock().unwrap().get_or_insert_with(HashMap::new).insert(id.to_string(), util::now() + 3.0);
+}
+
+/** Whether a chat is on its own screen: once it has been for `screen_after_ms` (or immediately when a
+slash command just opened it), so a redraw or the agent starting up doesn't flash it. */
 fn track_screen(id: &str, now_on: Option<bool>) -> bool {
     static SINCE: Mutex<Option<HashMap<String, f64>>> = Mutex::new(None);
     let mut since = SINCE.lock().unwrap();
     let since = since.get_or_insert_with(HashMap::new);
     if now_on != Some(true) {
-        since.remove(id);
+        if since.remove(id).is_some() {
+            if let Some(m) = EXPECTED_SCREEN.lock().unwrap().as_mut() {
+                m.remove(id);
+            }
+        }
         return false;
     }
-    let first = *since.entry(id.to_string()).or_insert_with(util::now);
-    (util::now() - first) * 1000. >= crate::config::count("screen_after_ms", 1500) as f64
+    let now = util::now();
+    if EXPECTED_SCREEN.lock().unwrap().as_mut().and_then(|m| m.get(id).copied()).is_some_and(|until| now < until) {
+        since.entry(id.to_string()).or_insert(0.0);
+        return true;
+    }
+    let first = *since.entry(id.to_string()).or_insert(now);
+    (now - first) * 1000. >= crate::config::count("screen_after_ms", 250) as f64
 }
 
 /** What's typed after the last line starting with `prompt` (the input box), without dim or grey text
@@ -539,6 +707,37 @@ fn combine(turn: Option<String>, hook: Option<(String, Option<Value>)>) -> Optio
     }
 }
 
+/** The hook sessions of this host's chats that run now. */
+pub fn live_sessions() -> Vec<String> {
+    let alive = util::tmux_sessions();
+    let dir = util::agent_home().join("state").join("registry").join("chats");
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| serde_json::from_str::<Value>(&std::fs::read_to_string(e.path()).ok()?).ok())
+        .filter(|v| v["id"].as_str().is_some_and(|id| alive.contains(&util::chat_session(id))))
+        .filter_map(|v| crate::agents::session_key(&v))
+        .collect()
+}
+
+/** A chat's registry file, parsed again only when it changed: there are hundreds, read on every poll. */
+fn registry_file(path: &std::path::Path) -> Option<std::sync::Arc<Value>> {
+    type Read = (std::time::SystemTime, u64, std::sync::Arc<Value>);
+    static READ: OnceLock<Mutex<HashMap<std::path::PathBuf, Read>>> = OnceLock::new();
+    let map = READ.get_or_init(Default::default);
+    let meta = std::fs::metadata(path).ok()?;
+    let (at, len) = (meta.modified().ok()?, meta.len());
+    if let Some((t, l, v)) = map.lock().unwrap().get(path) {
+        if (*t, *l) == (at, len) {
+            return Some(v.clone());
+        }
+    }
+    let v = std::sync::Arc::new(serde_json::from_str::<Value>(&std::fs::read_to_string(path).ok()?).ok()?);
+    map.lock().unwrap().insert(path.to_path_buf(), (at, len, v.clone()));
+    Some(v)
+}
+
 fn chats(states: &ChatStates, sdk: &HashMap<String, crate::sdk::Snapshot>) -> Vec<Chat> {
     let dir = util::agent_home().join("state").join("registry").join("chats");
     let here = hosts::here();
@@ -552,10 +751,13 @@ fn chats(states: &ChatStates, sdk: &HashMap<String, crate::sdk::Snapshot>) -> Ve
         if p.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        let Some(v) = std::fs::read_to_string(&p).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) else {
-            continue;
-        };
+        let Some(v) = registry_file(&p) else { continue };
         let s = |k: &str| v.get(k).and_then(|x| x.as_str()).map(|x| x.to_string());
+        // Before anything that looks at the chat's folder: another machine's folder isn't here, and on a Mac
+        // just asking about /home/... wakes the automounter, for every such chat, every poll.
+        if s("host").unwrap_or_else(registry_default_host) != here {
+            continue;
+        }
         let status = s("status").unwrap_or_default();
         // Archived chats stay listed as closed in their worktree (closing a Mac tab archives it), so only
         // those whose folder still exists.
@@ -563,10 +765,6 @@ fn chats(states: &ChatStates, sdk: &HashMap<String, crate::sdk::Snapshot>) -> Ve
             continue;
         }
         let id = s("id").unwrap_or_default();
-        let host = s("host").unwrap_or_else(registry_default_host);
-        if host != here {
-            continue;
-        }
         let tmux = util::chat_session(&id);
         // An SDK chat runs as the daemon's own process; one with a tmux session left is still driven there.
         let snap = sdk.get(&id);
@@ -586,18 +784,21 @@ fn chats(states: &ChatStates, sdk: &HashMap<String, crate::sdk::Snapshot>) -> Ve
         let turn = turns.as_ref().zip(transcript.as_deref()).and_then(|(t, p)| crate::codex::turn_state(p, t));
         let hook = combine(turn, hook);
         let pane = if is_alive && !is_sdk && (turns.is_some() || hook.as_ref().is_none_or(|(st, _)| st == "idle" || st == "working")) { capture(&tmux) } else { None };
-        let pane_waits = pane.as_deref().is_some_and(|p| pane_waiting(p, &agent));
+        let pane_waits = pane.as_deref().is_some_and(|p| pane_waiting(p, &agent) && own_screen(p, &agent) != Some(false));
+        let pane_overrides = turns.is_some() || crate::agents::flag(&agent, "pane_waiting_overrides_hook", false);
         // An SDK chat's state comes from its stream, not from hooks or a pane.
         let (state, waiting_on) = match hook {
             _ if !is_alive => ("stopped".to_string(), None),
             _ if is_sdk => snap.map(|s| (s.state.clone(), s.waiting_on.clone())).unwrap_or(("stopped".to_string(), None)),
-            Some((st, w)) if !(turns.is_some() && pane_waits && st != "waiting") => (st, w),
+            Some((st, w)) if !(pane_overrides && pane_waits && st != "waiting") => (st, w),
             _ if pane_waits => ("waiting".to_string(), None),
             _ => ("idle".to_string(), None),
         };
-        let screen = track_screen(&id, pane.as_deref().filter(|_| state != "stopped" && waiting_on.is_none()).and_then(|p| own_screen(p, &agent)));
+        let screen = track_screen(&id, pane.as_deref().filter(|_| state != "stopped" && waiting_on.is_none()).and_then(|p| on_own_screen(p, &agent)));
         let suggestion = if state == "idle" { pane.as_deref().and_then(suggestion) } else { None };
         let activity = track_activity(&id, pane.as_deref().filter(|_| state == "working").and_then(|p| pane_activity(p, &agent)));
+        // An idle chat can still have agents and commands running; `state` stays idle, so messages send as usual.
+        let activity = if state == "idle" { crate::background::status_line(&v, transcript.as_deref()) } else { activity };
         // A name nobody chose follows the agent's own title (auto_title), and the registry learns it.
         let mut name = s("name").unwrap_or_default();
         if config::flag("auto_title", true) && status != "archived" && crate::titles::auto_named(&v) {
@@ -606,11 +807,15 @@ fn chats(states: &ChatStates, sdk: &HashMap<String, crate::sdk::Snapshot>) -> Ve
                 name = t;
             }
         }
+        let skip_permissions = v
+            .get("skip_permissions")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| crate::agents::default_skip_permissions(&agent));
         out.push(Chat {
             id,
             name,
             kind: s("kind").unwrap_or_else(|| "primary".into()),
-            host,
+            host: here.clone(),
             status,
             dir,
             branch: s("branch"),
@@ -637,6 +842,9 @@ fn chats(states: &ChatStates, sdk: &HashMap<String, crate::sdk::Snapshot>) -> Ve
             transport: if is_sdk { "sdk".into() } else { "tui".into() },
             mode: snap.filter(|_| is_sdk).and_then(|x| x.mode.clone()).or_else(|| s("mode")),
             effort: snap.filter(|_| is_sdk).and_then(|x| x.effort.clone()).or_else(|| s("effort")),
+            paused: !is_alive && v.get("paused").and_then(Value::as_bool).unwrap_or(false),
+            skip_permissions,
+            scope: s("scope"),
         });
     }
     out
@@ -681,6 +889,7 @@ fn worktree(caches: &Arc<Caches>, d: &Value, chats: &[Chat]) -> Option<Worktree>
         target_branch: s("target_branch"),
         behind_count: git.behind_count,
         upstream: git.upstream,
+        root: git.root,
     })
 }
 
@@ -697,9 +906,18 @@ fn sync_status() -> Option<SyncStatus> {
     Some(SyncStatus { pending, queued, last_push_at: s("last_push_at"), error: s("error"), branch: s("branch") })
 }
 
+/** Whether this box can hold worktrees or chats: a bare one (no layer gives it a repo or an agent) starts no
+`sc` every few seconds to hear there are none. */
+fn has_work(options: &Value) -> bool {
+    ["repos", "agents"].iter().any(|k| options.get(k).and_then(Value::as_object).is_some_and(|m| !m.is_empty()))
+}
+
 pub fn build(caches: &Arc<Caches>, states: &ChatStates, last_seq: i64, sdk: &HashMap<String, crate::sdk::Snapshot>) -> Model {
-    let ws = sc(&["workspace", "list", "--json"]);
-    let secs = sc(&["section", "list", "--json"]);
+    let (ws, secs) = if has_work(&config::all()) {
+        (sc_or_last(&["workspace", "list", "--json"]), sc_or_last(&["section", "list", "--json"]))
+    } else {
+        (Value::Null, Value::Null)
+    };
     let chats = chats(states, sdk);
     let meta: HashMap<String, &Value> = secs
         .get("sections")
@@ -760,12 +978,15 @@ pub fn build(caches: &Arc<Caches>, states: &ChatStates, last_seq: i64, sdk: &Has
         last_seq,
         sync: sync_status(),
         inbox: vec![],
+        applied_req_ids: vec![],
+        model_rev: 0,
+        factory: None,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{combine, own_screen, pane_activity, parse_head, parse_remote, suggestion, track_activity, typed_input, GitInfo};
+    use super::{combine, has_work, input_ready, on_own_screen, own_screen, pane_activity, pane_waiting, parse_head, parse_remote, suggestion, track_activity, typed_input, GitInfo};
     use serde_json::json;
 
     #[test]
@@ -780,11 +1001,19 @@ mod tests {
     #[test]
     fn the_status_line_gives_upstream_and_counts() {
         let mut g = GitInfo::default();
-        parse_head("## tj/x...origin/tj/x [ahead 2, behind 3]", &mut g);
-        assert_eq!((g.unpushed, g.behind_count, g.behind, g.upstream.as_deref()), (2, 3, true, Some("origin/tj/x")));
+        parse_head("## me/x...origin/me/x [ahead 2, behind 3]", &mut g);
+        assert_eq!((g.unpushed, g.behind_count, g.behind, g.upstream.as_deref()), (2, 3, true, Some("origin/me/x")));
         let mut g = GitInfo::default();
         parse_head("## main", &mut g);
         assert_eq!((g.unpushed, g.behind_count, g.upstream), (0, 0, None));
+    }
+
+    #[test]
+    fn only_a_box_with_a_repo_or_an_agent_looks_for_worktrees() {
+        assert!(!has_work(&json!({})));
+        assert!(!has_work(&json!({"repos": {}, "agents": null})));
+        assert!(has_work(&json!({"repos": {"orchard": {}}})));
+        assert!(has_work(&json!({"agents": {"claude": {}}})));
     }
 
     #[test]
@@ -805,6 +1034,47 @@ mod tests {
         let menu = "   Artifacts  All   Mine   Shared\n   │ ⌕ Search artifacts…  │\n   ❯ ⧉ Verify With Logs   private · 1h ago\n     ⧉ Email Bubble Options\n   Enter to attach · d to delete\n";
         assert_eq!(own_screen(menu, "claude"), Some(true));
         assert_eq!(own_screen(menu, "codex"), None);
+    }
+
+    #[test]
+    fn agy_permission_prompt_is_waiting_and_own_screen_even_with_scrollback() {
+        let working = "────────────\n> old user prompt\n⣟ Running command...\n────────────\n>\n────────────\nesc to cancel   auto · Gemini 4 Neon · high\n";
+        assert_eq!(own_screen(working, "agy"), Some(false));
+        assert!(!pane_waiting(working, "agy"));
+
+        let working_bg = "────────────\n>\n────────────\n  ● [02:01:24] python3 -c 'print(1)'\n────────────\nesc to cancel   auto · Gemini 4 Neon · high\n";
+        assert_eq!(own_screen(working_bg, "agy"), Some(false));
+        assert!(!pane_waiting(working_bg, "agy"));
+
+        let idle = "────────────\n> old user prompt\n  Done.\n────────────\n>\n────────────\n? for shortcuts   auto · Gemini 4 Neon · high\n";
+        assert_eq!(own_screen(idle, "agy"), Some(false));
+        assert!(!pane_waiting(idle, "agy"));
+
+        let perm = "────────────\n> i want you to pick up\n▸ Thought for 6s\nCommand\n────────────\nReason: mutates state\nRequesting permission for:\n   python3 ship.py\nRun this command?\n> 1. Yes, run command\n  2. No, cancel\n  ↑/↓ Navigate · tab Amend\nesc to cancel   auto · Gemini 4 Neon · high\n";
+        assert_eq!(own_screen(perm, "agy"), Some(true));
+        assert!(pane_waiting(perm, "agy"));
+
+        let mcp = "────────────\n> Auto mode\n────────────\nMCP Servers\n>  ✗ datadog-mcp  Unauthorized [Auth Needed]\nKeyboard: ↑/↓ Navigate  enter Actions  esc Exit\nauto · Gemini 4 Neon · high\n";
+        assert_eq!(own_screen(mcp, "agy"), Some(true));
+        assert!(!pane_waiting(mcp, "agy"));
+
+        let short_menu = "────────────\n>\n────────────\nMCP Servers\nesc Exit\n";
+        assert_eq!(own_screen(short_menu, "agy"), Some(true));
+    }
+
+    #[test]
+    fn a_blank_pane_is_starting_not_a_screen() {
+        assert_eq!(on_own_screen("\n\n  \n", "claude"), Some(false));
+        assert!(!input_ready("\n\n  \n", "claude", "❯"));
+    }
+
+    #[test]
+    fn a_chat_still_starting_has_no_input_box_yet() {
+        let resumed = "❯ an earlier message\n● its answer\n";
+        assert!(!input_ready(resumed, "claude", "❯"));
+        assert!(input_ready(&format!("{resumed}────────────\n❯\u{a0}\n────────────\n"), "claude", "❯"));
+        assert!(!input_ready("", "codex", "›"));
+        assert!(input_ready("\x1b[1m›\x1b[0m \n", "codex", "›"));
     }
 
     #[test]
@@ -878,5 +1148,61 @@ mod tests {
         assert!(track_activity("t1", None).is_none());
         let c = track_activity("t1", read(500., "↓ 2k tokens")).unwrap();
         assert!(c.since.unwrap() < a.since.unwrap() - 400.);
+    }
+
+    #[test]
+    fn mr_ttl_enforces_five_minute_floor() {
+        assert!(super::mr_ttl() >= std::time::Duration::from_secs(300));
+        assert!(super::MIN_MR_TTL_SECS >= 300);
+    }
+
+    #[test]
+    fn gitlab_mr_uses_list_and_pipelines_never_single_mr_get() {
+        let mut seen = Vec::new();
+        let mr = super::build_gitlab_mr("org/repo", "feat/batch-mr", |path| {
+            seen.push(path.to_string());
+            if path.contains("merge_requests?source_branch=") {
+                Some(json!([{
+                    "iid": 42,
+                    "state": "opened",
+                    "draft": false,
+                    "title": "Batch polling",
+                    "web_url": "https://gitlab.com/org/repo/-/merge_requests/42"
+                }]))
+            } else if path.ends_with("/merge_requests/42/pipelines?per_page=1") {
+                Some(json!([{
+                    "id": 9001,
+                    "status": "success",
+                    "web_url": "https://gitlab.com/org/repo/-/pipelines/9001"
+                }]))
+            } else {
+                panic!("unexpected GitLab API call: {path}");
+            }
+        }).expect("MR parsed");
+        assert_eq!(mr.number, 42);
+        assert_eq!(mr.state, "opened");
+        assert_eq!(mr.checks.as_deref(), Some("passing"));
+        assert_eq!(mr.pipeline_url.as_deref(), Some("https://gitlab.com/org/repo/-/pipelines/9001"));
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].contains("merge_requests?source_branch=feat%2Fbatch-mr&order_by=updated_at&per_page=1&state=all"));
+        assert_eq!(seen[1], "projects/org%2Frepo/merge_requests/42/pipelines?per_page=1");
+        assert!(!seen.iter().any(|p| p.ends_with("/merge_requests/42")));
+
+        // Merged and draft MRs never query /pipelines?per_page=1.
+        for (state, draft) in [("merged", false), ("opened", true), ("closed", false)] {
+            let mut calls = Vec::new();
+            let got = super::build_gitlab_mr("org/repo", "feat/inactive", |path| {
+                calls.push(path.to_string());
+                Some(json!([{
+                    "iid": 77,
+                    "state": state,
+                    "draft": draft,
+                    "title": "Inactive",
+                    "web_url": "https://gitlab.com/org/repo/-/merge_requests/77"
+                }]))
+            }).expect("MR parsed");
+            assert_eq!(got.number, 77);
+            assert_eq!(calls.len(), 1, "expected no /pipelines call for state={state} draft={draft}: {calls:?}");
+        }
     }
 }

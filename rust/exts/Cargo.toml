@@ -1,0 +1,8 @@
+# Written by `bin/ext sync` from rust/extensions.toml.
+[package]
+name = "abox-exts"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+abox-ext = { path = "../ext-api" }

@@ -52,23 +52,87 @@ pub const NODE_TYPES: &[(&str, &str)] = &[
     ("scroll", "A scrolling container. `props.axis`: y (default) | x | both. `props.scrollbar`: never (default) | scrolling | hover | always. `props.handle` names it for `ui.scroll` (default: its id). `props.virtual`: true builds only the children on screen (each `for` item is one row), for long lists; then `props.align` top | bottom (rows sit at the bottom when they don't fill it), `props.follow` (stay at the end as rows are added), `props.overdraw` (points drawn past each edge, 400); each row is a `region` unless `props.region_rows` is false."),
     ("text", "Text. `props.text` (templates allowed); a plain string node is shorthand for this. `props.selectable`: true lets it be selected and copied."),
     ("icon", "A Lucide icon. `props.name` (e.g. git-branch, panel-left, plus), `props.size` (points), `props.spin` (bool)."),
-    ("image", "A picture, animated GIF/WebP, or video (mp4, mov, m4v, webm; muted, looping): `props.src` (a file: absolute, ~/, or relative to the settings folder; or an http(s) URL) and `props.fit` (cover, contain, fill, scale_down, none). Size it with `style`; settings `background` puts one behind the whole window."),
+    ("image", "A picture, animated GIF/WebP, or video (mp4, mov, m4v, webm; muted, looping): `props.src` (a file: absolute, ~/, or relative to the settings folder; or an http(s) URL) and `props.fit` (cover, contain, fill, scale_down, none). Size it with `style`, whose `radius` rounds the picture too; settings `background` puts one behind the whole window. Pictures off screen are let go after `perf.image_idle_s` (15), or sooner, oldest first, past `perf.image_cache_mb` (96)."),
     ("logo", "The app's logo (settings `logo`) at `props.size` (24). Any `logo` key in props overrides it for this node, e.g. `{\"tile\": null}` for bare art."),
     ("spacer", "Takes the remaining space (grow 1)."),
     ("divider", "A 1-point line. `props.axis`: x (default, horizontal) | y."),
-    ("markdown", "Rendered Markdown. `props.text`, `props.id` for a stable identity, `props.selectable` (default `chat.selectable`). Looks like settings `markdown` (same keys as `chat.markdown`, which it defaults to), with `props.markdown` over it."),
+    ("markdown", "Rendered Markdown. `props.text`, `props.id` for a stable identity, `props.selectable` (default `chat.selectable`). Looks like settings `markdown` (same keys as `chat.markdown`, which it defaults to), with `props.markdown` over it; `props.markdown.untrusted`: true for text other people wrote: HTML and pictures in it aren't drawn, so it can't load anything. With `on.link` a link runs that action with `.url` instead of opening."),
     ("select", "A dropdown: a button showing the chosen option that opens a menu of `props.options` ([values] or [{value, label}]) bound to `props.state` (or `props.value`), `props.placeholder` when nothing is chosen, `props.icon` (chevron-down). `on.change` gets `.value`. Look: `theme.select` and `style`. Agents: `ui.menu {id, item}` or `ui.click {id: \"ID:VALUE\"}`."),
     ("transcript", "The built-in chat transcript. `props.chat` (chat id; default the selected chat). Look: settings `chat`."),
-    ("composer", "The built-in message box for a chat. `props.chat`, `props.placeholder`."),
+    ("composer", "The built-in message box for a chat. `props.chat`, `props.placeholder` (a template, re-read whenever the context changes, so it can follow the chat's state; else `chat.placeholder`; Claude's suggested next prompt still shows over it while the chat is idle)."),
     ("screen", "A chat's live terminal while its agent shows a screen of its own (`.chat.screen`, a menu like Claude Code's /artifacts): typing goes to the agent. `props.chat`."),
     ("waiting", "The built-in card for a chat waiting on a permission or question, with its answer buttons. `props.chat`."),
-    ("terminal", "The built-in terminal for a worktree. `props.path` (default the selected worktree) shows its active tab; `props.id` shows one tab's own shell, started on first show if it doesn't exist (`props.cwd`, `props.command`: its folder and program, else the worktree's folder and a login shell), so several nodes can each have a shell; clicking one focuses it. Look: settings `terminal`."),
     ("attachments", "Preview chips for files attached to a chat but not sent yet (spinner while uploading, × to remove). `props.chat` (default the selected chat), `props.size`. Look: settings `chat.attachments`, `chat.attachment`."),
     ("diff", "The built-in diff of a worktree: a file list beside the changes. `props.path` (default the selected worktree), `props.base` (default `state.diff_base`: uncommitted | branch). Click a file to jump, a file header to collapse, a line number to open it in the editor. Look: settings `diff`."),
-    ("resize_handle", "A drag handle that sets a numeric state value. `props.state` (key), `props.axis` x|y, `props.min` (80), `props.max` (2000), `props.default` (300, the size while the state is unset), `props.invert` (bool, for handles on the far edge). `on.double_click` works on it (e.g. a state.set back to a size)."),
-    ("(every node)", "Besides `type`, `props`, `style`, `children`: `id` (stable identity; listed in inspect.json `layout`), `for`/`as`/`key`, `if`, `on` (events: click, double_click, mouse_down, mouse_up, right_click, hover_start, hover_end, scroll (`.dx`/`.dy` added to the action), key ({KEY: action} or [{key, do}], while focused), focus, blur, click_outside, drop, drop_item, change, submit), `focusable` (true: takes keyboard focus; Enter/Space click it, Tab moves on; `.focused_node` is the focused node's id), `menu` (entries) with `menu_on` (right_click (default) | click), `tooltip`, `drag`, `drop_key`, `drop_zones`, `layer` (top | above | a number: paint above lower layers), `occlude`, `selection_root` (true: text selection and ⌘C stay inside this node: a drag from its text never takes in text outside it; `transcript`, `terminal` and selectable `markdown` nodes are roots on their own; the innermost root wins; inspect.json `ui.selection.root` names the one a selection is in), `animate`, `motion`, `transition`, `region` (true: drawn as its own cached view, again only when what its expressions read changes or an animation inside it asks; a big area that changes on its own (a list, the transcript, a panel) as a region keeps the rest of the window still. Its size comes from its style, or its content's along its parent's direction; regions inside a region that redraws redraw with it)."),
+    ("resize_handle", "A drag handle that sets a numeric state value. `props.state` (key), `props.axis` x|y, `props.min` (80), `props.max` (2000), `props.default` (300, the size while the state is unset), `props.invert` (bool, for handles on the far edge), `props.collapse` (a state key set to false when a drag ends below a quarter of min: a sidebar dragged shut). `on.double_click` works on it (e.g. a state.set back to a size)."),
+    ("(every node)", "Besides `type`, `props`, `style`, `children`: `id` (stable identity; listed in inspect.json `layout`), `for`/`as`/`key`, `if`, `on` (events: click, double_click, mouse_down, mouse_up, right_click (these five read `.event.mods` {cmd, shift, alt, ctrl}, the modifiers held, when they happen), hover_start, hover_end, scroll (`.dx`/`.dy` added to the action), key ({KEY: action} or [{key, do}], while focused), focus, blur, click_outside, drop, drop_item, change, submit), `focusable` (true: takes keyboard focus; Enter/Space click it, Tab moves on; `.focused_node` is the focused node's id), `menu` (entries) with `menu_on` (right_click (default) | click), `tooltip`, `drag`, `drop_key`, `drop_zones`, `layer` (top | above | a number: paint above lower layers), `occlude`, `selection_root` (true: text selection and ⌘C stay inside this node: a drag from its text never takes in text outside it; `transcript`, `terminal` and selectable `markdown` nodes are roots on their own; the innermost root wins; inspect.json `ui.selection.root` names the one a selection is in), `animate`, `motion`, `transition`, `region` (true: drawn as its own cached view, again only when what its expressions read changes or an animation inside it asks; a big area that changes on its own (a list, the transcript, a panel) as a region keeps the rest of the window still. Its size comes from its style, or its content's along its parent's direction; regions inside a region that redraws redraw with it)."),
     ("<Component>", "Any name under `components`; its `props` are available inside as `.props`. `style` merges into its root's, and `id`, `on`, `menu`, `tooltip`, `drag`, `drop_key`, `drop_zones`, `layer`, `animate`, `motion` and `transition` set on the use replace its root's."),
 ];
+
+/** What a virtual list's rows were built from. They come from nothing else, so they hold while it does. */
+pub(crate) struct ListBuilt {
+    generation: (u64, u64),
+    children: Value,
+    region_rows: bool,
+    path: String,
+    ctx: Val,
+    /** The region (or "" the window) that drew it, and in which frame. */
+    pub(super) owner: String,
+    frame: u64,
+}
+
+impl ListBuilt {
+    /** Whether the list is still on screen, given the regions that are: one the window draws itself is drawn every frame. */
+    pub(crate) fn on_screen(&self, placed: &std::collections::HashSet<String>, frame: u64) -> bool {
+        if self.owner.is_empty() { self.frame + 1 >= frame } else { placed.contains(&self.owner) }
+    }
+
+    /** Whether a build now would give the same rows. The very same context always does (a region drawn again
+    without being placed afresh keeps its own); another one is compared only within a generation, where all
+    but a few small values are shared, so it costs a pointer each. */
+    fn holds(&self, generation: (u64, u64), children: &Value, region_rows: bool, path: &str, ctx: &Val) -> bool {
+        self.generation.1 == generation.1
+            && self.region_rows == region_rows
+            && self.path == path
+            && (super::expr::same_ref(&self.ctx, ctx) || self.generation == generation && super::expr::same(&self.ctx, ctx))
+            && self.children == *children
+    }
+}
+
+/** A virtual list's rows, each with its context and path (its key): a `for` child gives one per item. */
+fn list_rows(exprs: &super::expr::Exprs, children: &Value, region_rows: bool, path: &str, ctx: &Val) -> Vec<(Value, Val, String)> {
+    let kids = match children {
+        Value::Array(k) => k.as_slice(),
+        Value::Null => &[],
+        one => std::slice::from_ref(one),
+    };
+    let mut rows = vec![];
+    for (i, kid) in kids.iter().enumerate() {
+        let at = format!("{path}/{i}");
+        let Some(code) = kid.get("for").and_then(Value::as_str) else {
+            rows.push((kid.clone(), ctx.clone(), at));
+            continue;
+        };
+        let items: Vec<Val> = match exprs.run(code, ctx).as_slice() {
+            [Val::Arr(a)] => a.iter().cloned().collect(),
+            other => other.to_vec(),
+        };
+        let name = kid.get("as").and_then(Value::as_str).unwrap_or("item").to_string();
+        let mut one = kid.clone();
+        if let Value::Object(o) = &mut one {
+            o.remove("for");
+            if region_rows {
+                o.entry("region").or_insert(Value::Bool(true));
+            }
+        }
+        for (j, item) in items.into_iter().enumerate() {
+            let c = with(ctx, vec![(name.clone(), item), ("index".into(), to_val(&Value::from(j)))]);
+            let key = kid.get("key").and_then(Value::as_str).map(|k| value_text(&to_json(&exprs.first(k, &c)))).unwrap_or(j.to_string());
+            rows.push((one.clone(), c, format!("{at}[{key}]")));
+        }
+    }
+    rows
+}
 
 impl Workspace {
     /** Where a looping animation of `period_ms` is now (0..1). Looping animations redraw at
@@ -270,10 +334,7 @@ impl Workspace {
             return vec![];
         }
         let theme = self.settings.theme.clone();
-        let id = match obj.get("id").and_then(Value::as_str) {
-            Some(own) => format!("{own}{}", loop_keys(path)),
-            None => path.to_string(),
-        };
+        let id = self.node_id(obj, ctx, path);
         if obj.get("region").and_then(Value::as_bool) == Some(true) {
             let el = self.place_region(obj, ctx, path, &id, &st, cx);
             return vec![if obj.get("selection_root").and_then(Value::as_bool) == Some(true) { selection_root(&id, el) } else { el }];
@@ -368,7 +429,7 @@ impl Workspace {
                 // props: src (a file or URL), fit (cover | contain | fill | scale_down | none). Size it with style.
                 let src = props.get("src").map(value_text).unwrap_or_default();
                 let fit = props.get("fit").and_then(Value::as_str).unwrap_or("cover").to_string();
-                if src.is_empty() { vec![] } else { vec![crate::workspace::media_element(&src, &fit)] }
+                if src.is_empty() { vec![] } else { vec![crate::workspace::media_element(&src, &fit, st.get("radius").and_then(Value::as_f64).unwrap_or(0.) as f32)] }
             }
             "logo" => {
                 let size = props.get("size").and_then(Value::as_f64).unwrap_or(24.) as f32;
@@ -387,7 +448,26 @@ impl Workspace {
                     md.get_or_insert_with(Map::new).extend(over.clone());
                 }
                 let selectable = props.get("selectable").and_then(Value::as_bool).unwrap_or(self.settings.chat.get("selectable").and_then(Value::as_bool) != Some(false));
-                let view = self.markdown_with(&mid, &text, md.as_ref(), selectable, &theme).into_any_element();
+                let view = self.markdown_with(&mid, &text, md.as_ref(), selectable, &theme);
+                // on.link: a link runs the action with `.url` instead of opening in the browser.
+                let view = match obj.get("on").and_then(|o| o.get("link")) {
+                    Some(action) => {
+                        self.link_actions.insert(mid.clone(), (action.clone(), ctx.clone()));
+                        let (ws, key) = (self.view_handle.clone(), mid.clone());
+                        view.on_link_click(move |url, _, window, cx| {
+                            let Some(ws) = ws.as_ref().and_then(|w| w.upgrade()) else { return };
+                            let url = url.to_string();
+                            ws.update(cx, |ws, cx| {
+                                let Some((action, c)) = ws.link_actions.get(&key).cloned() else { return };
+                                let c = super::expr::with(&c, vec![("url".into(), super::expr::to_val(&Value::String(url)))]);
+                                let a = ws.exprs.resolve_action(&action, &c);
+                                ws.run_action(&a, window, cx);
+                            });
+                        })
+                    }
+                    None => view,
+                };
+                let view = view.into_any_element();
                 vec![if selectable { selection_root(&id, view) } else { view }]
             }
             "transcript" => {
@@ -414,29 +494,7 @@ impl Workspace {
             }
             "screen" => {
                 let chat = props.get("chat").and_then(Value::as_str).map(str::to_string).or_else(|| self.current_chat().map(|c| c.id.clone()));
-                let term = chat.and_then(|c| self.chat_screen(&c, window, cx));
-                if let Some(t) = &term {
-                    t.update(cx, |t, cx| t.set_overrides(&props, &theme, cx));
-                }
-                term.map(|t| div().size_full().child(t).into_any_element()).into_iter().collect()
-            }
-            "terminal" => {
-                let path = props.get("path").and_then(Value::as_str).map(str::to_string).or_else(|| self.selected.clone());
-                let queued = crate::terminal::take_actions();
-                if !queued.is_empty() {
-                    self.pending_actions.extend(queued);
-                    cx.notify();
-                }
-                // `id`: one tab's own shell (made on first show, `cwd` / `command` as given), not the active one.
-                let prop = |k: &str| props.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
-                let term = path.and_then(|p| match prop("id") {
-                    Some(id) => self.terminal_tab(&p, &id, prop("cwd"), prop("command"), cx),
-                    None => self.active_terminal(&p, cx),
-                });
-                if let Some(t) = &term {
-                    t.update(cx, |t, cx| t.set_overrides(&props, &theme, cx));
-                }
-                term.map(|t| selection_root(&id, div().size_full().child(t).into_any_element())).into_iter().collect()
+                chat.map(|c| self.chat_screen(&c, &id, &props, window, cx)).unwrap_or_default()
             }
             "diff" => vec![self.diff_view(&props, window, cx)],
             "attachments" => {
@@ -446,7 +504,9 @@ impl Workspace {
             k if super::widgets::NODE_TYPES.iter().any(|(n, _)| *n == k) => self.render_widget(k, &id, &props, obj, ctx, &st, window, cx),
             "resize_handle" => vec![],
             "scroll" => vec![],
-            _ => vec![],
+            // A terminal (an extension's node) keeps text selection inside itself, like the transcript.
+            "terminal" => self.ext_node_or_note("terminal", &id, &props, window, cx).into_iter().map(|el| selection_root(&id, el)).collect(),
+            other => self.ext_node_or_note(other, &id, &props, window, cx),
         };
         let virtual_list = kind == "scroll" && props.get("virtual").and_then(Value::as_bool) == Some(true);
         // "motion": false holds still the whole subtree, so a node that appears (a popover button's copy) doesn't
@@ -471,13 +531,31 @@ impl Workspace {
         } else if kind == "scroll" {
             let axis = props.get("axis").and_then(Value::as_str).unwrap_or("y");
             el = match axis {
-                "x" => el.overflow_x_scroll(),
+                "x" => el.overflow_x_scroll().restrict_scroll_to_axis(),
                 "both" => el.overflow_scroll(),
-                _ => el.overflow_y_scroll(),
+                _ => el.overflow_y_scroll().restrict_scroll_to_axis(),
             };
             let name = props.get("handle").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| id.clone());
             let h = self.scroll_handles.entry(name).or_default().clone();
             el = el.track_scroll(&h);
+            if axis == "x" {
+                let h_wheel = h.clone();
+                el = el.on_scroll_wheel(move |e: &ScrollWheelEvent, window, cx| {
+                    let d = e.delta.pixel_delta(window.line_height());
+                    let max_x = h_wheel.max_offset().x;
+                    if max_x > px(0.) {
+                        if d.y.abs() > d.x.abs() {
+                            let mut o = h_wheel.offset();
+                            o.x = (o.x + d.y).clamp(-max_x, px(0.));
+                            h_wheel.set_offset(o);
+                            window.refresh();
+                        }
+                        cx.stop_propagation();
+                    } else if d.x.abs() > d.y.abs() {
+                        cx.stop_propagation();
+                    }
+                });
+            }
             if let Some(mode) = scrollbar_mode(props.get("scrollbar")) {
                 if !st.contains_key("position") {
                     el = el.relative();
@@ -495,6 +573,7 @@ impl Workspace {
             let vertical = props.get("axis").and_then(Value::as_str) == Some("y");
             let invert = props.get("invert").and_then(Value::as_bool) == Some(true);
             let start_default = props.get("default").and_then(Value::as_f64).unwrap_or(300.);
+            let collapse = props.get("collapse").and_then(Value::as_str).filter(|k| !k.is_empty()).map(str::to_string);
             let (min, max) = (
                 props.get("min").and_then(Value::as_f64).unwrap_or(80.) as f32,
                 props.get("max").and_then(Value::as_f64).unwrap_or(2000.) as f32,
@@ -504,7 +583,8 @@ impl Workspace {
                 .on_mouse_down(MouseButton::Left, cx.listener(move |ws, e: &MouseDownEvent, _, cx| {
                     let start_size = ws.state.get(&key).and_then(Value::as_f64).unwrap_or(start_default) as f32;
                     let start = if vertical { f32::from(e.position.y) } else { f32::from(e.position.x) };
-                    ws.drag = Some(crate::workspace::Drag { key: key.clone(), vertical, invert, start, start_size, min, max });
+                    ws.drag = Some(crate::workspace::Drag { key: key.clone(), vertical, invert, start, start_size, min, max, collapse: collapse.clone(), raw: start_size });
+                    cx.notify();
                     cx.stop_propagation();
                 }));
         }
@@ -514,14 +594,53 @@ impl Workspace {
             super::drive::ui(|u| u.hovers.push((id.clone(), start.clone(), end.clone())));
             let me = id.clone();
             el = el.on_hover(cx.listener(move |ws, over: &bool, window, cx| {
-                let changed = super::drive::ui(|u| if *over { u.hovered.insert(me.clone()) } else { u.hovered.remove(&me) });
+                if *over {
+                    // Cancel any in-flight hover-end coyote grace timer if the pointer came back in time.
+                    ws.hover_coyote.remove(&me);
+                    let changed = super::drive::ui(|u| u.hovered.insert(me.clone()));
+                    if !changed {
+                        return;
+                    }
+                    ws.refresh_regions = true;
+                    if let Some(a) = &start {
+                        ws.run_action(a, window, cx);
+                    } else {
+                        cx.notify();
+                    }
+                    return;
+                }
+                let grace = if end.is_some() { ws.coyote_ms() } else { 0 };
+                if grace > 0 {
+                    let me_key = me.clone();
+                    let end_act = end.clone();
+                    let task = cx.spawn_in(window, async move |this, cx| {
+                        cx.background_executor().timer(std::time::Duration::from_millis(grace)).await;
+                        let _ = this.update_in(cx, |ws, window, cx| {
+                            ws.hover_coyote.remove(&me_key);
+                            let changed = super::drive::ui(|u| u.hovered.remove(&me_key));
+                            if !changed {
+                                return;
+                            }
+                            ws.refresh_regions = true;
+                            if let Some(a) = &end_act {
+                                ws.run_action(a, window, cx);
+                            } else {
+                                cx.notify();
+                            }
+                        });
+                    });
+                    ws.hover_coyote.insert(me.clone(), task);
+                    return;
+                }
+                let changed = super::drive::ui(|u| u.hovered.remove(&me));
                 if !changed {
                     return;
                 }
                 ws.refresh_regions = true;
-                match (*over, &start, &end) {
-                    (true, Some(a), _) | (false, _, Some(a)) => ws.run_action(a, window, cx),
-                    _ => cx.notify(),
+                if let Some(a) = &end {
+                    ws.run_action(a, window, cx);
+                } else {
+                    cx.notify();
                 }
             }));
         }
@@ -574,29 +693,39 @@ impl Workspace {
         let menu_on_click = obj.get("menu_on").and_then(Value::as_str) == Some("click") && obj.get("menu").is_some_and(Value::is_array);
         if let Some(Value::Object(on)) = obj.get("on") {
             let get = |k: &str| on.get(k).map(|a| self.exprs.resolve_action(a, ctx));
+            // One that reads `.event` (`.event.mods`, the modifiers it came with) is worked out again when
+            // the event happens; drawn, `.event` is null (no modifiers: keys, agents' plain `ui.click`).
+            let late = |k: &str| on.get(k).filter(|a| super::mods::mentions_event(a)).map(|a| std::rc::Rc::new((a.clone(), ctx.clone())));
             let (click, double, down, drop) = (get("click"), get("double_click"), get("mouse_down"), get("drop"));
+            let (late_click, late_double, late_down) = (late("click"), late("double_click"), late("mouse_down"));
             let label = obj
                 .get("tooltip")
                 .map(|t| value_text(&self.exprs.resolve(t, ctx)))
                 .filter(|t| !t.is_empty())
                 .or_else(|| first_text(obj).map(|t| value_text(&self.exprs.resolve(&t, ctx))).filter(|t| !t.is_empty()))
                 .unwrap_or_default();
-            if let Some(c) = click.clone() {
-                self.clickables.push((id.clone(), label.clone(), c));
-            }
             // Double-clicks and presses are clickable by agents too: `ui.click {id, double: true}` / `{id, press: true}`.
-            if let Some(d) = double.clone() {
-                self.clickables.push((format!("{id}:double"), label.clone(), d));
-            }
-            if let Some(d) = down.clone() {
-                self.clickables.push((format!("{id}:press"), label.clone(), d));
+            for (cid, action, late) in [(id.clone(), &click, &late_click), (format!("{id}:double"), &double, &late_double), (format!("{id}:press"), &down, &late_down)] {
+                let Some(a) = action.clone() else { continue };
+                if let Some(l) = late.clone() {
+                    self.late_clicks.insert(cid.clone(), (a.clone(), l));
+                }
+                self.clickables.push((cid, label.clone(), a));
             }
             if let Some(r) = get("right_click") {
                 self.clickables.push((format!("{id}:right_click"), label.clone(), r.clone()));
-                el = el.on_mouse_down(MouseButton::Right, cx.listener(move |ws, _: &MouseDownEvent, window, cx| ws.run_action(&r, window, cx)));
+                let lr = late("right_click");
+                el = el.on_mouse_down(MouseButton::Right, cx.listener(move |ws, e: &MouseDownEvent, window, cx| {
+                    let a = at_event(ws, &r, &lr, e.modifiers);
+                    ws.run_action(&a, window, cx)
+                }));
             }
             if let Some(u) = get("mouse_up") {
-                el = el.on_mouse_up(MouseButton::Left, cx.listener(move |ws, _: &MouseUpEvent, window, cx| ws.run_action(&u, window, cx)));
+                let lu = late("mouse_up");
+                el = el.on_mouse_up(MouseButton::Left, cx.listener(move |ws, e: &MouseUpEvent, window, cx| {
+                    let a = at_event(ws, &u, &lu, e.modifiers);
+                    ws.run_action(&a, window, cx)
+                }));
             }
             if let Some(o) = get("click_outside") {
                 el = el.on_mouse_down_out(cx.listener(move |ws, _: &MouseDownEvent, window, cx| ws.run_action(&o, window, cx)));
@@ -664,13 +793,16 @@ impl Workspace {
                     }
                     let hint = DropHint { key: k2.clone(), zone: zone.into(), kind: item.kind.clone(), value: item.value.clone() };
                     if ws.drop_hint.as_ref() != Some(&hint) {
-                        ws.drop_hint = Some(hint);
+                        ws.record_drop_hint(hint);
                         cx.notify();
+                    } else {
+                        // Refresh coyote timestamp while still hovering a valid zone.
+                        ws.coyote_drop = Some((hint, std::time::Instant::now()));
                     }
                 }));
                 el = el.on_drop(cx.listener(move |ws, item: &DragItem, window, cx| {
                     let Some((_, action, _)) = specs.iter().find(|(accept, _, _)| accept.is_empty() || accept.contains(&item.kind)) else { return };
-                    let Some(hint) = ws.drop_hint.take().filter(|h| h.key == drop_key) else { return };
+                    let Some(hint) = ws.take_drop_hint_with_coyote(&drop_key) else { return };
                     let mut action = action.clone();
                     let fill = |o: &mut Map<String, Value>| {
                         o.insert("dragged".into(), item.value.clone());
@@ -681,6 +813,9 @@ impl Workspace {
                         Value::Array(list) => list.iter_mut().filter_map(Value::as_object_mut).for_each(fill),
                         _ => {}
                     }
+                    let impact_key = item.value.as_str().map(str::to_string).unwrap_or_else(|| drop_key.clone());
+                    let hs = (ws.hitstop_ms() * 3 / 4).min(45);
+                    ws.trigger_impact(impact_key, "accent".into(), "MOVED".into(), hs, cx);
                     ws.run_action(&action, window, cx);
                     cx.stop_propagation();
                 }));
@@ -700,7 +835,8 @@ impl Workspace {
                     event.as_str(),
                     "click" | "double_click" | "mouse_down" | "mouse_up" | "right_click" | "hover_start" | "hover_end" | "scroll" | "key" | "focus" | "blur" | "click_outside" | "drop" | "drop_item"
                 );
-                if !known && !(event == "submit" && kind == "input") && !super::widgets::EVENTS.contains(&event.as_str()) {
+                let own = (event == "submit" && kind == "input") || (event == "link" && kind == "markdown") || (event == "reach_start" && kind == "scroll");
+                if !known && !own && !super::widgets::EVENTS.contains(&event.as_str()) {
                     self.exprs.note(format!("unknown event `{event}` at {path}"));
                 }
             }
@@ -715,9 +851,15 @@ impl Workspace {
                         return;
                     }
                     match (e.click_count, &double) {
-                        (2, Some(d)) if ws.first_press_is(&me) => ws.run_action(d, window, cx),
+                        (2, Some(d)) if ws.first_press_is(&me) => {
+                            let a = at_event(ws, d, &late_double, e.modifiers);
+                            ws.run_action(&a, window, cx)
+                        }
                         (2, Some(_)) => ws.log_input(&me, 2, "first press elsewhere"),
-                        (1, _) => ws.run_action(&down, window, cx),
+                        (1, _) => {
+                            let a = at_event(ws, &down, &late_down, e.modifiers);
+                            ws.run_action(&a, window, cx)
+                        }
                         _ => {}
                     }
                 }));
@@ -725,7 +867,8 @@ impl Workspace {
                 let me = id.clone();
                 el = el.on_click(cx.listener(move |ws, e: &ClickEvent, window, cx| {
                     if e.click_count() == 2 && ws.first_press_is(&me) {
-                        ws.run_action(&d, window, cx);
+                        let a = at_event(ws, &d, &late_double, e.modifiers());
+                        ws.run_action(&a, window, cx);
                     }
                 }));
             }
@@ -734,10 +877,13 @@ impl Workspace {
             }
             if let Some(c) = click {
                 // A button takes every press as a click (a quick second one too); only a node that also
-                // has a double_click leaves the second press of a pair to it.
+                // has a double_click leaves the second press of a pair to it. Stop propagation so nested
+                // buttons (leg nodes, collapse chevrons, link pills) don't also trigger their parent card.
                 el = el.on_click(cx.listener(move |ws, e: &ClickEvent, window, cx| {
                     if !has_double || e.click_count() < 2 {
-                        ws.run_action(&c, window, cx);
+                        let a = at_event(ws, &c, &late_click, e.modifiers());
+                        ws.run_action(&a, window, cx);
+                        cx.stop_propagation();
                     }
                 }));
                 if !has_down && !has_double && !obj.contains_key("drag") {
@@ -757,8 +903,8 @@ impl Workspace {
             super::drive::ui(|u| u.keys.push((id.clone(), keys.clone(), keyboard_click.clone())));
             let clicks = keyboard_click.is_some();
             el = el.track_focus(h).on_key_down(cx.listener(move |ws, e: &KeyDownEvent, window, cx| {
-                let pressed = e.keystroke.unparse();
-                if let Some((_, a)) = keys.iter().find(|(k, _)| *k == pressed) {
+                let pressed = crate::pressed_key(&e.keystroke);
+                if let Some((_, a)) = keys.iter().find(|(k, _)| crate::key_matches(k, &pressed)) {
                     ws.run_action(a, window, cx);
                     cx.stop_propagation();
                 } else if let (Some(c), "enter" | "space") = (&keyboard_click, pressed.as_str()) {
@@ -791,7 +937,17 @@ impl Workspace {
         }
         if let (true, Some(Value::Array(menu))) = (menu_on_click, obj.get("menu")) {
             let (spec, menu_ctx, mid) = (menu.clone(), ctx.clone(), id.clone());
+            // The click is the menu's alone: whatever is behind the node doesn't get it too.
+            if !obj.contains_key("drag") {
+                let pid = id.clone();
+                el = el.on_mouse_down(MouseButton::Left, cx.listener(move |ws, e: &MouseDownEvent, _, cx| {
+                    gpui_kit::base::GlobalState::suppress_text_selection(cx);
+                    ws.note_press(&pid, e.position, e.click_count);
+                    cx.stop_propagation();
+                }));
+            }
             el = el.cursor_pointer().on_click(cx.listener(move |ws, e: &ClickEvent, window, cx| {
+                cx.stop_propagation();
                 let at = ws.motion.borrow().bounds.get(&mid).map(|b| point(px(b[0]), px(b[1] + b[3]))).unwrap_or(e.position());
                 super::drive::toggle_menu(ws, &mid, &spec, &menu_ctx, at, window, cx);
             }));
@@ -821,7 +977,11 @@ impl Workspace {
         } else {
             if let (true, Some(Value::Array(menu))) = (menu_on_click, obj.get("menu")) {
                 let tip = obj.get("tooltip").map(|t| value_text(&self.exprs.resolve(t, ctx))).unwrap_or_default();
-                self.menus.push((id.clone(), tip, std::rc::Rc::new(menu.clone()), ctx.clone()));
+                self.menus.push((id.clone(), tip.clone(), std::rc::Rc::new(menu.clone()), ctx.clone()));
+                // Agents open it with `ui.click` too: the node's id, or `{id}:menu` when it also has `on.click`.
+                let has_click = obj.get("on").and_then(|o| o.get("click")).is_some();
+                let cid = if has_click { format!("{id}:menu") } else { id.clone() };
+                self.clickables.push((cid, tip, serde_json::json!({"do": "ui.open_menu", "id": id})));
             }
             el.into_any_element()
         };
@@ -853,38 +1013,12 @@ impl Workspace {
     /** A `scroll` with `props.virtual`: its children (each `for` item counts as one) become rows of a list
     that builds and lays out only the rows on screen. */
     fn virtual_list(&mut self, obj: &Map<String, Value>, props: &Map<String, Value>, ctx: &Val, path: &str, id: &str, cx: &mut Context<Self>) -> AnyElement {
-        let kids: Vec<Value> = match obj.get("children") {
-            Some(Value::Array(k)) => k.clone(),
-            Some(one) => vec![one.clone()],
-            None => vec![],
-        };
-        let mut rows: Vec<(Value, Val, String)> = vec![];
-        for (i, kid) in kids.iter().enumerate() {
-            let at = format!("{path}/{i}");
-            let Some(code) = kid.get("for").and_then(Value::as_str) else {
-                rows.push((kid.clone(), ctx.clone(), at));
-                continue;
-            };
-            let items: Vec<Val> = match self.exprs.run(code, ctx).as_slice() {
-                [Val::Arr(a)] => a.iter().cloned().collect(),
-                other => other.to_vec(),
-            };
-            let name = kid.get("as").and_then(Value::as_str).unwrap_or("item").to_string();
-            let mut one = kid.clone();
-            if let Value::Object(o) = &mut one {
-                o.remove("for");
-                // Each row draws as its own region (`props.region_rows`: false draws them all every frame).
-                if props.get("region_rows").and_then(Value::as_bool) != Some(false) {
-                    o.entry("region").or_insert(Value::Bool(true));
-                }
-            }
-            for (j, item) in items.into_iter().enumerate() {
-                let c = with(ctx, vec![(name.clone(), item), ("index".into(), to_val(&Value::from(j)))]);
-                let key = kid.get("key").and_then(Value::as_str).map(|k| value_text(&to_json(&self.exprs.first(k, &c)))).unwrap_or(j.to_string());
-                rows.push((one.clone(), c, format!("{at}[{key}]")));
-            }
-        }
-        let keys: Vec<String> = rows.iter().map(|r| r.2.clone()).collect();
+        // Each row draws as its own region (`props.region_rows`: false draws them all every frame).
+        let region_rows = props.get("region_rows").and_then(Value::as_bool) != Some(false);
+        let children = obj.get("children").unwrap_or(&Value::Null);
+        // Rows off screen keep their last height until they scroll into view; content may have changed,
+        // which only a new context (or a frame drawing every region) can bring.
+        let generation = (self.ctx_generation.get(), self.settings_rev);
         let spec = (
             props.get("align").and_then(Value::as_str) == Some("bottom"),
             props.get("overdraw").and_then(Value::as_f64).unwrap_or(400.).max(0.) as u32,
@@ -892,29 +1026,62 @@ impl Workspace {
         );
         if super::drive::ui(|u| u.lists.insert(id.to_string(), spec)).is_some_and(|old| old != spec) {
             self.virtual_lists.remove(id);
+            self.lists_built.remove(id);
         }
+        match obj.get("on").and_then(|o| o.get("reach_start")) {
+            Some(a) => self.reach_actions.insert(id.to_string(), (a.clone(), ctx.clone())),
+            None => self.reach_actions.remove(id),
+        };
+        let reach_rows = props.get("reach_rows").and_then(Value::as_u64).unwrap_or(3) as usize;
+        let ws_weak = cx.entity().downgrade();
         let entry = self.virtual_lists.entry(id.to_string()).or_insert_with(|| {
             let state = ListState::new(0, if spec.0 { ListAlignment::Bottom } else { ListAlignment::Top }, px(spec.1 as f32));
             if spec.2 {
                 state.set_follow_mode(FollowMode::Tail);
             }
+            // on.reach_start: once each time a scroll brings the first `reach_rows` rows into view (load earlier).
+            let (list_id, armed) = (id.to_string(), std::cell::Cell::new(true));
+            state.set_scroll_handler(move |e, window, cx| {
+                if e.visible_range.start > reach_rows {
+                    armed.set(true);
+                } else if e.is_scrolled && armed.replace(false) {
+                    if let Some(ws) = ws_weak.upgrade() {
+                        ws.update(cx, |ws, cx| {
+                            if let Some((a, c)) = ws.reach_actions.get(&list_id).cloned() {
+                                let a = ws.exprs.resolve_action(&a, &c);
+                                ws.run_action(&a, window, cx);
+                            }
+                        });
+                    }
+                }
+            });
             (state, vec![], Default::default())
         });
         let state = entry.0.clone();
-        if entry.1 != keys {
+        // A frame that only scrolls draws from the same context: the rows and keys it has still hold.
+        let built = self.lists_built.get(id).filter(|b| !self.refresh_now && b.holds(generation, children, region_rows, path, ctx));
+        if built.is_none() {
+            let t = std::time::Instant::now();
+            let rows = list_rows(&self.exprs, children, region_rows, path, ctx);
+            let keys: Vec<String> = rows.iter().map(|r| r.2.clone()).collect();
             let (old, new) = (&entry.1, &keys);
             let head = old.iter().zip(new).take_while(|(a, b)| a == b).count();
             let tail = old[head..].iter().rev().zip(new[head..].iter().rev()).take_while(|(a, b)| a == b).count();
-            state.splice(head..old.len() - tail, new.len() - tail - head);
-            entry.1 = keys;
+            if old != new {
+                state.splice(head..old.len() - tail, new.len() - tail - head);
+                entry.1 = keys;
+            }
+            entry.2 = std::rc::Rc::new(rows);
+            self.lists_built.insert(id.to_string(), ListBuilt { generation, children: children.clone(), region_rows, path: path.to_string(), ctx: ctx.clone(), owner: super::region::owner(), frame: self.render_generation });
+            self.perf.borrow_mut().list_built(id, t.elapsed());
+        } else {
+            self.perf.borrow_mut().list_reused(id);
+            let frame = self.render_generation;
+            self.lists_built.get_mut(id).into_iter().for_each(|b| b.frame = frame);
         }
-        // Rows off screen keep their last height until they scroll into view; content may have changed,
-        // which only a new context (or a frame drawing every region) can bring.
-        let generation = (self.ctx_generation.get(), self.settings_rev);
         if self.refresh_now || self.list_generations.insert(id.to_string(), generation) != Some(generation) {
-            state.remeasure_items(0..rows.len());
+            state.remeasure_items(0..entry.2.len());
         }
-        entry.2 = std::rc::Rc::new(rows);
         let list_id = id.to_string();
         let owner = super::region::owner();
         let bar = scrollbar_mode(props.get("scrollbar")).map(|m| gpui_kit::component::scroll::Scrollbar::vertical(&state).mode(m));
@@ -958,10 +1125,7 @@ impl Workspace {
         let current = key.as_ref().and_then(|k| self.state.get(k).cloned()).or_else(|| props.get("value").cloned()).unwrap_or(Value::Null);
         let on_change = obj.get("on").and_then(|o| o.get("change"));
         let options = select_options(props.get("options"));
-        let id = match obj.get("id").and_then(Value::as_str) {
-            Some(own) => format!("{own}{}", loop_keys(path)),
-            None => path.to_string(),
-        };
+        let id = self.node_id(obj, ctx, path);
         let mut items = vec![];
         for (value, label) in &options {
             let action = self.change_action(key.as_deref(), value.clone(), on_change, ctx);
@@ -1068,7 +1232,8 @@ impl Workspace {
     /** Enter animation: `animate` plays whenever the node appears; `motion.enter` plays for nodes that
     appear because of a change (a setting saved, a toggle), never on plain re-renders. */
     fn apply_enter(&mut self, obj: &Map<String, Value>, st: &mut Map<String, Value>, id: &str, window: &mut Window) {
-        if !self.motion.borrow().enabled || obj.get("motion").and_then(Value::as_bool) == Some(false) {
+        // Inside a "motion": false subtree too: a send or stop button appearing in the message box mustn't slide in.
+        if !self.motion.borrow().enabled || self.motion_off > 0 || obj.get("motion").and_then(Value::as_bool) == Some(false) {
             return;
         }
         let generation = self.render_generation;
@@ -1122,7 +1287,7 @@ impl Workspace {
     /** `transition` (and `motion.style` for common keys): numbers and colors ease from their old value
     to the new one. Dragging and first appearances snap. */
     fn apply_transitions(&mut self, obj: &Map<String, Value>, st: &mut Map<String, Value>, id: &str, extra: &[(String, u64)], window: &mut Window) {
-        let enabled = self.motion.borrow().enabled && obj.get("motion").and_then(Value::as_bool) != Some(false);
+        let enabled = self.motion.borrow().enabled && self.motion_off == 0 && obj.get("motion").and_then(Value::as_bool) != Some(false);
         let mut keys: Vec<(String, u64)> = match obj.get("transition") {
             Some(Value::Object(tr)) => tr.iter().map(|(k, ms)| (k.clone(), ms.as_u64().unwrap_or(200))).collect(),
             _ => vec![],
@@ -1237,6 +1402,18 @@ fn accepted(spec: Option<&Value>) -> Vec<String> {
 }
 
 /** The `[key]` segments of a path, so an `id` inside a `for` stays unique per item. */
+impl Workspace {
+    /** A node's id: its own `id` (a template resolves per instance, so a component's `{{ .props.id }}` gives
+    each use its own) plus the loop keys around it, else its path. */
+    pub(crate) fn node_id(&self, obj: &Map<String, Value>, ctx: &Val, path: &str) -> String {
+        match obj.get("id").and_then(Value::as_str) {
+            Some(own) if own.contains("{{") => format!("{}{}", value_text(&self.exprs.resolve(&Value::String(own.to_string()), ctx)), loop_keys(path)),
+            Some(own) => format!("{own}{}", loop_keys(path)),
+            None => path.to_string(),
+        }
+    }
+}
+
 pub(crate) fn loop_keys(path: &str) -> String {
     let mut out = String::new();
     let mut depth = 0;
@@ -1252,6 +1429,25 @@ pub(crate) fn loop_keys(path: &str) -> String {
         }
     }
     out
+}
+
+/** What a node's event runs: its drawn action, or, for one that reads `.event`, the action worked out now
+with `.event.mods` set to the modifiers the event came with. */
+fn at_event(ws: &Workspace, drawn: &Value, late: &Option<std::rc::Rc<(Value, Val)>>, m: Modifiers) -> Value {
+    match late {
+        Some(l) => late_action(ws, &l.0, &l.1, mods_of(m)),
+        None => drawn.clone(),
+    }
+}
+
+/** An action spec worked out with `.event.mods` in its context (clicks, and agents' `ui.click {mods}`). */
+pub(crate) fn late_action(ws: &Workspace, spec: &Value, ctx: &Val, m: super::mods::Mods) -> Value {
+    let event = to_val(&serde_json::json!({"mods": m.to_json()}));
+    ws.exprs.resolve_action(spec, &with(ctx, vec![("event".into(), event)]))
+}
+
+pub(crate) fn mods_of(m: Modifiers) -> super::mods::Mods {
+    super::mods::Mods { cmd: m.platform, shift: m.shift, alt: m.alt, ctrl: m.control }
 }
 
 pub fn value_text(v: &Value) -> String {
@@ -1279,7 +1475,9 @@ pub(crate) fn build_menu(
     window: &mut Window,
     cx: &mut Context<gpui_kit::component::menu::PopupMenu>,
 ) -> gpui_kit::component::menu::PopupMenu {
-    let danger_color = style::color(&Value::String("@danger".into()), theme);
+    crate::ext::watch_menu(cx);
+    // `theme.menu.danger`: the color of items that delete something (default @danger).
+    let danger_color = style::color(theme.get("menu").and_then(|m| m.get("danger")).unwrap_or(&Value::String("@danger".into())), theme);
     let faint = style::color(&Value::String("@text_faint".into()), theme);
     // `theme.menu`: min_width, max_height (it scrolls past that), scrollable.
     if let Some(look) = theme.get("menu").and_then(Value::as_object) {
@@ -1470,4 +1668,135 @@ pub(crate) fn selection_root(id: &str, el: AnyElement) -> AnyElement {
         u.selection_roots.entry(root.raw()).or_insert_with(|| id.to_string());
     });
     gpui_kit::base::text_selection_root(root, el).into_any_element()
+}
+
+#[cfg(test)]
+mod virtual_list_tests {
+    use super::super::expr::{same, same_ref, to_val, with, Exprs};
+    use super::{list_rows, ListBuilt};
+    use jaq_json::Val;
+    use serde_json::{json, Value};
+
+    fn list() -> Value {
+        json!([{"type": "text", "props": {"text": "Head"}},
+               {"for": ".data.items | map(select(.hide | not))", "as": "it", "key": ".it.id", "type": "row", "props": {"text": "{{ .it.title }} {{ .state.pick }}"}}])
+    }
+
+    fn item(i: usize) -> Value {
+        json!({"id": format!("i{i}"), "title": format!("Item {i}")})
+    }
+
+    fn context(items: Vec<Value>) -> Val {
+        to_val(&json!({"data": {"items": items}, "state": {"pick": "i1"}, "app": {"layout": {"a": {"x": 1}}}}))
+    }
+
+    fn built(ctx: &Val) -> ListBuilt {
+        ListBuilt { generation: (1, 1), children: list(), region_rows: true, path: "p".into(), ctx: ctx.clone(), owner: String::new(), frame: 1 }
+    }
+
+    fn keys(ctx: &Val) -> Vec<String> {
+        list_rows(&Exprs::default(), &list(), true, "p", ctx).into_iter().map(|r| r.2).collect()
+    }
+
+    #[test]
+    fn a_scroll_frame_keeps_its_rows() {
+        let ctx = context((0..3).map(item).collect());
+        assert_eq!(keys(&ctx), ["p/0", "p/1[i0]", "p/1[i1]", "p/1[i2]"]);
+        let b = built(&ctx);
+        // Its region drawn again by the list's scrolling: the same context, whatever was built meanwhile.
+        assert!(b.holds((1, 1), &list(), true, "p", &ctx));
+        assert!(b.holds((2, 1), &list(), true, "p", &ctx));
+        // The window drawn again: a new top level over the same parts, or the same props resolved again.
+        assert!(b.holds((1, 1), &list(), true, "p", &with(&ctx, vec![])));
+        let props = |n: i32| with(&ctx, vec![("props".into(), to_val(&json!({"rows": [1, n]})))]);
+        assert!(built(&props(2)).holds((1, 1), &list(), true, "p", &props(2)));
+        assert!(!built(&props(2)).holds((1, 1), &list(), true, "p", &props(3)), "a prop changed");
+    }
+
+    #[test]
+    fn any_change_builds_them_again() {
+        let items: Vec<Value> = (0..4).map(item).collect();
+        let ctx = context(items.clone());
+        let b = built(&ctx);
+        let edit = |f: &dyn Fn(&mut Vec<Value>)| {
+            let mut i = items.clone();
+            f(&mut i);
+            context(i)
+        };
+        let changed = [
+            ("added", edit(&|i| i.push(item(9))), 6),
+            ("removed", edit(&|i| drop(i.remove(1))), 4),
+            ("reordered", edit(&|i| i.swap(0, 3)), 5),
+            ("filtered", edit(&|i| i[2]["hide"] = json!(true)), 4),
+            ("edited in place", edit(&|i| i[2]["title"] = json!("New")), 5),
+        ];
+        for (what, now, rows) in &changed {
+            // Even were the generation to miss it, the values say so.
+            assert!(!b.holds((1, 1), &list(), true, "p", now), "{what}");
+            assert!(!b.holds((2, 1), &list(), true, "p", now), "{what}");
+            assert_eq!(keys(now).len(), *rows, "{what}");
+        }
+        assert_eq!(keys(&changed[2].1)[1], "p/1[i3]");
+        assert_eq!(keys(&changed[4].1), keys(&ctx), "same keys, so only the rows' contexts tell an edit");
+        // Light state, a loop variable around the list, and layout, with the rest shared.
+        for (what, k, v) in [("light state", "state", json!({"pick": "i2"})), ("loop variable", "group", json!(2)), ("layout", "app", json!({"layout": {"a": {"x": 2}}}))] {
+            assert!(!b.holds((1, 1), &list(), true, "p", &with(&ctx, vec![(k.into(), to_val(&v))])), "{what}");
+        }
+        // A new context that happens to be equal builds again too, rather than compare all of it.
+        assert!(!b.holds((2, 1), &list(), true, "p", &with(&ctx, vec![])));
+        assert!(!b.holds((1, 2), &list(), true, "p", &ctx), "settings");
+        assert!(!b.holds((1, 1), &list(), false, "p", &ctx), "region_rows");
+        assert!(!b.holds((1, 1), &list(), true, "q", &ctx), "path");
+        assert!(!b.holds((1, 1), &json!([{"type": "text"}]), true, "p", &ctx), "the node");
+    }
+
+    #[test]
+    fn a_list_off_the_screen_is_let_go() {
+        let placed: std::collections::HashSet<String> = ["sidebar".to_string()].into();
+        let in_region = |owner: &str| ListBuilt { owner: owner.into(), ..built(&context(vec![])) };
+        assert!(in_region("sidebar").on_screen(&placed, 90), "its region may be drawn from its cache for many frames");
+        assert!(!in_region("closed").on_screen(&placed, 2));
+        // The window draws its own lists in every frame.
+        assert!(built(&context(vec![])).on_screen(&placed, 2) && !built(&context(vec![])).on_screen(&placed, 3));
+    }
+
+    #[test]
+    fn shared_parts_compare_by_reference() {
+        let a = to_val(&json!({"x": [1, 2], "y": "s"}));
+        assert!(same_ref(&a, &a.clone()));
+        let again = to_val(&json!({"x": [1, 2], "y": "s"}));
+        assert!(!same_ref(&a, &again) && same(&a, &again));
+        assert!(!same(&a, &to_val(&json!({"x": [1, 2], "z": "s"}))));
+        assert!(!same(&a, &to_val(&json!({"x": [2, 1], "y": "s"}))));
+        assert!(!same_ref(&to_val(&json!([])), &Val::Null));
+    }
+
+    /** `cargo test -p agent-box-app virtual_list_tests -- --ignored --nocapture`: what a scroll frame paid, and pays. */
+    #[test]
+    #[ignore]
+    fn times_500_rows() {
+        let row = |i: usize| json!({"id": format!("i{i}"), "title": format!("Item {i}"), "tags": ["a", "b"], "due": i});
+        let ctx = context((0..500).map(row).collect());
+        let node = json!([{"for": ".data.items", "as": "it", "key": ".it.id", "type": "row", "on": {"click": {"do": "state.set", "key": "x", "value": "{{ .it.id }}"}},
+            "children": (0..12).map(|n| json!({"type": "text", "props": {"text": format!("{{{{ .it.title }}}} {n}")}, "style": {"color": "@text", "padding": [2, 4]}})).collect::<Vec<_>>()}]);
+        let exprs = Exprs::default();
+        let b = ListBuilt { generation: (1, 1), children: node.clone(), region_rows: true, path: "p".into(), ctx: ctx.clone(), owner: String::new(), frame: 1 };
+        let time = |what: &str, f: &dyn Fn() -> usize| {
+            f();
+            let mut ms: Vec<f64> = (0..200).map(|_| {
+                let t = std::time::Instant::now();
+                std::hint::black_box(f());
+                t.elapsed().as_secs_f64() * 1000.
+            }).collect();
+            ms.sort_by(f64::total_cmp);
+            println!("{what}: median {:.4} ms, p95 {:.4} ms", ms[100], ms[190]);
+        };
+        time("build 500 rows and keys", &|| {
+            let rows = list_rows(&exprs, &node, true, "p", &ctx);
+            rows.iter().map(|r| r.2.clone()).collect::<Vec<_>>().len()
+        });
+        time("reuse, same context", &|| b.holds((1, 1), &node, true, "p", &ctx) as usize);
+        let next = with(&ctx, vec![]);
+        time("reuse, window drawn again", &|| b.holds((1, 1), &node, true, "p", &next) as usize);
+    }
 }

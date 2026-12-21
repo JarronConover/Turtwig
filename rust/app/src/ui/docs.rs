@@ -10,18 +10,24 @@ use serde_json::{json, Value};
 const GUIDE: &str = r##"# Turtwig settings reference
 
 Turtwig is a container plus data: **everything you see and every button's behavior is defined in
-settings**. The built-in look (super.engineering's) is itself just the default settings, printed in
+settings**, in three parts that go over each other: core's defaults (a bare window, the designer, the
+palette, the store), then this box's **layers** (what turns it into something: `abox-classic` is chats,
+worktrees and the sidebar), then your settings file. Core's defaults and this box's layers are printed in
 full at the end of this file. Change anything by overriding it in your settings file.
 
 - Your file: `~/.agent-box/state/settings/settings.jsonc` (JSON with comments). Edit it in the app
   (⌘, or the gear) or with any editor; the app reloads on save.
-- It is merged over the defaults: objects merge key by key, `null` removes a default key, other arrays
-  replace the default, except `keys` (merged by `key`) and `commands` (merged by `label`).
+- It is merged over the defaults (core's with the layers on them): objects merge key by key, `null` removes
+  a default key, other arrays replace the default, except `keys` (merged by `key`) and `commands` (merged
+  by `label`), whose new entries go at the end, or in front of the entry that a lone `{"before": "cmd-q"}`
+  before them names (by `id`, `key` or `label`).
+- `layers` in your file names the box's layers in order; see Layers. Your settings never need to change
+  when a layer does.
 - Problems (bad JSON, failing expressions, unknown actions) show at the top of the settings panel and
   are written to `problems.txt` next to the settings file (it says `No problems.` when all is well).
   Agents: read it after each save.
-- The designer (the palette button at the top left, ⌘⇧D) is a chat with an agent that edits this file
-  while you watch. Each request first snapshots the file into `history/`; `settings.undo` restores.
+- The designer (the palette button at the top, ⌘⇧D) is a chat with an agent that edits this file
+  while you watch. It is the agent you connect: the first time, the panel lists the ones on this machine. Each request first snapshots the file into `history/`; `settings.undo` restores.
 - Scripts and agents can drive the app: write an action (or a list of actions) to `run.json` next to
   the settings file, or to `run.d/<id>.json` (any number at once, run oldest first); the app runs each
   once and deletes the file. A request in `run.d` (or `{"id": "...", "action": ..., "read": jq}` in
@@ -34,7 +40,7 @@ full at the end of this file. Change anything by overriding it in your settings 
   the `app.snapshot` action writes `snapshot.png`. From a shell, `abx` wraps all of this
   (`abx state`, `abx layout`, `abx do`, `abx shot`, `abx log`, `abx problems`).
 - Beyond the context, `inspect.json` has `views` (each transcript's recent items, open steps,
-  background work and attachments; the diff's files; every terminal's screen lines), `internal`
+  background work and attachments; the diff's files; what extensions show, like every terminal's screen lines), `internal`
   (back/forward visits, recent sends, opened and closed chats, subagent tabs, hook events),
   `dialog` (an open text dialog's fields and values: answer it with `dialog.submit`), `palette`
   (its entries: run one with `palette.run`), `clickable` (for `ui.click`, double-clicks and presses
@@ -43,43 +49,68 @@ full at the end of this file. Change anything by overriding it in your settings 
   (`ui.focus`, `ui.hover`, `ui.key`), tooltips, menus with their items, and drop targets (`ui.drop`).
   `layout` lists every node with an `id`, moving or not. `.app.notifications`,
   `.app.dialog`, `.app.focus_area` and `.app.palette_open` are in the context itself.
-- The built-in defaults are read live from `default-settings.jsonc` in the source checkout when it
-  exists, so editing them hot-reloads too; only changes to the app's Rust code need a restart.
+- Core's defaults and the layers are read live from the source checkout when it exists
+  (`rust/app/core-settings.jsonc`, `packages/<layer>/`), so editing them hot-reloads too; only changes to the app's Rust code need a restart.
 - UI state (selection, toggles, sizes) persists in `ui-state.json` next to the settings file.
 - A fresh install starts from the built-in baseline: the `user-settings/` folder of the build (settings.jsonc,
   scripts/, ui-state.json) is seeded into this folder when a file is missing, never over one that exists.
   `git pull` and a rebuild carry a newer baseline, but your files stay; "Reset to Turtwig baseline" (palette,
   `settings.reset_baseline`) moves them to `settings.bak-<stamp>/` and seeds the new one.
 
+## Layers
+
+A layer is a package: a folder `packages/<name>` in Turtwig's checkout with a `package.json`
+`{"name", "title", "about", "settings": "settings.jsonc", "scripts": [...], "extensions": [...]}` and a
+settings file written like yours. `"layers": ["abox-classic"]` in your settings file puts them on this box,
+in that order; a box with none is core alone. What a layer may do:
+
+- Its settings go over core's and the layers before it by the rules above. A `null` for a key nothing below
+  it has is that key's default.
+- Its `patch` runs once every layer is on and before your settings, so your own `patch` still has the last word.
+- Its `scripts` run while it is on: a path in its folder, or `{"file", "if"}` with a jq condition on
+  `.settings`. A script of yours with the same name runs in its place.
+- Its `extensions` are the compiled-in ones it needs.
+
+A layer that isn't there, doesn't parse, or needs an extension this app lacks shows as a settings problem,
+and the box runs without what is missing. `box.json` beside your settings file remembers the box's first
+start: one that was in use before layers got `"layers": ["abox-classic", "store-tools"]`, so it stayed as it was
+(`store-tools` publishes templates and sends changes to core), and settings without the key mean the same there.
+`"layers": []` is core alone on any box.
+
 ## Top-level keys
+
+Those of core and of `abox-classic` together: a section a box has no layer for does nothing there.
 
 | key | what it is |
 | --- | --- |
+| `layers` | This box's layers, by name, in order. Only your settings file can say (a layer or a store listing can't). See Layers. |
 | `patch` | Edits to default nodes by `id` (move, set, insert, replace, remove). **Prefer this to copying a component**: a copy freezes it, so later improvements to the defaults stop reaching you. See Patch. |
-| `views` | Root nodes by name. `views.main` is the window. |
+| `views` | Root nodes by name. `views.main` is the window; `views.over` is drawn over it, whatever `main` is (give it an `if`). |
 | `components` | Reusable nodes; use one as `{"type": "Name", "props": {...}}` and read props inside as `.props.x`. |
-| `theme` | Named values referenced as `@name` in styles (colors, fonts) and readable as `.theme.name`. `animations: false` turns animation off. |
+| `theme` | Named values referenced as `@name` in styles (colors, fonts) and readable as `.theme.name`. `animations: false` turns animation off. `light`: token overrides used while the window's appearance is light (`window.appearance` light, or system with macOS light), merged over the rest key by key (`null` removes a token); `.theme` and every `@name` then read the light values, and they switch back live. |
 | `state` | UI state and starting values. Read as `.state.key`; change with `state.set` / `state.toggle` / `state.cycle`. |
 | `events` | Actions to run when things happen. Each is `{"if": jq, "do": action}` or a list of them (a list in your file adds to the default's handlers; give one an `id` to replace the handler with that id). See Events. |
 | `events_options` | `transitions`: which chat state changes are which events, `[{from: state \| [states] \| "*", to, event}]` (default: anything to waiting is `chat.waiting`, working to idle `chat.finished`, working/waiting/idle to stopped `chat.stopped`). |
 | `dock` | `badge`: a template for the Dock icon's badge (empty or 0 hides it; re-evaluated whenever the context changes); `menu`: items for the Dock icon's right-click menu, like `menu_bar` items. |
 | `hosts` | Where things run, by host (`box`, `mac`, or any name): `label`, `icon`, `color`, and `connection` `{ssh_host, daemon, ssh_options?, retry_seconds?, watch_ms?, enabled?}` (no ssh_host: run the daemon here). Without its own `connection`, `app.default_host` uses `connection` and `app.local_host` uses `local`. Read as `.hosts`; every chat has `.host` and every worktree `.host`. |
-| `app` | `local_host` ("mac": the machine the app runs on), `default_host` ("box": where things go when nothing says), `source_dir` (Turtwig's checkout, ~/dev/turtwig), `bin_dir` (its scripts; default `bin` there), `path` (PATH for everything the app runs), `auto_update`, `update_check_secs`, `update_off_check_secs`, `min_update_check_secs`, `update_command` / `restart_command` (null: the built-in ones). |
-| `window` | `title`, `width`, `height`, `traffic_lights`, `appearance` (dark, light, system: follows macOS live), `native_titlebar`, `remember_frame` (reopen where it was), `activate_on_start`, `on_close` (close: the window closes and the app keeps running; hide; quit; keep: the window stays). Title and appearance re-apply on save. |
+| `app` | `local_host` ("mac": the machine the app runs on), `default_host` ("box": where things go when nothing says), `source_dir` (Turtwig's checkout, ~/dev/turtwig), `bin_dir` (its scripts; default `bin` there), `path` (PATH for everything the app runs), `auto_update`, `update_restart` ("idle": restart into a new build once no message box holds unsent text and typing paused `update_idle_secs` (120); "manual": wait for `app.restart`; "now"), `update_idle_secs`, `update_check_secs`, `update_off_check_secs`, `min_update_check_secs`, `update_command` / `restart_command` (null: the built-in ones). |
+| `window` | `title`, `width`, `height`, `traffic_lights`, `appearance` (dark, light, system: follows macOS live; light uses `theme.light`), `native_titlebar`, `remember_frame` (reopen where it was), `activate_on_start`, `on_close` (close: the window closes and the app keeps running; hide; quit; keep: the window stays). Title and appearance re-apply on save. |
 | `menu_bar` | `app_menu`: the Turtwig menu's items (default Settings, Command Palette, `{"splice": "app"}` for `app`'s items, Quit); `app`: items added to it; `menus`: menus of their own `{name, items}`. Items: `{label, do, if, checked, disabled, shortcut, items (a submenu), id}` or `{separator: true}`; label/if/checked are jq against the context and the menus rebuild when they change. |
 | `uploads` | `dir` (where pasted and dropped files are copied, ~/.agent-box/uploads) and `remote_dir` (the same on the other machine). |
+| `quest_journal` | `enabled` puts your work in the sidebar as a quest log in place of projects and worktrees (also in the command palette, "Sidebar: …"). `font`, `label_font`, `min_width`, `sidebar_color`, and `theme` (laid over the app's colors) apply only while it's on. The text comes from `.factory.features[].quest` and `quest_card`; `scripts/quest_log.rs` publishes it as `.data.questlog`. `branch_prefix` ("me/") starts the branches of new quests, and quest names leave it out. A loose worktree goes in the quest its links point at: its chats, a copy of a quest's branch, or commits it shares with one. When they point at several, `known` settles it by a word of its branch: `[{quest, repo, words, about}]`, where `quest` is a feature's id or a section's name and `about` is what the quest's log says it is. |
 | `sounds` | A sound per event: `chat.finished`, `chat.question` (a finished turn ending in a question), `chat.waiting`, `chat.stopped`, `designer.finished`. Values are macOS sound names or audio file paths; null silences one. Also `volume` (0-1), `when` (`always` or `unfocused`), `enabled`. The `sound` action plays one anywhere. |
 | `logo` | The logo shown by `logo` nodes, the Dock while the app runs, and the app bundle's icon. See Logo. |
 | `keys` | `[{"key": "cmd-k", "do": <action>, "if": <jq>}]`. Key names: `cmd`, `ctrl`, `alt`, `shift` + `-` + key (`cmd-shift-p`, `ctrl-\``, `cmd-\\`). |
 | `commands` | Command palette entries: `[{"label", "do", "if"}]`. Worktrees are added automatically. |
 | `motion` | How things move: `move` (glide to new positions), `enter` (how new nodes come in), `style` (colors and sizes ease), `enabled`. See Motion. |
 | `chat` | Look of the built-in transcript, composer, and waiting card: style objects per part. `permission_options`: an SDK chat's permission card (allow, always allow, deny). `table_scroll`: a wide markdown table scrolls sideways like a code block (`shift`, `speed`, `scrollbar`; false: as `markdown.table` says). |
-| `terminal` | Terminal font, size, padding, colors. |
 | `connection` | The default host's connection: `ssh_host`, `daemon` path, `retry_seconds`, `ssh_options`, `watch_ms`, `env_push_seconds`, `env_push_command` (null: `bin_dir`'s env-push). `local` is this Mac's daemon (`enabled`, `daemon`). |
-| `input` | `press_dedupe_ms` (50): how long one press counts as the same press for every node under it. |
+| `input` | `press_dedupe_ms` (50): how long one press counts as the same press for every node under it. `mods_hold_ms` (200): how long the same modifier keys stay down, with no other key pressed, before `.app.mods.held` turns on (⌘ held for jump hints, ⌃ held for a switcher). |
 | `scripts_options` | `context_cache_ms`, `min_timer_ms`, `keep_data` (true: `.data` survives a script reload). |
 | `setup` | The setup guide a fresh install opens with (components `Setup`, state `setup_step`): `command` (null: `bin/setup` in `app.source_dir`), `welcome`, `tools` (the CLIs it checks for), `tour` (its stops: `{id, title, text}`). "Set up Turtwig…" in the palette reopens it. |
-| `settings_agent` | `command`: the `settings.agent` run (`{dir}`, `{claude}`, `$REQUEST`; null: the built-in one). |
+| `agent` | The agent you connected, `{kind: claude \| codex \| command, name, command: [program, ..args]}`. Absent or null: none, and there is no default. The designer, `settings.agent` and the store use it. The designer's panel, the palette and `bin/agent connect` write it; only your settings file counts (a layer or a store listing can't set it). |
+| `designer` | `command`: an agent of its own, shaped like `agent` (null: the connected one). `prompt` (null: the built-in one), `add_dirs` (folders it may read besides this one). For Claude Code: `tools`, `permission_mode`, `sessions_dir`, `extra_args`, `hooks`. Codex runs in its own sandbox instead: it changes this folder only, reads this and `add_dirs`, and has no internet. A `command` gets its instructions and your messages as Claude Code's stream-json on stdin and answers the same way on stdout; nothing limits it. `claude` (a path) is from before agents were connected and still counts while nothing else is set. |
+| `settings_agent` | `command`: the `settings.agent` run (`{dir}`, `{agent}` the connected agent's command, `$REQUEST`; null: the built-in one, for any agent). An older one with `{claude}` runs only while Claude Code is connected. |
 
 ## Logo
 
@@ -200,6 +231,11 @@ A node is an object (or a string, shorthand for a text node, or an array of node
 ```
 
 Any string anywhere in `props`, `style`, `on`, `menu`, or `tooltip` may contain `{{ jq }}` templates.
+In an `on` action (click, double_click, mouse_down, mouse_up, right_click), `.event.mods` is
+`{cmd, shift, alt, ctrl}`: the modifiers the press came with, read when it happens, e.g.
+`{"do": "if", "cond": "{{ .event.mods.cmd }}", "then": "composer.send", "else": "composer.queue"}` or
+`{"do": "my.select", "id": "{{ .t.id }}", "mods": "{{ .event.mods }}"}` (null without a press: keys,
+agents' `ui.click` unless it passes `mods`).
 A string that is exactly one template yields the raw value (a number, bool, object), so
 `"width": "{{ .state.sidebar_width }}"` is a number.
 
@@ -243,16 +279,18 @@ Examples:
 | `.sections[]` | `{id, name, collapsed, items: [worktree]}` |
 | `.worktrees[]` | every worktree: `{id, path, branch, title, emoji, label, project, repo, hue, letter, is_primary, uncommitted, unpushed, behind, mr: {number, url, state, checks} \| null, age, age_text, status, section: {id, name} \| null, selected, chats: [chat]}`. `status` is one of working, waiting, merged, failing, pending, dirty, behind, idle. |
 | `.inbox` | `{unread, items: [item]}`: every machine's unread inbox items, newest first. An item: `{uid, id, host, key, title, text, chat, source, at, updated_at, rev, age_text}`; `chat` is the chat it is about (or null), `uid` is what `inbox.read` takes. Posted with `inbox.post`, `bin/inbox post`, or by a chat that starts waiting on you (daemon option `inbox_post_waiting`). |
-| `.chats[]` | every chat: `{id, name, kind, agent, host, status, dir, branch, rc_url, alive, state, waiting_on, last_activity, age_text, active, tmux}`. `state` is idle, working, waiting, or stopped; `host` is box or mac; `agent` is the CLI it runs (a key of `.agents`); `activity` is a short line on what a working agent is doing now ("Reading settings.jsonc", "Thinking", "Writing"), empty otherwise (filled for chats whose transcript is open); `status_line` is the agent's own working line read from its pane, `{verb, since, tokens, changed_at, notes}` or null (`changed_at`: when the token count last moved); `orchestrator` is whether it leads its section (`chat.orchestrator`); `model_used` is the model its newest reply came from (else the `model` it was started with, else null: the agent's default). |
+| `.factory` | `{features, legs, needs, pending_reload, pending_reload_note, last_sync_at, refresh_requested_at, rev}`: deterministic factory status pushed live from `agent-boxd` (box owner). Features carry derived aggregate status (`Needs decision (N)`, `Not started`, `In flight`, `Ready to ship`, `Shipped`), counts, `leg_nodes`, and the quest journal's text (`quest`, `quest_card`); legs carry `phase`, `phase_since`, `step`, `round`, `scenarios_done/total`, `mr_number`, `mr_url`, `ci`, `worker`, `detail`, `history`, and per-leg `claim_*`. |
+| `.chats[]` | every chat: `{id, name, kind, agent, host, status, dir, branch, rc_url, alive, state, waiting_on, last_activity, age_text, active, tmux, skip_permissions, transport, mode, effort}`. `state` is idle, working, waiting, or stopped; `host` is box or mac; `agent` is the CLI it runs (a key of `.agents`); `activity` is a short line on what a working agent is doing now ("Reading settings.jsonc", "Thinking", "Writing"), empty otherwise (filled for chats whose transcript is open); `status_line` is the agent's own working line read from its pane, `{verb, since, tokens, changed_at, notes}` or null (`changed_at`: when the token count last moved); `orchestrator` is whether it leads its section (`chat.orchestrator`); `model_used` is the model its newest reply came from (else the `model` it was started with, else null: the agent's default); `skip_permissions` is whether the chat skips tool permission prompts. |
 | `.agents` | settings `daemon.agents`: each agent CLI a chat can run (`{name, icon, color, ...}` by key, e.g. `.agents[.c.agent].icon`). `transport` "sdk" (Claude's default) runs chats in Claude Code's stream-json mode under the daemon: `chat.mode {mode}`, `chat.model {model}`, `chat.effort {level}` and `chat.interrupt` are control requests, the waiting card answers from the request itself, and `.c.mode` / `.c.transport` say which mode the chat is in. |
 | `.designer` | `{working, activity, has_messages}` for the designer chat |
+| `.connected_agent` | `{known, designer, store, found, busy, error}`: the agent the designer and the store are connected to (`{kind, name, command, slot_override}`, or null: none; `known` is false until the app has looked), the ones on this machine (`found`, null until `agent.find` ran: `[{kind, name, command, version, signed_in, limits}]`), what is running (find, connect, disconnect) and what went wrong |
 | `.selected.worktree` | the selected worktree (or null) |
 | `.selected.chat` | its active chat (or null) |
 | `.selected.chats` | all chats in the selected worktree |
 | `.selected.diff` | the selected worktree's changes for `state.diff_base`: `{loaded, loading, error, base, base_label, files, added, removed, truncated}` |
 | `.state` | UI state (see `state` in the defaults) |
-| `.theme` | theme values |
-| `.app` | `{connected, status, ssh_host, settings_error, errors, dragging (files over the window), focused (the window is in front), window {width, height}, layout {id: {x, y, w, h}}, hooks (recent hook events), host_errors {host: [the connection's last stderr lines]}, hosts_up, local_host, default_host, notifications [{at, kind: toast \| system \| sound, text, title}], nav {back, forward, at, visits}, script_actions, palette (while views.palette draws it), settings_sheet (while views.settings does), dialog {title, fields, values}}` |
+| `.theme` | theme values, resolved for the appearance (`theme.light` merged in while it is light) |
+| `.app` | `{connected, status, ssh_host, settings_error, errors, dragging (files over the window), focused (the window is in front), appearance ("light" or "dark": the effective `window.appearance`, so system follows macOS), window {width, height}, layout {id: {x, y, w, h}}, hooks (recent hook events), host_errors {host: [the connection's last stderr lines]}, hosts_up, local_host, default_host, notifications [{id, at, kind: toast \| system \| sound, text, title, variant, actions, dismissed}], mods {cmd, shift, alt, ctrl, held} (the modifier keys down now; held: the same ones for `input.mods_hold_ms` with no other key), nav {back, forward, at, visits}, script_actions, palette (while views.palette draws it), settings_sheet (while views.settings does), dialog {title, fields, values}}` |
 | `.selected.transcript` | the active chat's newest items (`inspect.transcript_items`): `{kind: user \| assistant \| thinking \| notice \| image \| tool, text, tool, summary, is_error, done}` |
 | `.composers` | what's typed in each chat's message box, by chat id |
 | `.settings` | the merged settings, without views, components, theme, and patch |
@@ -268,7 +306,8 @@ Examples:
 | --- | --- | --- |
 | `app.start` | the window opened | |
 | `app.focus` / `app.blur` | the window came to the front / went behind | |
-| `app.updated` | auto-update pulled a new build | `.what`, `.restarting` |
+| `window.resized` | the window has another size | `.width`, `.height` |
+| `app.updated` | auto-update pulled a new build | `.what`, `.restarting` (an app build: it restarts once nothing would be lost; `.app.update_ready` says one waits) |
 | `app.snapshot_done` | `app.snapshot` finished | `.path`, `.ok` |
 | `settings.reloaded` | settings saved and applied | |
 | `model` | a host sent its new state | `.host` |
@@ -285,9 +324,20 @@ Examples:
 | `select` | the selected worktree or chat changed | `.worktree` (path), `.chat` (id) |
 | `notification.click` | a banner without its own `do` was clicked | `.chat`, `.id` |
 | `type_to_focus` | typing with nothing focused | `.text` |
+| `mods` | the modifier keys changed, or turned held (`input.mods_hold_ms`), or a key ended a hold | `.mods {cmd, shift, alt, ctrl, held}` (as `.app.mods`) |
 | `usage.level` | the usage gauge's level changed (ok, warning, danger) | `.level`, `.from` |
 | `designer.finished` | the designer replied | |
+| `url` | the system opened an `abox://` link in Turtwig (or `app.open_url` ran); `abox://store/connect?...` is the store's (built-in `store_orders.rs` connects) | `.url {url, host, path, query}` |
 | any `emit` / `ab.emit` name | raised by settings or a script | `.payload` |
+
+## ADE Store
+
+The **ADE Store** (`https://abox.redo.builders`) shares templates, themes, scripts, and tools across Turtwig installations.
+
+- **Browse natively inside Turtwig:** run action `store.open` (toolbar Store button or command palette **"Open the store"**), or `store.browse` to open the store in a browser. Built-in `scripts/store_screen.rs` fetches server-driven screens via `bin/store-checkout screen` and renders them in `views.over` (`StoreView`).
+- **Connect a box:** click Connect on the store website (`abox://store/connect?...` deep link) or run **"Connect to store"** in the palette. Connecting writes `store.json` (mode `600`, holding the store URL and tokens) in the settings folder and starts the live link (`bin/store-checkout listen`). `settings.store.url` defaults to `https://abox.redo.builders`, while `store.json`'s `url` always takes precedence (including local preview URLs).
+- **Install & Undo:** checking out a listing runs `bin/store-checkout`, verifies it on a hidden copy, adopts it live, and supports one-click Undo from the store or command palette (**"Undo store checkout"**).
+- **Publish changes:** share a branch or worktree's changes with teammates via `bin/store-checkout publish` (packages the diff vs core, checks it on core, and submits a draft listing to the store).
 "##;
 
 const RECIPES: &str = r##"
@@ -332,16 +382,20 @@ main column in the row's `children`.
 
 **A key that sends a message to the current chat:** `{"keys": [{"key": "cmd-shift-c", "do": {"do": "chat.send", "text": "Commit and push."}}]}`
 
-**Ask for text, then use it:** `{"do": "prompt", "title": "Branch name", "then": {"do": "chat.new", "kind": "feature", "branch": "{{ .input }}", "repo": "redo"}}`
+**Ask for text, then use it:** `{"do": "prompt", "title": "Branch name", "then": {"do": "chat.new", "kind": "feature", "branch": "{{ .input }}"}}`
 
 **Change colors:** override `theme` keys (`{"theme": {"accent": "#ff7a59"}}`); every default node uses `@` tokens.
+
+**A light look:** put the light values under `theme.light` and set `window.appearance` to `light` or `system`: `{"window": {"appearance": "system"}, "theme": {"window": "#000000", "text": "#f5f5f5", "light": {"window": "#fcfcfc", "text": "#18181b"}}}`.
 "##;
 
 pub fn write_reference() {
     let dir = settings::dir();
     let _ = std::fs::create_dir_all(&dir);
-    let defaults = settings::defaults_value();
-    let mut md = String::from(GUIDE);
+    let (layers, _) = settings::box_layers();
+    let (defaults, _) = crate::layers::defaults(settings::core_value(), &layers);
+    let sections: String = crate::ext::exts().iter().flat_map(|e| e.settings()).map(|(k, d)| format!("| `{k}` | {d} |\n")).collect();
+    let mut md = GUIDE.replace("| `connection` |", &format!("{sections}| `connection` |"));
     md.push_str("\n## Node types\n\n| type | what it is |\n| --- | --- |\n");
     for (t, d) in all_node_types() {
         md.push_str(&format!("| `{t}` | {d} |\n"));
@@ -355,7 +409,12 @@ pub fn write_reference() {
         md.push_str(&format!("| `{a}` | {d} |\n"));
     }
     md.push_str("\n## Script calls\n\n`ab.call(name, args, cb)` from a script.\n\n| call | does |\n| --- | --- |\n");
-    for (c, d) in crate::script::CALLS {
+    for (c, d) in crate::script::CALLS.iter().chain(crate::ext::exts().iter().flat_map(|e| e.calls())) {
+        md.push_str(&format!("| `{c}` | {d} |\n"));
+    }
+    md.push_str("\n## Script performance\n\nA script that calls `ab::lean()` in `init` gets `Value::Null` for every handler's ctx and reads parts with `ab::ctx(\"state.x\")`; `ab::action_lite` / `ab::on_lite` do the same per handler. Deliveries then never copy the whole context (megabytes in a busy box) into wasm. `ab::on` events reach only scripts that listen. `ab::light_state(\"myapp_\")` declares state keys only templates read, so writing one (typing into a field bound to it) lays it over the context instead of rebuilding it. `script.suspend` frees a hidden app's memory; its next action, or `script.resume`, starts it again.\n");
+    md.push_str("\n## Capabilities\n\nWhat this core and the extensions compiled into it can do, in the store's `requires.coreCapabilities` vocabulary (inspect.json `capabilities`). A listing requires these names, never another listing.\n\n| capability | means |\n| --- | --- |\n");
+    for (c, d) in crate::ui::inspect::capabilities() {
         md.push_str(&format!("| `{c}` | {d} |\n"));
     }
     md.push_str("\n## Theme tokens in the defaults\n\n");
@@ -372,26 +431,44 @@ pub fn write_reference() {
         }
     }
     md.push_str(RECIPES);
-    md.push_str("\n## The complete default settings\n\n```jsonc\n");
+    md.push_str("\n## This box's layers\n\n");
+    for l in &layers {
+        md.push_str(&format!("- `{}`: {}\n", l.name, l.about));
+    }
+    if layers.is_empty() {
+        md.push_str("None: this box is core alone.\n");
+    }
+    md.push_str("\n## Core's complete default settings\n\n```jsonc\n");
     md.push_str(&settings::defaults_text());
     md.push_str("\n```\n");
+    for l in &layers {
+        md.push_str(&format!("\n## The complete settings of the layer `{}`\n\n```jsonc\n{}\n```\n", l.name, l.text.trim_end()));
+    }
     let _ = std::fs::write(dir.join("SETTINGS.md"), md);
     let _ = std::fs::write(dir.join("settings.schema.json"), serde_json::to_string_pretty(&schema()).unwrap_or_default());
     let p = settings::path();
     if !p.exists() {
-        let _ = std::fs::write(
-            &p,
-            "// Turtwig settings: everything here overrides the built-in defaults.\n// Reference: SETTINGS.md in this folder (for you and for agents).\n{\n  \"$schema\": \"./settings.schema.json\"\n}\n",
-        );
+        let start = "// Turtwig settings: everything here overrides the built-in defaults.\n// Reference: SETTINGS.md in this folder (for you and for agents).\n{\n  \"$schema\": \"./settings.schema.json\"\n}\n";
+        let _ = crate::workspace::OwnWrite::during(|| std::fs::write(&p, start));
     }
 }
 
 fn all_node_types() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
-    NODE_TYPES.iter().chain(crate::ui::widgets::NODE_TYPES)
+    NODE_TYPES.iter().chain(crate::ui::widgets::NODE_TYPES).chain(crate::ext::exts().iter().flat_map(|e| e.nodes()))
 }
 
 fn all_actions() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
-    ACTIONS.iter().chain(crate::ui::trace_view::ACTIONS).chain(crate::ui::quote_view::ACTIONS).chain(crate::ui::diff_view::ACTIONS).chain(crate::terminal::ACTIONS).chain(crate::ui::drive::ACTIONS)
+    core_actions().chain(crate::ext::exts().iter().flat_map(|e| e.actions()))
+}
+
+/** Every node type, action and script call core itself has. */
+#[cfg(test)]
+pub(crate) fn core_names() -> Vec<&'static str> {
+    NODE_TYPES.iter().chain(crate::ui::widgets::NODE_TYPES).chain(core_actions()).chain(crate::script::CALLS).flat_map(|(n, _)| n.split(" / ")).collect()
+}
+
+fn core_actions() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
+    ACTIONS.iter().chain(crate::ui::trace_view::ACTIONS).chain(crate::ui::quote_view::ACTIONS).chain(crate::ui::diff_view::ACTIONS).chain(crate::ui::drive::ACTIONS)
 }
 
 fn schema() -> Value {
@@ -401,7 +478,7 @@ fn schema() -> Value {
         .iter()
         .flat_map(|(k, d)| k.split(" / ").map(move |k| (k.to_string(), json!({"description": d}))))
         .collect();
-    json!({
+    let mut schema = json!({
         "$schema": "http://json-schema.org/draft-07/schema#",
         "title": "Turtwig settings",
         "description": "See SETTINGS.md in this folder.",
@@ -430,13 +507,18 @@ fn schema() -> Value {
             ]}
         },
         "properties": {
+            "layers": {"type": "array", "items": {"type": "string"}, "description": "This box's layers, in order (packages/<name>)"},
             "views": {"type": "object", "additionalProperties": {"$ref": "#/definitions/node"}},
             "components": {"type": "object", "additionalProperties": {"$ref": "#/definitions/node"}},
             "theme": {"type": "object"},
             "state": {"type": "object"},
             "keys": {"type": "array", "items": {"type": "object", "properties": {"key": {"type": "string"}, "do": {"$ref": "#/definitions/action"}, "if": {"type": "string"}}}},
             "commands": {"type": "array", "items": {"type": "object", "properties": {"label": {"type": "string"}, "do": {"$ref": "#/definitions/action"}, "if": {"type": "string"}}}},
-            "chat": {"type": "object"}, "terminal": {"type": "object"}, "connection": {"type": "object"}
+            "chat": {"type": "object"}, "connection": {"type": "object"}
         }
-    })
+    });
+    for (section, about) in crate::ext::exts().iter().flat_map(|e| e.settings()) {
+        schema["properties"][section] = json!({"type": "object", "description": about});
+    }
+    schema
 }

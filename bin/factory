@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""factory: read and update the deterministic a.box factory status store from any host.
+
+Routes writes to the authoritative factory host (`daemon.factory_host`, else `daemon.inbox_host`,
+default `"box"`), falling back to this host if the owner is unreachable.
+
+Commands:
+  factory snapshot
+  factory upsert-feature ID NAME [--slug S] [--section SID] [--orch-chat CID] [--orch-state S] [--log LINE]
+  factory upsert-leg ID FEATURE_ID TITLE --phase P [--worktree PATH] [--branch B] [--repo R]
+                     [--round N] [--mr N] [--mr-url U] [--ci TEXT] [--worker W] [--detail D]
+                     [--scenarios DONE/TOTAL] [--note N]
+  factory delete-leg ID
+  factory delete-feature ID
+  factory need-post ID LEG_ID FEATURE_ID TITLE [--problem P] [--options JSON] [--recommend K]
+  factory need-resolve ID RESOLUTION [--next-phase P] [--note N]
+  factory need-raised ID CHAT_ID
+  factory claim LEG_ID OWNER KIND [--ttl SECS]
+  factory release LEG_ID [--owner OWNER]
+  factory set-reload --pending | --clear [--note TEXT]
+  factory refresh [--clear-reload]
+  factory synced
+"""
+import argparse
+import json
+import os
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import abxcfg  # noqa: E402
+
+
+def boxd(hid):
+    if hid == abxcfg.host_id() and os.environ.get("AGENT_BOXD"):
+        return os.environ["AGENT_BOXD"]
+    return f"{abxcfg.remote_path(abxcfg.agent_box_dir(hid))}/rust/target/release/agent-boxd"
+
+
+def run_on(hid, args, stdin=None):
+    if hid == abxcfg.host_id():
+        argv = [boxd(hid), "factory", *args]
+    else:
+        target = abxcfg.ssh_of(hid)
+        if not target:
+            return False, "", 1
+        argv = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", target,
+                f"{boxd(hid)} factory {shlex.join(args)}"]
+    try:
+        r = subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return False, "", 1
+    return r.returncode == 0, r.stdout.strip(), r.returncode
+
+
+def hosts():
+    here = abxcfg.host_id()
+    if os.environ.get("AGENT_BOX_FACTORY_LOCAL") == "1":
+        return [here]
+    owner = abxcfg.option("factory_host", None) or abxcfg.option("inbox_host", "box")
+    return [owner] if owner == here else [owner, here]
+
+
+def dispatch(args, payload=None):
+    stdin = json.dumps(payload) if payload is not None else None
+    last_rc = 1
+    for hid in hosts():
+        ok, out, rc = run_on(hid, args, stdin=stdin)
+        if ok or rc == 3:  # rc == 3 is an authoritative claim conflict
+            if out:
+                print(out)
+            return rc
+        last_rc = rc
+    sys.stderr.write("factory: couldn't reach " + " or ".join(hosts()) + "\n")
+    return last_rc or 1
+
+
+
+def _need_options(raw):
+    """boxd wants [{key,label}]; accept plain strings too (keys a, b, c...)."""
+    opts = json.loads(raw) if raw else []
+    out = []
+    for i, o in enumerate(opts):
+        if isinstance(o, str):
+            out.append({"key": chr(ord("a") + i), "label": o})
+        else:
+            out.append(o)
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="factory")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("snapshot")
+
+    uf = sub.add_parser("upsert-feature")
+    uf.add_argument("id")
+    uf.add_argument("name")
+    uf.add_argument("--slug")
+    uf.add_argument("--section")
+    uf.add_argument("--orch-chat")
+    uf.add_argument("--orch-state")
+    uf.add_argument("--log")
+    uf.add_argument("--meta", help="JSON object of rich feature metadata (e.g. linear_url)")
+
+    ul = sub.add_parser("upsert-leg")
+    ul.add_argument("id")
+    ul.add_argument("feature_id")
+    ul.add_argument("title")
+    ul.add_argument("--phase", required=True)
+    ul.add_argument("--worktree")
+    ul.add_argument("--branch")
+    ul.add_argument("--repo")
+    ul.add_argument("--round", type=int)
+    ul.add_argument("--mr", type=int)
+    ul.add_argument("--mr-url")
+    ul.add_argument("--ci")
+    ul.add_argument("--worker")
+    ul.add_argument("--detail")
+    ul.add_argument("--scenarios", help="DONE/TOTAL e.g. 2/3")
+    ul.add_argument("--note")
+    ul.add_argument("--meta", help="JSON object of rich leg metadata (lgtm_url, linear_url, cursor_url, notes, ...)")
+
+    ro = sub.add_parser("reorder-features")
+    ro.add_argument("ids", nargs="*", help="Ordered feature IDs (empty resets to urgency order)")
+
+    dl = sub.add_parser("delete-leg")
+    dl.add_argument("id")
+
+    df = sub.add_parser("delete-feature")
+    df.add_argument("id")
+
+    np = sub.add_parser("need-post")
+    np.add_argument("id")
+    np.add_argument("leg_id")
+    np.add_argument("feature_id")
+    np.add_argument("title")
+    np.add_argument("--problem")
+    np.add_argument("--options", default="[]")
+    np.add_argument("--recommend")
+
+    nr = sub.add_parser("need-resolve")
+    nr.add_argument("id")
+    nr.add_argument("resolution")
+    nr.add_argument("--next-phase")
+    nr.add_argument("--note")
+
+    nra = sub.add_parser("need-raised")
+    nra.add_argument("id")
+    nra.add_argument("chat_id")
+
+    cl = sub.add_parser("claim")
+    cl.add_argument("leg_id")
+    cl.add_argument("owner")
+    cl.add_argument("kind")
+    cl.add_argument("--ttl", type=float)
+
+    rl = sub.add_parser("release")
+    rl.add_argument("leg_id")
+    rl.add_argument("--owner")
+
+    sr = sub.add_parser("set-reload")
+    sr.add_argument("--pending", action="store_true")
+    sr.add_argument("--clear", action="store_true")
+    sr.add_argument("--note")
+
+    rf = sub.add_parser("refresh")
+    rf.add_argument("--clear-reload", action="store_true")
+
+    sub.add_parser("synced")
+
+    a = ap.parse_args()
+    if a.cmd == "snapshot":
+        return dispatch(["snapshot"])
+    if a.cmd == "upsert-feature":
+        return dispatch(["upsert-feature"], {
+            "id": a.id, "name": a.name, "slug": a.slug, "section_id": a.section,
+            "orch_chat_id": a.orch_chat, "orch_state": a.orch_state, "orch_log_entry": a.log,
+            "meta": json.loads(a.meta) if a.meta else None,
+        })
+    if a.cmd == "upsert-leg":
+        sd, st = None, None
+        if a.scenarios and "/" in a.scenarios:
+            parts = a.scenarios.split("/", 1)
+            sd, st = int(parts[0]), int(parts[1])
+        return dispatch(["upsert-leg"], {
+            "id": a.id, "feature_id": a.feature_id, "title": a.title, "phase": a.phase,
+            "worktree_path": a.worktree, "branch": a.branch, "repo": a.repo,
+            "round": a.round, "mr_number": a.mr, "mr_url": a.mr_url, "ci": a.ci,
+            "worker": a.worker, "detail": a.detail, "scenarios_done": sd,
+            "scenarios_total": st, "note": a.note,
+            "meta": json.loads(a.meta) if a.meta else None,
+        })
+    if a.cmd == "reorder-features":
+        return dispatch(["reorder-features"], {"order": a.ids})
+    if a.cmd == "delete-leg":
+        return dispatch(["delete-leg", a.id])
+    if a.cmd == "delete-feature":
+        return dispatch(["delete-feature", a.id])
+    if a.cmd == "need-post":
+        return dispatch(["need-post"], {
+            "id": a.id, "leg_id": a.leg_id, "feature_id": a.feature_id, "title": a.title,
+            "problem": a.problem, "options": _need_options(a.options), "recommend": a.recommend,
+        })
+    if a.cmd == "need-resolve":
+        return dispatch(["need-resolve"], {
+            "id": a.id, "resolution": a.resolution, "next_phase": a.next_phase, "note": a.note,
+        })
+    if a.cmd == "need-raised":
+        return dispatch(["need-raised", a.id, a.chat_id])
+    if a.cmd == "claim":
+        return dispatch(["claim"], {
+            "leg_id": a.leg_id, "owner": a.owner, "kind": a.kind, "ttl_secs": a.ttl,
+        })
+    if a.cmd == "release":
+        args = ["release", a.leg_id] + ([a.owner] if a.owner else [])
+        return dispatch(args)
+    if a.cmd == "set-reload":
+        pending = a.pending and not a.clear
+        return dispatch(["set-reload"], {"pending": pending, "note": a.note})
+    if a.cmd == "refresh":
+        return dispatch(["refresh"] + (["--clear-reload"] if a.clear_reload else []))
+    if a.cmd == "synced":
+        return dispatch(["synced"])
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

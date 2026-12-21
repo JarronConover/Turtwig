@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# antigravity-hooks [--file PATH] [--dry-run]: add agent-boxd's event log hook to Antigravity's global
+# hooks file (agents.agy.hooks_file, ~/.gemini/config/hooks.json) on agents.agy.hook_events, keeping
+# every other hook. Antigravity's file is keyed by hook name, then event: tool events take
+# [{matcher, hooks: [handler]}], the rest take handlers directly. Its hooks are how a.box learns an
+# Antigravity chat's conversation id (discover: "hooks") and whether it's working.
+set -u
+. "$(dirname "$0")/env.sh"
+
+def=$(python3 "$AGENT_BOX_DIR/bin/chat" _agent agy) || exit 1
+file=$(jq -r '.hooks_file // "~/.gemini/config/hooks.json"' <<< "$def")
+file="${file/#\~/$HOME}"
+events=$(jq -c '.hook_events // []' <<< "$def")
+dry=false
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --file) file="$2"; shift 2 ;;
+    --dry-run) dry=true; shift ;;
+    *) echo "usage: antigravity-hooks [--file PATH] [--dry-run]" >&2; exit 2 ;;
+  esac
+done
+
+boxd="$AGENT_BOX_DIR/rust/target/release/agent-boxd"
+current=$( [ -s "$file" ] && cat "$file" || echo '{}')
+merged=$(jq --arg cmd "$boxd hook 2> /dev/null || true" --argjson events "$events" '
+  .["agent-box"] = reduce $events[] as $e ({};
+    .[$e] = (if ($e == "PreToolUse" or $e == "PostToolUse")
+             then [{matcher: ".*", hooks: [{type: "command", command: $cmd, timeout: 10}]}]
+             else [{type: "command", command: $cmd, timeout: 10}] end))
+' <<< "$current") || exit 1
+
+if $dry; then
+  printf '%s\n' "$merged"
+  exit 0
+fi
+mkdir -p "$(dirname "$file")"
+tmp=$(mktemp)
+printf '%s\n' "$merged" > "$tmp" && cat "$tmp" > "$file"
+rm -f "$tmp"
+[ -x "$AGENT_BOX_DIR/bin/abox-bridge-mcp" ] && "$AGENT_BOX_DIR/bin/abox-bridge-mcp" --install > /dev/null 2>&1 || true

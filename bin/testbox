@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+"""A throwaway a.box on Linux, with no screen needed: its own HOME, settings, daemon, tmux server and X display.
+Nothing in it can reach the person's real box.
+
+usage: testbox start NAME [--settings DIR] [--bin APP] [--daemon BOXD | --no-daemon] [--size WxH]
+       testbox stop NAME [--delete]     stop it; --delete also removes its folder
+       testbox abx NAME ARGS...         bin/abx against it: state, do, layout, click, problems...
+       testbox run NAME CMD...          run a command inside it (its HOME, DISPLAY and settings)
+       testbox shot NAME OUT.png        what its window looks like now
+       testbox list
+
+It starts from core's defaults. --settings copies a folder of made-up settings in; your own settings folder is refused.
+NAME: a-z, 0-9 and -, at most 12. Everything lives in $ABOX_TEST_ROOT/NAME (default /tmp/abox-test-UID/NAME).
+Programs: --bin and --daemon, else $AGENT_BOX_TEST_BIN and $AGENT_BOX_TEST_DAEMON, else this checkout's newest build in
+$CARGO_TARGET_DIR or rust/target. Keys on Linux: cmd is Super (xdotool key super+k).
+Needs: xvfb, mesa-vulkan-drivers, xdotool, imagemagick, x11-utils, fonts-dejavu, fonts-inter."""
+import json
+import os
+import pwd
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import abxcfg  # noqa: E402
+
+REPO = Path(__file__).resolve().parent.parent
+REAL_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+# The real one whatever $HOME says: a test box started from inside another one must still refuse it.
+REAL_BOX = REAL_HOME / ".agent-box"
+OWN = {p.resolve() for p in (REAL_HOME, REAL_BOX, REAL_BOX / "state", REAL_BOX / "state/settings")}
+NEEDS = {"Xvfb": "xvfb", "xwininfo": "x11-utils", "import": "imagemagick"}
+# Linux has no Menlo or SF: without these the text is drawn spaced out.
+BASE = {
+    "app": {"auto_update": False, "local_host": "box", "default_host": "box"},
+    "connection": {"ssh_host": "", "env_push_seconds": 0},
+    "window": {"activate_on_start": False, "remember_frame": False},
+    "store": {"orders": False},
+    "theme": {"font_mono": "DejaVu Sans Mono", "font_ui": "Inter"},
+}
+
+
+def root():
+    return Path(os.environ.get("ABOX_TEST_ROOT") or f"/tmp/abox-test-{os.getuid()}")
+
+
+class Box:
+    def __init__(self, name):
+        if not re.fullmatch(r"[a-z0-9-]{1,12}", name):
+            sys.exit("testbox: a name is 1 to 12 of a-z, 0-9 and -")
+        self.name, self.dir = name, (root() / name).resolve()
+        self.home, self.settings = self.dir / "home", self.dir / "settings"
+        self.box, self.wrapper = self.home / ".agent-box", self.dir / "agent-boxd"
+        if self.dir in (REAL_HOME, *REAL_HOME.parents) or REAL_BOX in (self.dir, *self.dir.parents):
+            sys.exit(f"testbox: {self.dir} is inside your real a.box, or holds your home folder. Set ABOX_TEST_ROOT to another place.")
+        if len(str(self.box / "boxd.sock")) > 100:
+            sys.exit(f"testbox: {self.dir} is too long a path for a socket. Set ABOX_TEST_ROOT to a shorter one.")
+        self.mark = self.dir / ".testbox"
+        if self.dir.exists() and not self.mark.exists():
+            sys.exit(f"testbox: {self.dir} is a folder testbox didn't make. Pick another name or ABOX_TEST_ROOT.")
+
+    def env(self):
+        """Only what a program needs to run, so no token or setting of the person's comes along."""
+        keep = {k: os.environ[k] for k in ("LANG", "LC_ALL", "TERM", "USER", "LOGNAME", "SHELL", "XDG_RUNTIME_DIR") if k in os.environ}
+        # Rust's own folders are shared: a private HOME would download the toolchain again for each script build.
+        cargo = {"CARGO_HOME": str(REAL_HOME / ".cargo"), "RUSTUP_HOME": str(REAL_HOME / ".rustup")}
+        keep.update({k: os.environ.get(k, v) for k, v in cargo.items()})
+        keep.update(
+            HOME=str(self.home),
+            PATH=":".join([str(root() / ".bin"), str(self.home / ".local/bin"), f"{keep['CARGO_HOME']}/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]),
+            AGENT_BOX_HOME=str(self.box),
+            AGENT_BOX_HOST="box",
+            AGENT_BOX_SETTINGS_DIR=str(self.settings),
+            AGENT_BOX_SOURCE=str(REPO),
+            TMUX_TMPDIR=str(self.dir / "tmux"),
+            GPUI_DRAW_OCCLUDED="1",
+        )
+        if (self.dir / "display").exists():
+            keep["DISPLAY"] = ":" + (self.dir / "display").read_text().strip()
+        icd = Path("/usr/share/vulkan/icd.d/lvp_icd.json")
+        if icd.exists():
+            keep["VK_ICD_FILENAMES"] = str(icd)
+        return keep
+
+    def processes(self):
+        """Everything that runs with this box's home, however it was started: the daemon its app starts again, its tmux
+        server, the shells in there. Not this command, nor what it was started from."""
+        mark, skip, pid = f"AGENT_BOX_HOME={self.box}".encode(), set(), os.getpid()
+        while pid > 1:
+            skip.add(pid)
+            pid = parent(pid)
+        found = []
+        for p in Path("/proc").glob("[0-9]*"):
+            try:
+                if int(p.name) not in skip and mark in (p / "environ").read_bytes().split(b"\0") and born(int(p.name)):
+                    found.append(int(p.name))
+            except OSError:
+                pass
+        return found
+
+    def end(self):
+        """Stops all of those. False when one is left."""
+        for sig, seconds in ((signal.SIGTERM, 5), (signal.SIGKILL, 5)):
+            until = time.time() + seconds
+            while time.time() < until:
+                left = self.processes()
+                if not left:
+                    return True
+                for pid in left:
+                    try:
+                        os.kill(pid, sig)
+                    except ProcessLookupError:
+                        pass
+                time.sleep(0.2)
+        return not self.processes()
+
+    def pid(self, what):
+        """The process this box started as `what`, if it still runs: a reused pid isn't it."""
+        try:
+            pid, started = (self.dir / f"{what}.pid").read_text().split()
+            return int(pid) if born(int(pid)) == started else None
+        except (OSError, ValueError):
+            return None
+
+    def spawn(self, what, cmd, **kw):
+        with open(self.dir / f"{what}.log", "ab") as log:
+            p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, **kw)
+        (self.dir / f"{what}.pid").write_text(f"{p.pid} {born(p.pid)}")
+        return p
+
+    def kill(self, what):
+        pid = self.pid(what)
+        if pid:
+            os.killpg(pid, signal.SIGTERM)
+            if not wait(lambda: self.pid(what) is None, 10):
+                os.killpg(pid, signal.SIGKILL)
+        (self.dir / f"{what}.pid").unlink(missing_ok=True)
+
+
+def born(pid):
+    """When the process started (and "" once it's only waiting to be reaped)."""
+    try:
+        f = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return "" if f[0] == "Z" else f[19]
+    except OSError:
+        return ""
+
+
+def parent(pid):
+    try:
+        return int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
+    except (OSError, ValueError):
+        return 0
+
+
+def private_tmux():
+    """tmux without its TMUX_TMPDIR folder falls back to the person's own server, with all their chats in it. In a test
+    box it doesn't start then."""
+    real = shutil.which("tmux", path="/usr/local/bin:/usr/bin:/bin")
+    f = root() / ".bin/tmux"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    tmp = f.with_name(f"tmux.{os.getpid()}")
+    tmp.write_text(f"""#!/bin/sh
+if [ -z "$TMUX_TMPDIR" ] || [ ! -d "$TMUX_TMPDIR" ]; then
+  echo "testbox: this box's tmux folder is gone, so tmux won't run" >&2
+  exit 1
+fi
+exec '{real or '/usr/bin/tmux'}' "$@"
+""")
+    tmp.chmod(0o755)
+    tmp.replace(f)
+
+
+def wait(done, seconds):
+    until = time.time() + seconds
+    while time.time() < until:
+        if done():
+            return True
+        time.sleep(0.1)
+    return bool(done())
+
+
+def program(given, env, name):
+    if given or os.environ.get(env):
+        p = Path(given or os.environ[env]).resolve()
+        return p if os.access(p, os.X_OK) else sys.exit(f"testbox: can't run {p}")
+    target = Path(os.environ.get("CARGO_TARGET_DIR") or REPO / "rust/target")
+    built = [p for p in (target / "release" / name, target / "debug" / name) if os.access(p, os.X_OK)]
+    if not built:
+        sys.exit(f"testbox: no {name} in {target}. Build it: cd rust && cargo build --release -p {'agent-boxd' if name == 'agent-boxd' else 'agent-box-app'}")
+    return max(built, key=lambda p: p.stat().st_mtime)
+
+
+def put(settings, values):
+    """Sets `values` in the copied settings file, leaving the rest of it as it is."""
+    f = settings / "settings.jsonc"
+    raw = abxcfg.jsonc(f.read_text()) if f.exists() else {}
+
+    def merge(a, b):
+        for k, v in b.items():
+            a[k] = merge(a[k], v) if isinstance(v, dict) and isinstance(a.get(k), dict) else v
+        return a
+
+    f.write_text(json.dumps(merge(raw, values), indent=2) + "\n")
+
+
+def start(a):
+    opts = {"--settings": None, "--bin": None, "--daemon": None, "--size": "1500x940"}
+    name, daemon = a.pop(0) if a else "", True
+    while a:
+        k = a.pop(0)
+        if k == "--no-daemon":
+            daemon = False
+        elif k in opts and a:
+            opts[k] = a.pop(0)
+        else:
+            sys.exit(__doc__)
+    if not re.fullmatch(r"\d{3,5}x\d{3,5}", opts["--size"]):
+        sys.exit("testbox: --size is WIDTHxHEIGHT")
+    b = Box(name)
+    missing = [pkg for cmd, pkg in NEEDS.items() if not shutil.which(cmd)]
+    if missing:
+        sys.exit(f"testbox: install {' '.join(missing)}")
+    if b.pid("app"):
+        sys.exit(f"testbox: {name} already runs")
+    if b.dir.exists() and not b.end():  # left from an app that died
+        sys.exit(f"testbox: {name} still runs {b.processes()}")
+    b.kill("xvfb")
+    app = program(opts["--bin"], "AGENT_BOX_TEST_BIN", "agent-box")
+    boxd = program(opts["--daemon"], "AGENT_BOX_TEST_DAEMON", "agent-boxd") if daemon else None
+    b.dir.mkdir(parents=True, exist_ok=True)
+    b.mark.touch()
+    if opts["--settings"]:
+        src = Path(opts["--settings"]).resolve()
+        if src in OWN or REAL_BOX in src.parents:
+            sys.exit(f"testbox: {src} is your own settings folder. A test starts from core's defaults or made-up settings.")
+        if not src.is_dir():
+            sys.exit(f"testbox: no folder {src}")
+        shutil.rmtree(b.settings, ignore_errors=True)
+        shutil.copytree(src, b.settings)
+    for d in (b.settings / "run.d", b.settings / "results", b.box / "state", b.dir / "tmux", b.home / ".local/bin"):
+        d.mkdir(parents=True, exist_ok=True)
+    (b.dir / "tmux").chmod(0o700)
+    private_tmux()
+    width, height = map(int, opts["--size"].split("x"))
+    values = json.loads(json.dumps(BASE))
+    values["window"].update(width=width, height=height)
+    values["scripts_options"] = {"build_dir": str(root() / ".script-build")}
+    # Cargo is in the person's home, which this box doesn't have.
+    values["app"]["path"] = b.env()["PATH"].split(":")
+    values["local"] = {"enabled": bool(boxd), "daemon": str(b.wrapper)}
+    if not (b.settings / "settings.jsonc").exists():
+        # Settings with no record of a first start look like a box from before layers (rust/app/src/first_start.rs).
+        (b.settings / "box.json").write_text(json.dumps({"version": 1, "existing": False}))
+    put(b.settings, values)
+    if abxcfg.box_layers(b.settings):
+        put(b.settings, {"terminal": {"font_family": values["theme"]["font_mono"]}})
+    if boxd:
+        if not (b.box / "config.json").exists():
+            (b.box / "config.json").write_text(json.dumps({"state_repo_url": "", "hosts": {"box": {"supervise": False}}, "repos": {}}))
+        # The app and the daemon's own helpers start it through this, so it's always this box's daemon.
+        sets = "".join(f"export {k}='{v}'\n" for k, v in b.env().items() if k not in ("DISPLAY", "TERM"))
+        b.wrapper.write_text(f"#!/bin/sh\n{sets}unset TMUX TMUX_PANE\nexec '{boxd}' \"$@\"\n")
+        b.wrapper.chmod(0o755)
+        b.spawn("daemon", [str(b.wrapper), "run"], env=b.env())
+        if not wait((b.box / "boxd.sock").exists, 15):
+            stop([name])
+            sys.exit(f"testbox: the daemon didn't start; see {b.dir}/daemon.log")
+    # Xvfb picks a free display itself and says which.
+    r, w = os.pipe()
+    x = b.spawn("xvfb", ["Xvfb", "-displayfd", str(w), "-screen", "0", f"{width}x{height}x24", "-nolisten", "tcp", "-dpi", "96"], pass_fds=[w])
+    os.close(w)
+    with os.fdopen(r) as f:
+        display = f.readline().strip()
+    if not display:
+        stop([name])
+        sys.exit(f"testbox: Xvfb didn't start; see {b.dir}/xvfb.log")
+    (b.dir / "display").write_text(display)
+    (b.settings / "inspect.json").unlink(missing_ok=True)
+    proc = b.spawn("app", [str(app)], env=b.env(), cwd=str(b.home))
+    ok = wait(lambda: proc.poll() is not None or (window(b) and (b.settings / "inspect.json").exists()), 90)
+    if not ok or proc.poll() is not None:
+        tail = (b.dir / "app.log").read_text(errors="replace")[-800:]
+        stop([name])
+        sys.exit(f"testbox: the app didn't come up; {b.dir}/app.log ends with:\n{tail}")
+    print(f"{name} runs on DISPLAY=:{display}; settings {b.settings}")
+
+
+def window(b):
+    """The app's window: the biggest one on its display."""
+    out = subprocess.run(["xwininfo", "-root", "-children"], env=b.env(), capture_output=True, text=True).stdout
+    found = re.findall(r"^\s+(0x[0-9a-f]+) .*? (\d+)x(\d+)\+", out, re.M)
+    big = max(found, key=lambda m: int(m[1]) * int(m[2]), default=None)
+    return big[0] if big and int(big[1]) > 50 else None
+
+
+def stop(a):
+    if not a or set(a[1:]) - {"--delete"}:
+        sys.exit(__doc__)
+    b = Box(a[0])
+    if not b.dir.exists():
+        print(f"testbox: there is no {a[0]}")
+        return
+    # Its tmux server is one of its processes. Never `tmux kill-server` here: see private_tmux.
+    b.kill("app")
+    ended = b.end()
+    b.kill("xvfb")
+    if not ended:
+        sys.exit(f"testbox: {a[0]} still runs {b.processes()}, so its folder stays")
+    for f in (b.dir / "display", b.box / "boxd.sock"):
+        f.unlink(missing_ok=True)
+    if "--delete" in a:
+        shutil.rmtree(b.dir, ignore_errors=True)
+
+
+def running(a, least):
+    if len(a) < least:
+        sys.exit(__doc__)
+    b = Box(a[0])
+    return b if b.pid("app") else sys.exit(f"testbox: {a[0]} doesn't run")
+
+
+def main(argv):
+    cmd, a = (argv[0], argv[1:]) if argv else ("", [])
+    if cmd == "start":
+        start(a)
+    elif cmd == "stop":
+        stop(a)
+    elif cmd in ("abx", "run"):
+        b = running(a, 2)
+        call = ([str(REPO / "bin/abx")] if cmd == "abx" else []) + a[1:]
+        sys.exit(subprocess.run(call, env=b.env()).returncode)
+    elif cmd == "shot":
+        b = running(a, 2)
+        sys.exit(subprocess.run(["import", "-window", window(b) or "root", a[1]], env=b.env()).returncode)
+    elif cmd == "list":
+        for d in sorted(p for p in root().glob("*") if re.fullmatch(r"[a-z0-9-]{1,12}", p.name)):
+            print(d.name, "runs" if Box(d.name).pid("app") else "stopped", d)
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

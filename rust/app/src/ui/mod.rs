@@ -6,6 +6,7 @@ pub mod drive;
 pub mod docs;
 pub mod expr;
 pub mod inspect;
+pub mod mods;
 pub mod motion;
 pub mod patch;
 pub mod questions_view;

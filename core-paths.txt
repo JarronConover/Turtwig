@@ -1,0 +1,32 @@
+# What belongs to a.box core, in .gitignore syntax. `bin/core split` and `bin/core move` sort changes by it.
+#
+# Not core, and so not listed:
+#   rust/ext/NAME/     a native extension
+#   packages/NAME/     a layer or template that ships in this repo
+#   scripts/NAME.rs    a script of your own, unless it is listed here
+# Written by `bin/ext sync` from what a box compiles in, so never part of a change to core either: rust/extensions.toml,
+# rust/exts*/, rust/script-sdk/src/ext.rs. Anything else that isn't listed is yours.
+
+/rust/app/
+/rust/daemon/
+/rust/protocol/
+/rust/script-sdk/
+/rust/ext-api/
+/rust/ext-daemon/
+/rust/vendor/
+/rust/Cargo.toml
+/rust/Cargo.lock
+/rust/check-mac.sh
+/rust/.gitignore
+
+/bin/
+/lib/
+/shim/
+/web/
+/docs/
+/scripts/store_orders.rs
+/scripts/store_screen.rs
+
+/README.md
+/core-paths.txt
+/.gitignore

@@ -1,0 +1,8 @@
+# Written by `bin/ext sync` from rust/extensions.toml.
+[package]
+name = "abox-exts-daemon"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+abox-ext-daemon = { path = "../ext-daemon" }

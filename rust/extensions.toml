@@ -1,0 +1,7 @@
+# The native extensions compiled into this a.box: NAME = the crate's folder, relative to rust/.
+# `bin/ext add NAME [PATH]`, `bin/ext remove NAME`, or edit this and run `bin/ext sync`. The app reads none of this:
+# sync writes rust/exts and rust/exts-daemon (what links them into the app and the daemon) and
+# rust/script-sdk/src/ext.rs (what they add to `ab`). The a.box you run also has what its layers need
+# (`packages/NAME/package.json`, `extensions`), listed here or not: bundle.sh builds it with `bin/ext cargo`.
+
+[extensions]

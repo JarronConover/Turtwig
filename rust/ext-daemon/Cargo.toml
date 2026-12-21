@@ -1,0 +1,9 @@
+[package]
+name = "abox-ext-daemon"
+edition.workspace = true
+version.workspace = true
+description = "What the daemon half of a native a.box extension (rust/ext/NAME/daemon) implements, and what it may ask of the daemon"
+
+[dependencies]
+agent-box-protocol = { path = "../protocol" }
+serde_json.workspace = true
