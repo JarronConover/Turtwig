@@ -2343,7 +2343,11 @@ impl Workspace {
                 self.host_factory_rev.remove(host);
                 self.connected = self.host_up.values().any(|u| *u);
                 self.status = self.tr("connected", "Connected", &[]);
-                self.watching.retain(|_, h| h != host);
+                // A new daemon has no watches: every chat watched there (tiles too, not only the selected
+                // one) asks again from the lines it has, or its replies stream and then vanish.
+                for id in unwatch_host(&mut self.watching, host) {
+                    self.watch_chat(&id, cx);
+                }
                 self.configure_host(host);
                 self.pending_events.push(("host.connected".into(), [("host".to_string(), json!(host))].into_iter().collect()));
                 let remote = self.remote_for_host(host);
@@ -7677,6 +7681,27 @@ fn block_sig(items: &[Item], b: &crate::ui::trace_view::Block) -> u64 {
         Block::Pending(t) => t.hash(&mut h),
     }
     h.finish()
+}
+
+/** Forgets the chats watched on `host` (its daemon restarted), returning them to watch again. */
+fn unwatch_host(watching: &mut HashMap<String, String>, host: &str) -> Vec<String> {
+    let mut ids: Vec<String> = watching.iter().filter(|(_, h)| *h == host).map(|(id, _)| id.clone()).collect();
+    ids.sort();
+    watching.retain(|_, h| h != host);
+    ids
+}
+
+#[cfg(test)]
+mod rewatch_tests {
+    use std::collections::HashMap;
+
+    #[test]
+    fn a_reconnecting_host_gives_back_every_chat_it_watched() {
+        let mut watching: HashMap<String, String> =
+            [("tile", "mac"), ("selected", "mac"), ("elsewhere", "box")].into_iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        assert_eq!(super::unwatch_host(&mut watching, "mac"), ["selected", "tile"]);
+        assert_eq!(watching.keys().collect::<Vec<_>>(), ["elsewhere"]);
+    }
 }
 
 #[cfg(test)]
