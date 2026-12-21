@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# sync-upstream: merge TJ's a.box (the `upstream` remote) into this fork's main on GitHub, so the
+# sync-upstream: merge a.box core (TJ's core repo, the `core` remote) into this fork's main on GitHub, so the
 # app's auto-update fast-forwards this checkout and rebuilds what changed. The merge happens in a
 # scratch worktree, never in this checkout: auto-update only rebuilds when it fast-forwards.
 # Conflicts in files that only differ from upstream by the fork's renames are resolved by
@@ -12,31 +12,36 @@ export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
 notify() { osascript -e "display notification \"$2\" with title \"Turtwig\" subtitle \"$1\"" > /dev/null 2>&1 || true; }
 scratch="$HOME/.agent-box/sync-upstream-merge"
+# Core moved out of TJ's personal repo (tj15/a.box) on 2026-12-18; that repo's main is now his own box.
+remote="${SYNC_REMOTE:-core}"
+core_url="git@gitlab.com:redo/redoapp/internal/ade/core.git"
+git remote get-url "$remote" > /dev/null 2>&1 || git remote add "$remote" "$core_url"
+up="$remote/main"
 
 git fetch -q origin main || { log "fetch origin failed"; notify "Sync failed" "Could not fetch GitHub"; exit 1; }
-git fetch -q upstream main || { log "fetch upstream failed"; notify "Sync failed" "Could not fetch TJ's repo"; exit 1; }
-behind=$(git rev-list --count origin/main..upstream/main)
-if [ "$behind" = 0 ]; then log "up to date with upstream"; exit 0; fi
+git fetch -q "$remote" main || { log "fetch $remote failed"; notify "Sync failed" "Could not fetch a.box core"; exit 1; }
+behind=$(git rev-list --count origin/main..$up)
+if [ "$behind" = 0 ]; then log "up to date with $up"; exit 0; fi
 if [ -d "$scratch" ]; then
   log "a merge is still in progress at $scratch; finish it (commit, then: git push origin HEAD:main) and remove the worktree"
   notify "Merge still waiting" "Finish the one in ~/.agent-box/sync-upstream-merge"
   exit 2
 fi
-log "upstream has $behind new commit(s):"
-git log --oneline origin/main..upstream/main | sed 's/^/  /'
+log "$up has $behind new commit(s):"
+git log --oneline origin/main..$up | sed 's/^/  /'
 
 git worktree add -q --detach "$scratch" origin/main || { log "could not make the scratch worktree"; exit 1; }
 cd "$scratch"
-if git merge -q --no-edit upstream/main; then
+if git merge -q --no-edit $up; then
   log "merged cleanly"
 else
   fixed=(); left=()
-  base=$(git merge-base HEAD upstream/main)
+  base=$(git merge-base HEAD $up)
   for f in $(git diff --name-only --diff-filter=U); do
     # Rename-only file: upstream's old version, renamed, is exactly what we had. Then upstream's
     # new version, renamed, is the right resolution.
     if [ "$(git show "$base:$f" 2>/dev/null | "$src/bin/rename-fork")" = "$(git show "origin/main:$f")" ]; then
-      git show "upstream/main:$f" | "$src/bin/rename-fork" > "$f" && git add "$f" && fixed+=("$f")
+      git show "$up:$f" | "$src/bin/rename-fork" > "$f" && git add "$f" && fixed+=("$f")
     else
       left+=("$f")
     fi
@@ -52,7 +57,7 @@ else
 fi
 if git push -q origin HEAD:main; then
   log "pushed; the app fast-forwards and rebuilds on its own"
-  notify "Synced with TJ" "$behind new commit(s); the app rebuilds on its own"
+  notify "Synced with a.box core" "$behind new commit(s); the app rebuilds on its own"
   cd "$src" && git worktree remove --force "$scratch"
 else
   log "push failed; the merge is at $scratch"
