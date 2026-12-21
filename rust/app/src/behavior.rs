@@ -243,7 +243,7 @@ mod tests {
     use super::*;
 
     fn defaults() -> Value {
-        serde_json_lenient::from_str(crate::settings::DEFAULTS).expect("defaults parse")
+        crate::settings::defaults_value()
     }
 
     #[test]

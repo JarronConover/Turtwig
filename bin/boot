@@ -4,19 +4,78 @@
 # `boot` steps (hosts.HOST.boot: packages, git insteadOf rules, the .bashrc
 # trigger, processes to stop, and the tmux services to keep running).
 # /tmp is wiped on every workspace start, so its marker means "booted
-# since the last restart". --force runs again anyway.
+# since the last restart". --force runs again anyway. --services only (re)starts the services marked
+# "restart": true (see ensure_services).
 set -u
 . "$(dirname "$0")/env.sh"
+
+boot=$(cfg boot); [ -n "$boot" ] && [ "$boot" != null ] || boot='{}'
+b() { jq -r "$1" <<< "$boot"; }
+boxd="$AGENT_BOX_DIR/rust/target/release/agent-boxd"
+
+# The daemon is rebuilt when its sources are newer than the binary (a service with "build": true).
+build_daemon() {
+  [ -d "$AGENT_BOX_DIR/rust/daemon" ] || return 1
+  [ -x "$boxd" ] && [ -z "$(find "$AGENT_BOX_DIR/rust/daemon" "$AGENT_BOX_DIR/rust/protocol" \
+    "$AGENT_BOX_DIR/rust/ext" "$AGENT_BOX_DIR/rust/ext-daemon" "$AGENT_BOX_DIR/rust/extensions.toml" "$AGENT_BOX_DIR/packages" \
+    \( -name '*.rs' -o -name '*.toml' -o -name package.json \) -newer "$boxd" 2> /dev/null | head -1)" ] && return 1
+  if PATH="$HOME/.cargo/bin:$PATH" "$AGENT_BOX_DIR/bin/ext" cargo build --release -q -p agent-boxd \
+    >> "$AGENT_HOME/log/boxd-build.log" 2>&1; then
+    touch "$boxd" # cargo leaves it alone when what changed was an extension's app half
+    return 0
+  fi
+  log "agent-boxd build failed; see log/boxd-build.log"
+  return 1
+}
+
+# The tmux services this host keeps running (boot.services). With --restart-only, only services marked
+# "restart": true are (re)created, and the daemon is never rebuilt: `boot --services` runs this from
+# `chat supervise` every pass, so a service whose session died comes back without a reboot. A service
+# marked "restart": true also runs under bin/keepalive, which restarts its command when it exits.
+ensure_services() {
+  local restart_only=${1:-} name build cmd restart built=false
+  mkdir -p "$AGENT_HOME/log"
+  while IFS=$'\t' read -r name build restart cmd; do
+    [ -n "$name" ] || continue
+    [ -n "$restart_only" ] && [ "$restart" != true ] && continue
+    if [ -f "$AGENT_HOME/disabled-services/$name" ]; then
+      continue
+    fi
+    cmd=${cmd//\{agent_box_dir\}/$AGENT_BOX_DIR}
+    cmd=${cmd//\{agent_home\}/$AGENT_HOME}
+    cmd=${cmd//\{boxd\}/$boxd}
+    if [ "$build" = true ]; then
+      if [ -z "$restart_only" ]; then
+        # Every service running the daemon's binary restarts once it's rebuilt, not just the first one.
+        { [ "$built" = true ] || build_daemon; } && built=true && tmux kill-session -t "=$name" 2> /dev/null
+      fi
+      [ -x "$boxd" ] || continue
+    fi
+    if ! tmux has-session -t "=$name" 2> /dev/null; then
+      if [ "$restart" = true ]; then
+        tmux new-session -d -s "$name" "$(printf '%q %q %q' "$AGENT_BOX_DIR/bin/keepalive" "$name" "$cmd")"
+      else
+        tmux new-session -d -s "$name" "$cmd"
+      fi
+      [ -n "$restart_only" ] && log "service $name was not running; started it"
+    fi
+    # The app's terminal pane is the chrome; tmux's own status line would be noise.
+    [ "$(b '.tmux_status_off // false')" = true ] && tmux set -g status off 2> /dev/null
+  done < <(b '.services // [] | .[] | [.name, (.build // false | tostring), (.restart // false | tostring), .cmd] | @tsv')
+}
+
+if [ "${1:-}" = "--services" ]; then
+  exec 9> /tmp/agent-box-services.lock
+  flock -n 9 || exit 0
+  ensure_services --restart-only
+  exit 0
+fi
 
 marker=/tmp/agent-box-booted
 [ "${1:-}" != "--force" ] && [ -f "$marker" ] && exit 0
 exec 8> /tmp/agent-box-boot.lock
 flock -n 8 || exit 0
 log "boot start"
-
-boot=$(cfg boot); [ -n "$boot" ] && [ "$boot" != null ] || boot='{}'
-b() { jq -r "$1" <<< "$boot"; }
-boxd="$AGENT_BOX_DIR/rust/target/release/agent-boxd"
 
 missing=()
 for pkg in $(b '.packages // [] | .[]'); do command -v "$pkg" > /dev/null || missing+=("$pkg"); done
@@ -25,6 +84,7 @@ if [ ${#missing[@]} -gt 0 ] && [ -n "$(b '.install // empty')" ]; then
 fi
 
 ensure_branch_clone "$AGENT_STATE_DIR" "${STATE_BRANCH:-state}"
+python3 "$AGENT_BOX_DIR/bin/abxcfg.py" ignore-store "$AGENT_STATE_DIR" 2>> "$AGENT_LOG"
 ensure_branch_clone "$AGENT_SESSIONS_DIR" "$SESSIONS_BRANCH"
 if [ -n "$AGENT_BOX_REPO_URL" ]; then
   git -C "$AGENT_STATE_DIR" pull -q --ff-only 2>> "$AGENT_LOG" || log "state pull failed"
@@ -39,6 +99,7 @@ while IFS=$'\t' read -r root dest; do
 done < <(python3 "$AGENT_BOX_DIR/bin/chat" _backup_roots 2>> "$AGENT_LOG")
 
 "$AGENT_BOX_DIR/bin/claude-hooks"
+[ -x "$AGENT_BOX_DIR/bin/abox-bridge-mcp" ] && "$AGENT_BOX_DIR/bin/abox-bridge-mcp" --install >> "$AGENT_LOG" 2>&1 || true
 
 if [ "$(b '.claude_onboarding // false')" = true ]; then
   # A startup claude otherwise sits on the first-run theme picker (and, without
@@ -64,6 +125,19 @@ while IFS=$'\t' read -r key value; do
   [ -n "$key" ] && git config --global "$key" "$value"
 done < <(b '.git_config // {} | to_entries[] | [.key, (.value | tostring)] | @tsv')
 
+# Every cargo build on the box shares one limit on compilers (bin/rustc-slot). A copy, so that builds still work
+# while this checkout changes.
+if [ "$AGENT_HOST" = box ] && [ -d "$HOME/.cargo/bin" ]; then
+  install -m 755 "$AGENT_BOX_DIR/bin/rustc-slot" "$HOME/.cargo/bin/rustc-slot"
+  grep -qs rustc-wrapper "$HOME/.cargo/config.toml" ||
+    printf '[build]\nrustc-wrapper = "%s"\n' "$HOME/.cargo/bin/rustc-slot" >> "$HOME/.cargo/config.toml"
+fi
+
+# Lines ~/.bazelrc must hold.
+while IFS= read -r line; do
+  [ -n "$line" ] && { grep -qxF "$line" "$HOME/.bazelrc" 2> /dev/null || printf '%s\n' "$line" >> "$HOME/.bazelrc"; }
+done < <(b '.bazelrc // [] | .[]')
+
 if [ "$(b '.bashrc_hook // false')" = true ]; then
   # Second trigger: any ssh into the machine runs boot if it hasn't run.
   dir=$AGENT_BOX_DIR
@@ -83,33 +157,5 @@ while IFS= read -r pat; do
   [ -n "$pat" ] && { pkill -f "$pat" 2> /dev/null || true; }
 done < <(b '.kill_patterns // [] | .[]')
 
-# The daemon is rebuilt when its sources are newer than the binary (a service with "build": true).
-build_daemon() {
-  [ -d "$AGENT_BOX_DIR/rust/daemon" ] || return 1
-  [ -x "$boxd" ] && [ -z "$(find "$AGENT_BOX_DIR/rust/daemon" "$AGENT_BOX_DIR/rust/protocol" \
-    \( -name '*.rs' -o -name Cargo.toml \) -newer "$boxd" | head -1)" ] && return 1
-  if (cd "$AGENT_BOX_DIR/rust" && "$HOME/.cargo/bin/cargo" build --release -q -p agent-boxd) \
-    >> "$AGENT_HOME/log/boxd-build.log" 2>&1; then
-    return 0
-  fi
-  log "agent-boxd build failed; see log/boxd-build.log"
-  return 1
-}
-
-mkdir -p "$AGENT_HOME/log"
-built=false
-while IFS=$'\t' read -r name build cmd; do
-  [ -n "$name" ] || continue
-  cmd=${cmd//\{agent_box_dir\}/$AGENT_BOX_DIR}
-  cmd=${cmd//\{agent_home\}/$AGENT_HOME}
-  cmd=${cmd//\{boxd\}/$boxd}
-  if [ "$build" = true ]; then
-    # Every service running the daemon's binary restarts once it's rebuilt, not just the first one.
-    { [ "$built" = true ] || build_daemon; } && built=true && tmux kill-session -t "=$name" 2> /dev/null
-    [ -x "$boxd" ] || continue
-  fi
-  tmux has-session -t "=$name" 2> /dev/null || tmux new-session -d -s "$name" "$cmd"
-  # The app's terminal pane is the chrome; tmux's own status line would be noise.
-  [ "$(b '.tmux_status_off // false')" = true ] && tmux set -g status off 2> /dev/null
-done < <(b '.services // [] | .[] | [.name, (.build // false | tostring), .cmd] | @tsv')
+ensure_services
 log "boot done"

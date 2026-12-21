@@ -16,6 +16,7 @@ pub fn open() -> rusqlite::Result<Connection> {
          CREATE INDEX IF NOT EXISTS events_session ON events(session_id, seq);",
     )?;
     init_inbox(&conn)?;
+    crate::factory::init(&conn)?;
     Ok(conn)
 }
 
@@ -178,8 +179,10 @@ pub fn hook() {
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
     let payload: serde_json::Value = serde_json::from_str(&input).unwrap_or(serde_json::Value::Null);
-    let event = payload.get("hook_event_name").and_then(|v| v.as_str()).unwrap_or("Unknown").to_string();
-    let session = payload.get("session_id").and_then(|v| v.as_str()).map(|s| s.to_string());
+    // Claude Code and Codex send snake_case; Antigravity (agy) sends hookEventName and conversationId.
+    let field = |keys: &[&str]| keys.iter().find_map(|k| payload.get(*k).and_then(|v| v.as_str())).map(str::to_string);
+    let event = field(&["hook_event_name", "hookEventName"]).unwrap_or_else(|| "Unknown".into());
+    let session = field(&["session_id", "conversationId"]);
     if let Ok(conn) = open() {
         let _ = conn.execute(
             "INSERT INTO events (at, event, session_id, payload) VALUES (?1, ?2, ?3, ?4)",
@@ -235,6 +238,45 @@ pub fn latest_per_session(conn: &Connection) -> Vec<HookEvent> {
         Err(_) => return vec![],
     };
     st.query_map([], row).map(|it| it.flatten().collect()).unwrap_or_default()
+}
+
+const OWN: &str = "event NOT IN ('Notification', 'SubagentStop') AND json_extract(payload, '$.agent_id') IS NULL
+                   AND NOT (event = 'SessionStart' AND json_extract(payload, '$.source') IS 'compact')";
+
+/** A session's newest event of its own turns: a subagent's hooks carry its parent's session id. */
+pub fn latest_own(conn: &Connection, session: &str) -> Option<HookEvent> {
+    conn.query_row(&format!("SELECT seq, at, event, session_id, payload FROM events WHERE session_id = ?1 AND {OWN} ORDER BY seq DESC LIMIT 1"),
+                   params![session], row).optional().ok().flatten()
+}
+
+/** A session's events from its newest Stop, SessionStart or SessionEnd on, oldest first (the newest 5000). */
+pub fn since_last_stop(conn: &Connection, session: &str) -> Vec<HookEvent> {
+    let from: i64 = conn
+        .query_row(&format!("SELECT seq FROM events WHERE session_id = ?1 AND event IN ('Stop', 'SessionStart', 'SessionEnd') AND {OWN} ORDER BY seq DESC LIMIT 1"),
+                   params![session], |r| r.get(0))
+        .unwrap_or(i64::MAX);
+    let mut st = match conn.prepare(
+        "SELECT seq, at, event, session_id, payload FROM events WHERE session_id = ?1 AND (seq = ?2 OR (seq > ?2
+         AND event IN ('PreToolUse', 'PostToolUse', 'SubagentStop'))) ORDER BY seq = ?2 DESC, seq DESC LIMIT 5000",
+    ) {
+        Ok(s) => s,
+        Err(_) => return vec![],
+    };
+    let mut rows: Vec<HookEvent> = st.query_map(params![session, from], row).map(|it| it.flatten().collect()).unwrap_or_default();
+    rows.sort_by_key(|e| e.seq);
+    rows
+}
+
+/** The tool calls since `after` that started a background command in a session, oldest first. */
+pub fn command_launches(conn: &Connection, session: &str, after: f64) -> Vec<HookEvent> {
+    let Ok(mut st) = conn.prepare(
+        "SELECT seq, at, event, session_id, CASE WHEN event = 'PostToolUse' AND instr(payload, '\"backgroundTaskId\"') THEN payload ELSE '' END
+         FROM events WHERE session_id = ?1 ORDER BY seq DESC",
+    ) else { return vec![] };
+    let Ok(rows) = st.query_map(params![session], |r| Ok((r.get::<_, f64>(1)?, r.get_ref(4)?.as_str()? != "", row(r)))) else { return vec![] };
+    let mut out: Vec<HookEvent> = rows.flatten().take_while(|(at, ..)| *at >= after).filter(|(_, launch, _)| *launch).filter_map(|(.., e)| e.ok()).collect();
+    out.reverse();
+    out
 }
 
 pub fn max_seq(conn: &Connection) -> i64 {

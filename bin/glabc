@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""glabc: `glab api` reads through one cache per machine, so the sidebar, the dashboard and ship-feature's loops
+share each GitLab fetch instead of each polling every MR on its own clock.
+
+  glabc api [--paginate] PATH          GET PATH, from the cache while fresh; output and exit code as `glab api`
+  glabc --max-age S api [...] PATH     fresh means younger than S seconds (a caller that needs current state)
+  glabc stage PROJECT IID EMOJI [...]  record MRs' stages (ship-feature's labels pass), which set how
+                                       often each is polled
+  glabc invalidate [PROJECT [IID]]     drop cached reads (all, one project's, or one MR's)
+
+Any other glab arguments (a write: -X, -f, --method...) run uncached and drop that project's cached reads.
+
+How long a read stays fresh follows the MR's stage (minimum 5 min = 300 s): CI / review / waiting 5 min; the owner's
+final look 10 min; ready to merge 30 min; a merged MR a day. Stages where the change comes from our own tools
+(implementing, verifying, parked) hold reads up to 6 h: those tools' own reads (`--max-age`) refresh the cache.
+Batched MR list reads (`iids[]=...&scope=all&state=all`) and branch MR lookups refresh on the 5 min cadence (or
+longer when every MR in the batch is merged/closed). Failures back off for 5 min (10 min on 429/5xx).
+"""
+import fcntl, hashlib, json, os, random, re, subprocess, sys, time, urllib.parse
+from pathlib import Path
+
+BIN_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(BIN_DIR))
+try:
+    import abxcfg  # noqa: E402
+except Exception:
+    abxcfg = None
+
+DIR = Path(os.environ.get("GLABC_DIR") or Path.home() / ".agent-box" / "glab-cache")
+STAGES = DIR / "stages.json"
+MIN, DAY = 300, 86400
+TIER = {"🧪": 300, "👀": 300, "🙋": 300, "🧐": 600, "🟢": 1800, "🚀": 600}
+QUIET = 6 * 3600  # stages our own tools move (🛠 🔍 ⏳ ✋ 🏁 ...)
+STAGE_STALE = DAY  # a stage the labels pass hasn't re-recorded in this long is forgotten
+FAIL_TTL = 300
+BACKOFF_TTL = 600
+RATE_LIMIT_RE = re.compile(r"\b(429|500|502|503|504)\b|too many requests|rate limit", re.I)
+MR_PATH = re.compile(r"^projects/([^/?]+)/merge_requests/(\d+)(?:[/?]|$)")
+LIST_PATH = re.compile(r"^projects/([^/?]+)/merge_requests\?")
+
+
+def pause_file():
+    explicit = os.environ.get("GITLAB_POLL_PAUSE_FILE")
+    if explicit:
+        return Path(explicit).expanduser()
+    if abxcfg is not None:
+        try:
+            return abxcfg.factory_dir() / "gitlab-fetch" / "paused"
+        except Exception:
+            pass
+    return None
+
+
+def is_paused():
+    p = pause_file()
+    return bool(p and p.exists())
+
+
+def key_of(project, iid):
+    return f"{urllib.parse.unquote(project)}!{iid}"
+
+
+def entry_path(path, paginate):
+    return DIR / (hashlib.sha1(f"{int(paginate)} {path}".encode()).hexdigest() + ".json")
+
+
+def load(p):
+    try:
+        return json.loads(p.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def save(p, doc):
+    tmp = p.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(doc, ensure_ascii=False))
+    tmp.replace(p)
+
+
+def stages():
+    now = time.time()
+    return {k: v for k, v in (load(STAGES) or {}).items() if now - v.get("seen", 0) < STAGE_STALE}
+
+
+def falloff(tier, since):
+    return tier if tier <= MIN else max(MIN, min(tier, (time.time() - since) / 3))
+
+
+def detail_state(project, iid):
+    """The cached MR's own state, for an MR no stage was recorded for."""
+    e = load(entry_path(f"projects/{project}/merge_requests/{iid}", False))
+    try:
+        m = json.loads(e["out"]) if e and not e.get("code") else None
+    except ValueError:
+        m = None
+    return m if isinstance(m, dict) else None
+
+
+def mr_ttl(project, iid, st):
+    """(seconds fresh, earliest time a read may be from) for anything under one MR."""
+    m = detail_state(project, iid)
+    if m and m.get("state") == "merged":
+        return DAY, 0
+    s = st.get(key_of(project, iid))
+    if s:
+        tier = TIER.get(s["emoji"], QUIET)
+        return falloff(tier, s["since"]), s["since"]
+    if not m:
+        return MIN, 0
+    if m.get("state") == "closed":
+        return 3600, 0
+    if ((m.get("head_pipeline") or {}).get("status") or "") in ("running", "pending", "created", "preparing"):
+        return MIN, 0
+    return (600 if m.get("draft") else MIN), 0
+
+
+def list_ttl(path, entry):
+    try:
+        items = json.loads(entry["out"])
+    except (ValueError, TypeError, KeyError):
+        items = None
+    if isinstance(items, list) and items:
+        states = {m.get("state") for m in items if isinstance(m, dict)}
+        if states == {"merged"}:
+            return DAY, 0
+        if states <= {"merged", "closed"}:
+            return 3600, 0
+        return MIN, 0
+    if "iids[]=" in path or "iids%5B%5D=" in path or "scope=created_by_me" in path:
+        return MIN, 0
+    return 1800, 0
+
+
+def ttl(path, entry, st):
+    m = MR_PATH.match(path)
+    if m:
+        return mr_ttl(m.group(1), m.group(2), st)
+    if LIST_PATH.match(path):
+        return list_ttl(path, entry)
+    if "/repository/merge_base?" in path:  # two fixed commits: never changes
+        return DAY, 0
+    if "/deployments?" in path or "/repository/tags/" in path or re.search(r"/pipelines/\d+/(jobs|bridges)", path):
+        return 600, 0
+    return MIN, 0
+
+
+def fresh(path, entry, max_age):
+    if not entry:
+        return False
+    age = time.time() - entry["at"]
+    if entry.get("code"):
+        return age < float(entry.get("backoff") or FAIL_TTL)
+    if max_age is not None:
+        return age < max_age
+    life, since = ttl(path, entry, stages())
+    return age < life and entry["at"] >= since
+
+
+def emit(entry):
+    sys.stdout.write(entry["out"])
+    sys.stderr.write(entry.get("err") or "")
+    return entry.get("code") or 0
+
+
+def cached_get(path, paginate, max_age):
+    DIR.mkdir(parents=True, exist_ok=True)
+    p = entry_path(path, paginate)
+    entry = load(p)
+    if fresh(path, entry, max_age):
+        return emit(entry)
+    if is_paused():
+        if entry and not entry.get("code"):
+            return emit(entry)
+        sys.stderr.write("glabc: GitLab polling paused\n")
+        return 1
+    with open(p.with_suffix(".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # one fetch per read: the others wait and take its result
+        entry = load(p)
+        if not fresh(path, entry, max_age):
+            r = subprocess.run(["glab", "api", *(["--paginate"] if paginate else []), path],
+                               capture_output=True, text=True)
+            err_text = f"{r.stderr}\n{r.stdout}" if r.returncode else ""
+            backoff = BACKOFF_TTL if (r.returncode and RATE_LIMIT_RE.search(err_text)) else FAIL_TTL
+            entry = {
+                "at": time.time(),
+                "path": path,
+                "code": r.returncode,
+                "out": r.stdout,
+                "err": r.stderr,
+                "backoff": backoff,
+            }
+            save(p, entry)
+    if random.random() < 0.01:
+        prune()
+    return emit(entry)
+
+
+def prune():
+    now = time.time()
+    for f in DIR.glob("*.json"):
+        if f != STAGES and now - f.stat().st_mtime > 2 * DAY:
+            f.unlink(missing_ok=True)
+            f.with_suffix(".lock").unlink(missing_ok=True)
+
+
+def invalidate(project=None, iid=None):
+    """Drop cached reads of one MR, one project, or everything."""
+    if not DIR.is_dir():
+        return
+    want = project and urllib.parse.unquote(project)
+    for f in DIR.glob("*.json"):
+        if f == STAGES:
+            continue
+        e = load(f) or {}
+        m = re.match(r"^projects/([^/?]+)(?:/merge_requests/(\d+))?", e.get("path") or "")
+        if not want or (m and urllib.parse.unquote(m.group(1)) == want and (not iid or m.group(2) == str(iid))):
+            f.unlink(missing_ok=True)
+
+
+def record_stages(triples):
+    DIR.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    with open(STAGES.with_suffix(".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        doc = stages()
+        for project, iid, emoji in triples:
+            k, emoji = key_of(urllib.parse.quote(project, safe=""), iid), emoji.replace("\ufe0f", "")
+            old = doc.get(k)
+            doc[k] = {"emoji": emoji, "since": old["since"] if old and old["emoji"] == emoji else now, "seen": now}
+        save(STAGES, doc)
+
+
+def main(argv):
+    max_age = None
+    if argv[:1] == ["--max-age"]:
+        max_age, argv = float(argv[1]), argv[2:]
+    if argv[:1] == ["stage"] and len(argv) > 1 and len(argv) % 3 == 1:
+        record_stages([argv[i:i + 3] for i in range(1, len(argv), 3)])
+        return 0
+    if argv[:1] == ["invalidate"]:
+        invalidate(*argv[1:3])
+        return 0
+    if argv[:1] != ["api"]:
+        return subprocess.run(["glab", *argv]).returncode
+    rest = argv[1:]
+    paginate = "--paginate" in rest
+    args = [a for a in rest if a != "--paginate"]
+    if len(args) == 1 and not args[0].startswith("-"):
+        return cached_get(args[0], paginate, max_age)
+    code = subprocess.run(["glab", "api", *rest]).returncode  # a write, or flags glabc doesn't cache
+    path = next((a for a in args if a.startswith("projects/")), None)
+    m = path and re.match(r"^projects/([^/?]+)(?:/merge_requests/(\d+))?", path)
+    if m:
+        invalidate(m.group(1), m.group(2))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

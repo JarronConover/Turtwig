@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+"""ext: the native extensions compiled into a.box (rust/extensions.toml, and what this box's layers need).
+
+  ext list [--layers]     the extensions compiled in; with --layers, also the ones this box's layers need
+  ext add NAME [PATH]     compile in rust/ext/NAME (or PATH, relative to rust/), then sync
+  ext remove NAME         leave it out, then sync (its folder stays)
+  ext sync                write the generated files from rust/extensions.toml
+  ext check               exit 1 when they don't match it
+  ext cargo ARGS...       cargo, with the extensions this box's layers need compiled in as well: what builds the
+                          a.box you run (`ext cargo build --release -p agent-box-app`). A plain `cargo build` has
+                          only rust/extensions.toml. Nothing in the checkout changes: it builds from a copy made of
+                          links, `boxed` in the target folder. `ext cargo --all ARGS...` has every extension here.
+  ext renew-daemon        end this machine's running daemon when it lacks an extension this box needs; the app
+                          (or its tmux service) starts the new one. Nothing happens when it has them all.
+  ext end-daemon          end this box's running daemon (the one on its own socket, no other box's), so a newly built
+                          one starts in its place
+
+An extension's folder holds a crate named abox-ext-NAME whose lib.rs has `pub static EXT` (an `abox_ext::AppExt`).
+With a daemon half, a crate abox-ext-NAME-daemon in its `daemon` folder has another (an `abox_ext_daemon::DaemonExt`).
+An `sdk.rs` in it joins the script SDK: its public functions are reachable as `ab::FUNCTION`. What it lists in
+Cargo.toml under [package.metadata.abox] (nodes, actions) is what an a.box without it says is missing.
+
+ABOX_LAYERS ("abox-classic other", or empty for none) says what the box's layers are where its settings can't be read.
+
+Generated: rust/exts, rust/exts-daemon and rust/script-sdk/src/ext.rs.
+"""
+import hashlib, json, os, re, shutil, signal, socket, struct, subprocess, sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+RUST = ROOT / "rust"
+LIST = RUST / "extensions.toml"
+NAME = re.compile(r"[a-z][a-z0-9_-]*")
+# What every a.box was before layers, and what that needs when its package isn't in this checkout.
+CLASSIC = "abox-classic"
+CLASSIC_EXTS = ["terminal"]
+IN_USE = [CLASSIC, "store-tools"]  # what a box in use before layers has (bin/abxcfg.py)
+
+
+def read():
+    """The `[extensions]` table: only `name = "path"` lines (no TOML library: the Mac's python3 is 3.9)."""
+    exts, inside = {}, False
+    for n, line in enumerate(LIST.read_text().splitlines(), 1):
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("["):
+            inside = line == "[extensions]"
+            continue
+        m = re.fullmatch(r'([A-Za-z0-9_-]+)\s*=\s*"([^"\\]+)"', line) if inside else None
+        if not m or not NAME.fullmatch(m[1]):
+            sys.exit(f"{LIST}:{n}: expected name = \"path\" under [extensions]")
+        if m[1] in exts:
+            sys.exit(f"{LIST}:{n}: {m[1]} is listed twice")
+        exts[m[1]] = m[2]
+    return exts
+
+
+# ---------------------------------------------------------------- the generated files
+
+def offers():
+    """What each extension in rust/ext brings, compiled in or not: [(name, [node types and actions])]."""
+    out = []
+    for manifest in sorted((RUST / "ext").glob("*/Cargo.toml")):
+        table = re.search(r"^\[package\.metadata\.abox\]\n((?:(?!\[).*\n?)*)", manifest.read_text(), re.M)
+        names = [n for line in (table[1] if table else "").splitlines() if re.match(r"(nodes|actions)\s*=", line)
+                 for n in re.findall(r'"([^"\\]+)"', line)]
+        if names:
+            out.append((manifest.parent.name, names))
+    return out
+
+
+def wanted(exts):
+    """Every file sync writes (relative to rust/), with its text."""
+    for name, path in exts.items():
+        for folder, crate in ((path, f"abox-ext-{name}"), (f"{path}/daemon", f"abox-ext-{name}-daemon")):
+            manifest = RUST / folder / "Cargo.toml"
+            if folder != path and not manifest.is_file():
+                continue
+            if not manifest.is_file():
+                sys.exit(f"{name}: no crate at {manifest}")
+            if not re.search(rf'^name\s*=\s*"{re.escape(crate)}"', manifest.read_text(), re.M):
+                sys.exit(f"{name}: {manifest} must be named {crate}")
+    made = "Written by `bin/ext sync` from rust/extensions.toml."
+    daemons = {n: p for n, p in exts.items() if (RUST / p / "daemon/Cargo.toml").is_file()}
+
+    def crate(package, api, names, end, folder):
+        deps = "".join(f'abox-ext-{n}{end} = {{ path = "../{p}{folder}" }}\n' for n, p in names.items())
+        return (f'# {made}\n[package]\nname = "{package}"\nedition.workspace = true\nversion.workspace = true\n\n[dependencies]\n'
+                f'{api[0]} = {{ path = "../{api[1]}" }}\n{deps}')
+
+    def table(names, end=""):
+        entries = "".join(f"    &abox_ext_{n.replace('-', '_')}{end}::EXT,\n" for n in names)
+        return f"&[\n{entries}]" if entries else "&[]"
+
+    offered = "".join(f"    ({json.dumps(n)}, &[{', '.join(map(json.dumps, names))}]),\n" for n, names in offers())
+    sdks = [(n, p) for n, p in exts.items() if (RUST / p / "sdk.rs").is_file()]
+    mods = "".join(f'\n#[path = "../../{p}/sdk.rs"]\nmod {n.replace("-", "_")};\npub use {n.replace("-", "_")}::*;\n' for n, p in sdks)
+    return {
+        "exts/Cargo.toml": crate("abox-exts", ("abox-ext", "ext-api"), exts, "", ""),
+        "exts/src/lib.rs": f"/*! The native extensions compiled into this a.box. {made} */\n\npub static EXTS: &[&dyn abox_ext::AppExt] = {table(exts)};\n\n"
+                           "/** The nodes and actions of every extension in rust/ext, so one that isn't compiled in can be named. */\n"
+                           f"pub static OFFERS: &[(&str, &[&str])] = &[\n{offered}];\n",
+        "exts-daemon/Cargo.toml": crate("abox-exts-daemon", ("abox-ext-daemon", "ext-daemon"), daemons, "-daemon", "/daemon"),
+        "exts-daemon/src/lib.rs": f"/*! The daemon halves of the native extensions compiled into this a.box. {made} */\n\n"
+                                  f"pub static EXTS: &[&dyn abox_ext_daemon::DaemonExt] = {table(daemons, '_daemon')};\n",
+        "script-sdk/src/ext.rs": f"/*! What native extensions add to `ab`. {made} */\n{mods}",
+    }
+
+
+def put(f, text):
+    """Writes a file only when it changes: cargo builds again what is newer."""
+    if f.is_file() and not f.is_symlink() and f.read_text() == text:
+        return False
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(text)
+    return True
+
+
+def sync(exts):
+    for f, text in wanted(exts).items():
+        if put(RUST / f, text):
+            print(f"wrote rust/{f}")
+
+
+# ---------------------------------------------------------------- this box's layers
+
+def uncommented(text):
+    return re.sub(r'("(?:[^"\\]|\\.)*")|//[^\n]*|/\*.*?\*/', lambda m: m[1] or " ", text, flags=re.S)
+
+
+def jsonc(text):
+    """JSON with comments and trailing commas."""
+    plain = uncommented(text)
+    return json.loads(re.sub(r'("(?:[^"\\]|\\.)*")|,(?=\s*[}\]])', lambda m: m[1] or "", plain) or "{}")
+
+
+def object_in(f):
+    try:
+        v = jsonc(f.read_text())
+    except (OSError, ValueError):
+        return {}
+    return v if isinstance(v, dict) else {}
+
+
+def named_in(f):
+    """The `layers` a settings file names, also when a typo elsewhere keeps it from parsing (like layers.rs `named_in`)."""
+    try:
+        text = f.read_text()
+    except OSError:
+        return None
+    try:
+        v = jsonc(text)
+        found = v.get("layers") if isinstance(v, dict) else None
+    except ValueError:
+        m = re.search(r'"layers"\s*:\s*\[([^\]]*)\]', uncommented(text))
+        found = re.findall(r'"([^"\\]*)"', m[1]) if m else None
+    return [n for n in found if isinstance(n, str)] if isinstance(found, list) else None
+
+
+def folders():
+    home = Path(os.environ.get("AGENT_BOX_HOME") or Path.home() / ".agent-box")
+    return home, Path(os.environ.get("AGENT_BOX_SETTINGS_DIR") or Path.home() / ".agent-box/state/settings")
+
+
+def layers():
+    """This box's layers; None when nothing here says. In order: ABOX_LAYERS, the person's settings, what their app last told the
+    daemon here, and whether the settings folder was in use before there were layers: such a box has those of
+    IN_USE until `layers` says otherwise (rust/app/src/first_start.rs)."""
+    if "ABOX_LAYERS" in os.environ:
+        return os.environ["ABOX_LAYERS"].split()
+    home, settings = folders()
+    for f in (settings / "settings.jsonc", home / "config.json"):
+        found = named_in(f)
+        if found is not None:
+            return found
+    box = object_in(settings / "box.json")
+    used = box.get("existing", any((settings / f).exists() for f in ("settings.jsonc", "ui-state.json", "designer-session")))
+    return IN_USE if used else [] if box else None
+
+
+def with_layers(exts, unknown=()):
+    """`exts` and what this box's layers need (`unknown`: the layers when nothing says which it has)."""
+    out, found = dict(exts), layers()
+    for layer in (found if found is not None else unknown):
+        f = ROOT / "packages" / layer / "package.json"
+        if f.is_file():
+            needs = object_in(f).get("extensions") or []
+        else:
+            needs = CLASSIC_EXTS if layer == CLASSIC else []
+            if layer != CLASSIC:
+                print(f"ext: no package {layer} in this checkout; building without what it needs", file=sys.stderr)
+        for n in needs:
+            if n not in out:
+                if not NAME.fullmatch(str(n)):
+                    sys.exit(f"{f}: {n!r} is no extension's name")
+                out[n] = f"ext/{n}"
+    return out
+
+
+# ---------------------------------------------------------------- building
+
+def link(at, to):
+    if at.is_symlink() and os.readlink(at) == str(to):
+        return
+    if at.is_symlink() or at.is_file():
+        at.unlink()
+    elif at.is_dir():
+        shutil.rmtree(at)
+    at.symlink_to(to)
+
+
+def mirror(real, shadow, own):
+    """`shadow` as `real`: links to everything in it but the names in `own`."""
+    shadow.mkdir(parents=True, exist_ok=True)
+    names = {p.name for p in real.iterdir()} - own
+    for p in shadow.iterdir():
+        if p.name not in names | own and p.is_symlink():
+            p.unlink()
+    for n in names:
+        link(shadow / n, real / n)
+
+
+def boxed(exts, target):
+    """A workspace beside the checkout's, the same but for the generated files, which have `exts`. The checkout stays as
+    committed: a.box's own update stops at a checkout with changes in it. Links keep one copy of the sources, and the
+    vendored crates keep their real path, so cargo shares everything it can with a plain build."""
+    # A target folder that checkouts share has one per checkout: another's build would turn the links around under this one's.
+    top = target / ("boxed" if target == RUST / "target" else f"boxed-{hashlib.sha256(str(ROOT).encode()).hexdigest()[:8]}")
+    if top.is_symlink():
+        top.unlink()
+    files = wanted(exts)
+    mirror(ROOT, top, {"rust", ".git"})
+    mirror(RUST, top / "rust", {"target", "target-mac", "Cargo.toml", "Cargo.lock", "extensions.toml", "exts", "exts-daemon", "script-sdk"})
+    mirror(RUST / "script-sdk", top / "rust/script-sdk", {"src", "target"})
+    mirror(RUST / "script-sdk/src", top / "rust/script-sdk/src", {"ext.rs"})
+    for f, text in files.items():
+        put(top / "rust" / f, text)
+    put(top / "rust/Cargo.toml", (RUST / "Cargo.toml").read_text().replace('path = "vendor/', f'path = "{RUST}/vendor/'))
+    put(top / "rust/Cargo.lock", (RUST / "Cargo.lock").read_text())
+    return top / "rust/Cargo.toml"
+
+
+def cargo(args):
+    every = args[0] == "--all"
+    args, note = (args[1:], "") if every else (args, " (this box's layers)")
+    # A machine nobody's settings describe, building only the daemon: a box another machine's app is about to use.
+    packages = [b for a, b in zip(args, args[1:]) if a in ("-p", "--package")]
+    exts, base = with_layers(read(), [CLASSIC] if packages == ["agent-boxd"] else []), read()
+    if every:
+        exts = {**{f.parent.name: f"ext/{f.parent.name}" for f in sorted((RUST / "ext").glob("*/Cargo.toml"))}, **base}
+    tool = shutil.which("cargo") or str(Path.home() / ".cargo/bin/cargo")
+    wrap = os.environ.get("ABOX_CARGO_WRAP")
+    cmd = ([wrap] if wrap and os.access(wrap, os.X_OK) else []) + [tool, *args]
+    if exts != base:
+        for n in exts.keys() - base.keys():
+            if not every and (RUST / exts[n] / "sdk.rs").is_file():
+                print(f"ext: scripts can't reach what {n} adds to `ab` until `bin/ext add {n}`: they build with rust/script-sdk as it is in the checkout", file=sys.stderr)
+        at = next((i for i, a in enumerate(cmd) if a == "--"), len(cmd))
+        target = Path(os.environ.get("CARGO_TARGET_DIR") or RUST / "target").absolute()
+        cmd[at:at] = ["--manifest-path", str(boxed(exts, target)), "--target-dir", str(target)]
+        print(f"ext: with {', '.join(exts)}{note}", file=sys.stderr)
+    return subprocess.run(cmd, cwd=RUST).returncode
+
+
+def renew_daemon():
+    home, _ = folders()
+    needs = {n for n, p in with_layers(read()).items() if (RUST / p / "daemon/Cargo.toml").is_file()}
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(5)
+            s.connect(str(home / "boxd.sock"))
+            s.sendall(b'{"id":1,"method":"hello","params":{"client":"ext"}}\n')
+            hello = json.loads(s.makefile().readline())["result"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return
+    # A daemon from before extensions doesn't say: terminals were part of it.
+    has, pid = hello.get("extensions"), hello.get("pid")
+    if isinstance(has, list) and isinstance(pid, int) and needs - set(has):
+        print(f"ext: ending the daemon without {', '.join(sorted(needs - set(has)))}")
+        os.kill(pid, signal.SIGTERM)
+
+
+def end_daemon():
+    """The process at the other end of this box's socket, asked of the system: daemons from before `hello` had a pid are
+    ended too. Never by name: other a.boxes on the machine (a test copy, the one in use) have a daemon of the same name."""
+    home, _ = folders()
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(5)
+            s.connect(str(home / "boxd.sock"))
+            if sys.platform == "darwin":
+                pid = s.getsockopt(0, 2)  # SOL_LOCAL, LOCAL_PEERPID
+            else:
+                pid = struct.unpack("3i", s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
+    except OSError:
+        return  # none runs
+    if pid > 1 and pid != os.getpid():
+        os.kill(pid, signal.SIGTERM)
+
+
+def main(args):
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__)
+        return
+    cmd, exts = args[0], read()
+    if cmd == "list" and args[1:] in ([], ["--layers"]):
+        for n, p in (with_layers(exts) if args[1:] else exts).items():
+            print(n, p)
+    elif cmd == "check":
+        stale = [f"rust/{f}" for f, t in wanted(exts).items() if not (RUST / f).is_file() or (RUST / f).read_text() != t]
+        if stale:
+            sys.exit(f"out of date with rust/extensions.toml: {', '.join(stale)} (run bin/ext sync)")
+        print(f"ok: {', '.join(exts) or 'no extensions'}")
+    elif cmd == "sync":
+        sync(exts)
+    elif cmd == "cargo" and args[1:]:
+        sys.exit(cargo(args[1:]))
+    elif cmd == "renew-daemon":
+        renew_daemon()
+    elif cmd == "end-daemon":
+        end_daemon()
+    elif cmd == "add" and len(args) in (2, 3):
+        name, path = args[1], args[2] if len(args) == 3 else f"ext/{args[1]}"
+        if not NAME.fullmatch(name) or not re.fullmatch(r"[A-Za-z0-9_./-]+", path):
+            sys.exit("a name is lowercase letters, digits, - and _; a path is relative to rust/")
+        new = {**exts, name: path}
+        wanted(new)  # refuse before the list changes
+        text = LIST.read_text()
+        line = f'{name} = "{path}"'
+        LIST.write_text(re.sub(rf"(?m)^{re.escape(name)}\s*=.*$", line, text) if name in exts else text.rstrip("\n") + f"\n{line}\n")
+        sync(new)
+    elif cmd == "remove" and len(args) == 2:
+        if args[1] not in exts:
+            sys.exit(f"{args[1]} isn't compiled in")
+        LIST.write_text(re.sub(rf"(?m)^{re.escape(args[1])}\s*=.*\n?", "", LIST.read_text()))
+        exts.pop(args[1])
+        sync(exts)
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

@@ -1,0 +1,410 @@
+#!/usr/bin/env python3
+"""factory-orch: resumable dormant-by-default feature orchestrator controller.
+
+By default, each feature's orchestrator stays dormant (zero noisy chat tabs, zero idle context).
+It wakes headless on events (`wake`, `steer`), spawns independent workers via `bin/factory-worker`
+(so sleeping/closing the orchestrator never kills workers), and can be converted into a live
+interactive a.box chat on demand (`open`) and returned to dormant (`sleep`).
+
+Commands:
+  factory-orch wake FEATURE_ID [--reason TEXT] [--dry-run]
+  factory-orch steer FEATURE_ID INSTRUCTION
+  factory-orch open FEATURE_ID [--dir PATH]
+  factory-orch sleep FEATURE_ID
+  factory-orch adopt FEATURE_ID [--name NAME] [--slug SLUG] [--section SID] [--main-session]
+  factory-orch status [FEATURE_ID]
+"""
+import argparse
+import fcntl
+import json
+import os
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+BIN_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(BIN_DIR))
+import abxcfg  # noqa: E402
+
+FACTORY_BIN = BIN_DIR / "factory"
+CHAT_BIN = BIN_DIR / "chat"
+INGEST_BIN = BIN_DIR / "factory-ingest"
+LEDGER_DIR = abxcfg.factory_dir() / "ship-feature"
+ORCH_LOG_DIR = abxcfg.factory_dir() / "factory-orch"
+# A pass is killed after PASS_SECS, so a wake that waited longer than that is not behind a healthy pass.
+PASS_SECS = 600
+LOCK_WAIT_SECS = 2 * PASS_SECS
+# Paused quest ids, one per line. Their agents don't start; --force runs one pass that was asked for.
+PAUSE_FILE = abxcfg.factory_dir() / "factory-paused"
+
+
+def load_json(path, default=None):
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return default
+
+
+def save_json(path, data):
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2))
+    tmp.replace(p)
+
+
+def factory_cmd(*args):
+    return subprocess.run([str(FACTORY_BIN), *args], capture_output=True, text=True, timeout=30)
+
+
+def factory_snapshot():
+    r = factory_cmd("snapshot")
+    if r.returncode != 0:
+        return {"features": [], "legs": [], "needs": []}
+    try:
+        return json.loads(r.stdout)
+    except ValueError:
+        return {"features": [], "legs": [], "needs": []}
+
+
+def paused_features():
+    try:
+        return set(PAUSE_FILE.read_text().split())
+    except OSError:
+        return set()
+
+
+def find_feature(snap, fid):
+    for f in snap.get("features") or []:
+        if f.get("id") == fid:
+            return f
+    return None
+
+
+def feature_record_path(fid):
+    return LEDGER_DIR / f"{fid}.feature.json"
+
+
+def main_checkout():
+    """The default repo's main checkout, where a chat outlives every worktree."""
+    folder = abxcfg.primary(abxcfg.default_repo())
+    if not folder:
+        sys.exit("no project yet: add its folder in a.box (Add a project…), or pass --dir")
+    return str(folder)
+
+
+def ensure_orch_chat_id(fid, feat=None):
+    rec = load_json(feature_record_path(fid), {}) or {}
+    cid = (feat or {}).get("orch_chat_id") or rec.get("orch_chat_id")
+    if not cid:
+        cid = str(uuid.uuid4())
+        rec["orch_chat_id"] = cid
+        rec.setdefault("engine", "v2")
+        save_json(feature_record_path(fid), rec)
+    return cid, rec
+
+
+def build_wake_prompt(fid, feat, snap, reason, steer=None):
+    legs = [l for l in snap.get("legs") or [] if l.get("feature_id") == fid]
+    needs = [n for n in snap.get("needs") or [] if n.get("feature_id") == fid]
+    state_json = json.dumps({"feature": feat, "legs": legs, "needs": needs}, indent=2)
+    who = abxcfg.user()
+    lines = [
+        f"You are the resumable feature orchestrator for {fid} ({(feat or {}).get('name') or fid}).",
+        f"Wake reason: {reason}",
+    ]
+    if steer:
+        lines.append(f"Steering instruction from {who}'s Main Session:\n{steer}")
+    lines += [
+        "",
+        "Current deterministic factory state (boxd.db):",
+        f"```json\n{state_json}\n```",
+        "",
+        "Rules:",
+        f"- Do NOT emit status tables for {who}, who sees live state in the Tactical Quest Rail.",
+        "- Launch any build/fix/review/verify worker independently via `~/agent-box/bin/factory-worker launch` so workers never die when you sleep.",
+        "- Update phases, scenarios, and MR details via `~/agent-box/bin/factory upsert-leg ...`.",
+        f"- Post genuine human decisions via `~/agent-box/bin/factory need-post ...` (box ingester routes them to {who}'s idle Main Session automatically).",
+        f"- Never set `phase='ready_to_merge'` or `quest.yours=true` while CI is red/running, the MR is draft, a watcher is retrying, or an external outage (e.g. GitLab 5xx) prevents {who} from actually merging/acting right now; keep `phase='ci'` and `quest.yours=false` until {who} can act immediately.",
+        f"- Self-heal any drift, stuck claims, or hot-reloadable tooling bugs autonomously without asking {who} (no retry cap); if a compiled Rust a.box change is needed, patch + test on a branch and run `~/agent-box/bin/factory set-reload --pending --note '<summary>'`.",
+        "- End with a single concise receipt line summarizing what you advanced.",
+    ]
+    return "\n".join(lines)
+
+
+def lock_passes(fid, wait=LOCK_WAIT_SECS):
+    """Wait until no other headless pass of this feature runs: two resumes of one session at once repeat each
+    other's work. The lock lasts until this process exits. After `wait` seconds the wake goes ahead anyway."""
+    ORCH_LOG_DIR.mkdir(parents=True, exist_ok=True)
+    f = open(ORCH_LOG_DIR / f"{fid}.lock", "a")
+    end = time.monotonic() + wait
+    while True:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return f
+        except BlockingIOError:
+            if time.monotonic() >= end:
+                return f
+            time.sleep(1)
+
+
+def cmd_wake(args, steer=None):
+    snap = factory_snapshot()
+    feat = find_feature(snap, args.feature)
+    cid, rec = ensure_orch_chat_id(args.feature, feat)
+    name = (feat or {}).get("name") or rec.get("name") or args.feature
+    slug = (feat or {}).get("slug") or rec.get("slug")
+    section = (feat or {}).get("section_id") or rec.get("section_id")
+    orch_state = (feat or {}).get("orch_state") or "dormant"
+
+    reason = args.reason or ("Main Session steering" if steer else "event wake")
+    prompt = build_wake_prompt(args.feature, feat, snap, reason, steer=steer)
+
+    if getattr(args, "dry_run", False):
+        print(json.dumps({"ok": True, "feature": args.feature, "orch_chat_id": cid, "orch_state": orch_state, "prompt": prompt}))
+        return 0
+
+    if args.feature in paused_features() and not getattr(args, "force", False):
+        print(json.dumps({"ok": False, "paused": True, "feature": args.feature, "reason": reason}))
+        return 0
+
+    ts = time.strftime("%H:%M")
+
+    # If the orchestrator is currently attached as a live interactive chat, route into that chat.
+    if orch_state == "live":
+        msg = f"[Orchestrator wake · {reason}]" + (f"\n{steer}" if steer else "")
+        r = subprocess.run([str(CHAT_BIN), "send", cid, msg], capture_output=True, text=True, timeout=30)
+        if r.returncode == 0:
+            uf = ["upsert-feature", args.feature, name, "--orch-chat", cid, "--orch-state", "live",
+                  "--log", f"{ts} wake (live): {reason[:100]}"]
+            if slug:
+                uf += ["--slug", slug]
+            if section:
+                uf += ["--section", section]
+            factory_cmd(*uf)
+            print(json.dumps({"ok": True, "mode": "live", "chat_id": cid}))
+            return 0
+
+    # Dormant headless resumable pass, one at a time. The pass before may have changed the state: read it again.
+    _lock = lock_passes(args.feature)
+    snap = factory_snapshot()
+    feat = find_feature(snap, args.feature) or feat
+    prompt = build_wake_prompt(args.feature, feat, snap, reason, steer=steer)
+    ts = time.strftime("%H:%M")
+
+    # Check if this Claude session already exists on disk.
+    log_file = ORCH_LOG_DIR / f"{args.feature}.log"
+    claude = os.environ.get("CLAUDE_BIN") or "claude"
+    has_session = any(Path.home().glob(f".claude/projects/*/{cid}.jsonl"))
+    argv = [claude, "-p", "--permission-mode", "bypassPermissions"]
+    if has_session:
+        argv += ["--resume", cid]
+    else:
+        argv += ["--session-id", cid]
+    argv.append(prompt)
+
+    cwd = rec.get("worktree") or os.getcwd()
+    if not Path(cwd).exists():
+        cwd = os.getcwd()
+
+    r = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=PASS_SECS)
+    out_text = (r.stdout or "").strip()
+    summary = out_text.splitlines()[-1][:140] if out_text else f"rc={r.returncode}"
+    with open(log_file, "a") as lf:
+        lf.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} ({reason}) rc={r.returncode} ===\n{out_text}\n")
+        if r.stderr:
+            lf.write(f"[stderr]\n{r.stderr}\n")
+
+    uf = ["upsert-feature", args.feature, name, "--orch-chat", cid, "--orch-state", "dormant",
+          "--log", f"{ts} {summary}"]
+    if slug:
+        uf += ["--slug", slug]
+    if section:
+        uf += ["--section", section]
+    factory_cmd(*uf)
+    print(json.dumps({"ok": r.returncode == 0, "mode": "dormant", "chat_id": cid, "summary": summary}))
+    return r.returncode
+
+
+def cmd_open(args):
+    """Attach the feature's resumable orchestrator as a live interactive a.box chat."""
+    snap = factory_snapshot()
+    feat = find_feature(snap, args.feature)
+    cid, rec = ensure_orch_chat_id(args.feature, feat)
+    name = (feat or {}).get("name") or rec.get("name") or args.feature
+    slug = (feat or {}).get("slug") or rec.get("slug")
+    section = (feat or {}).get("section_id") or rec.get("section_id")
+
+    # Check if already registered in bin/chat; if so start it, else register & start a live chat with same session id.
+    chats_r = subprocess.run([str(CHAT_BIN), "list", "--json"], capture_output=True, text=True, timeout=20)
+    existing = []
+    if chats_r.returncode == 0:
+        try:
+            existing = json.loads(chats_r.stdout)
+        except ValueError:
+            existing = []
+
+    found = next((c for c in existing if c.get("id") == cid), None)
+    if found:
+        r = subprocess.run([str(CHAT_BIN), "start", cid], capture_output=True, text=True, timeout=60)
+    else:
+        work_dir = args.dir or rec.get("worktree") or main_checkout()
+        has_session = any(Path.home().glob(f".claude/projects/*/{cid}.jsonl"))
+        argv = [str(CHAT_BIN), "new", f"Orchestrator · {name}", "--id", cid,
+                "--kind", "primary", "--dir", work_dir, "--scope", f"feature:{args.feature}"]
+        if has_session:
+            argv.append("--resume")
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+
+    ts = time.strftime("%H:%M")
+    uf = ["upsert-feature", args.feature, name, "--orch-chat", cid, "--orch-state", "live",
+          "--log", f"{ts} attached live interactive chat"]
+    if slug:
+        uf += ["--slug", slug]
+    if section:
+        uf += ["--section", section]
+    factory_cmd(*uf)
+    print(json.dumps({"ok": r.returncode == 0, "chat_id": cid, "orch_state": "live"}))
+    return r.returncode
+
+
+def cmd_sleep(args):
+    """Return a live orchestrator chat to dormant without stopping independent workers."""
+    snap = factory_snapshot()
+    feat = find_feature(snap, args.feature)
+    cid, rec = ensure_orch_chat_id(args.feature, feat)
+    name = (feat or {}).get("name") or rec.get("name") or args.feature
+    slug = (feat or {}).get("slug") or rec.get("slug")
+    section = (feat or {}).get("section_id") or rec.get("section_id")
+
+    subprocess.run([str(CHAT_BIN), "stop", cid], capture_output=True, text=True, timeout=30)
+    ts = time.strftime("%H:%M")
+    uf = ["upsert-feature", args.feature, name, "--orch-chat", cid, "--orch-state", "dormant",
+          "--log", f"{ts} returned to dormant (workers unaffected)"]
+    if slug:
+        uf += ["--slug", slug]
+    if section:
+        uf += ["--section", section]
+    factory_cmd(*uf)
+    print(json.dumps({"ok": True, "chat_id": cid, "orch_state": "dormant"}))
+    return 0
+
+
+def cmd_adopt(args):
+    """Opt an existing in-flight /ship-feature pipeline into the v2 Main Session + Quest Rail engine."""
+    fp = feature_record_path(args.feature)
+    rec = load_json(fp, {}) or {}
+    rec["engine"] = "v2"
+    if args.name:
+        rec["name"] = args.name
+    if args.slug:
+        rec["slug"] = args.slug
+    if args.section:
+        rec["section_id"] = args.section
+    cid = rec.get("orch_chat_id") or str(uuid.uuid4())
+    rec["orch_chat_id"] = cid
+    save_json(fp, rec)
+
+    name = rec.get("name") or args.feature
+    uf = ["upsert-feature", args.feature, name, "--orch-chat", cid, "--orch-state", "dormant",
+          "--log", f"{time.strftime('%H:%M')} adopted onto v2 engine"]
+    if rec.get("slug"):
+        uf += ["--slug", rec["slug"]]
+    if rec.get("section_id"):
+        uf += ["--section", rec["section_id"]]
+    factory_cmd(*uf)
+
+    if INGEST_BIN.exists():
+        subprocess.run([str(INGEST_BIN), "--once", "--feature", args.feature],
+                       capture_output=True, text=True, timeout=60)
+
+    main_chat_id = None
+    if args.main_session:
+        # Always place Main Session chats in the main checkout so history survives full worktree cleanup.
+        work_dir = args.dir or main_checkout()
+        r = subprocess.run(
+            [str(CHAT_BIN), "new", f"Main · {name}", "--kind", "primary",
+             "--dir", work_dir, "--scope", f"feature:{args.feature}", "--idempotent-scope",
+             "--prompt", f"/main-session {args.feature}"],
+            capture_output=True, text=True, timeout=60,
+        )
+        if r.returncode == 0:
+            main_chat_id = (r.stdout.strip().split() or [None])[0]
+
+    print(json.dumps({
+        "ok": True,
+        "feature": args.feature,
+        "engine": "v2",
+        "orch_chat_id": cid,
+        "main_chat_id": main_chat_id,
+    }))
+    return 0
+
+
+def cmd_status(args):
+    snap = factory_snapshot()
+    if args.feature:
+        feat = find_feature(snap, args.feature)
+        legs = [l for l in snap.get("legs") or [] if l.get("feature_id") == args.feature]
+        needs = [n for n in snap.get("needs") or [] if n.get("feature_id") == args.feature]
+        print(json.dumps({"feature": feat, "legs": legs, "needs": needs}, indent=2))
+    else:
+        print(json.dumps(snap, indent=2))
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="factory-orch")
+    sub = ap.add_subparsers(dest="sub", required=True)
+
+    wk = sub.add_parser("wake")
+    wk.add_argument("feature")
+    wk.add_argument("--reason", default="event wake")
+    wk.add_argument("--dry-run", action="store_true")
+    wk.add_argument("--force", action="store_true", help="run even while paused")
+
+    st = sub.add_parser("steer")
+    st.add_argument("feature")
+    st.add_argument("instruction")
+    st.add_argument("--reason", default="Main Session steering")
+    st.add_argument("--dry-run", action="store_true")
+    st.add_argument("--force", action="store_true", help="run even while paused")
+
+    op = sub.add_parser("open")
+    op.add_argument("feature")
+    op.add_argument("--dir")
+
+    sl = sub.add_parser("sleep")
+    sl.add_argument("feature")
+
+    ad = sub.add_parser("adopt")
+    ad.add_argument("feature")
+    ad.add_argument("--name")
+    ad.add_argument("--slug")
+    ad.add_argument("--section")
+    ad.add_argument("--dir")
+    ad.add_argument("--main-session", action="store_true")
+
+    ss = sub.add_parser("status")
+    ss.add_argument("feature", nargs="?")
+
+    a = ap.parse_args()
+    if a.sub == "wake":
+        return cmd_wake(a)
+    if a.sub == "steer":
+        return cmd_wake(a, steer=a.instruction)
+    if a.sub == "open":
+        return cmd_open(a)
+    if a.sub == "sleep":
+        return cmd_sleep(a)
+    if a.sub == "adopt":
+        return cmd_adopt(a)
+    if a.sub == "status":
+        return cmd_status(a)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

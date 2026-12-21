@@ -1,7 +1,7 @@
 /*! A connection to an `agent-boxd`: `ssh <host> <daemon> connect` for the box, or `<daemon> connect`
 run here when the host is empty (this Mac). JSON lines both ways, reconnecting forever. Responses resolve the matching call; everything else arrives as `Incoming`. */
 
-use agent_box_protocol::{encode, Call, Event, Request, ServerMessage};
+use agent_box_protocol::{encode, Call, Event, ExtEvent, ExtRequest, Request, ServerMessage};
 use anyhow::{anyhow, Result};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -13,12 +13,37 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 pub enum Incoming {
+    /** One of an extension's, for `crate::ext::daemon_event`. */
+    Ext(ExtEvent),
     Connected,
     Disconnected(String),
     Event(Event),
 }
 
-type Pending = Arc<Mutex<HashMap<u64, flume::Sender<Result<Value>>>>>;
+/** Poison-safe lock helper so a panic on one thread never cascades into deadlock. */
+fn lock_or_recover<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/** In-flight RPC waiter paired with its bounded liveness deadline. */
+struct Inflight {
+    tx: flume::Sender<Result<Value>>,
+    deadline: Instant,
+}
+
+type Pending = Arc<Mutex<HashMap<u64, Inflight>>>;
+
+fn sweep_expired(pending: &Pending) {
+    let now = Instant::now();
+    let expired: Vec<flume::Sender<Result<Value>>> = {
+        let mut map = lock_or_recover(pending);
+        let keys: Vec<u64> = map.iter().filter(|(_, v)| now >= v.deadline).map(|(&k, _)| k).collect();
+        keys.into_iter().filter_map(|k| map.remove(&k).map(|v| v.tx)).collect()
+    };
+    for tx in expired {
+        let _ = tx.send(Err(anyhow!("timed out awaiting daemon reply")));
+    }
+}
 
 /** Closes the connection for good when dropped (the window that owned it closed). */
 pub struct RemoteGuard(Arc<AtomicBool>);
@@ -72,18 +97,21 @@ impl Remote {
         let pending: Pending = Arc::default();
         let errors: ErrLines = Arc::default();
         let mirrors = Mirrors::new();
+        let acks = out_tx.clone();
         let remote = Remote { out: out_tx, pending: pending.clone(), next_id: Arc::new(AtomicU64::new(1)), errors: errors.clone(), mirrors: mirrors.clone() };
         let flag = alive.clone();
         std::thread::spawn(move || loop {
             if !flag.load(Ordering::Relaxed) {
                 break;
             }
-            let err = session(&spec, &path, &out_rx, &mirrors, &in_tx, &pending, &flag, &errors);
-            for (_, waiter) in pending.lock().unwrap().drain() {
-                let _ = waiter.send(Err(anyhow!("disconnected")));
+            let err = session(&spec, &path, &out_rx, &acks, &mirrors, &in_tx, &pending, &flag, &errors);
+            // Release lock BEFORE notifying waiters (deadlock-free I/O rule).
+            let drained: Vec<_> = lock_or_recover(&pending).drain().collect();
+            for (_, waiter) in drained {
+                let _ = waiter.tx.send(Err(anyhow!("disconnected")));
             }
             // ssh's own reason (an unknown host, a refused key) says more than "connection closed".
-            let last = errors.lock().unwrap().back().cloned();
+            let last = lock_or_recover(&errors).back().cloned();
             let why = match last {
                 Some(l) => format!("{err}: {l}"),
                 None => err.to_string(),
@@ -102,21 +130,62 @@ impl Remote {
 
     /** What the connection's process last wrote to stderr, oldest first. */
     pub fn stderr(&self) -> Vec<String> {
-        self.errors.lock().unwrap().iter().cloned().collect()
+        lock_or_recover(&self.errors).iter().cloned().collect()
+    }
+
+    /** Number of currently in-flight RPCs awaiting a daemon reply (for liveness telemetry). */
+    pub fn inflight_count(&self) -> usize {
+        lock_or_recover(&self.pending).len()
     }
 
     pub async fn call(&self, call: Call) -> Result<Value> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = flume::bounded(1);
-        self.pending.lock().unwrap().insert(id, tx);
-        self.out.send(encode(&Request { id, call })).map_err(|_| anyhow!("connection closed"))?;
+        self.call_with_timeout(call, Duration::from_secs(60)).await
+    }
+
+    /** Bounded-liveness RPC call: guaranteed to resolve within `timeout` via the writer watchdog. */
+    pub async fn call_with_timeout(&self, call: Call, timeout: Duration) -> Result<Value> {
+        let (_, rx) = self.start_call_with_timeout(call, timeout);
         rx.recv_async().await.map_err(|_| anyhow!("disconnected"))?
     }
 
-    /** Fire and forget, for input that doesn't need an answer (terminal keystrokes). */
+    /** Sends `call` immediately with a default 60s liveness timeout and returns (req_id, rx). */
+    pub fn start_call(&self, call: Call) -> (u64, flume::Receiver<Result<Value>>) {
+        self.start_call_with_timeout(call, Duration::from_secs(60))
+    }
+
+    /** Sends `call` immediately with an explicit liveness deadline and returns (req_id, rx). */
+    pub fn start_call_with_timeout(&self, call: Call, timeout: Duration) -> (u64, flume::Receiver<Result<Value>>) {
+        self.start_line(timeout, |id| encode(&Request { id, call }))
+    }
+
+    /** A request core has no `Call` for: an extension's, or a newer daemon's. */
+    pub fn start_ext_call(&self, method: &str, params: Value) -> flume::Receiver<Result<Value>> {
+        self.start_line(Duration::from_secs(60), |id| encode(&ExtRequest { id, method: method.into(), params })).1
+    }
+
+    fn start_line(&self, timeout: Duration, line: impl FnOnce(u64) -> String) -> (u64, flume::Receiver<Result<Value>>) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = flume::bounded(1);
+        let deadline = Instant::now() + timeout.max(Duration::from_secs(1));
+        lock_or_recover(&self.pending).insert(id, Inflight { tx, deadline });
+        if self.out.send(line(id)).is_err() {
+            let removed = lock_or_recover(&self.pending).remove(&id);
+            if let Some(inflight) = removed {
+                let _ = inflight.tx.send(Err(anyhow!("connection closed")));
+            }
+        }
+        (id, rx)
+    }
+
+    /** Fire and forget, for what doesn't need an answer. */
     pub fn send(&self, call: Call) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let _ = self.out.send(encode(&Request { id, call }));
+    }
+
+    pub fn send_ext(&self, method: &str, params: Value) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let _ = self.out.send(encode(&ExtRequest { id, method: method.into(), params }));
     }
 
     /** Like `send`, but only the newest waiting copy per `key` goes out, after any calls (a mirrored file). */
@@ -147,6 +216,7 @@ fn session(
     spec: &crate::behavior::HostSpec,
     path: &str,
     out_rx: &flume::Receiver<String>,
+    acks: &flume::Sender<String>,
     mirrors: &Mirrors,
     in_tx: &flume::Sender<Incoming>,
     pending: &Pending,
@@ -214,20 +284,22 @@ fn session(
 
     let writer_rx = out_rx.clone();
     let mirrors = mirrors.clone();
+    let writer_pending = pending.clone();
     let (stop_tx, stop_rx) = flume::bounded::<()>(1);
     std::thread::spawn(move || {
         let mut write = |line: &str| stdin.write_all(line.as_bytes()).and_then(|_| stdin.flush()).is_ok();
         let mut mirror_at = Instant::now();
         loop {
+            sweep_expired(&writer_pending);
             if let Ok(line) = writer_rx.try_recv() {
                 if !write(&line) {
                     break;
                 }
                 continue;
             }
-            let mirror_waits = !mirrors.waiting.lock().unwrap().is_empty();
+            let mirror_waits = !lock_or_recover(&mirrors.waiting).is_empty();
             if mirror_waits && Instant::now() >= mirror_at {
-                let next = mirrors.waiting.lock().unwrap().pop_first();
+                let next = lock_or_recover(&mirrors.waiting).pop_first();
                 if let Some((_, line)) = next {
                     let started = Instant::now();
                     if !write(&line) {
@@ -242,11 +314,12 @@ fn session(
                 .recv(&writer_rx, |line| line.ok().map(Some))
                 .recv(&mirrors.kicked, |_| Some(None))
                 .recv(&stop_rx, |_| None);
-            let next = if mirror_waits {
-                selector.wait_timeout(mirror_at.saturating_duration_since(Instant::now())).unwrap_or(Some(None))
+            let wait_for = if mirror_waits {
+                mirror_at.saturating_duration_since(Instant::now()).min(Duration::from_millis(500))
             } else {
-                selector.wait()
+                Duration::from_millis(500)
             };
+            let next = selector.wait_timeout(wait_for).unwrap_or(Some(None));
             match next {
                 None => break,
                 Some(Some(line)) if !write(&line) => break,
@@ -266,17 +339,25 @@ fn session(
             Ok(0) => break anyhow!("connection closed"),
             Ok(n) => {
                 count_traffic(&spec.ssh_host, &line, n);
-                match serde_json::from_str::<ServerMessage>(&line) {
+                let msg = serde_json::from_str::<ServerMessage>(&line);
+                if let Ok(ServerMessage::Event(Event::HostExecOffer { req_id })) = &msg {
+                    // From this thread, not the UI's: the daemon asks another app when this one is slow to answer.
+                    let _ = acks.send(encode(&Request { id: 0, call: Call::HostExecAck { req_id: req_id.clone() } }));
+                }
+                match msg {
                     Ok(m) if !answered => {
                         answered = true;
                         let _ = in_tx.send(Incoming::Connected);
-                        if let ServerMessage::Event(e) = m {
-                            let _ = in_tx.send(Incoming::Event(e));
+                        match m {
+                            ServerMessage::Event(e) => drop(in_tx.send(Incoming::Event(e))),
+                            ServerMessage::Ext(e) => drop(in_tx.send(Incoming::Ext(e))),
+                            ServerMessage::Response(_) => {}
                         }
                     }
                     Ok(ServerMessage::Response(r)) => {
-                        if let Some(waiter) = pending.lock().unwrap().remove(&r.id) {
-                            let _ = waiter.send(match r.error {
+                        let waiter = lock_or_recover(&pending).remove(&r.id);
+                        if let Some(waiter) = waiter {
+                            let _ = waiter.tx.send(match r.error {
                                 Some(e) => Err(anyhow!(e)),
                                 None => Ok(r.result.unwrap_or(Value::Null)),
                             });
@@ -284,6 +365,9 @@ fn session(
                     }
                     Ok(ServerMessage::Event(e)) => {
                         let _ = in_tx.send(Incoming::Event(e));
+                    }
+                    Ok(ServerMessage::Ext(e)) => {
+                        let _ = in_tx.send(Incoming::Ext(e));
                     }
                     Err(e) => {
                         use std::io::Write as _;
@@ -301,4 +385,23 @@ fn session(
     let _ = child.kill();
     let _ = child.wait();
     err
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sweep_expired_completes_timed_out_rpcs_without_holding_lock() {
+        let pending: Pending = Arc::default();
+        let (tx, rx) = flume::bounded(1);
+        lock_or_recover(&pending).insert(
+            1,
+            Inflight { tx, deadline: Instant::now() - Duration::from_secs(1) },
+        );
+        sweep_expired(&pending);
+        assert!(lock_or_recover(&pending).is_empty());
+        let res = rx.try_recv().expect("timed out waiter receives error");
+        assert!(res.is_err());
+    }
 }

@@ -7,8 +7,9 @@ import re
 import subprocess
 from pathlib import Path
 
+import abxcfg
+
 PROJECTS = Path.home() / ".claude" / "projects"
-HUES = {"redo": 210.0, "redo-data": 30.0, "internal-tools": 120.0, "redotech-internal-tools": 120.0}
 ITEM_KEYS = ("id", "title", "branch", "path", "worktree", "is_primary", "agent_status", "attention", "pr", "local")
 
 
@@ -40,6 +41,10 @@ def item(d, project, hue):
     return out
 
 
+def hue_of(name):
+    return float((abxcfg.repos().get(abxcfg.repo_for_folder(name)) or {}).get("hue") or 0.0)
+
+
 def build(ws, secs, host):
     workspaces = (ws.get("response") or {}).get("workspaces") or []
     names = {s["section_id"]: s for s in secs.get("sections") or []}
@@ -47,13 +52,13 @@ def build(ws, secs, host):
 
     def project_of(d):
         name = d.get("project_name") or d.get("project_id") or "?"
-        return name, HUES.get(name, 0.0)
+        return name, hue_of(name)
 
     for w in workspaces:
         for sec in w.get("sections") or []:
             if sec.get("kind") == "projects":
                 for p in sec.get("projects") or []:
-                    hue = (p.get("icon") or {}).get("hue", HUES.get(p["name"], 0.0))
+                    hue = (p.get("icon") or {}).get("hue", hue_of(p["name"]))
                     proj = projects.setdefault(p["name"], {"name": p["name"], "hue": hue, "items": []})
                     for d in p.get("items") or []:
                         if d.get("path") and d["path"] not in seen:

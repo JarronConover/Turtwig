@@ -1,0 +1,18 @@
+[package]
+name = "abox-ext-terminal"
+edition.workspace = true
+version.workspace = true
+description = "The `terminal` node: shells on any connected machine, drawn natively"
+
+# What a.box says is missing when a layout asks for it in a build without this extension (bin/ext writes the list).
+[package.metadata.abox]
+nodes = ["terminal"]
+actions = ["terminal.new", "terminal.select", "terminal.close", "terminal.detach", "terminal.type", "terminal.scroll", "terminal.copy", "terminal.select_text", "terminal.paste", "shell.open"]
+
+[dependencies]
+abox-ext = { path = "../../ext-api" }
+alacritty_terminal = "0.26"
+base64 = "0.22"
+gpui-kit = "0.7.3"
+serde = { workspace = true }
+serde_json.workspace = true

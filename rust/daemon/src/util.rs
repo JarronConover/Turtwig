@@ -18,6 +18,9 @@ pub fn home() -> PathBuf {
 }
 
 pub fn agent_home() -> PathBuf {
+    if let Some(h) = std::env::var_os("AGENT_BOX_HOME").filter(|h| !h.is_empty()) {
+        return PathBuf::from(h);
+    }
     home().join(".agent-box")
 }
 
@@ -73,7 +76,7 @@ pub fn slug(path: &str) -> String {
     path.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
 }
 
-/** A chat's session file. Claude Code keys it by the resolved folder (~/dev/redo links to ~/project). */
+/** A chat's session file. Claude Code keys it by the resolved folder (the checkout may be a link). */
 pub fn transcript_path(dir: &str, chat_id: &str) -> PathBuf {
     let at = |d: &str| home().join(".claude").join("projects").join(slug(d)).join(format!("{chat_id}.jsonl"));
     let resolved = at(&realpath(dir));
@@ -82,6 +85,7 @@ pub fn transcript_path(dir: &str, chat_id: &str) -> PathBuf {
 
 pub struct Output {
     pub ok: bool,
+    pub code: i32,
     pub stdout: String,
     pub stderr: String,
 }
@@ -101,6 +105,13 @@ pub fn run(cmd: &str, args: &[&str], envs: &[(&str, &str)], cwd: Option<&str>, t
 /** `run`, also dropping env vars that start with any of `unset`, and feeding `input` on stdin. */
 pub fn run_with(cmd: &str, args: &[&str], envs: &[(&str, &str)], unset: &[&str], cwd: Option<&str>,
                 input: Option<&str>, timeout: Duration) -> Output {
+    // Without its TMUX_TMPDIR folder tmux falls back to the person's own server: a test daemon that outlived its folder
+    // would list, type into and end their real sessions.
+    if cmd == "tmux" {
+        if let Some(dir) = std::env::var_os("TMUX_TMPDIR").filter(|d| !d.is_empty() && !std::path::Path::new(d).is_dir()) {
+            return Output { ok: false, code: -1, stdout: String::new(), stderr: format!("no tmux folder {}", dir.to_string_lossy()) };
+        }
+    }
     let mut c = Command::new(cmd);
     let stdin = if input.is_some() { Stdio::piped() } else { Stdio::null() };
     c.args(args).stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -115,9 +126,11 @@ pub fn run_with(cmd: &str, args: &[&str], envs: &[(&str, &str)], unset: &[&str],
     if let Some(d) = cwd {
         c.current_dir(d);
     }
+    // Its own process group, so running out of time ends what it started too (a grep under a shell).
+    std::os::unix::process::CommandExt::process_group(&mut c, 0);
     let mut child = match c.spawn() {
         Ok(ch) => ch,
-        Err(e) => return Output { ok: false, stdout: String::new(), stderr: format!("{cmd}: {e}") },
+        Err(e) => return Output { ok: false, code: 127, stdout: String::new(), stderr: format!("{cmd}: {e}") },
     };
     if let (Some(text), Some(mut w)) = (input, child.stdin.take()) {
         use std::io::Write;
@@ -148,7 +161,8 @@ pub fn run_with(cmd: &str, args: &[&str], envs: &[(&str, &str)], unset: &[&str],
             Ok(Some(s)) => break Some(s),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
             _ => {
-                let _ = child.kill();
+                // SAFETY: a signal to the group made above; its leader hasn't been waited for, so the id is still its.
+                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
                 let _ = child.wait();
                 break None;
             }
@@ -159,7 +173,8 @@ pub fn run_with(cmd: &str, args: &[&str], envs: &[(&str, &str)], unset: &[&str],
     if status.is_none() {
         stderr.push_str(&format!("\n{cmd} timed out"));
     }
-    Output { ok: status.map(|s| s.success()).unwrap_or(false), stdout, stderr }
+    let code = status.and_then(|s| s.code()).unwrap_or(if status.is_none() { 124 } else { 1 });
+    Output { ok: status.map(|s| s.success()).unwrap_or(false), code, stdout, stderr }
 }
 
 pub fn tmux_sessions() -> std::collections::HashSet<String> {
@@ -175,37 +190,6 @@ pub fn chat_session(chat_id: &str) -> String {
         end -= 1;
     }
     format!("{}{}", crate::config::text("tmux_prefix", "chat-"), &chat_id[..end])
-}
-
-fn shell_base(path: &str) -> String {
-    format!("sh-{}", &sha1_smol::Sha1::from(realpath(path).as_bytes()).digest().to_string()[..10])
-}
-
-/** Terminal shells: `[{session, name (the extra shell's, null for the first), cwd, attached, created, command}]`,
-of one folder with `cwd`. */
-pub fn shell_sessions(cwd: Option<&str>) -> Vec<serde_json::Value> {
-    let fmt = "#{session_name}\t#{session_attached}\t#{session_created}\t#{pane_current_path}\t#{pane_current_command}";
-    let o = run("tmux", &["ls", "-F", fmt], &[], None, tmux_wait());
-    let base = cwd.map(shell_base);
-    o.stdout
-        .lines()
-        .filter_map(|l| {
-            let f: Vec<&str> = l.split('\t').collect();
-            let session = *f.first()?;
-            if !session.starts_with("sh-") {
-                return None;
-            }
-            let name = match &base {
-                Some(b) if session == b => None,
-                Some(b) => Some(session.strip_prefix(&format!("{b}-"))?.to_string()),
-                None => session.get(14..).map(str::to_string).filter(|s| !s.is_empty()),
-            };
-            Some(serde_json::json!({
-                "session": session, "name": name, "attached": f.get(1).is_some_and(|a| *a != "0"),
-                "created": f.get(2).and_then(|c| c.parse::<f64>().ok()), "cwd": f.get(3), "command": f.get(4),
-            }))
-        })
-        .collect()
 }
 
 /** The last `lines` lines of a file (reading at most its last 8MB). */
@@ -233,43 +217,4 @@ pub fn spawn_detached(program: &Path, args: &[&str]) -> std::io::Result<()> {
         });
     }
     cmd.spawn().map(|_| ())
-}
-
-/** A folder's terminal session (`sh-<sha1(realpath)[:10]>`, created on first use): its first shell, or another one `extra` names; `command` runs instead of a
-login shell (and the pane stays open after it ends). */
-pub fn shell_session(path: &str, extra: Option<&str>, command: Option<&str>) -> String {
-    let real = realpath(path);
-    let base = shell_base(path);
-    let name = match extra.filter(|e| !e.is_empty()) {
-        Some(e) => format!("{base}-{}", e.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect::<String>()),
-        None => base,
-    };
-    let target = format!("={name}");
-    if !run("tmux", &["has-session", "-t", &target], &[], None, tmux_wait()).ok {
-        let env = agent_box_dir().join("bin").join("agent-env");
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "bash".into());
-        let env = env.to_string_lossy();
-        let mut args = vec!["new-session", "-d", "-s", &name, "-c", &real, &env];
-        match command {
-            Some(c) => args.extend(["sh", "-c", c]),
-            None => args.extend([shell.as_str(), "-l"]),
-        }
-        run("tmux", &args, &[], None, tmux_wait() * 2);
-        run("tmux", &["set", "-t", &name, "status", "off"], &[], None, tmux_wait());
-        if command.is_some() {
-            run("tmux", &["set", "-t", &name, "remain-on-exit", "on"], &[], None, tmux_wait());
-        }
-        shell_options(&name);
-    }
-    name
-}
-
-/** A terminal session's tmux options from the daemon options: `terminal_mouse` (wheel scrolls tmux's
-history, drag selects; the app sends mouse events when it's on) and `terminal_history_limit` (lines). */
-pub fn shell_options(session: &str) {
-    let mouse = if crate::config::flag("terminal_mouse", false) { "on" } else { "off" };
-    run("tmux", &["set", "-t", session, "mouse", mouse], &[], None, tmux_wait());
-    if let Some(n) = crate::config::get("terminal_history_limit").and_then(|v| v.as_u64()) {
-        run("tmux", &["set", "-t", session, "history-limit", &n.to_string()], &[], None, tmux_wait());
-    }
 }

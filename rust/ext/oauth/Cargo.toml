@@ -1,0 +1,24 @@
+[package]
+name = "abox-ext-oauth"
+edition.workspace = true
+version.workspace = true
+description = "Sign-in for scripts: `oauth.connect` in a sheet, tokens in the Keychain, `ab::secret`"
+
+# What a.box says is missing when a layout asks for it in a build without this extension (bin/ext writes the list).
+[package.metadata.abox]
+actions = ["oauth.connect", "oauth.cancel", "oauth.disconnect"]
+
+[dependencies]
+abox-ext = { path = "../../ext-api" }
+abox-ext-webview = { path = "../webview" }
+base64 = "0.22"
+flume = "0.11"
+gpui-kit = "0.7.3"
+serde = { workspace = true }
+serde_json.workspace = true
+sha2 = "0.10"
+url = "2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# The Keychain (items belong to a.box, so other programs reading them get a prompt).
+security-framework = "3"

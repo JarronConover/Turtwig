@@ -1,0 +1,31 @@
+[package]
+name = "abox-ext-webview"
+edition.workspace = true
+version.workspace = true
+description = "The `webview` node: native web pages laid over a.box's window"
+
+# What a.box says is missing when a layout asks for it in a build without this extension (bin/ext writes the list).
+[package.metadata.abox]
+nodes = ["webview"]
+actions = ["webview.load", "webview.back", "webview.forward", "webview.reload", "webview.stop", "webview.release", "webview.eval"]
+
+[dependencies]
+abox-ext = { path = "../../ext-api" }
+flume = "0.11"
+gpui-kit = "0.7.3"
+serde_json.workspace = true
+url = "2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["NSResponder", "NSWindow", "NSView"] }
+objc2-foundation = { version = "0.3", features = ["NSString", "NSError", "NSDictionary", "NSObject", "NSURL", "NSValue", "NSArray", "NSURLRequest", "NSGeometry"] }
+objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-app-kit", "WKWebView", "WKWebViewConfiguration", "WKNavigation", "WKNavigationAction", "WKNavigationDelegate", "WKUIDelegate", "WKWindowFeatures", "WKFrameInfo"] }
+raw-window-handle = "0.6"
+# The `chromium` engine (CEF); its framework and helper apps must be bundled with the app.
+cef = { version = "158.1.1", default-features = false, optional = true }
+
+[features]
+# Builds the Chromium (CEF) engine in; without it only `webkit` exists.
+chromium = ["dep:cef"]

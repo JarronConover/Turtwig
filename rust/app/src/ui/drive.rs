@@ -15,7 +15,7 @@ use std::rc::Rc;
 pub(crate) const ACTIONS: &[(&str, &str)] = &[
     ("ui.type", "{id, text, replace?}: type into an `input` node's field (inspect.json `ui.inputs` lists them) as if by hand: its state and `on.change` follow; `replace` swaps the whole text"),
     ("ui.submit", "{id}: press Enter in an `input` node (runs its `on.submit` with the text as `.input`)"),
-    ("ui.focus / ui.blur", "{id}: give keyboard focus to a `focusable` node or an `input` (its `focus` style and `on.focus` apply); ui.blur takes it away"),
+    ("ui.focus / ui.blur", "{id, select?}: give keyboard focus to a `focusable` node or an `input` (its `focus` style and `on.focus` apply), by id, or `start*end` for a repeated node (its id plus item keys); `select` selects an input's text, as an address bar does; a field the same action is drawing gets up to 500 ms to appear. ui.blur takes focus away"),
     ("ui.hover", "{id, off?}: show a node as hovered (its `hover` style, `on.hover_start`) until another ui.hover or `off: true` (`on.hover_end`)"),
     ("ui.keystroke", "{key}: press a key (\"tab\", \"cmd-k\") through the app's own key handling, as if typed into whatever has focus (not a real key press: macOS never sees it)"),
     ("ui.key", "{key, id?}: press a key on a node (default: the focused one): its `on.key` entry, else Enter / Space click it"),
@@ -23,6 +23,7 @@ pub(crate) const ACTIONS: &[(&str, &str)] = &[
     ("ui.text_drag", "{x, y, to_x, to_y, ms?, then_x?, then_y?}: press, drag and let go of the mouse's left button from x,y to to_x,to_y through the app's own mouse handling (not a real drag: macOS never sees it), selecting the text it crosses; then_x/then_y move the pointer on with the button up"),
     ("ui.pointer", "{x, y, to_x, to_y, ms?, wheel?}: move the pointer (no button) from x,y to to_x,to_y over ms at 120 moves a second through the app's own mouse handling (not a real move: macOS never sees it), hovering what it crosses; with `wheel` (points a move, positive: down) it scrolls whatever is under it instead"),
     ("ui.scroll", "{id | handle, to?: top | bottom | <y> , row?, by?, x?}: scroll a `scroll` node (its `props.handle`, or its id) or a virtual list; `row` brings that row into view, `by` scrolls that many points (positive: down)"),
+    ("ui.open_menu", "{id}: open (or close) a `menu_on: click` node's menu under it, as a click would; `ui.click` on that node (or `{id}:menu` when it also has `on.click`) does this"),
     ("ui.drop", "{key, value, kind?, zone?}: drop `value` on the target with that `drop_key` (inspect.json `ui.drops`) as a drag would: its matching `on.drop_item` runs if its `valid` check passes"),
 ];
 
@@ -123,7 +124,9 @@ pub(crate) fn toggle_menu(ws: &mut Workspace, id: &str, spec: &[Value], ctx: &Va
     let entries = ws.menu_entries(spec, ctx);
     let theme = ws.settings.theme.clone();
     let view = cx.entity();
-    let menu = PopupMenu::build(window, cx, move |m, window, cx| build_menu(m, entries, &view, &theme, window, cx));
+    // Closing the menu gives the keyboard back to whatever had it.
+    let back = window.focused(cx).unwrap_or_else(|| ws.focus_handle_root());
+    let menu = PopupMenu::build(window, cx, move |m, window, cx| build_menu(m, entries, &view, &theme, window, cx).action_context(back));
     menu.read(cx).focus_handle(cx).focus(window, cx);
     let dismiss = cx.subscribe_in(&menu, window, |_: &mut Workspace, _, _: &DismissEvent, _, cx| {
         ui(|u| u.menu = None);
@@ -181,11 +184,25 @@ pub(crate) fn with_args(action: &Value, extra: &[(&str, Value)]) -> Value {
     a
 }
 
+/** Brings row `ix` into view, scrolling no further than needed. GPUI works that out from the heights of the rows on
+the way, and a row it never drew counts as none: past one of those (or far off), the row goes to the top instead. */
+fn reveal_row(state: &ListState, ix: usize) {
+    const NEAR: usize = 200;
+    let top = state.logical_scroll_top().item_ix;
+    let known = ix <= top || ix - top <= NEAR && (top..=ix).all(|i| state.bounds_for_item(i).is_some());
+    if known {
+        state.scroll_to_reveal_item(ix);
+    } else {
+        state.scroll_to(ListOffset { item_ix: ix, offset_in_item: px(0.) });
+    }
+}
+
 /** Runs `name` if it's one of this module's actions; false otherwise. */
 pub(crate) fn dispatch(ws: &mut Workspace, name: &str, a: &Map<String, Value>, window: &mut Window, cx: &mut Context<Workspace>) -> bool {
     let s = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_string).filter(|x| !x.is_empty());
     match name {
         "ui.type" => {
+            crate::workspace::note_input();
             let (Some(id), text) = (s("id"), s("text").unwrap_or_default()) else {
                 ws.exprs.note("ui.type: needs an id".into());
                 return true;
@@ -196,11 +213,15 @@ pub(crate) fn dispatch(ws: &mut Workspace, name: &str, a: &Map<String, Value>, w
                 e.update(cx, |st, cx| {
                     let v = next(&st.value());
                     st.set_value(v, window, cx);
+                    // set_value is quiet: send the change typing would, for on.change and bound state.
+                    cx.emit(gpui_kit::component::input::InputEvent::Change);
                 });
             } else if let Some(e) = super::widgets::textarea(&id) {
                 e.update(cx, |st, cx| {
                     let v = next(&st.value());
                     st.set_value(v, window, cx);
+                    // set_value is quiet: send the change typing would, for on.change and bound state.
+                    cx.emit(gpui_kit::component::input::InputEvent::Change);
                 });
             } else {
                 ws.exprs.note(format!("ui.type: no input {id}"));
@@ -220,17 +241,34 @@ pub(crate) fn dispatch(ws: &mut Workspace, name: &str, a: &Map<String, Value>, w
         }
         "ui.focus" => {
             let Some(id) = s("id") else { return true };
-            if let Some(e) = ws.inputs.get(&id).cloned() {
-                e.update(cx, |st, cx| st.focus(window, cx));
-            } else if let Some(e) = super::widgets::textarea(&id) {
-                e.update(cx, |st, cx| st.focus(window, cx));
-            } else if let Some(h) = ui(|u| u.focus.get(&id).cloned()) {
-                h.focus(window, cx);
-            } else {
-                ws.exprs.note(format!("ui.focus: {id} isn't focusable (give it \"focusable\": true)"));
+            let select = a.get("select").and_then(Value::as_bool) == Some(true);
+            if !ws.focus_field(&id, select, window, cx) {
+                // A field the same action just asked for (a find bar opening) is drawn in a frame or two.
+                cx.spawn_in(window, async move |this, cx| {
+                    for _ in 0..20 {
+                        cx.background_executor().timer(std::time::Duration::from_millis(25)).await;
+                        match this.update_in(cx, |ws, window, cx| ws.focus_field(&id, select, window, cx)) {
+                            Ok(false) => {}
+                            _ => return,
+                        }
+                    }
+                    let _ = this.update(cx, |ws, _| ws.exprs.note(format!("ui.focus: nothing focusable is {id} (an input, or a node with \"focusable\": true)")));
+                })
+                .detach();
             }
+            cx.notify();
         }
-        "ui.blur" => window.blur(cx),
+        "ui.blur" => ws.focus_root(window, cx),
+        "ui.open_menu" => {
+            let Some(id) = s("id") else { return true };
+            let hit = ws.menus.iter().chain(ws.menus_last.iter()).find(|m| m.0 == id).map(|m| (m.2.clone(), m.3.clone()));
+            let Some((spec, ctx)) = hit else {
+                ws.exprs.note(format!("ui.open_menu: no menu on {id}"));
+                return true;
+            };
+            let at = ws.motion.borrow().bounds.get(&id).map(|b| point(px(b[0]), px(b[1] + b[3]))).unwrap_or_default();
+            toggle_menu(ws, &id, &spec, &ctx, at, window, cx);
+        }
         "ui.hover" => {
             let off = a.get("off").and_then(Value::as_bool) == Some(true);
             let next = if off { None } else { s("id") };
@@ -371,11 +409,15 @@ pub(crate) fn dispatch(ws: &mut Workspace, name: &str, a: &Map<String, Value>, w
             let row = a.get("row").and_then(Value::as_u64).map(|r| r as usize);
             if let Some((state, _, _)) = ws.virtual_lists.get(&target) {
                 match (row, to.and_then(Value::as_str), by) {
-                    (Some(r), _, _) => state.scroll_to_reveal_item(r),
+                    (Some(r), _, _) => reveal_row(state, r),
                     (_, Some("bottom"), _) => state.scroll_to_end(),
                     (_, Some("top"), _) => state.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) }),
                     (_, _, Some(d)) => state.scroll_by(px(d)),
                     _ => {}
+                }
+                // Nothing the list's region reads has changed, so it has to be told.
+                if let Some(b) = ws.lists_built.get(&target) {
+                    ws.notify_owner(&b.owner, cx);
                 }
             } else if let Some(h) = ws.scroll_handles.get(&target).cloned() {
                 let max = h.max_offset();
@@ -496,4 +538,25 @@ pub(crate) fn inspect(ws: &Workspace, window: &Window, cx: &App) -> Value {
             "hover_events": u.hovers_last.iter().map(|h| h.0.clone()).collect::<Vec<_>>(),
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{reveal_row, ListAlignment, ListOffset, ListState};
+    use gpui_kit::px;
+
+    #[test]
+    fn a_row_past_ones_never_drawn_is_reached_exactly() {
+        let state = ListState::new(10_000, ListAlignment::Top, px(800.));
+        state.scroll_to_reveal_item(6001);
+        assert!(state.logical_scroll_top().item_ix < 10, "GPUI alone counts undrawn rows as no height");
+        reveal_row(&state, 6001);
+        assert_eq!(state.logical_scroll_top().item_ix, 6001);
+        reveal_row(&state, 600);
+        assert_eq!(state.logical_scroll_top().item_ix, 600);
+        // Back at the top, a row below the fold is as far off as ever.
+        state.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) });
+        reveal_row(&state, 601);
+        assert_eq!(state.logical_scroll_top().item_ix, 601);
+    }
 }

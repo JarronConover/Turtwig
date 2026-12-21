@@ -1,14 +1,23 @@
 // The UI context is one large json! literal.
 #![recursion_limit = "256"]
 
+mod agent;
 mod baseline;
 mod behavior;
+mod codex;
 mod completions;
 mod designer;
 mod diff;
+mod dictation;
+mod ext;
+mod first_start;
+mod http_images;
 mod jsonc_edit;
+mod layers;
 mod live_markdown;
 mod logo;
+mod optimistic;
+mod persist;
 #[cfg(target_os = "macos")]
 #[allow(deprecated)]
 mod macos;
@@ -17,15 +26,40 @@ mod video;
 mod remote;
 #[cfg(target_os = "macos")]
 mod spelling;
+/** Off macOS (the Linux test box) there is no native spell checker or dictation, and no menu extras. */
+#[cfg(not(target_os = "macos"))]
+mod spelling {
+    use std::ops::Range;
+    pub fn misspelled(_: &str, _: Option<&str>) -> Vec<Range<usize>> { vec![] }
+    pub fn guesses(_: &str, _: Range<usize>, _: Option<&str>) -> Vec<String> { vec![] }
+    pub fn learn(_: &str) {}
+    pub fn shown(_: &str, found: Vec<Range<usize>>, _: &[Range<usize>], _: Option<usize>) -> Vec<Range<usize>> { found }
+}
+#[cfg(not(target_os = "macos"))]
+mod macos {
+    pub fn dedupe_menu_extras() {}
+    pub fn start_dictation() -> bool { false }
+}
 mod script;
 mod settings;
-mod terminal;
+mod system;
 mod transcript;
 mod usage;
 mod ui;
 mod workspace;
 
 use gpui_kit::*;
+
+/** A keystroke as settings spell keys: `cmd-` for the platform modifier on every OS (gpui unparses it as
+`super-` on Linux, where Super stands in for ⌘). */
+pub(crate) fn pressed_key(k: &Keystroke) -> String {
+    let s = k.unparse();
+    #[cfg(not(target_os = "macos"))]
+    let s = s.replacen("super-", "cmd-", 1);
+    s
+}
+
+pub(crate) use abox_ext::key_matches;
 
 /** Settings `window`: title, width, height, traffic_lights {x, y}, appearance ("dark" | "light" | "system"),
 remember_frame, activate_on_start. */
@@ -34,6 +68,7 @@ fn window_setting(key: &str) -> Option<serde_json::Value> {
 }
 
 fn open_main(cx: &mut App) {
+    ext::window_opened(cx);
     let num = |k: &str, d: f32| window_setting(k).and_then(|v| v.as_f64()).map(|v| v as f32).unwrap_or(d);
     let lights = window_setting("traffic_lights");
     let light = |k: &str, d: f32| lights.as_ref().and_then(|l| l.get(k)).and_then(|v| v.as_f64()).map(|v| v as f32).unwrap_or(d);
@@ -51,15 +86,28 @@ fn open_main(cx: &mut App) {
         app_owns_titlebar_drag: window_setting("native_titlebar").and_then(|v| v.as_bool()) != Some(true),
         ..Default::default()
     };
-    gpui_kit::open_window(options, cx, |window, cx| {
+    let (handle, shell) = gpui_kit::open_window(options, cx, |window, cx| {
         let ws = cx.new(|cx| workspace::Workspace::new(window, cx));
         let anim = cx.new(|_| ui::anim::AnimLayer::default());
         cx.new(|_| Shell { ws, anim })
     })
     .expect("open the main window");
+    let ws = shell.read(cx).ws.downgrade();
+    MAIN.with(|m| *m.borrow_mut() = Some((handle, ws)));
+    if background() {
+        #[cfg(target_os = "macos")]
+        macos::background_windows();
+        return;
+    }
     if window_setting("activate_on_start").and_then(|v| v.as_bool()) != Some(false) {
         cx.activate(true);
     }
+}
+
+/** A test instance that must stay out of the way: no Dock icon or menu bar, never activated, its window behind
+everything (`AGENT_BOX_BACKGROUND=1`, set only by test tooling). */
+fn background() -> bool {
+    std::env::var("AGENT_BOX_BACKGROUND").is_ok_and(|v| v == "1")
 }
 
 /** The window's content: the workspace, drawn again only when it (or something in it) changed, and the
@@ -101,6 +149,14 @@ struct Assets;
 
 const GITLAB_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="m23.6 9.6-.03-.09-3.27-8.52a.85.85 0 0 0-1.62.09l-2.2 6.75H7.53L5.32 1.08a.85.85 0 0 0-1.62-.09L.43 9.51l-.03.09a6.07 6.07 0 0 0 2.01 7.01l.01.01.03.02 4.98 3.73 2.46 1.86 1.5 1.13a1 1 0 0 0 1.22 0l1.5-1.13 2.46-1.86 5.01-3.75.01-.01a6.07 6.07 0 0 0 2.01-7.01z"/></svg>"#;
 
+/** The quest journal's stars. */
+fn journal_svg(name: &str) -> Option<&'static [u8]> {
+    Some(match name {
+        "journal-stars.svg" => include_bytes!("../icons/journal-stars.svg"),
+        _ => return None,
+    })
+}
+
 impl gpui_kit::AssetSource for Assets {
     fn load(&self, path: &str) -> anyhow::Result<Option<std::borrow::Cow<'static, [u8]>>> {
         if let Some(name) = path.strip_prefix("icons/") {
@@ -109,6 +165,9 @@ impl gpui_kit::AssetSource for Assets {
             }
             if let Some(svg) = usage::gauge_svg(name) {
                 return Ok(Some(svg.into_bytes().into()));
+            }
+            if let Some(svg) = journal_svg(name) {
+                return Ok(Some(svg.into()));
             }
             if name == "gitlab.svg" {
                 return Ok(Some(GITLAB_SVG.into()));
@@ -123,6 +182,9 @@ impl gpui_kit::AssetSource for Assets {
 }
 
 fn main() {
+    for e in ext::exts() {
+        e.process_started();
+    }
     // `--iconset DIR` writes the bundle icon's PNGs from the settings' logo (bundle.sh turns them into AppIcon.icns).
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--iconset") {
@@ -132,6 +194,12 @@ fn main() {
         }
         return;
     }
+    // A fresh install starts from the built-in baseline (settings, scripts, UI state); nothing present is touched.
+    // Seeded before first_start, so it counts the baseline as a box in use before layers (abox-classic, store-tools).
+    baseline::seed_at_launch();
+    for problem in first_start::run() {
+        eprintln!("{problem}");
+    }
     let app = gpui_kit::application().with_assets(Assets);
     // Clicking the Dock icon (or opening the app again) after closing the window brings it back.
     app.on_reopen(|cx| {
@@ -139,11 +207,20 @@ fn main() {
             open_main(cx);
         }
     });
-    app.run(|cx: &mut App| {
+    // `abox://` links (bundle.sh registers the scheme) arrive here, also the one that launched the app.
+    let (url_tx, url_rx) = flume::unbounded::<Vec<String>>();
+    app.on_open_urls(move |urls| {
+        let _ = url_tx.send(urls);
+    });
+    app.run(move |cx: &mut App| {
+        #[cfg(target_os = "macos")]
+        macos::draw_while_occluded();
+        if background() {
+            cx.set_activation_policy(ActivationPolicy::Accessory);
+        }
         gpui_kit::init(cx);
-        terminal::init(cx);
-        // A fresh install starts from the built-in baseline (settings, scripts, UI state); nothing present is touched.
-        baseline::seed_at_launch();
+        cx.set_http_client(std::sync::Arc::new(http_images::CurlClient));
+        ext::app_started(cx);
         // The component kit's light or dark look (the app's own colors are `theme`).
         let settings = settings::load().unwrap_or_default();
         let os = cx.window_appearance();
@@ -151,5 +228,28 @@ fn main() {
         cx.on_action(|_: &workspace::Quit, cx| cx.quit());
         workspace::set_menu_bar(&settings, cx);
         open_main(cx);
+        cx.spawn(async move |cx| {
+            while let Ok(urls) = url_rx.recv_async().await {
+                let _ = cx.update(|cx| urls.iter().for_each(|u| open_system_url(u, cx)));
+            }
+        })
+        .detach();
     });
+}
+
+thread_local! {
+    /** The main window and its workspace (its root view is gpui-kit's Root, so it can't be found by type). */
+    static MAIN: std::cell::RefCell<Option<(AnyWindowHandle, WeakEntity<workspace::Workspace>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/** Hands a URL the system opened in a.box to the main window's workspace (opening the window first if it was closed). */
+fn open_system_url(url: &str, cx: &mut App) {
+    let deliver = |cx: &mut App| {
+        let Some((handle, ws)) = MAIN.with(|m| m.borrow().clone()) else { return false };
+        handle.update(cx, |_, window, cx| ws.update(cx, |ws, cx| ws.open_system_url(url, window, cx)).is_ok()).unwrap_or(false)
+    };
+    if !deliver(cx) {
+        open_main(cx);
+        deliver(cx);
+    }
 }

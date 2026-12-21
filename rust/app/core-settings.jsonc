@@ -1,0 +1,1191 @@
+// Core's built-in settings: what every Turtwig has before anything is added to it. The same settings language you use:
+// override any part in your settings file; SETTINGS.md (next to it) documents every key.
+// Layers go on top of this, in the order your settings file names them ("layers": ["abox-classic"]), and your own
+// settings on top of those. A layer is a folder in packages/ with a package.json and a settings.jsonc like this one.
+{
+  // The box: another machine (a Coder workspace) that keeps running while this Mac sleeps. It's used once
+  // app.default_host is "box"; ssh_host is its name in ~/.ssh/config.
+  "connection": {
+    "ssh_host": "",
+    "daemon": "~/agent-box/rust/target/release/agent-boxd",
+    "retry_seconds": 3,
+    // A host that stays out of reach this long shows as offline, with what it had when last
+    // heard from (kept on disk every cache_seconds, so they show after a restart too).
+    "offline_after_ms": 8000, "cache_seconds": 30,
+    // The box sends what it reports compressed (zlib): a fifth of the bytes over a slow link.
+    "compress": true,
+    // Extra ssh arguments for the box connection. Its ssh connection outlives the app by ControlPersist, so
+    // a restart (an update) reaches the box in a tenth of a second, not the 4 to 5 seconds a new Coder tunnel
+    // takes. Its own ControlPath, so the connection is one started here, with these keepalives.
+    "ssh_options": ["-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+                    "-o", "ControlMaster=auto", "-o", "ControlPath=~/.ssh/abx-app-%C", "-o", "ControlPersist=300"],
+    // How often a dropped connection's process is checked for, to end it (ms).
+    "watch_ms": 500
+  },
+
+  // This Mac, through a local agent-boxd.
+  "local": {
+    "enabled": true,
+    "daemon": "~/dev/turtwig/rust/target/release/agent-boxd"
+  },
+
+  "theme": {
+    "id": "theme",
+    // Token overrides while the window's appearance is light (`window.appearance` light, or system with macOS
+    // light), merged over the tokens here key by key; null removes one. Empty: light keeps these colors.
+    "light": {},
+    // Named shadows for `shadow` styles, beside the built-in sm/md/lg/xl: {color, x, y, blur, spread, inset} or a list.
+    "shadows": {},
+    // Right-click menu checkbox icons.
+    "menu_check_icon": "square-check",
+    "menu_uncheck_icon": "square",
+    "animations": true,
+    "font_ui": ".SystemUIFont",
+    "font_mono": "Menlo",
+    "window": "#212122",
+    "card": "#1e1e1f",
+    "line": "#323235",
+    "text": "#f5f5f7",
+    "text_muted": "#898a8e",
+    "text_faint": "#6c6c70",
+    "age": "#a8a8ad",
+    "accent": "#488efc",
+    "hover": "#28282b",
+    "selection": "#272c35",
+    "selection_border": "#485262",
+    "pill": "#262626",
+    "pill_hover": "#2e2e2e",
+    "user_bubble": "#2c2c2e",
+    "code_bg": "#171717",
+    "composer": "#212121",
+    "diff_add": "#3fb950",
+    "diff_del": "#e5534b",
+    "diff_add_bg": "#1b2e21",
+    "diff_del_bg": "#351d22",
+    "warning": "#f0a43a",
+    "danger": "#d8566c",
+    "success": "#3fb950",
+    // Icons and text on an accent fill; the confirm button; a misspelling; news in a transcript.
+    "on_accent": "#ffffff", "confirm": "@danger", "on_confirm": "#ffffff", "spelling": "@danger", "notice": "@danger",
+    // The second line of the drag preview ("Move to …").
+    "drag_preview_note": { "font_size": 11.5, "color": "@accent" },
+    // Font files to load (absolute, ~/, or in the settings folder); use them by family name in font_family.
+    "fonts": [],
+    // Style objects over tooltips (background, color, padding, radius, font_size...) and the button of a
+    // `select` node; `menu`: {min_width, max_height, scrollable, danger: the color of items that delete} for menus. tooltip_delay_ms: wait before
+    // a tooltip shows (unset: the built-in delay).
+    "tooltip": {},
+    "menu": {},
+    "select": { "direction": "row", "align": "center", "gap": 6, "padding": [4, 10], "radius": 6, "border": 1, "border_color": "@line", "background": "@pill", "font_size": 12.5, "hover": { "background": "@pill_hover" } },
+    "drag_preview": { "padding": [5, 10], "radius": 8, "background": "#2b2f38", "border": 1, "border_color": "#488efc", "color": "#f5f5f7", "font_size": 13, "shadow": "lg", "opacity": 0.95 }
+  },
+
+  // The logo: `logo` nodes, the Dock icon while the app runs, and the bundle icon (see SETTINGS.md, Logo).
+  // art: SVG markup, or an .svg or image (png/jpg/webp) path. ink: an SVG's currentColor, and with
+  // tint, the color an image is redrawn in (its transparency kept). tile: the rounded square behind it.
+  "logo": {
+    "art": "turtwig.svg",
+    "ink": "#111111",
+    "tint": false,
+    "tile": "#dff3e4",
+    "corner": 0.225,
+    "padding": 0,
+    "dock": { "margin": 0.098 }
+  },
+
+  // How things move. move: nodes glide to new positions after a change (give a node an `id` so it
+  // glides even when moved to a different parent). enter: how nodes that appear after a change come
+  // in. style: colors and sizes ease. Set "enabled": false to turn all motion off.
+  "motion": {
+    "enabled": true,
+    // easing: "spring" | "ease_out" | "ease_out_quart" | "linear"; spring shape {c1, c3}.
+    "move": { "duration": 320, "easing": "spring", "spring": { "c1": 1.2, "c3": 2.2 } },
+    "enter": { "from": { "opacity": 0, "y": 8 }, "duration": 260, "easing": "ease_out_quart" },
+    "style": { "duration": 180, "easing": "ease_out" },
+    // Spinners: an icon name (null: the built-in loader) and one turn's length; `spin` icons turn at spin_period_ms.
+    "spinner": { "icon": null, "period_ms": 800 },
+    "spin_period_ms": 900,
+    // How often spinners and pulsing lines redraw (each redraws the region around it). 0 holds them still.
+    "animation_fps": 60,
+    // How often pulsing lines (a running step) and indeterminate bars redraw: slow fades need far fewer.
+    "pulse_fps": 20,
+    // Game-feel ergonomics: coyote_ms gives drop-zones and hover disclosures a forgiveness grace window;
+    // hitstop_ms freezes layout glide briefly at high-impact moments before spring motion and impact frames land.
+    "coyote_ms": 160,
+    "hitstop_ms": 55
+  },
+
+  "state": {
+    "designer_open": false,
+    "designer_width": 420
+  },
+
+  // The window of a box with nothing in it yet. A layer or a template puts its own things here: replace the node `home`,
+  // add to `strip`, or replace views.main.
+  "views": {
+    "main": {
+      "type": "row",
+      "style": { "width": "full", "height": "full", "position": "relative" },
+      "children": [
+        {
+          "id": "main-column",
+          "type": "column",
+          "style": { "grow": 1, "min_width": 0, "height": "full" },
+          "children": [
+            { "type": "BoxStrip", "id": "strip", "region": true },
+            { "type": "EmptyBox", "id": "home", "region": true }
+          ]
+        },
+        { "type": "DesignerPanel", "id": "designer", "if": ".state.designer_open", "region": true },
+        { "type": "Confirm", "id": "confirm" }
+      ]
+    },
+    // Drawn over the window whatever `main` is.
+    "over": { "type": "StoreView", "id": "store-view", "if": ".data.store_view.open" }
+  },
+
+  "components": {
+    "BoxStrip": {
+      "about": "The bare box's title bar: its name, a dot per machine, and buttons for the designer, commands, the store and settings. Drag it to move the window.",
+      "type": "row",
+      "style": { "height": 44, "shrink": 0, "gap": 4, "align": "center", "padding": [0, 18, 0, 88] },
+      "children": [
+        { "id": "box-name", "type": "text", "props": { "text": "{{ .settings.strings.app_name // \"Turtwig\" }}" }, "style": { "font_size": 13, "font_weight": "semibold", "margin": [0, 10, 0, 0] } },
+        {
+          "id": "status-pill",
+          "type": "row",
+          "style": { "gap": 12, "align": "center" },
+          "children": [
+            {
+              "for": "[.app.local_host, .app.default_host] + [.hosts | to_entries[] | select(.value.connection) | .key] | reduce .[] as $h ([]; if index($h) then . else . + [$h] end)",
+              "as": "h", "key": ".h",
+              "type": "row",
+              "style": { "gap": 6, "align": "center" },
+              "tooltip": "{{ .settings.daemon.hosts[.h].label // .hosts[.h].label // .h }}: {{ if .app.hosts_up[.h] then \"connected\" elif .app.offline[.h] then \"offline, last heard from \" + (.app.offline[.h].ago | if . == \"now\" then \"just now\" else . + \" ago\" end) else \"connecting\" end }}",
+              "children": [
+                { "type": "box", "style": { "width": 7, "height": 7, "radius": 4, "background": "{{ if .app.hosts_up[.h] then \"@success\" elif .app.offline[.h] then \"@text_faint\" else \"@warning\" end }}" } },
+                { "type": "text", "props": { "text": "{{ .settings.daemon.hosts[.h].label // .hosts[.h].label // .h }}" }, "style": { "font_size": 12, "color": "@text_muted" } }
+              ]
+            }
+          ]
+        },
+        { "id": "strip-drag", "type": "spacer", "style": { "height": "full" }, "on": { "mouse_down": "window.move", "double_click": "window.zoom" } },
+        {
+          "id": "strip-problems",
+          "if": ".app.settings_error != null or (.app.errors | length) > 0",
+          "type": "Pill",
+          "style": { "margin": [0, 6, 0, 0] },
+          "props": {
+            "icon": "triangle-alert",
+            "text": "{{ ((.app.errors | length) + (if .app.settings_error then 1 else 0 end)) as $n | \"\\($n) problem\\(if $n == 1 then \"\" else \"s\" end)\" }}",
+            "tooltip": "{{ .app.settings_error // .app.errors[0] }}", "do": "settings.open"
+          }
+        },
+        { "id": "strip-update", "if": ".app.update_ready", "type": "Pill", "style": { "margin": [0, 6, 0, 0] }, "props": { "icon": "rotate-cw", "text": "Restart to update", "do": "app.restart" } },
+        { "type": "DesignerButton", "id": "designer-button" },
+        { "type": "IconButton", "id": "palette-button", "props": { "icon": "command", "tooltip": "Commands  ⌘K", "do": "palette.open" } },
+        { "type": "IconButton", "id": "store-button", "props": { "icon": "store", "tooltip": "The store", "do": "store.open" } },
+        { "type": "IconButton", "id": "settings-button", "props": { "icon": "settings", "tooltip": "Settings  ⌘,", "do": "settings.open" } }
+      ]
+    },
+    "EmptyBox": {
+      "about": "What a box with nothing in it shows: what to do next.",
+      "type": "box",
+      "style": { "grow": 1, "min_height": 0, "width": "full", "padding": [0, 14, 14, 14] },
+      "children": [
+        {
+          "id": "home-card",
+          "type": "column",
+          "style": { "width": "full", "height": "full", "align": "center", "justify": "center", "background": "@card", "border": 1, "border_color": "@line", "radius": 13, "padding": 32 },
+          "children": [
+            {
+              "id": "home-next",
+              "type": "column",
+              "style": { "width": 430, "align": "center", "gap": 10 },
+              "children": [
+                { "type": "logo", "props": { "size": 44 }, "style": { "margin": [0, 0, 8, 0] } },
+                { "type": "text", "props": { "text": "This box is empty" }, "style": { "font_size": 19, "font_weight": "semibold" } },
+                { "type": "text", "props": { "text": "It becomes whatever you put in it. Tell the designer what you want and watch it take shape, or start from something in the store." }, "style": { "font_size": 13.5, "line_height": 1.55, "color": "@text_muted", "text_align": "center" } },
+                {
+                  "type": "row",
+                  "style": { "gap": 10, "align": "center", "margin": [12, 0, 0, 0] },
+                  "children": [
+                    {
+                      "id": "home-designer",
+                      "type": "row",
+                      "style": { "height": 32, "padding": [0, 15], "gap": 7, "align": "center", "radius": 16, "background": "@accent", "color": "#ffffff", "font_size": 13, "cursor": "pointer", "hover": { "opacity": 0.9 }, "active": { "opacity": 0.75 } },
+                      "on": { "click": { "do": "state.set", "key": "designer_open", "value": true } },
+                      "children": [{ "type": "icon", "props": { "name": "palette", "size": 14, "color": "#ffffff" } }, { "type": "text", "props": { "text": "Open the designer" } }]
+                    },
+                    {
+                      "id": "home-store",
+                      "type": "row",
+                      "style": { "height": 32, "padding": [0, 15], "gap": 7, "align": "center", "radius": 16, "border": 1, "border_color": "@line", "background": "@pill", "font_size": 13, "cursor": "pointer", "hover": { "background": "@pill_hover" }, "active": { "opacity": 0.75 } },
+                      "on": { "click": "store.open" },
+                      "children": [{ "type": "icon", "props": { "name": "store", "size": 14 } }, { "type": "text", "props": { "text": "Open the store" } }]
+                    }
+                  ]
+                },
+                { "type": "text", "props": { "text": "⌘K has every command, and ⌘, every setting." }, "style": { "font_size": 12, "color": "@text_faint", "margin": [10, 0, 0, 0] } }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+
+    "DesignerButton": {
+      "about": "The painter's palette: opens the designer, a chat with an agent that redesigns this app live.",
+      "type": "box",
+      "style": {
+        "width": 26, "height": 26, "shrink": 0, "radius": 6, "align": "center", "justify": "center", "cursor": "pointer",
+        "background": "{{ if .state.designer_open then \"@selection\" else \"transparent\" end }}",
+        "hover": { "background": "@hover" }, "active": { "opacity": 0.7 }
+      },
+      "tooltip": "Redesign the app with an agent  ⌘⇧D",
+      "on": { "click": { "do": "state.toggle", "key": "designer_open" } },
+      "children": [
+        { "type": "icon", "props": { "name": "palette", "size": 15, "color": "{{ if .state.designer_open then \"@accent\" else \"@text_muted\" end }}", "spin": "{{ .designer.working }}" } }
+      ]
+    },
+
+    "DesignerPanel": {
+      "about": "The designer chat on the right: ask for any change and watch it happen. Resizable (state.designer_width).",
+      "type": "stack",
+      "style": { "width": "{{ .state.designer_width }}", "height": "full", "shrink": 0, "padding": [0, 14, 14, 0] },
+      "animate": { "from": { "opacity": 0, "x": 28 }, "duration": 220 },
+      "children": [
+        {
+          "type": "column",
+          "style": { "width": "full", "height": "full" },
+          "children": [
+            {
+              "id": "designer-header",
+              "type": "row",
+              "style": { "height": 44, "shrink": 0, "gap": 8, "align": "center", "padding": [0, 4] },
+              "on": { "mouse_down": "window.move", "double_click": "window.zoom" },
+              "children": [
+                { "type": "icon", "props": { "name": "palette", "size": 15, "color": "@accent" } },
+                { "type": "text", "props": { "text": "Designer" }, "style": { "font_size": 13, "font_weight": "semibold" } },
+                {
+                  "if": ".connected_agent.designer",
+                  "id": "designer-agent",
+                  "type": "row",
+                  "tooltip": "The agent it runs on. Click to change or disconnect it",
+                  "style": { "height": 22, "padding": [0, 4, 0, 6], "gap": 3, "align": "center", "radius": 6, "min_width": 0, "font_size": 12, "color": "@text_muted", "cursor": "pointer", "background": "{{ if .state.agent_picker then \"@selection\" else \"transparent\" end }}", "hover": { "background": "@hover" } },
+                  "on": { "click": [{ "do": "state.toggle", "key": "agent_picker" }, "agent.find"] },
+                  "children": [
+                    { "type": "text", "props": { "text": "{{ .connected_agent.designer.name }}" }, "style": { "truncate": true } },
+                    { "type": "icon", "props": { "name": "chevron-down", "size": 12, "color": "@text_faint" } }
+                  ]
+                },
+                { "if": ".designer.working", "type": "spinner", "props": { "size": "xsmall", "color": "@age" } },
+                { "type": "spacer" },
+                { "type": "IconButton", "props": { "icon": "undo-2", "tooltip": "Undo the last change", "do": "settings.undo" } },
+                {
+                  "id": "designer-history",
+                  "type": "box",
+                  "style": { "position": "relative" },
+                  "children": [
+                    { "type": "IconButton", "id": "designer-history-button", "props": { "icon": "rotate-ccw-clock", "tooltip": "Earlier designer conversations", "do": [{ "do": "state.toggle", "key": "designer_history_open" }, "designer.history"] } },
+                    { "type": "IconButton", "if": ".state.designer_history_open", "id": "designer-history-button-above", "layer": "above", "motion": false, "style": { "position": "absolute", "top": 0, "left": 0 }, "props": { "icon": "rotate-ccw-clock", "tooltip": "Earlier designer conversations", "do": [{ "do": "state.toggle", "key": "designer_history_open" }, "designer.history"] } },
+                    {
+                      "if": ".state.designer_history_open and (.app.dragging | not)",
+                      "type": "box", "layer": "top",
+                      "style": { "position": "absolute", "left": -4000, "top": -4000, "width": 9000, "height": 9000 },
+                      "on": { "click": { "do": "state.set", "key": "designer_history_open", "value": false } }
+                    },
+                    {
+                      "if": ".state.designer_history_open",
+                      "id": "designer-history-list",
+                      "type": "scroll", "layer": "top",
+                      "style": { "position": "absolute", "top": 30, "right": -40, "width": 340, "max_height": 420, "padding": 6, "gap": 2, "radius": 10, "border": 1, "border_color": "@line", "background": "@card", "shadow": "lg" },
+                      "animate": { "from": { "opacity": 0, "y": -4 }, "duration": 120 },
+                      "children": [
+                        { "type": "text", "props": { "text": "Designer conversations" }, "style": { "padding": [4, 8, 6, 8], "font_size": 12, "color": "@text_faint" } },
+                        { "if": "(.designer.sessions | length) == 0", "type": "text", "props": { "text": "No earlier conversations yet." }, "style": { "padding": [4, 8], "font_size": 13, "color": "@text_faint" } },
+                        {
+                          "for": ".designer.sessions", "as": "d", "key": ".d.id",
+                          "type": "row",
+                          "style": {
+                            "padding": [6, 8], "gap": 8, "align": "center", "radius": 6, "cursor": "pointer", "font_size": 13,
+                            "background": "{{ if .d.current then \"@selection\" else \"transparent\" end }}", "hover": { "background": "@hover" }
+                          },
+                          "tooltip": "{{ if .d.current then \"Showing now\" elif .designer.working then \"Wait for the designer to finish first\" else \"Continue this conversation\" end }}",
+                          "on": { "click": [{ "do": "designer.open", "id": "{{ .d.id }}" }, { "do": "state.set", "key": "designer_history_open", "value": false }] },
+                          "children": [
+                            {
+                              "type": "column", "style": { "grow": 1, "min_width": 0, "gap": 2 },
+                              "children": [
+                                { "type": "text", "props": { "text": "{{ .d.title }}" }, "style": { "truncate": true } },
+                                { "type": "text", "props": { "text": "{{ .d.messages }} message{{ if .d.messages == 1 then \"\" else \"s\" end }} · began with “{{ .d.first }}”" }, "style": { "truncate": true, "font_size": 11.5, "color": "@text_faint" } }
+                              ]
+                            },
+                            { "type": "text", "props": { "text": "{{ .d.age_text }}" }, "style": { "font_size": 12, "color": "@text_faint", "shrink": 0, "self": "start" } }
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                },
+                { "type": "IconButton", "props": { "icon": "square-pen", "tooltip": "New designer conversation", "do": "designer.reset" } },
+                { "type": "IconButton", "props": { "icon": "x", "tooltip": "Close", "do": { "do": "state.set", "key": "designer_open", "value": false } } }
+              ]
+            },
+            {
+              "type": "column",
+              "style": { "grow": 1, "min_height": 0, "background": "@card", "border": 1, "border_color": "@line", "radius": 13, "overflow": "hidden", "position": "relative" },
+              "children": [
+                { "if": ".state.agent_picker or ((.connected_agent.designer | not) and (.connected_agent.known or .connected_agent.error != null))", "type": "AgentPicker", "id": "agent-picker" },
+                {
+                  "if": "(.state.agent_picker or ((.connected_agent.designer | not) and (.connected_agent.known or .connected_agent.error != null))) | not",
+                  "id": "designer-transcript",
+                  "type": "transcript",
+                  "props": { "chat": "designer", "empty": "Say what this box should be and watch it happen: a list of what you're working on, a clock and your calendar, a button that runs a script…" },
+                  "style": { "grow": 1, "min_height": 0, "padding": [0, 4] }
+                },
+                {
+                  "if": ".designer.working",
+                  "id": "designer-progress",
+                  "type": "row",
+                  "style": { "gap": 8, "align": "center", "padding": [0, 16, 6, 16], "font_size": 12.5, "color": "@text_muted" },
+                  "children": [
+                    { "type": "spinner", "props": { "size": "xsmall", "color": "@accent" } },
+                    { "type": "text", "props": { "text": "{{ if .designer.activity == \"\" then \"Working\" else .designer.activity end }}…" }, "style": { "truncate": true } }
+                  ]
+                },
+                {
+                  "type": "box",
+                  "style": { "shrink": 0, "padding": [4, 12, 12, 12] },
+                  "children": [
+                    {
+                      "style": { "radius": 10, "border": 1, "border_color": "@line", "background": "@composer", "padding": [6, 8, 6, 6], "gap": 6, "align": "center" },
+                      "type": "row",
+                      "children": [
+                        { "type": "composer", "props": { "chat": "designer" }, "style": { "grow": 1, "min_width": 0 } },
+                        {
+                          "id": "designer-send",
+                          "type": "box",
+                          "tooltip": "Send  ↩   (⇧↩ new line)",
+                          "style": { "width": 28, "height": 28, "shrink": 0, "radius": 14, "align": "center", "justify": "center", "background": "@accent", "cursor": "pointer", "opacity": "{{ if .designer.working then 0.4 else 1 end }}", "hover": { "opacity": 0.85 } },
+                          "on": { "click": { "do": "composer.send", "chat": "designer" } },
+                          "children": [{ "type": "icon", "props": { "name": "arrow-up", "size": 15, "color": "@on_accent" } }]
+                        }
+                      ]
+                    }
+                  ]
+                },
+                { "type": "DropOverlay", "props": { "chat": "designer", "name": "the designer" } }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "resize_handle",
+          "props": { "state": "designer_width", "axis": "x", "invert": true, "min": 300, "max": 900 },
+          "style": { "position": "absolute", "top": 0, "left": -3, "width": 6, "height": "full" }
+        }
+      ]
+    },
+
+    "AgentPicker": {
+      "about": "Connect an agent: the ones found on this machine, or any command. Nothing is connected until you pick one. The designer and the store use it (state.agent_picker opens it again to change it).",
+      "type": "scroll",
+      "style": { "grow": 1, "min_height": 0, "padding": 16, "gap": 12 },
+      "children": [
+        {
+          "type": "column", "style": { "gap": 4 },
+          "children": [
+            { "type": "text", "props": { "text": "{{ if .connected_agent.designer then \"Change the agent\" else \"Connect an agent\" end }}" }, "style": { "font_size": 15, "font_weight": "semibold" } },
+            {
+              "type": "text",
+              "props": { "text": "{{ if .connected_agent.designer then .connected_agent.designer.name + \" is connected.\" else \"The designer needs an agent to work with. Pick the one you use; nothing runs until you do.\" end }}{{ if .connected_agent.designer.slot_override then \" The store has a choice of its own.\" else \" The store uses the same one.\" end }}" },
+              "style": { "font_size": 12.5, "color": "@text_muted" }
+            }
+          ]
+        },
+        {
+          "for": ".connected_agent.found // []", "as": "a", "key": ".a.command | join(\" \")",
+          "id": "agent-{{ .a.command | join(\" \") }}",
+          "type": "row",
+          "tooltip": "{{ .a.command | join(\" \") }}",
+          "style": {
+            "padding": [10, 12], "gap": 10, "align": "center", "radius": 10, "border": 1, "cursor": "pointer",
+            "border_color": "{{ if .a.command == .connected_agent.designer.command then \"@accent\" else \"@line\" end }}",
+            "background": "@pill", "hover": { "background": "@pill_hover" }, "active": { "opacity": 0.75 },
+            "opacity": "{{ if .connected_agent.busy == \"connect\" then 0.5 else 1 end }}"
+          },
+          "on": { "click": { "do": "agent.connect", "command": "{{ .a.command }}", "slot": "{{ if .connected_agent.designer.slot_override then \"designer\" else null end }}" } },
+          "children": [
+            {
+              "type": "column", "style": { "grow": 1, "min_width": 0, "gap": 3 },
+              "children": [
+                {
+                  "type": "row", "style": { "gap": 6, "align": "center" },
+                  "children": [
+                    { "type": "text", "props": { "text": "{{ .a.name }}" }, "style": { "font_size": 13, "font_weight": "semibold" } },
+                    { "type": "text", "props": { "text": "{{ [.a.version, (if .a.signed_in then \"signed in\" else null end)] | map(select(. != null)) | join(\" · \") }}" }, "style": { "font_size": 12, "color": "@text_faint", "shrink": 0 } }
+                  ]
+                },
+                { "type": "text", "props": { "text": "{{ .a.command | join(\" \") }}" }, "style": { "font_size": 11.5, "color": "@text_faint", "font_family": "@font_mono", "truncate": true } },
+                { "if": ".a.limits", "type": "text", "props": { "text": "{{ .a.limits }}" }, "style": { "font_size": 12, "color": "@text_muted" } }
+              ]
+            },
+            { "type": "text", "props": { "text": "{{ if .a.command == .connected_agent.designer.command then \"Connected\" else \"Connect\" end }}" }, "style": { "font_size": 12.5, "shrink": 0, "color": "{{ if .a.command == .connected_agent.designer.command then \"@text_faint\" else \"@accent\" end }}" } }
+          ]
+        },
+        { "if": ".connected_agent.found == []", "id": "agent-none", "type": "text", "props": { "text": "Claude Code and Codex aren't on this machine, or not in a usual place. Install one and look again, or use another command." }, "style": { "font_size": 12.5, "color": "@text_muted" } },
+        {
+          "if": ".connected_agent.busy",
+          "type": "row", "style": { "gap": 8, "align": "center", "font_size": 12.5, "color": "@text_muted" },
+          "children": [
+            { "type": "spinner", "props": { "size": "xsmall", "color": "@accent" } },
+            { "type": "text", "props": { "text": "{{ if .connected_agent.busy == \"connect\" then \"Checking that it answers…\" elif .connected_agent.busy == \"find\" then \"Looking for agents…\" else \"Disconnecting…\" end }}" } }
+          ]
+        },
+        { "if": ".connected_agent.error", "id": "agent-error", "type": "text", "props": { "text": "{{ .connected_agent.error }}" }, "style": { "font_size": 12.5, "color": "@danger" } },
+        {
+          "if": ".state.agent_other",
+          "type": "column", "style": { "gap": 6 },
+          "children": [
+            {
+              "type": "row", "style": { "gap": 8, "align": "center" },
+              "children": [
+                { "id": "agent-command", "type": "input", "props": { "state": "agent_command", "placeholder": "my-agent --some-flag", "autofocus": true }, "style": { "grow": 1 }, "on": { "submit": { "do": "agent.connect", "command": "{{ .state.agent_command }}", "slot": "{{ if .connected_agent.designer.slot_override then \"designer\" else null end }}" } } },
+                { "type": "Pill", "id": "agent-command-connect", "props": { "text": "Connect", "do": { "do": "agent.connect", "command": "{{ .state.agent_command }}", "slot": "{{ if .connected_agent.designer.slot_override then \"designer\" else null end }}" } } }
+              ]
+            },
+            { "type": "text", "props": { "text": "It has to speak Claude Code's stream-json on stdin and stdout. Turtwig can't limit what your own command does: it runs with all your access." }, "style": { "font_size": 12, "color": "@text_muted" } }
+          ]
+        },
+        {
+          "type": "row", "style": { "gap": 8, "wrap": true },
+          "children": [
+            { "if": ".state.agent_other | not", "type": "Pill", "id": "agent-other", "props": { "text": "Another command…", "icon": "terminal", "do": { "do": "state.set", "key": "agent_other", "value": true } } },
+            { "type": "Pill", "id": "agent-look", "props": { "text": "Look again", "icon": "refresh-cw", "do": "agent.find" } },
+            { "if": ".connected_agent.designer", "type": "Pill", "id": "agent-disconnect", "props": { "text": "Disconnect", "icon": "unplug", "do": { "do": "agent.disconnect", "slot": "{{ if .connected_agent.designer.slot_override then \"designer\" else null end }}" } } },
+            { "if": ".connected_agent.designer", "type": "Pill", "id": "agent-done", "props": { "text": "Keep it", "do": { "do": "state.set", "key": "agent_picker", "value": false } } }
+          ]
+        }
+      ]
+    },
+
+    "DropOverlay": {
+      "about": "While files are dragged over the window: one drop target covering a whole chat (its messages and its message box), naming where they'll go. Put it last in a position: relative container. props: chat (id, or designer), name.",
+      "if": ".app.dragging and (.app.drag | not) and .props.chat != null and .props.chat != \"\"",
+      "type": "column",
+      "motion": false,
+      "style": {
+        "position": "absolute", "top": 8, "left": 8, "right": 8, "bottom": 8, "align": "center", "justify": "center", "gap": 8,
+        "radius": 12, "border": 2, "border_color": "@accent", "background": "#488efc1f", "font_size": 14, "color": "@text",
+        "opacity": 0, "drag_over": { "opacity": 1 }
+      },
+      "on": { "drop": { "do": "chat.attach", "chat": "{{ .props.chat }}" } },
+      "children": [
+        { "type": "icon", "props": { "name": "paperclip", "size": 22, "color": "@accent" } },
+        { "type": "text", "props": { "text": "Drop to attach to {{ .props.name }}" } }
+      ]
+    },
+
+    "IconButton": {
+      "about": "A square icon button. props: icon (Lucide name), do (action), tooltip, size (default 26), icon_size (15), icon_color (@text_muted).",
+      "type": "box",
+      "style": {
+        "width": "{{ .props.size // 26 }}", "height": "{{ .props.size // 26 }}", "shrink": 0, "radius": 6,
+        "align": "center", "justify": "center", "cursor": "pointer", "hover": { "background": "@hover" }, "active": { "opacity": 0.7 }
+      },
+      "tooltip": "{{ .props.tooltip // \"\" }}",
+      "on": { "click": "{{ .props.do }}" },
+      "children": [{ "type": "icon", "props": { "name": "{{ .props.icon }}", "size": "{{ .props.icon_size // 15 }}", "color": "{{ .props.icon_color // \"@text_muted\" }}" } }]
+    },
+
+    "Pill": {
+      "about": "A rounded button with text and an optional icon. props: text, icon, do, tooltip, mono (bool).",
+      "type": "row",
+      "style": {
+        "height": 26, "padding": [0, 10], "gap": 6, "align": "center", "radius": 13, "border": 1, "border_color": "@line",
+        "background": "@pill", "hover": { "background": "@pill_hover" }, "active": { "opacity": 0.75 },
+        "font_size": 12.5, "cursor": "pointer", "font_family": "{{ if .props.mono then \"@font_mono\" else \"@font_ui\" end }}"
+      },
+      "tooltip": "{{ .props.tooltip // \"\" }}",
+      "on": { "click": "{{ .props.do }}" },
+      "children": [
+        { "if": ".props.icon", "type": "icon", "props": { "name": "{{ .props.icon }}", "size": 13 } },
+        { "if": ".props.text", "type": "text", "props": { "text": "{{ .props.text }}" } }
+      ]
+    },
+
+    "StoreView": {
+      "about": "What the connected store sends, over the whole window (scripts/store_screen.rs). `store.open` and `store.close` open and close it.",
+      "type": "column",
+      "occlude": true,
+      "style": { "position": "absolute", "left": 0, "top": 0, "right": 0, "bottom": 0, "background": "@window" },
+      "children": [
+        {
+          "id": "store-bar",
+          "type": "row",
+          "region": true,
+          "style": { "height": 44, "shrink": 0, "gap": 4, "align": "center", "padding": [0, 14, 0, 88], "border_bottom": 1, "border_color": "@line" },
+          "children": [
+            { "if": ".data.store_view.back", "type": "IconButton", "id": "store-back", "props": { "icon": "arrow-left", "tooltip": "Back  esc", "do": "store.back" } },
+            { "id": "store-title", "type": "text", "props": { "text": "{{ .data.store_view.title // \"\" | if . == \"\" then \"Store\" else . end }}" }, "style": { "font_size": 13, "font_weight": "semibold", "truncate": true, "min_width": 0, "margin": [0, 6] } },
+            { "if": ".data.store_view.busy", "type": "spinner", "props": { "size": 13, "color": "@text_faint" } },
+            { "type": "spacer", "style": { "height": "full", "min_width": 12 }, "on": { "mouse_down": "window.move", "double_click": "window.zoom" } },
+            { "type": "IconButton", "id": "store-close", "props": { "icon": "x", "tooltip": "Close", "do": "store.close" } }
+          ]
+        },
+        {
+          "if": ".data.store_view.text",
+          "id": "store-says",
+          "type": "column",
+          "style": { "grow": 1, "align": "center", "justify": "center", "gap": 14, "padding": 32 },
+          "children": [
+            { "type": "icon", "props": { "name": "store", "size": 28, "color": "@text_faint" } },
+            { "type": "text", "props": { "text": "{{ if .data.store_view.why == \"not_connected\" then \"Sign in once with your Redo account to browse and install templates, paradigms, and features inside Turtwig.\" else .data.store_view.text end }}" }, "style": { "font_size": 14, "line_height": 1.5, "max_width": 440, "text_align": "center", "color": "@text_muted" } },
+            {
+              "if": ".data.store_view.why == \"not_connected\" or .data.store_view.why == \"refused\"",
+              "type": "row",
+              "style": { "gap": 8, "align": "center" },
+              "children": [
+                { "type": "Pill", "id": "store-connect", "props": { "text": "Sign in to ADE Store", "do": "store.sign_in" } },
+                { "type": "Pill", "id": "store-browser-open", "props": { "text": "Open in browser", "do": "store.browse" } },
+                { "type": "Pill", "id": "store-enter-code", "props": { "text": "Enter code", "do": "store.connect" } }
+              ]
+            },
+            { "if": ".data.store_view.why == \"none\"", "type": "Pill", "id": "store-browser", "props": { "text": "Open in your browser", "do": "store.browse" } },
+            { "if": "(.data.store_view.why == \"not_connected\" or .data.store_view.why == \"refused\" or .data.store_view.why == \"none\" or .data.store_view.why == \"gone\") | not", "type": "Pill", "id": "store-retry", "props": { "text": "Try again", "do": "store.retry" } }
+          ]
+        },
+        {
+          "if": "(.data.store_view.text == null) and .data.store_view.list",
+          "type": "scroll",
+          "id": "{{ .data.store_view.list }}",
+          "region": true,
+          "props": { "virtual": true, "scrollbar": "scrolling", "overdraw": 500 },
+          "style": { "grow": 1, "min_height": 0, "width": "full" },
+          "children": [
+            { "type": "box", "style": { "height": 24 } },
+            {
+              // A row of the page; a grid is one row of cells for each line of it, as many as the window has room for.
+              "for": "([.app.window.width - 48, 1160] | min) as $w | [.data.store_screen[]? | if .cells then . as $g | ([1, ([(.cells | length), (($w + .gap) / (.min + .gap) | floor)] | min)] | max) as $n | (.cells | length) as $all | range(0; $all; $n) | {cells: $g.cells[.:. + $n], n: $n, gap: $g.gap, g: (if . + $n < $all then $g.gap else $g.g end)} else . end]",
+              "as": "row", "key": ".index",
+              "type": "column",
+              "style": { "width": "full", "align": "center", "padding": ["{{ 0 }}", 24, "{{ .row.g }}", 24] },
+              "children": [
+                {
+                  "if": ".row.cells == null",
+                  "type": "column",
+                  "style": { "width": "full", "max_width": 1160 },
+                  "children": [{ "for": "[.row.n] | .[]", "as": "n", "type": "StoreNode" }]
+                },
+                {
+                  "if": ".row.cells != null",
+                  "type": "row",
+                  "style": { "width": "full", "max_width": 1160, "align": "stretch", "gap": "{{ .row.gap // 0 }}" },
+                  "children": [
+                    {
+                      "for": ".row.cells[]", "as": "n",
+                      "type": "column",
+                      "style": { "grow": 1, "basis": 0, "min_width": 0 },
+                      "children": [{ "type": "StoreNode" }]
+                    },
+                    {
+                      "for": "[range(.row.cells | length; .row.n)] | .[]", "as": "pad",
+                      "type": "box",
+                      "style": { "grow": 1, "basis": 0, "min_width": 0 }
+                    }
+                  ]
+                }
+              ]
+            },
+            { "type": "box", "style": { "height": 40 } }
+          ]
+        },
+        {
+          // Over the page, so nothing in it moves from under the pointer.
+          "if": ".data.store_view.note",
+          "type": "row",
+          "style": { "position": "absolute", "left": 24, "right": 24, "bottom": 20, "justify": "center" },
+          "children": [{
+            "id": "store-note",
+            "type": "row",
+            "occlude": true,
+            "style": { "max_width": 640, "min_width": 0, "gap": 10, "align": "center", "padding": [8, 10, 8, 14], "radius": 12, "background": "@pill", "border": 1, "border_color": "@line", "shadow": "lg", "font_size": 13, "line_height": 1.45 },
+            "children": [
+              { "type": "icon", "props": { "name": "info", "size": 15, "color": "@text_muted" } },
+              { "type": "text", "props": { "text": "{{ .data.store_view.note }}" }, "style": { "shrink": 1, "min_width": 0 } },
+              { "if": ".data.store_view.again", "type": "Pill", "id": "store-note-retry", "props": { "text": "Try again", "do": "store.retry" } },
+              { "type": "IconButton", "id": "store-note-close", "props": { "icon": "x", "tooltip": "Dismiss", "do": "store.note.close" } }
+            ]
+          }]
+        }
+      ]
+    },
+
+    // One node of a page. Its props and styles were made by bin/store_screens.py from tables of its own; only its texts are
+    // the store's, and a text that comes from `.n` is shown as it is, never worked out as an expression.
+    "StoreNode": [
+      { "if": ".n.t == \"box\" and .n.a == null", "type": "box", "style": "{{ .n.s }}", "children": [{ "for": ".n.c[]", "as": "n", "type": "StoreNode" }] },
+      { "if": ".n.t == \"text\" and .n.a == null", "type": "text", "style": "{{ .n.s }}", "props": "{{ .n.p }}" },
+      { "if": ".n.a != null or (.n.t != \"box\" and .n.t != \"text\")", "type": "StorePart" }
+    ],
+    // The rarer ones, apart: a page is mostly boxes and texts, and each `if` is worked out for each node.
+    "StorePart": [
+      {
+        "if": ".n.a != null and .n.t != \"button\"", "type": "box", "id": "{{ \"store-do-\" + .n.a }}", "style": "{{ .n.s }}",
+        "on": { "click": { "do": "store.screen.do", "act": "{{ .n.a }}" } },
+        "children": [{ "for": ".n.c[]?", "as": "n", "type": "StoreNode" }, { "if": ".n.t == \"text\"", "type": "text", "props": "{{ .n.p }}" }]
+      },
+      {
+        // Off until the store has answered it.
+        "if": ".n.t == \"button\"", "type": "box", "id": "{{ \"store-do-\" + (.n.a // \"none\") }}", "tooltip": "{{ .n.why // \"\" }}",
+        "style": "{{ .n.s + (if .n.a != null and .data.store_now.sending == .n.a then {opacity: 0.5} else {} end) }}",
+        "on": { "click": "{{ if .n.a then {do: \"store.screen.do\", act: .n.a} else null end }}" },
+        "children": [{ "for": ".n.c[]", "as": "n", "type": "StoreNode" }]
+      },
+      { "if": ".n.t == \"icon\"", "type": "icon", "style": "{{ .n.s }}", "props": "{{ .n.p }}" },
+      {
+        // The file is here once bin/store_screens.py has fetched and checked it; until then, or without one, its words.
+        "if": ".n.t == \"image\"", "type": "box", "style": "{{ .n.s }}",
+        "children": [
+          { "if": ".data.store_pics[.n.p.pic // \"\"]", "type": "image", "style": { "position": "absolute", "top": 0, "left": 0, "width": "full", "height": "full", "radius": "{{ .n.s.radius }}", "overflow": "hidden" },
+            "props": { "src": "{{ .data.store_pics[.n.p.pic] }}", "fit": "{{ .n.p.fit }}" } },
+          { "if": ".data.store_pics[.n.p.pic // \"\"] == null", "type": "column", "style": { "align": "center", "gap": 8, "padding": 16, "max_width": "full" }, "children": [
+            { "type": "icon", "props": { "name": "image", "size": 18, "color": "@text_faint" } },
+            { "if": ".n.p.alt != \"\"", "type": "text", "props": { "text": "{{ .n.p.alt }}" }, "style": { "font_size": 12, "color": "@text_faint", "text_align": "center", "truncate": 2 } }
+          ] }
+        ]
+      },
+      { "if": ".n.t == \"markdown\"", "type": "markdown", "style": "{{ .n.s }}", "props": "{{ .n.p }}", "on": { "link": { "do": "store.screen.link", "url": "{{ .url }}" } } },
+      {
+        "if": ".n.t == \"input\"", "type": "input", "id": "{{ .n.id }}", "style": "{{ .n.s }}", "props": "{{ .n.p + {value: (.data.store_now.fields[.n.id] // \"\")} }}",
+        "on": {
+          "change": { "do": "store.screen.type", "id": "{{ .n.id }}", "text": "{{ .input }}" },
+          "submit": { "do": "store.screen.type", "id": "{{ .n.id }}", "text": "{{ .input }}", "enter": true }
+        }
+      },
+      {
+        "if": ".n.t == \"choice\"", "type": "row", "style": { "gap": 6, "align": "center", "wrap": true },
+        "children": [{
+          "for": ".n.p.options[]", "as": "o", "key": ".o.v", "type": "row", "id": "{{ .n.id }}",
+          "style": {
+            "height": 28, "padding": [0, 12], "align": "center", "radius": 14, "border": 1, "font_size": 12.5, "cursor": "pointer", "hover": { "background": "@pill_hover" },
+            "background": "{{ if .data.store_now.fields[.n.id] == .o.v then \"@selection\" else \"@pill\" end }}",
+            "border_color": "{{ if .data.store_now.fields[.n.id] == .o.v then \"@selection_border\" else \"@line\" end }}"
+          },
+          "on": { "click": { "do": "store.screen.type", "id": "{{ .n.id }}", "text": "{{ .o.v }}" } },
+          "children": [{ "type": "text", "props": { "text": "{{ .o.l }}" } }]
+        }]
+      },
+      { "if": ".n.t == \"progress\"", "type": "progress", "style": "{{ .n.s }}", "props": "{{ .n.p }}" }
+    ],
+
+    "Confirm": {
+      "about": "The dialog the `confirm` action opens (.app.confirm: title, text, confirm, cancel). Esc cancels.",
+      "if": ".app.confirm",
+      "type": "box",
+      "layer": "top",
+      "style": { "position": "absolute", "left": 0, "top": 0, "right": 0, "bottom": 0, "align": "center", "justify": "center" },
+      "children": [
+        { "type": "box", "style": { "position": "absolute", "left": 0, "top": 0, "right": 0, "bottom": 0, "background": "#00000066" }, "on": { "click": "confirm.cancel" } },
+        {
+          "id": "confirm-card",
+          "type": "column",
+          "occlude": true,
+          "style": { "width": 420, "padding": [18, 20, 16, 20], "gap": 10, "radius": 12, "border": 1, "border_color": "@line", "background": "@card", "shadow": "lg" },
+          "animate": { "from": { "opacity": 0, "y": 8 }, "duration": 140 },
+          "children": [
+            { "type": "text", "props": { "text": "{{ .app.confirm.title // \"Are you sure?\" }}" }, "style": { "font_size": 15, "font_weight": "semibold" } },
+            { "if": ".app.confirm.text", "type": "text", "props": { "text": "{{ .app.confirm.text }}" }, "style": { "font_size": 13, "color": "@text_muted", "line_height": 1.5 } },
+            {
+              "type": "row",
+              "style": { "gap": 8, "justify": "end", "margin": [6, 0, 0, 0] },
+              "children": [
+                { "type": "Pill", "id": "confirm-cancel", "props": { "text": "{{ .app.confirm.cancel // \"Cancel\" }}", "do": "confirm.cancel" } },
+                {
+                  "id": "confirm-accept",
+                  "type": "row",
+                  "style": { "height": 26, "padding": [0, 12], "align": "center", "radius": 13, "background": "@confirm", "color": "@on_confirm", "font_size": 12.5, "cursor": "pointer", "hover": { "opacity": 0.9 } },
+                  "on": { "click": "confirm.accept" },
+                  "children": [{ "type": "text", "props": { "text": "{{ .app.confirm.confirm // \"OK\" }}" } }]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  },
+
+  // What happens when things happen (SETTINGS.md, Events, lists them all: app.start, app.focus,
+  // host.connected, ...). Each event: {"if": jq, "do": action} or a list of them.
+  "events": {
+    "designer.finished": {
+      "if": ".app.focused | not",
+      "do": { "do": "notify.system", "chat": "designer", "title": "The designer finished", "text": "Your changes are in.", "sound": false }
+    }
+  },
+
+  // The designer (the palette button's agent that edits these settings). It runs without a terminal, so
+  // it can't ask for permissions: add_dirs are the folders it may read besides this one (uploads hold
+  // the images you paste or drop into it).
+  "designer": {
+    // The agent it runs on: null is the one you connected ("agent" in your settings file: {kind, name, command}, which
+    // the panel writes when you pick one). There is no default: until you pick one, it asks.
+    "command": null,
+    // Its instructions (null: the built-in ones).
+    "prompt": null,
+    "add_dirs": ["~/.agent-box/uploads", "~/Desktop", "~/Downloads"],
+    // The rest is for Claude Code; Codex gets limits like these from its own sandbox. What it may use,
+    "tools": ["Read", "Edit", "Write", "Glob", "Grep"],
+    "permission_mode": "acceptEdits",
+    // where its conversations are kept (null: Claude Code's folder for the settings folder; {slug} is
+    // that folder's name), more arguments for it, and whether its own hooks run here.
+    "sessions_dir": null,
+    "extra_args": [],
+    "hooks": false
+  },
+
+  // `settings.agent`'s one-shot run: {dir} the settings folder, {agent} the connected agent's command,
+  // $REQUEST the request (null: the built-in run, for any agent).
+  "settings_agent": { "command": null },
+
+  // The machines: what each is called, and its icon.
+  // A host with "connection": {"ssh_host", "daemon", "ssh_options"?, "retry_seconds"?} is connected to
+  // (no ssh_host: its daemon runs here); app.default_host uses `connection` and app.local_host uses
+  // `local` unless they have their own.
+  "hosts": {
+    "box": { "label": "On the box", "icon": "cloud", "color": "@text_faint" },
+    "mac": { "label": "On this Mac", "icon": "laptop", "color": "@success" }
+  },
+
+  // Sounds when things happen, focused or not ("when": "unfocused" to only play in the background).
+  // A name is a macOS sound (Basso Blow Bottle Frog Funk Glass Hero Morse Ping Pop Purr Sosumi
+  // Submarine Tink) or an audio file path; null silences one.
+  "sounds": {
+    "enabled": true,
+    "volume": 1,
+    "when": "always",
+    "designer.finished": "Glass"
+  },
+
+  // The Dock icon: `badge` (a template; none here) and the items of its right-click menu ({label, do, if, checked}
+  // like menu_bar items).
+  "dock": {
+    "menu": []
+  },
+
+  "keys": [
+    // `not_in`: leave the key to the focused "terminal", "composer", or other "input" (cmd-k clears a terminal).
+    { "key": "cmd-k", "do": "palette.open", "not_in": ["terminal"] },
+    { "key": "cmd-shift-p", "do": "palette.open" },
+    { "key": "cmd-,", "do": "settings.open" },
+    { "key": "cmd-shift-d", "do": { "do": "state.toggle", "key": "designer_open" } },
+    { "key": "cmd-q", "do": "app.quit" },
+    { "key": "escape", "if": ".app.confirm", "do": "confirm.cancel" },
+    { "key": "escape", "if": ".data.store_view.open and (.app.confirm | not)", "do": "store.back" }
+  ],
+
+  "commands": [
+    { "label": "Redesign the app (open the designer)", "do": { "do": "state.set", "key": "designer_open", "value": true } },
+    { "label": "Undo the last design change", "do": "settings.undo" },
+    { "label": "Reset to Turtwig baseline", "do": "settings.reset_baseline" },
+    { "label": "Connect an agent…", "if": ".connected_agent.designer | not", "do": [{ "do": "state.set", "key": "designer_open", "value": true }, "agent.find"] },
+    { "label": "Change the agent ({{ .connected_agent.designer.name }})…", "if": ".connected_agent.designer", "do": [{ "do": "state.set", "key": "designer_open", "value": true }, { "do": "state.set", "key": "agent_picker", "value": true }, "agent.find"] },
+    { "label": "Disconnect the agent ({{ .connected_agent.designer.name }})", "if": ".connected_agent.designer", "do": { "do": "agent.disconnect", "slot": "{{ if .connected_agent.designer.slot_override then \"designer\" else null end }}" } },
+    { "label": "Open the store", "do": "store.open" },
+    { "label": "Settings", "do": "settings.open" },
+    { "label": "Settings reference", "do": "settings.docs" },
+    { "label": "Reload settings", "do": "settings.reload" },
+    { "label": "Quit", "do": "app.quit" }
+  ],
+
+  "chat": {
+    // ---- Transcript text and look ----
+    // Lines Claude Code writes that aren't conversation: meta and wrappers show as notices when true;
+    // compaction / agent_messages: "step" | "message" | "hidden"; task_notifications: "notice" | "message" | "hidden".
+    // pasted: text you pasted, which Claude Code wraps in <pasted_content> tags: "plain" (just the text),
+    // "quote" (as a quote) or "tags" (as written).
+    "show": { "meta": false, "sidechain": false, "wrappers": false, "compaction": "step", "agent_messages": "step", "task_notifications": "notice", "errors": true, "pasted": "plain" },
+    // The "Thinking…"/"Working…" row while the agent works. It shows the agent's own status line when
+    // the daemon reads one (verb, time, tokens), and "nothing new for {time}" once the token count (or,
+    // without a status line, the transcript) hasn't moved for quiet_secs.
+    "pending": { "show": true, "quiet_secs": 60 },
+    // Tool step summaries are cut to this many characters.
+    "summary_chars": 140,
+    // A single line break inside a message shows as a line break (GitHub's "breaks" mode), so lists
+    // written without Markdown markers keep one item per line; false: it reflows to a space (CommonMark).
+    "soft_breaks_as_newlines": true,
+    // Counted labels may have KEY_one / KEY_other forms (e.g. "steps_one"); {s} is `plural` unless n is 1.
+    "labels": {
+      "plural": "s",
+      "steps": "{n} step{s}{failed}", "steps_failed": ", {n} failed", "earlier_steps": "{n} earlier step{s}",
+      "background_updates": "{n} background update{s}",
+      "thinking": "Thinking", "thought": "Thought", "pending_thinking": "Thinking", "pending_working": "Working",
+      "activity_thinking": "Thinking", "activity_writing": "Writing", "more_lines": "… {n} more lines",
+      // A finished thought's title: its summary's first line.
+      "thought_summary": "{summary}",
+      "pending_status": "{verb}", "pending_elapsed": " · {time}", "pending_tokens": " · {tokens}", "pending_note": " · {note}",
+      "pending_quiet": " · nothing new for {time}",
+      "compacted": "Compacted the conversation", "compacted_auto": "Compacted the conversation automatically",
+      "message_from": "Message from {from}", "message_from_summary": "Message from {from}: {summary}",
+      "skill_subject": "the {skill} skill", "background_finished": "A background task finished", "another_session": "another session"
+    },
+    // Per tool name (or "*"): { "doing", "done", "failed", "icon", "activity" }; any field overrides the built-in table.
+    // "subject": what follows the prefix, as jq or a {{ }} template over .input, .summary, .name.
+    // "detail": what an open step shows: diff | command | result | json | markdown, or a component (gets
+    // .props {input, result, is_error, name, id}).
+    "tools": {},
+    // Replace a transcript part with a component name or node; it gets the item as .props: user and
+    // assistant {kind, text, index, chat, key, uploads, raw}, notice, step {kind: tool | thinking, id, title,
+    // icon, running, error, open, tool, input, result, summary, text}; waiting (the `waiting` node's card)
+    // {chat, message, questions, options: [{label, index, do}], cancel: {label, do}, tool}. null: built in.
+    "render": { "user": null, "assistant": null, "step": null, "notice": null, "waiting": null },
+    // A scrollbar on the transcript: never | scrolling | hover | always.
+    "scrollbar": "never",
+    // Each run of thinking and tool calls as one row (false: a row per step); fold_running: a long run
+    // folds its earlier steps while it's still going.
+    "group_steps": true, "fold_running": true,
+    // Show thinking as Markdown instead of plain text.
+    "thinking_markdown": false,
+    // A failed step's line: style keys over trace_line.
+    "trace_line_error": { "color": "@danger" },
+    "tool_names": { "strip": "mcp__", "separator": " · " },
+    // icons may also set pending_thinking / pending_working (each falls back to pending).
+    "step_line": {
+      "icon_size": 14, "chevron_size": 12, "pulse_ms": 1400, "pulse_min": 0.35, "pulse_max": 1,
+      "icons": { "pending": "brain", "thinking": "brain", "fold": "list-checks", "background": "bell", "open": "chevron-down", "closed": "chevron-right" }
+    },
+    "step_detail": {
+      "removed": "@diff_del", "removed_background": "@diff_del_bg", "added": "@diff_add", "added_background": "@diff_add_bg",
+      "error": "@danger", "removed_prefix": "- ", "added_prefix": "+ ", "command_prefix": "$ ", "json_fallback": true,
+      "tab_width": 4, "padding_x": 8, "padding_bottom": 12,
+      // The "… N more lines" row: style keys over italic.
+      "more": {}
+    },
+    // strip_prefix_min_digits: how many leading digits before a dash make a timestamp to hide, for step
+    // titles, chips, and files in sent messages (or one number for all). on_click: an action with
+    // .path, .agent_path, .name, .index, .chat.
+    "attachments": {
+      "size": 64, "image_width_factor": 2.5, "image_extensions": ["png", "jpg", "jpeg", "gif", "webp"], "strip_prefix": true,
+      "strip_prefix_min_digits": { "steps": 10, "chips": 10, "messages": 1 },
+      "file_icon": "file", "file_icon_size": 18, "gap": 4, "padding": 4, "name_size": 10, "uploading_overlay": "#00000073",
+      "failed_border": "@danger", "failed_border_width": 2, "on_click": null,
+      "remove": { "size": 18, "icon_size": 11, "icon": "x", "top": 3, "right": 3, "background": "#000000a6", "color": "#ffffff", "hover": {} }
+    },
+    // The file icon in a sent message's file chips (`file` styles the chip).
+    "file_icon_size": 14,
+    // ---- Chips over the transcript ----
+    "jump_icon": "arrow-down", "jump_icon_size": 13, "jump_bottom": 14,
+    // The "Loading earlier messages…" chip (its look falls back to `jump`), and how close to the top loads more.
+    "loading_chip_top": 10, "load_earlier_within": 0,
+    "drop_overlay_icon": "paperclip", "drop_overlay_icon_size": 22,
+    // ---- The message box ----
+    "composer_lines": { "min": 1, "max": 10 }, "composer_gap": 6, "composer_radius": 6,
+    // Markdown shows formatted as it's typed ("> " makes a quote, **x** bold once closed); the text sent stays
+    // as typed. Backspace right after what completed it shows it plain again; Shift-Enter in a quote or list
+    // continues it. hide_markers: the markdown characters hide (a quote's "> " draws as quote_bar, a list's
+    // "- " as a bullet); the caret steps over them. Each style: color, background, bold, italic, underline (wavy,
+    // underline_color), strikethrough, fade (0-1). marker: markdown characters still shown (code fences, numbered lists).
+    "live_markdown": {
+      "enabled": true, "hide_markers": true, "quote_bar": "@text_faint", "bullet": "@text_muted",
+      "styles": {
+        "marker": { "color": "@text_faint" },
+        "quote": { "color": "@text_muted", "italic": true },
+        "heading": { "bold": true },
+        "list": { "color": "@accent" },
+        "bold": { "bold": true },
+        "italic": { "italic": true },
+        "strike": { "strikethrough": true, "color": "@text_muted" },
+        "code": { "color": "@accent", "background": "@pill" },
+        "code_block": { "color": "@text_muted", "background": "@code_bg" },
+        "link": { "color": "@accent", "underline": true },
+        "url": { "color": "@text_faint" }
+      }
+    },
+    // Misspelled words get the Mac's spelling marks (its dictionary and language settings) once typing pauses
+    // for delay_ms; not in code, links, paths or the word still being typed. Longer than max_chars: unchecked.
+    // language: a code like "en" or "en_GB" (default: the Mac's first spelling language).
+    "spellcheck": { "enabled": true, "language": null, "delay_ms": 400, "max_chars": 20000, "style": { "underline": true, "wavy": true, "underline_color": "@spelling" } },
+    // Right-click in the message box. `.spelling` is the misspelled word there ({chat, word, from, to, guesses}),
+    // `.composer` {chat, selection}.
+    "composer_menu": [
+      { "for": ".spelling.guesses // []", "as": "g", "label": "{{ .g }}", "do": { "do": "spelling.correct", "chat": "{{ .spelling.chat }}", "from": "{{ .spelling.from }}", "to": "{{ .spelling.to }}", "text": "{{ .g }}" } },
+      { "if": ".spelling and (.spelling.guesses | length) == 0", "label": "No guesses", "disabled": true },
+      { "if": ".spelling", "separator": true },
+      { "if": ".spelling", "label": "Learn spelling", "do": { "do": "spelling.learn", "word": "{{ .spelling.word }}" } },
+      { "if": ".spelling", "label": "Ignore spelling", "do": { "do": "spelling.ignore", "word": "{{ .spelling.word }}" } },
+      { "if": ".spelling", "separator": true },
+      { "label": "Cut", "disabled": ".composer.selection | not", "do": { "do": "composer.edit", "chat": "{{ .composer.chat }}", "op": "cut" } },
+      { "label": "Copy", "disabled": ".composer.selection | not", "do": { "do": "composer.edit", "chat": "{{ .composer.chat }}", "op": "copy" } },
+      { "label": "Paste", "do": { "do": "composer.edit", "chat": "{{ .composer.chat }}", "op": "paste" } },
+      { "label": "Select all", "do": { "do": "composer.edit", "chat": "{{ .composer.chat }}", "op": "select_all" } }
+    ],
+    "cmd_enter_sends": true,
+    // Keys the message box binds that you can give other jobs: send, newline, suggestion (take the
+    // agent's suggestion). Names: enter, shift-enter, cmd-enter, tab, up, down, escape.
+    "composer_keys": { "send": [], "newline": [], "suggestion": ["tab"] },
+    // Pasted files and images attach to the chat; files dropped anywhere on its transcript do too.
+    "paste_attach": true, "drop_on_transcript": true,
+    // Right-click menus on images and other files in a chat: ones agents send, ones in your messages, and
+    // ones waiting in the message box. `.chat`, `.index` (the message's; a waiting file's place in the
+    // box), `.name`, `.path` (a file you attached; none for an agent's image), `.pending` (still in the box).
+    "image_menu": [
+      { "label": "Copy image", "icon": "copy", "do": { "do": "image.copy", "chat": "{{ .chat }}", "index": "{{ .index }}", "path": "{{ .path }}", "name": "{{ .name }}" } },
+      { "label": "Save to Downloads", "icon": "download", "do": { "do": "image.save", "chat": "{{ .chat }}", "index": "{{ .index }}", "path": "{{ .path }}", "name": "{{ .name }}" } },
+      { "label": "Save as…", "icon": "arrow-down-to-line", "do": { "do": "image.save_as", "chat": "{{ .chat }}", "index": "{{ .index }}", "path": "{{ .path }}", "name": "{{ .name }}" } },
+      { "separator": true },
+      { "label": "Open in default app", "do": { "do": "image.open", "chat": "{{ .chat }}", "index": "{{ .index }}", "path": "{{ .path }}", "name": "{{ .name }}" } },
+      { "if": ".path", "label": "Show in Finder", "do": { "do": "shell", "run": "open -R \"$P\"", "env": { "P": "{{ .path }}" } } },
+      { "label": "View full size", "icon": "eye", "do": { "do": "image.view", "chat": "{{ .chat }}", "index": "{{ .index }}", "path": "{{ .path }}" } },
+      { "if": ".pending", "separator": true },
+      { "if": ".pending", "label": "Remove", "icon": "x", "danger": true, "do": { "do": "chat.detach", "chat": "{{ .chat }}", "index": "{{ .index }}" } }
+    ],
+    "file_menu": [
+      { "label": "Open in default app", "do": { "do": "shell", "run": "open \"$P\"", "env": { "P": "{{ .path }}" } } },
+      { "label": "Show in Finder", "do": { "do": "shell", "run": "open -R \"$P\"", "env": { "P": "{{ .path }}" } } },
+      { "label": "Copy path", "icon": "copy", "do": { "do": "clipboard.copy", "text": "{{ .path }}" } },
+      { "if": ".pending", "separator": true },
+      { "if": ".pending", "label": "Remove", "icon": "x", "danger": true, "do": { "do": "chat.detach", "chat": "{{ .chat }}", "index": "{{ .index }}" } }
+    ],
+    "enter_sends": true,
+    "designer_placeholder": "Describe a change to the app…",
+    // Trace-style transcript (after shadcn's Trace): user turns as bubbles, replies as text, steps as quiet lines.
+    "fold_steps_after": 5,
+    "step_detail_lines": 40,
+    // Select and copy message text with the mouse.
+    "selectable": true,
+    // The corner of each code block: its language and a copy button (false: just the language).
+    // icon, icon_size, tooltip, color, hover.
+    "code_copy": { "icon": "copy", "icon_size": 13, "tooltip": "Copy code", "color": "@text_faint", "hover": "@hover" },
+    // How replies' Markdown looks. Style objects take the usual style keys (padding, radius, font_size,
+    // font_family, background, overflow_x...). Tables scroll sideways instead of squeezing.
+    "markdown": {
+      // theme: "dark" | "light" | "auto" (follows window.appearance); highlight: a code theme, or null for the theme's.
+      "theme": "dark", "highlight": null,
+      // Show <placeholders> as text instead of hiding them as HTML.
+      "show_angle_brackets": true,
+      "paragraph_gap": 0.75,
+      "heading_sizes": [20, 17, 15, 14, 13, 13],
+      "code_block": { "radius": 8, "padding": [10, 12], "font_family": "@font_mono", "font_size": 12.5 },
+      "table": { "overflow_x": "scroll" },
+      "table_head": {},
+      "table_cell": { "padding": [6, 10] }
+    },
+    // Where dropped files land: "card" (one DropOverlay over the whole chat, messages and message box) or
+    // "parts" (the transcript and the message box each take drops, with drop_overlay / composer_drop).
+    "drop_target": "card",
+    // Shown over a chat while files are dragged onto it, naming the chat they'll attach to.
+    "drop_overlay": { "radius": 12, "border": 2, "border_color": "@accent", "background": "#488efc1f", "gap": 8, "font_size": 14, "color": "@text" },
+    // The message box while files are dragged over it.
+    "composer_drop": { "border_color": "@accent", "background": "#488efc26" },
+    // Code in expanded steps: long lines scroll sideways with a horizontal swipe, or with shift + scroll
+    // (shift), which holds the transcript still. shift_holds_transcript: shift + scroll elsewhere in the
+    // transcript doesn't scroll it either. scrollbar: hover | always | scrolling | never.
+    "code_scroll": { "shift": true, "speed": 1, "shift_holds_transcript": true, "scrollbar": "hover" },
+    // A wide table scrolls sideways on its own, like a code block (false: it clips or scrolls as `markdown.table`
+    // says): shift (Shift + wheel scrolls it), speed, scrollbar (hover | always | scrolling | never; code_scroll's
+    // when unset). Columns keep their natural width up to `markdown.table_cell.max_width`, then their text wraps.
+    "table_scroll": { "shift": true, "speed": 1 },
+    "list": { "gap": 22, "padding": [20, 28], "width": "full", "max_width": 780, "self": "center" },
+    // New messages: "at_bottom" keeps you at the newest while you're there (scroll up and it stays put),
+    // "always" jumps to each one, "never" doesn't move. Scrolled up, a chip offers to jump down (false hides it).
+    "follow": "at_bottom",
+    "jump": { "padding": [5, 12], "radius": 14, "background": "@pill", "border": 1, "border_color": "@line", "font_size": 12.5, "color": "@text", "hover": { "background": "@pill_hover" }, "shadow": "md" },
+    "jump_labels": { "new": "New messages", "latest": "Jump to latest" },
+    "user": { "max_width": "80%", "padding": [8, 14], "radius": 16, "background": "@user_bubble", "font_size": 14, "line_height": 1.5, "gap": 6 },
+    "assistant": { "font_size": 14, "line_height": 1.6 },
+    "trace": { "gap": 8 },
+    "trace_line": { "gap": 8, "align": "center", "font_size": 13.5, "color": "@text_muted", "hover": { "color": "@text" } },
+    "trace_content": { "margin": [8, 0, 4, 7], "border_left": 1, "border_color": "@line", "padding": [0, 4, 0, 16], "color": "@text_muted", "font_size": 13, "line_height": 1.55, "gap": 6 },
+    "step_code": { "font_family": "@font_mono", "font_size": 12, "radius": 6, "background": "@code_bg", "padding": [6, 0], "overflow": "hidden", "color": "@age" },
+    "image": { "max_width": 360, "max_height": 240, "radius": 10, "margin": [6, 0, 0, 0] },
+    "file": { "margin": [6, 0, 0, 0], "padding": [4, 8], "radius": 6, "background": "@pill", "font_size": 12.5, "color": "@age" },
+    // An error in the transcript; and news in it: a background task finished, the chat switched agents.
+    "notice": { "font_size": 12.5, "color": "@danger" },
+    "notice_info": { "font_size": 12.5, "color": "@notice" },
+    "empty": { "color": "@text_muted", "width": "full", "padding": [0, 32], "text_align": "center", "line_height": 1.5 }
+  },
+
+  // A picture behind the whole window: a file (absolute, ~/, or in the settings folder) or URL; fit
+  // cover | contain | fill | scale_down | none; dim lays a color over it. Panels need see-through colors
+  // in `theme` (e.g. "#2e2218cc") for it to show.
+  "background": { "image": null, "fit": "cover", "opacity": 1, "dim": null },
+
+  // The window: title, starting size, the traffic lights' position, and the component kit's look
+  // ("dark" | "light" | "system"; the app's own colors are `theme`). Read at launch.
+  // native_titlebar: let macOS drag and zoom the window from the top strip itself (it then zooms on any
+  // double click there, buttons included); off, the header rows' window.move / window.zoom do it.
+  // remember_frame: reopen where it was (window.json in the settings folder); on_close: "close" (the window
+  // closes, the app keeps running), "hide" (the app), "quit", or "keep" (the window stays).
+  "window": { "title": "Turtwig", "width": 1500, "height": 940, "traffic_lights": { "x": 20, "y": 15 }, "appearance": "dark", "native_titlebar": false,
+              "remember_frame": true, "activate_on_start": true, "on_close": "close" },
+
+  // Words the app shows that aren't in the layout above. {name} parts are filled in.
+  "strings": {
+    "app_name": "Turtwig", "connected": "Connected", "reconnecting": "Reconnecting to {host}… ({why})",
+    "working": "Working…", "done": "Done", "failed": "Failed", "copied": "Copied", "nothing_to_undo": "Nothing to undo", "no_window": "No window to capture",
+    "sending_after_upload": "Sending when the upload finishes",
+    "action_failed": "That didn't work: {error}",
+    "drop_to_attach": "Drop to attach to {chat}",
+    "the_designer": "the designer",
+    "a_file": "a file", "n_files": "{n} files",
+    "attaching": "Attaching {what} to {chat}", "attach_failed": "Couldn't attach: {error}", "upload_failed": "Upload failed: {error}",
+    "dialog_save": "Save", "dialog_name": "Name", "settings_title": "Settings",
+    "menu_settings": "Settings…", "menu_palette": "Command Palette", "menu_quit": "Quit {app}",
+    "settings_intro": "Everything about the app is here. Your file is merged over the built-in defaults; set a key to null to remove a default. Reference for you and agents: {docs}",
+    "connecting": "Connecting…",
+    "settings_reference": "Reference", "settings_save": "Save", "prompt_title": "Enter a value"
+  },
+
+  // How ages read.
+  "format": { "age": { "now": "now", "m": "{n}m", "h": "{n}h", "d": "{n}d", "w": "{n}w" } },
+
+  // In-window notifications: shown at all, hidden after a few seconds, and how many recent ones `.app.notifications` keeps.
+  "notifications": { "show": true, "autohide": true, "keep": 20 },
+  // The command palette.
+  "palette": { "placeholder": "Type a command…" },
+
+  // Keep Turtwig itself current: every update_check_secs, fast-forward ~/dev/turtwig to its remote's main
+  // (when the checkout is clean, on main), rebuild the daemon if it changed, and bundle the app if it did.
+  // Changes pushed from the box ship to the Mac this way. A new app build restarts by update_restart:
+  // "idle" waits until no message box holds unsent text and typing paused update_idle_secs (the footer says
+  // "restart to update" meanwhile), "manual" waits for the app.restart action, "now" restarts at once.
+  // update_command / restart_command: null runs the built-in ones (the update gets the checkout as
+  // $AGENT_BOX_SOURCE). local_host: the machine the app runs on; default_host: where things go when
+  // nothing says. source_dir: Turtwig's checkout; bin_dir: its scripts (null: source_dir/bin); path: PATH
+  // for everything the app runs.
+  "app": {
+    "auto_update": true, "update_restart": "idle", "update_idle_secs": 120, "update_check_secs": 60, "min_update_check_secs": 15, "update_off_check_secs": 300,
+    "update_command": null, "restart_command": null,
+    "local_host": "mac", "default_host": "mac",
+    "source_dir": "~/dev/turtwig", "bin_dir": null,
+    "path": ["~/.local/bin", "~/.cargo/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+  },
+
+  // Where pasted and dropped files are copied: here, and on the other machine.
+  "uploads": { "dir": "~/.agent-box/uploads", "remote_dir": "~/.agent-box/uploads" },
+
+  // input: how long one press counts as the same press for every node under it; how long the same
+  // modifier keys stay down, with no other key, before `.app.mods.held` turns on (jump hints, hold switchers).
+  "input": { "press_dedupe_ms": 50, "mods_hold_ms": 200 },
+
+  "settings_editor": { "width": 760 },
+
+  // The macOS menu bar: app_menu is the Turtwig menu ({"splice": "app"} puts `app`'s items there); each of
+  // `menus` is a menu of its own ({name, items}). Items: {label, do, if, checked, disabled, shortcut,
+  // items (a submenu), id} or {separator: true}; label, if and checked are jq against the context.
+  "menu_bar": {
+    "app_menu": [
+      { "id": "settings", "label": "{{ .settings.strings.menu_settings // \"Settings…\" }}", "do": "settings.open" },
+      { "id": "palette", "label": "{{ .settings.strings.menu_palette // \"Command Palette\" }}", "do": "palette.open" },
+      { "splice": "app" },
+      { "separator": true },
+      { "id": "quit", "label": "{{ .settings.strings.menu_quit // \"Quit {app}\" }}", "do": "app.quit" }
+    ],
+    "app": [],
+    // `os` items are the standard Edit commands; macOS adds Start Dictation (fn fn, or the mic key) and
+    // Emoji & Symbols to the menu that has them.
+    "menus": [
+      { "name": "Edit", "items": [
+        { "label": "Undo", "os": "undo" }, { "label": "Redo", "os": "redo" }, { "separator": true },
+        { "label": "Cut", "os": "cut" }, { "label": "Copy", "os": "copy" }, { "label": "Paste", "os": "paste" },
+        { "label": "Select All", "os": "select_all" }
+      ] }
+    ]
+  },
+
+  // Dragging: where a row's before/after split is, and how much of it means "inside".
+  "drag": { "edge": 0.5, "inside_band": 0.25 },
+
+  // inspect.json, activity.log and perf, for agents.
+  "inspect": {
+    "interval_ms": 60000, "activity_lines": 400, "activity_chars": 600, "perf_window_secs": 2,
+    "hook_events": 50, "transcript_items": 20, "transcript_chars": 2000, "terminal_lines": 40,
+    // Presses go in activity.log too ({"input": ..., "node": id, "count": n}), to see where clicks land.
+    "log_input": true,
+    // Ids (or their beginnings) whose every position change goes to ~/.agent-box/log/moves.log, to find what jumps.
+    "log_moves": [],
+    // inspect.json, activity.log, problems.txt and snapshot.png also go to the other machines' settings
+    // folders (at most this often), so agents there see the app; their `abx do` reaches the app too. Only
+    // to a machine that relayed an action in the last mirror_active_secs (`abx state` there asks first).
+    "mirror_ms": 1500, "mirror_active_secs": 300,
+    // Which of those relayed actions run: "all", "none", or a list of action names.
+    "remote_actions": "all"
+  },
+
+  // keep_data: what scripts publish (.data) survives a script reload.
+  // Scripts (Rust, compiled to WebAssembly; see SETTINGS.md, Scripts): one run is stopped after time_limit_ms;
+  // dependencies are crates every script may use ({"regex": "1"}); build_dir holds builds (null: ~/.agent-box/script-build).
+  "scripts_options": { "context_cache_ms": 250, "min_timer_ms": 16, "keep_data": true, "time_limit_ms": 1000, "dependencies": {}, "build_dir": null },
+  "settings_options": { "reload_debounce_ms": 80 },
+
+  // The built-in store_orders script: with <settings dir>/store.json ({"url", "token"}), picks up this box's
+  // store checkouts and runs bin/store-checkout for them. false turns it off.
+  // Only you can set these (a template may not): "test_internet": true lets the test copies a checkout runs in reach the
+  // internet. "runner_repos": ["https://..."], in ~/.abox-runner/settings/settings.jsonc on a remote runner, names the
+  // private repos it may read with your git login; any order that names one can then read it.
+  // "agent_command": the agent its orders run on; null is the one you connected.
+  // "url": the store to connect to when none is connected (empty: connecting asks for its address).
+  "store": { "orders": true, "url": "https://abox.redo.builders", "agent_command": null },
+
+  // Each machine's daemon and scripts (sent to it on connect and when settings change; kept in
+  // ~/.agent-box/config.json there for bin/chat and sync-worker).
+  "daemon": {
+    "events_poll_ms": 250, "events_batch": 500,
+    "model_poll_ms": 2000, "model_debounce_ms": 250,
+    "connect_tries": 50, "connect_wait_ms": 200,
+    // How long scripts keep one ssh connection per machine open for the next call (0: a new one each
+    // time; through Coder each takes seconds). An app not heard from in config_source_days stops counting
+    // toward this machine's merged options (several apps can configure one daemon).
+    "ssh_mux_secs": 120, "config_source_days": 30,
+    // Machines (bin/abxcfg.py resolves these for the daemon and every script). A host is AGENT_BOX_HOST, else
+    // ~/.agent-box/host, else the first entry whose `detect` matches ({env: VAR}, {os: darwin|linux},
+    // {hostname: regex}), else mac on macOS and box on Linux. Per host: label, ssh (how the others reach it; null: they can't), home, agent_box_dir,
+    // sc_store (its sidebar file), sessions_branch (default from `sessions_branch`), supervise (keep its chats
+    // running), relay_app_actions, sync_transcripts ("all" | "registry": only its registry chats), stacks
+    // (stack-start allowed), foreign_sessions (report super.engineering's running sessions), build_unwatched,
+    // env, agent_env, claude_settings (merged into ~/.claude/settings.json), agent_bin_dirs, boot ({kill_patterns,
+    // packages, install, claude_onboarding, git_insteadof, git_config, bazelrc, bashrc_hook, tmux_status_off, services: [{name, cmd,
+    // build}]}), repos (this host's overrides of `repos` below, per repo and key; null removes one). Entries merge
+    // over the built-in box and mac; null removes one.
+    "hosts": {
+      "box": {
+        "label": "box", "detect": { "env": "CODER_AGENT_URL" }, "agent_box_dir": "~/agent-box",
+        "relay_app_actions": true,
+        // Keep the key: bin/abxcfg.py takes a box without it for one an older app set up.
+        "claude_settings": {}
+      },
+      "mac": {
+        "label": "Mac", "detect": { "os": "darwin" }, "ssh": null, "agent_box_dir": "~/dev/turtwig",
+        "relay_app_actions": false
+      }
+    },
+    // The box's ssh name for the daemon and scripts (null: the app's connection.ssh_host, else $AGENT_BOX_SSH);
+    // `remote_host` is the host id it names.
+    "ssh_host": null, "remote_host": "box",
+    // Where the state and sessions branches live: a private git repo, since they hold every transcript and
+    // uncommitted work (null: no backup; chats stay on their machine and can't move). Who commits to them
+    // (email null: git's user.email).
+    "state_repo_url": null, "state_branch": "state",
+    "git_author": { "name": "agent-box ({host})", "email": null },
+    // Logs log_tail may read.
+    "logs": {
+      "boxd": "~/.agent-box/boxd.log", "agent-box": "~/.agent-box/log/agent-box.log",
+      "boxd-build": "~/.agent-box/log/boxd-build.log", "bridge": "~/.agent-box/log/bridge.log"
+    },
+    "log_tail_lines": 200,
+    "subscribe_replay_max": 1000,
+    "app_files": ["inspect.json", "activity.log", "problems.txt", "snapshot.png"],
+    "exec_allowed": true,                // the exec call (any shell command on this host)
+    // host_exec through an app: try the next app when one doesn't ack in this long; a strike ranks it last this long.
+    "host_exec_ack_ms": 5000, "host_exec_strike_secs": 300,
+    // Timeouts (seconds) and polls.
+    "exec_timeout_secs": 120,
+    "git_timeout_secs": 30,
+    "db_busy_ms": 3000, "app_action_poll_ms": 300,
+    // Script retries and waits.
+    "state_push_tries": 3, "state_push_wait_secs": 2,
+    "abx_call_secs": 15
+  }
+}

@@ -1,0 +1,362 @@
+#!/usr/bin/env python3
+"""The agent this box is connected to. There is no default: the designer and the store use the one the person
+connected, and ask for one until then. Only this script reads and writes that choice, in the person's own settings.jsonc:
+`agent` {kind, name, command: [...]} for both, or `designer.command` / `store.agent_command` (the same shape) for one.
+
+  agent find --json                              the agents on this machine: [{kind, name, command, version, signed_in, limits}]
+                                                 (signed_in true, or null: no login found here, which
+                                                 isn't a no; limits: how its safety limits in the
+                                                 designer differ from Claude Code's)
+  agent connected --slot designer|store --json   {kind, name, command, slot_override}; exit 3 and
+                                                 {"error": "no_agent", "message": "Connect an agent"} when there is none
+  agent check --slot store --json                whether the store's agent works and can answer on its website, limited to the
+                                                 store's tools: {kind, name, works, checkedAt, turns, why}, or null without one.
+                                                 A new version is tried first, for a few seconds and without a model
+  agent connect KIND [--slot S]                  connect Claude Code (claude) or Codex (codex), where it is installed
+  agent connect --command 'CMD' [--name N] [--slot S]   or any command, once it answers --version
+                                                 (--check: only see that it answers, and write nothing)
+  agent disconnect [--slot S]                    forget it (with --slot: only that slot's own one)
+  agent keep --json                              once, on a box from before this: connect the agent it already used
+
+kind `command`: the program gets the prompt on stdin and answers on stdout; for the designer it speaks Claude Code's
+stream-json on both. Every command takes --json; without it a line for people is printed.
+"""
+import argparse
+import glob
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import abxcfg  # noqa: E402
+import jsonc  # noqa: E402
+
+NAMES = {"claude": "Claude Code", "codex": "Codex"}
+SLOTS = {"designer": ("designer", "command"), "store": ("store", "agent_command")}
+# Where installers put programs. The app starts without a login shell, so most of these aren't on its PATH.
+PLACES = ["~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "~/.npm-global/bin", "~/.bun/bin", "~/.volta/bin",
+          "~/.asdf/shims", "~/.local/share/mise/shims", "~/.cargo/bin", "~/bin", "/usr/bin"]
+NODE_PLACES = ["~/.nvm/versions/node/*/bin", "~/.local/share/fnm/node-versions/*/installation/bin",
+               "~/Library/Application Support/fnm/node-versions/*/installation/bin"]
+OWN_PLACES = {"claude": ["~/.claude/local"], "codex": ["/Applications/Codex.app/Contents/Resources"]}
+LIMITS = {
+    "codex": "Runs shell commands, which Claude Code doesn't here. They run in Codex's sandbox: no internet, and only the "
+             "settings folder and the folders the designer may read.",
+    "command": "a.box can't limit what your own command does: it runs with all your access.",
+}
+ANSWER_SECS = 15
+
+
+class Problem(Exception):
+    def __init__(self, code, message, status=1):
+        super().__init__(message)
+        self.code, self.status = code, status
+
+
+NO_AGENT = Problem("no_agent", "Connect an agent", 3)
+
+
+# ---------------------------------------------------------------- the settings
+
+def settings_file():
+    own = os.environ.get("AGENT_BOX_SETTINGS_DIR")
+    return (Path(own) if own else abxcfg.agent_home() / "state/settings") / "settings.jsonc"
+
+
+def read_settings():
+    """(text, parsed) of the person's file."""
+    f = settings_file()
+    try:
+        text = f.read_text()
+    except FileNotFoundError:
+        return "", {}
+    try:
+        data = jsonc.jsonc_load(text)
+    except ValueError as e:
+        raise Problem("bad_settings", f"{f} can't be read: {e}")
+    if not isinstance(data, dict):
+        raise Problem("bad_settings", f"{f} isn't a JSON object")
+    return text, data
+
+
+def at(data, path):
+    for k in path:
+        data = data.get(k) if isinstance(data, dict) else None
+    return data
+
+
+def edit(sets=(), removes=()):
+    """Sets [(path, value)] and removes [path] in the person's file, with its comments kept."""
+    text, _ = read_settings()
+    for path in removes:
+        text = jsonc.remove_value(text, path)
+    for path, value in sets:
+        text = jsonc.set_value(text, path, value)
+    data = jsonc.jsonc_load(text)  # never write a file that doesn't parse
+    if any(at(data, path) != value for path, value in [*sets, *((p, None) for p in removes)]):
+        raise Problem("bad_settings", f"{settings_file()} has the same key twice; fix it there first")
+    jsonc.write_settings(settings_file(), text)
+
+
+def entry(value):
+    """A connection as settings hold it, with what a hand-written one may leave out filled in; None when it isn't one."""
+    value = value if isinstance(value, dict) else {"command": value}
+    command = value.get("command")
+    if isinstance(command, str):
+        try:
+            command = shlex.split(command)
+        except ValueError:
+            return None
+    if not isinstance(command, list) or not command or not all(isinstance(c, str) and c for c in command):
+        return None
+    command = [abxcfg.expand(command[0]), *command[1:]]
+    base = os.path.basename(command[0])
+    kind = value.get("kind") if value.get("kind") in ("claude", "codex", "command") else base if base in NAMES else "command"
+    return {"kind": kind, "name": str(value.get("name") or NAMES.get(kind) or base), "command": command}
+
+
+def connected(slot):
+    """The slot's own agent, else the connected one, else (the designer) the `designer.claude` of older settings. None:
+    nothing is connected, and nothing stands in for it."""
+    _, data = read_settings()
+    own, shared = entry(at(data, SLOTS[slot])), entry(data.get("agent"))
+    if own:
+        return {**own, "slot_override": True}
+    if shared:
+        return {**shared, "slot_override": False}
+    old = old_claude(data) if slot == "designer" else None
+    return {**old, "slot_override": True} if old else None
+
+
+def old_claude(data):
+    """`designer.claude` named the Claude Code to run before any agent could be connected."""
+    path = at(data, ("designer", "claude"))
+    return {"kind": "claude", "name": NAMES["claude"], "command": [abxcfg.expand(path)]} if isinstance(path, str) and path.strip() else None
+
+
+# ---------------------------------------------------------------- the programs
+
+def runs(path):
+    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
+def places(kind):
+    """Every installed program of a kind: on PATH first, then the usual places, each file once."""
+    dirs = [d for d in (os.environ.get("PATH") or "").split(os.pathsep) if os.path.isabs(d)]
+    dirs += [abxcfg.expand(d) for d in OWN_PLACES[kind] + PLACES]
+    for pattern in NODE_PLACES:  # the newest node first
+        found = glob.glob(abxcfg.expand(pattern))
+        dirs += sorted(found, key=lambda d: [int(n) for n in re.findall(r"\d+", d)], reverse=True)
+    out, seen = [], set()
+    for path in (os.path.join(d, kind) for d in dirs):
+        if runs(path) and os.path.realpath(path) not in seen:
+            seen.add(os.path.realpath(path))
+            out.append(path)
+    return out
+
+
+def version_of(command):
+    """What `command --version` says, or None when it doesn't answer. Its own folder goes on PATH: a Codex that npm
+    installed needs the node beside it."""
+    beside = os.path.dirname(command[0])
+    env = {**os.environ, "PATH": os.pathsep.join(filter(None, [beside, os.environ.get("PATH"), "/usr/local/bin:/usr/bin:/bin"]))}
+    try:
+        r = subprocess.run([*command, "--version"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           env=env, cwd=str(Path.home()), timeout=ANSWER_SECS)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    out = r.stdout.decode(errors="replace").strip()
+    return out if r.returncode == 0 else None
+
+
+def short_version(text):
+    m = re.search(r"\d+(?:\.\d+)+[\w.+-]*", text)
+    return m.group(0) if m else (text.splitlines() or [""])[0][:40] or None
+
+
+def kind_of(version):
+    """Which agent answered, by its version line."""
+    return "claude" if "Claude Code" in version else "codex" if re.match(r"codex\b", version, re.I) else "command"
+
+
+def read_text(path):
+    try:
+        return Path(path).read_text(errors="replace")
+    except OSError:
+        return ""
+
+
+def read_json(path):
+    try:
+        data = json.loads(read_text(path) or "{}")
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def signed_in(kind):
+    """True when the agent's own files or this environment hold a login, else None: never False. Finding nothing proves
+    nothing: the login can be in the system's keychain, in a variable only the person's shell sets, or with another
+    provider. Nothing is run, and no more than this answer leaves here."""
+    env, home = os.environ, Path.home()
+    if kind == "claude":
+        conf = Path(env["CLAUDE_CONFIG_DIR"]) if env.get("CLAUDE_CONFIG_DIR") else None
+        login = read_json((conf or home / ".claude") / ".credentials.json").get("claudeAiOauth")
+        # On a Mac the login itself is in the keychain, and .claude.json says whose it is.
+        there = env.get("ANTHROPIC_API_KEY") or env.get("CLAUDE_CODE_OAUTH_TOKEN") or (isinstance(login, dict) and login.get("accessToken")) \
+            or read_json((conf or home) / ".claude.json").get("oauthAccount")
+    else:
+        auth = read_json(Path(env.get("CODEX_HOME") or home / ".codex") / "auth.json")
+        there = env.get("CODEX_API_KEY") or auth.get("OPENAI_API_KEY") or auth.get("tokens")
+    return True if there else None
+
+
+def find(kinds=("claude", "codex")):
+    paths = [(kind, p) for kind in kinds for p in places(kind)]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        versions = list(pool.map(lambda kp: version_of([kp[1]]), paths))
+    return [{"kind": kind, "name": NAMES[kind], "command": [path], "version": short_version(v), "signed_in": signed_in(kind),
+             "limits": LIMITS.get(kind)} for (kind, path), v in zip(paths, versions) if v is not None]
+
+
+# ---------------------------------------------------------------- connecting
+
+def connect(kind=None, command=None, name=None, slot=None, check=False):
+    if command is not None:
+        try:
+            argv = shlex.split(command)
+        except ValueError as e:
+            raise Problem("bad_command", f"That command can't be read: {e}")
+        if not argv:
+            raise Problem("bad_command", "Type a command")
+        program = abxcfg.expand(argv[0])
+        if os.sep not in program:
+            program = next(iter(places(program) if program in NAMES else []), None) or shutil.which(program) or program
+        if not runs(program):
+            raise Problem("not_found", f"There is no program {argv[0]} on this machine")
+        argv = [os.path.abspath(program), *argv[1:]]
+        version = version_of(argv)
+        if version is None:
+            raise Problem("no_answer", f"{argv[0]} is there, but it didn't answer --version")
+        kind = kind_of(version)
+        agent = {"kind": kind, "name": name or NAMES.get(kind) or os.path.basename(program), "command": argv}
+    else:
+        if kind not in NAMES:
+            raise Problem("unknown_kind", f"{kind} isn't an agent a.box knows ({', '.join(NAMES)}); use --command for any other")
+        found = find((kind,))
+        if not found:
+            there = places(kind)
+            raise Problem(*(("no_answer", f"{there[0]} is there, but it didn't answer --version") if there
+                            else ("not_found", f"{NAMES[kind]} isn't installed on this machine, or not in a usual place")))
+        agent = {"kind": kind, "name": name or NAMES[kind], "command": found[0]["command"]}
+    if not check:
+        edit([(SLOTS[slot] if slot else ("agent",), agent)])
+    return agent
+
+
+def disconnect(slot=None):
+    """`agent` stays in the file as null, which says the person wants none (see `keep`). `designer.claude` goes with the
+    designer's agent: left there, it would bring back the one just disconnected."""
+    _, data = read_settings()
+    gone = [SLOTS[slot]] if slot else [("agent",)]
+    if slot != "store":
+        gone.append(("designer", "claude"))
+    gone = [p for p in gone if at(data, p) is not None]
+    if gone:
+        edit([] if slot else [(("agent",), None)], [p for p in gone if p != ("agent",)])
+    return bool(gone)
+
+
+def check():
+    """What store-checkout found out about the store's agent; it also sends this to the store."""
+    here = Path(__file__).resolve().parent
+    r = subprocess.run([sys.executable, str(here / "store-checkout"), "--repo", str(here.parent), "designer-agent"], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    try:
+        return json.loads(r.stdout.splitlines()[-1])
+    except (ValueError, IndexError):
+        raise Problem("failed", "The agent couldn't be checked") from None
+
+
+def keep():
+    """A box from before agents were connected ran Claude Code by itself. If it was used, and the program is still here,
+    that agent is now the connected one. Never replaces a choice, and a box with no sign of use is asked instead."""
+    _, data = read_settings()
+    if "agent" in data or at(data, SLOTS["designer"]) is not None:
+        return None, "an agent was already chosen"
+    folder, old = settings_file().parent, old_claude(data)
+    used = []  # (kind, the program it ran, when known)
+    if old or (folder / "designer-session").exists():
+        used.append(("claude", (old or {}).get("command", [abxcfg.expand("~/.local/bin/claude")])[0]))
+    chats = {}
+    for f in (folder.parent / "registry/chats").glob("*.json"):
+        kind = read_json(f).get("agent") or "claude"
+        chats[kind] = chats.get(kind, 0) + 1
+    used += [(kind, None) for kind in sorted(chats, key=lambda k: -chats[k]) if kind in NAMES]
+    for kind, path in used:
+        command = path if path and runs(path) else next(iter(places(kind)), None)
+        if command:
+            agent = {"kind": kind, "name": NAMES[kind], "command": [command]}
+            edit([(("agent",), agent)])
+            return agent, None
+    return None, "the agent it used isn't on this machine" if used else "no agent was used here"
+
+
+def main(argv):
+    p = argparse.ArgumentParser(prog="agent", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="do", required=True)
+    for name in ("find", "connected", "check", "connect", "disconnect", "keep"):
+        s = sub.add_parser(name)
+        s.add_argument("--json", action="store_true")
+        if name == "check":
+            s.add_argument("--slot", choices=["store"], required=True)
+        if name in ("connected", "connect", "disconnect"):
+            s.add_argument("--slot", choices=list(SLOTS), required=name == "connected")
+        if name == "connect":
+            s.add_argument("kind", nargs="?")
+            s.add_argument("--command")
+            s.add_argument("--name")
+            s.add_argument("--check", action="store_true")
+    a = p.parse_args(argv)
+    if a.do == "connect" and (a.kind is None) == (a.command is None):
+        p.error("connect takes a kind or --command")
+    said = lambda agent: f"{agent['name']} ({' '.join(shlex.quote(c) for c in agent['command'])})"  # noqa: E731
+    try:
+        if a.do == "find":
+            out = find()
+            line = "\n".join(f"{said(x)} {x['version'] or ''}".rstrip() for x in out) or "No agents found on this machine"
+        elif a.do == "connected":
+            out = connected(a.slot)
+            if not out:
+                raise NO_AGENT
+            line = said(out)
+        elif a.do == "check":
+            out = check()
+            line = "Connect an agent" if not out else f"{out['name']} can answer on the store's website" if out["turns"] and out["works"] is not False else out["why"]
+        elif a.do == "connect":
+            out = connect(a.kind, a.command, a.name, a.slot, a.check)
+            line = f"{said(out)} answers" if a.check else f"Connected {said(out)}"
+        elif a.do == "disconnect":
+            out = {"disconnected": disconnect(a.slot)}
+            line = "Disconnected" if out["disconnected"] else "Nothing was connected"
+        else:
+            agent, why = keep()
+            out = {"kept": agent, "why": why}
+            line = f"Kept {said(agent)}" if agent else f"Nothing to keep: {why}"
+    except Problem as e:
+        print(json.dumps({"error": e.code, "message": str(e)}) if a.json else str(e), file=sys.stdout if a.json else sys.stderr)
+        return e.status
+    except OSError as e:
+        print(json.dumps({"error": "failed", "message": str(e)}) if a.json else str(e), file=sys.stdout if a.json else sys.stderr)
+        return 1
+    print(json.dumps(out) if a.json else line)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

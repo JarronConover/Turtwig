@@ -7,6 +7,7 @@ use super::style;
 use crate::transcript::{label, label_n, tool_look, Item};
 use crate::workspace::Workspace;
 use gpui_kit::component::text::TextView;
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{h_flex, v_flex, Icon};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -27,6 +28,8 @@ pub(crate) fn blocks_of(items: &[Item], working: bool) -> Vec<Block> {
     let mut blocks = steps_of(items, 0..items.len());
     if crate::transcript::options().fold_background {
         let mut folded: Vec<Block> = vec![];
+        // Images the agent sent stay out of the fold: drawn right after it, ahead of whatever ends it.
+        let mut held: Vec<usize> = vec![];
         for b in blocks {
             let at = |b: &Block| match b {
                 Block::One(i) => Some(*i),
@@ -35,22 +38,31 @@ pub(crate) fn blocks_of(items: &[Item], working: bool) -> Vec<Block> {
             };
             let first = at(&b).unwrap_or(0);
             // A compaction starts the session over, so it ends a fold like something you sent.
-            let yours = |i: &Item| matches!(i, Item::User { .. } | Item::Image { .. }) || matches!(i, Item::Tool { name, .. } if name == "Compaction");
+            let yours = |i: &Item| matches!(i, Item::User { .. } | Item::Image { agent: false, .. }) || matches!(i, Item::Tool { name, .. } if name == "Compaction");
             let reply = matches!(&items[first], Item::Assistant { text } if !crate::transcript::is_quiet(text))
                 && match items.get(first + 1) {
                     None => !working,
                     Some(next) => matches!(next, Item::Wake) || yours(next),
                 };
             let yours = yours(&items[first]);
+            let sent = matches!(&items[first], Item::Image { agent: true, .. });
             match (&items[first], folded.last_mut()) {
+                (_, Some(Block::Background(_))) if sent => held.push(first),
                 (_, Some(Block::Background(v))) if !yours && !reply => v.extend(match b {
                     Block::Steps(s) => s,
                     _ => vec![first],
                 }),
-                (Item::Wake, _) => folded.push(Block::Background(vec![first])),
-                _ => folded.push(b),
+                (Item::Wake, _) => {
+                    folded.extend(held.drain(..).map(Block::One));
+                    folded.push(Block::Background(vec![first]));
+                }
+                _ => {
+                    folded.extend(held.drain(..).map(Block::One));
+                    folded.push(b);
+                }
             }
         }
+        folded.extend(held.drain(..).map(Block::One));
         blocks = folded;
     }
     let last_is_steps = matches!(blocks.last(), Some(Block::Steps(_) | Block::Background(_)));
@@ -251,7 +263,8 @@ impl Workspace {
                 let icon = LineLook::of(&cs).icon("background", "bell");
                 let mut lines = vec![];
                 if open {
-                    let inner = steps_of(items, v[0]..v.last().map_or(v[0], |l| l + 1));
+                    let mut inner = steps_of(items, v[0]..v.last().map_or(v[0], |l| l + 1));
+                    inner.retain(|b| !matches!(b, Block::One(i) if matches!(items[*i], Item::Image { agent: true, .. })));
                     for j in 0..inner.len() {
                         lines.extend(self.render_block(chat_id, items, &inner, j, false, window, cx));
                     }
@@ -317,6 +330,8 @@ impl Workspace {
                     .into_iter()
                     .enumerate()
                     .map(|(n, p)| {
+                        let name = strip_stamp(&p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), digits);
+                        let menu_ctx = serde_json::json!({"chat": chat_id, "index": i, "name": name, "path": p.to_string_lossy()});
                         if self.is_image_path(&p) {
                             let (w, h) = crate::workspace::fit(&p, mw, mh);
                             let action = serde_json::json!({"do": "image.view", "path": p.to_string_lossy()});
@@ -325,14 +340,15 @@ impl Workspace {
                                 Some(i) => style::apply_plain(img(i).w(px(w)).h(px(h)).object_fit(ObjectFit::Contain), &image_style, theme).into_any_element(),
                                 None => style::apply_plain(div().w(px(w)).h(px(h)), &image_style, theme).into_any_element(),
                             };
-                            self.zoomable(format!("img:{key}:{n}"), thumb.into_any_element(), action, cx)
+                            let thumb = self.zoomable(format!("img:{key}:{n}"), thumb.into_any_element(), action, cx);
+                            self.with_attachment_menu(format!("imgmenu:{key}:{n}"), thumb, "chat.image_menu", menu_ctx, cx)
                         } else {
-                            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                             // `gap` in `chat.file` overrides this one: style::apply refines after it.
-                            style::apply(h_flex().gap(px(6.)), &st("file"), theme)
+                            let chip = style::apply(h_flex().gap(px(6.)), &st("file"), theme)
                                 .child(Icon::empty().path(format!("icons/{file_icon}.svg")).size(px(icon_size)))
-                                .child(strip_stamp(&name, digits))
-                                .into_any_element()
+                                .child(name)
+                                .into_any_element();
+                            self.with_attachment_menu(format!("filemenu:{key}:{n}"), chip, "chat.file_menu", menu_ctx, cx)
                         }
                     })
                     .collect();
@@ -341,7 +357,7 @@ impl Workspace {
                 let row = h_flex().w_full().justify_end().child(bubble).into_any_element();
                 Some(self.with_message_actions(chat_id, i, &key, text, true, row, theme))
             }
-            Item::Image { data, .. } => {
+            Item::Image { data, agent, name, .. } => {
                 let action = serde_json::json!({"do": "image.view", "chat": chat_id, "index": i});
                 // Sized up front: the image decodes after the list measures its row, which would keep a zero height.
                 let image_style = st("image");
@@ -353,7 +369,11 @@ impl Workspace {
                     Some(i) => style::apply_plain(img(i).w(px(w)).h(px(h)).object_fit(ObjectFit::Contain), &image_style, theme).into_any_element(),
                     None => style::apply_plain(div().w(px(w)).h(px(h)), &image_style, theme).into_any_element(),
                 };
-                Some(h_flex().w_full().justify_end().child(self.zoomable(format!("img:{key}"), el, action, cx)).into_any_element())
+                let image = self.zoomable(format!("img:{key}"), el, action, cx);
+                let image = self.with_attachment_menu(format!("imgmenu:{key}"), image, "chat.image_menu", serde_json::json!({"chat": chat_id, "index": i, "name": name}), cx);
+                let row = h_flex().w_full();
+                let row = if *agent { row.justify_start() } else { row.justify_end() };
+                Some(row.child(image).into_any_element())
             }
             Item::Assistant { text } => {
                 for (n, code) in fenced_code(text).into_iter().enumerate() {
@@ -366,13 +386,32 @@ impl Workspace {
                 };
                 Some(self.with_message_actions(chat_id, i, &key, text, false, body, theme))
             }
-            Item::Notice { text } => {
-                let props = serde_json::json!({"kind": "notice", "text": text, "index": i, "chat": chat_id, "key": key});
-                self.chat_part("notice", props, &format!("chat:{key}"), window, cx).or_else(|| Some(style::apply(div(), &st("notice"), theme).child(text.clone()).into_any_element()))
+            Item::Notice { text, error } => {
+                let props = serde_json::json!({"kind": "notice", "error": error, "text": text, "index": i, "chat": chat_id, "key": key});
+                self.chat_part("notice", props, &format!("chat:{key}"), window, cx).or_else(|| Some(style::apply(div(), &st(if *error { "notice" } else { "notice_info" }), theme).child(text.clone()).into_any_element()))
             }
             _ => None,
         }
     }
+    /** `el` with the right-click menu in settings at `key` (`chat.image_menu`, `chat.file_menu`), its
+    templates run against `ctx`; `el` itself when that menu is empty. */
+    pub(crate) fn with_attachment_menu(&mut self, id: String, el: AnyElement, key: &str, ctx: Value, cx: &mut Context<Self>) -> AnyElement {
+        let Some(spec) = self.settings.get(key).and_then(Value::as_array).filter(|m| !m.is_empty()).cloned() else { return el };
+        let menu_ctx = to_val(&ctx);
+        let tip = ctx.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
+        self.menus.push((id.clone(), tip, std::rc::Rc::new(spec.clone()), menu_ctx.clone()));
+        let view = cx.entity();
+        div()
+            .id(SharedString::from(id))
+            .child(el)
+            .context_menu(move |menu, window, cx| {
+                let entries = view.read(cx).menu_entries(&spec, &menu_ctx);
+                let theme = view.read(cx).settings.theme.clone();
+                super::render::build_menu(menu, entries, &view, &theme, window, cx)
+            })
+            .into_any_element()
+    }
+
     /** An image in the transcript that opens full size (`image.view`) when clicked. */
     fn zoomable(&mut self, id: String, image: AnyElement, action: Value, cx: &mut Context<Self>) -> AnyElement {
         self.clickables.push((id.clone(), label("view_image", "View image", &[]), action.clone()));
@@ -390,8 +429,10 @@ impl Workspace {
     /** Markdown drawn with `md` (the shape of `chat.markdown`; None: the built-in look). */
     pub(crate) fn markdown_with(&self, key: &str, text: &str, md: Option<&Map<String, Value>>, selectable: bool, theme: &Map<String, Value>) -> TextView {
         let angles = md.and_then(|m| m.get("show_angle_brackets")).and_then(Value::as_bool) != Some(false);
-        let text = if angles { show_angle_brackets(text) } else { text.to_string() };
+        let text = if angles && md.and_then(|m| m.get("untrusted")) != Some(&Value::Bool(true)) { show_angle_brackets(text) } else { text.to_string() };
         let view = TextView::markdown(SharedString::from(key.to_string()), text).selectable(selectable);
+        let untrusted = md.and_then(|m| m.get("untrusted")).and_then(Value::as_bool) == Some(true);
+        let view = if untrusted { view.markdown_extensions(gpui_kit::base::MarkdownExtensions::default().untrusted(true)) } else { view };
         let view = match self.code_copy_button(theme) {
             Some(button) => view.code_block_actions(move |block, _, _| button(block)),
             None => view,
@@ -494,8 +535,9 @@ impl Workspace {
     }
 
     /** settings `chat.markdown`: paragraph_gap (rem), heading_sizes (h1..h6 points), style objects for
-    code_block, table, table_head, table_cell, `theme` ("dark", "light", or "auto": `window.appearance`), and
-    `highlight` ("dark", "light", or a Zed-format theme JSON file) for code colors. Unset: the built-in look. */
+    code_block, table, table_head, table_cell, `theme` ("dark", "light", or "auto": the window's effective
+    appearance, so "system" follows macOS), and `highlight` ("dark", "light", "auto", or a Zed-format theme JSON
+    file) for code colors. Unset: the built-in look. */
     fn markdown_style_of(&self, md: &Map<String, Value>, theme: &Map<String, Value>) -> Option<gpui_kit::component::text::TextViewStyle> {
         let refine = |k: &str| {
             let mut r = StyleRefinement::default();
@@ -508,12 +550,14 @@ impl Workspace {
         let theme_name = md.get("theme").and_then(Value::as_str).unwrap_or("dark");
         let dark = match theme_name {
             "light" => false,
-            "auto" => self.settings.get("window.appearance").and_then(Value::as_str) != Some("light"),
+            "auto" => !self.settings.light,
             _ => true,
         };
         let highlight = match md.get("highlight").and_then(Value::as_str) {
             Some("light") => HighlightTheme::default_light(),
             Some("dark") => HighlightTheme::default_dark(),
+            Some("auto") if self.settings.light => HighlightTheme::default_light(),
+            Some("auto") => HighlightTheme::default_dark(),
             Some(path) => std::fs::read_to_string(crate::script::expand(path))
                 .ok()
                 .and_then(|t| serde_json::from_str::<HighlightTheme>(&t).ok())
@@ -826,7 +870,8 @@ impl Workspace {
                 line_style.insert(k, v);
             }
         }
-        let hover = if expandable { line_style.get("hover").and_then(Value::as_object).cloned().unwrap_or_default() } else { line_style.remove("hover"); Map::new() };
+        // Set below, on a line that opens: an element takes one hover style, and a debug build stops on a second.
+        let hover = line_style.remove("hover").and_then(|h| h.as_object().cloned()).unwrap_or_default();
         let fg = line_style.get("color").and_then(|v| style::color(v, theme));
         let look = LineLook::of(&self.settings.chat);
         let icon_el = Icon::empty().path(format!("icons/{icon}.svg")).size(px(look.icon_size)).when_some(fg, |i, c| i.text_color(c));
@@ -1032,6 +1077,31 @@ mod tests {
         assert!(!blocks_of(&t.items, false).iter().any(|b| matches!(b, Block::Background(_))));
         crate::transcript::set_options(&json!({}));
     }
+
+    #[test]
+    fn images_the_agent_sends_in_a_background_turn_stay_visible() {
+        use serde_json::json;
+        let said = |role: &str, text: &str| json!({"type": role, "message": {"content": if role == "user" { json!(text) } else { json!([{"type": "text", "text": text}]) }}});
+        let send = |id: &str| json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": id, "name": "SendUserFile", "input": {"files": ["/x/a.png"], "_images": [{"media_type": "image/png", "name": "a.png", "data": "iVBORw=="}]}}]}});
+        let mut t = crate::transcript::Transcript::default();
+        t.append(0, &[
+            said("user", "get me screenshots"),
+            said("assistant", "On it."),
+            said("user", "<task-notification><summary>Agent finished</summary></task-notification>"),
+            send("s1"),
+            said("assistant", "Here they are."),
+            said("user", "<task-notification><summary>Wait finished</summary></task-notification>"),
+            send("s2"),
+            json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t3", "name": "Bash", "input": {"command": "ls"}}]}}),
+        ]);
+        let image = |i: &usize| matches!(t.items[*i], Item::Image { agent: true, .. });
+        let b = blocks_of(&t.items, false);
+        let shown: Vec<usize> = b.iter().filter_map(|b| match b { Block::One(i) if image(i) => Some(*i), _ => None }).collect();
+        assert_eq!(shown.len(), 2, "both sent images draw outside the fold: {:?}", b.iter().map(|b| match b { Block::One(i) => format!("One({i})"), Block::Steps(v) => format!("Steps{v:?}"), Block::Background(v) => format!("Bg{v:?}"), Block::Pending(p) => p.to_string() }).collect::<Vec<_>>());
+        assert!(matches!(b.as_slice(), [Block::One(_), Block::One(_), Block::Background(_), Block::One(i), Block::One(r), Block::Background(_), Block::One(j)]
+            if image(i) && image(j) && matches!(&t.items[*r], Item::Assistant { text } if text == "Here they are.")),
+            "an image comes right after its fold, ahead of the reply that ends it");
+    }
 }
 
 /** Markdown hides anything shaped like an HTML tag, so "Move to <name>" loses "<name>". Outside code,
@@ -1149,7 +1219,7 @@ pub(crate) fn dispatch(ws: &mut crate::workspace::Workspace, name: &str, a: &ser
         }
         "chat.detach" => {
             if let Some(list) = chat.and_then(|c| ws.attachments.get_mut(&c)) {
-                let index = a.get("index").and_then(Value::as_u64).map(|i| i as usize);
+                let index = a.get("index").and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok())).map(|i| i as usize);
                 match (index, s("name")) {
                     (Some(i), _) if i < list.len() => {
                         list.remove(i);
@@ -1192,7 +1262,7 @@ pub(crate) fn inspect(ws: &crate::workspace::Workspace) -> serde_json::Value {
                     Item::User { text } => serde_json::json!({"kind": "user", "text": cut(text)}),
                     Item::Assistant { text } => serde_json::json!({"kind": "assistant", "text": cut(text)}),
                     Item::Thinking { text } => serde_json::json!({"kind": "thinking", "text": cut(text)}),
-                    Item::Notice { text } => serde_json::json!({"kind": "notice", "text": cut(text)}),
+                    Item::Notice { text, error } => serde_json::json!({"kind": "notice", "text": cut(text), "error": error}),
                     Item::Image { media_type, .. } => serde_json::json!({"kind": "image", "media_type": media_type}),
                     Item::Wake => serde_json::json!({"kind": "wake"}),
                     Item::Tool { name, summary, result, is_error, .. } => serde_json::json!({

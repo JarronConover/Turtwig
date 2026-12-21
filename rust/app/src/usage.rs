@@ -512,6 +512,18 @@ mod tests {
         assert!(updated.is_some());
         let providers: serde_json::Map<String, serde_json::Value> = serde_json::from_value(serde_json::json!({"acme": {"name": "Acme", "plan": {"source": "file"}}})).unwrap();
         assert_eq!(u.plans(&providers)[0]["provider"], "acme");
+        let agy_f = dir.join("agy-usage.json");
+        std::fs::write(&agy_f, r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.75,"reset_time":"2099-12-17T21:51:05Z"},{"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.9,"reset_time":"2099-12-11T02:51:05Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":1},{"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":1}]}]}}}"#).unwrap();
+        let agy_jq = r#"[(.command.data.groups // [])[] | .name as $g | (.buckets // [])[] | {name: ((if .window == "5h" then "Session" elif .window == "weekly" then "Weekly" else .name end) + (if $g == "Gemini Models" then "" else " · Claude/GPT" end)), kind: .id, window_minutes: (if .window == "5h" then 300 elif .window == "weekly" then 10080 else 0 end), used: ((1 - (.remaining_fraction // 1)) * 100), resets_at: .reset_time}] | sort_by((if (.kind | startswith("gemini")) then 0 else 100000 end) + .window_minutes)"#;
+        u.load_file_plan("google", &agy_f.to_string_lossy(), agy_jq, &e);
+        let (gl, _) = u.file_plans["google"].clone();
+        assert_eq!(gl.len(), 4);
+        assert_eq!(gl[0]["name"], "Session");
+        assert!((gl[0]["left"].as_f64().unwrap() - 90.).abs() < 0.01);
+        assert_eq!(gl[1]["name"], "Weekly");
+        assert!((gl[1]["left"].as_f64().unwrap() - 75.).abs() < 0.01);
+        assert_eq!(gl[2]["name"], "Session · Claude/GPT");
+        assert_eq!(gl[3]["name"], "Weekly · Claude/GPT");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

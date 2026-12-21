@@ -1,0 +1,163 @@
+{
+  "worktree.default_repo": "redo",
+  "app.path": [
+    "~/.local/bin",
+    "~/.cargo/bin",
+    "~/.super.engineering/bin",
+    "~/dev/redo-monorepo-worktrees/bin",
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "/usr/bin",
+    "/bin",
+    "/usr/sbin",
+    "/sbin"
+  ],
+  "daemon.repos.redo": {
+    "primary": "~/dev/redo",
+    "worktrees": "~/dev/redo-worktrees/{branch_slug}",
+    "hue": 210,
+    "forge_project": "redo/redoapp/product/redo",
+    "worktree_tool": {
+      "bin": "wt",
+      "bin_paths": [
+        "~/redo-monorepo-worktrees/bin/wt",
+        "~/dev/redo-monorepo-worktrees/bin/wt"
+      ],
+      "create": [
+        "{bin}",
+        "{branch}",
+        "--no-start"
+      ],
+      "adopt": [
+        "{bin}",
+        "adopt",
+        "{path}",
+        "--no-start"
+      ],
+      "remove": [
+        "{bin}",
+        "remove",
+        "{path}",
+        [
+          "{force}"
+        ]
+      ],
+      "delete": [
+        "{bin}",
+        "remove",
+        "{path}",
+        "--force",
+        "--purge-cache"
+      ],
+      "list": [
+        "{bin}",
+        "list"
+      ],
+      "start": [
+        "{bin}",
+        "start",
+        "{branch}",
+        "-d"
+      ],
+      "partial_note": "run `wt adopt {path}` before starting its stack",
+      "env": {
+        "WT_PRIMARY": "{primary}",
+        "WT_BASE": "{worktrees_base}"
+      }
+    }
+  },
+  "daemon.repos.internal-tools": {
+    "primary": "~/dev/redotech-internal-tools",
+    "worktrees": "~/dev/redotech-internal-tools-worktrees/{name}",
+    "hue": 120,
+    "forge_project": "redo/redoapp/internal/redotech-internal-tools",
+    "names": [
+      "redotech-internal-tools",
+      "internal-tools"
+    ]
+  },
+  "daemon.repos.redo-data": {
+    "primary": "~/dev/redo-data",
+    "worktrees": "~/dev/redo-data-worktrees/{name}",
+    "hue": 30,
+    "forge_project": "redo/redoapp/product/redo-data"
+  },
+  "daemon.default_repo": "redo",
+  "daemon.path_aliases": [
+    {
+      "mac": "~/dev/redo",
+      "box": "~/project"
+    }
+  ],
+  "daemon.hosts.box.repos": {
+    "redo": {
+      "worktree_tool": null,
+      "copy_files": [
+        "conf.sh",
+        ".secrets.sh",
+        ".bazelrc.user"
+      ]
+    }
+  },
+  "daemon.hosts.box.env": {
+    "REDO_GITLAB_USER_AUTH": "1"
+  },
+  "daemon.hosts.box.agent_env": {
+    "path_prepend": [
+      "{agent_box_dir}/shim",
+      "~/redo-monorepo-worktrees/bin",
+      "~/.local/bin"
+    ],
+    "set": {
+      "WT_PRIMARY": "~/dev/redo",
+      "WT_BASE": "~/dev/redo-worktrees"
+    }
+  },
+  "daemon.factory": {
+    "state_dir": "~/.local/state/redo",
+    "link_url": "https://lgtm.redo.builders/open?url={url}",
+    "link_name": "LGTM",
+    "ticket_url": "https://linear.app/redo/issue/{ticket}"
+  },
+  "daemon.dispatcher_ledger": "~/.local/state/redo/ship-feature",
+  "daemon.move_sync_paths": [
+    "~/.local/state/redo/",
+    "~/.factory/",
+    "~/.config/redo/"
+  ],
+  "daemon.env_push.paths": [
+    {
+      "path": "~/.agents/skills/",
+      "two_way": true,
+      "deletes": true,
+      "exclude": [
+        ".git",
+        "__pycache__"
+      ]
+    },
+    {
+      "path": "~/.claude/CLAUDE.md",
+      "two_way": true
+    },
+    {
+      "path": "~/.agent-box/uploads/"
+    },
+    {
+      "path": "~/.config/redo/cursor-environments.json"
+    },
+    {
+      "path": "~/.config/redo/cursor-typecheck-agents.json"
+    },
+    {
+      "path": "~/.claude/hooks/block-squash.py",
+      "replace": true
+    },
+    {
+      "path": "~/.agent-box/sidebar-order.json"
+    }
+  ],
+  "daemon.env_push.hooks_match": {
+    "matcher": "mcp__.+__save_issue",
+    "command": "block-squash"
+  }
+}

@@ -82,15 +82,27 @@ sync_sessions() {
     done
   fi
   find "$s/hosts" -type f -size +"${max_mb}M" -print -delete 2> /dev/null | while read -r big; do log "too big for the remote, kept local only: $big"; done
+  # A snapshot stores a full copy of every transcript that grew, so one per turn that can't be pushed filled the
+  # box's disk (7 GB in 45 minutes). After a refused push, the next one waits. The files above are copied anyway.
+  local retry
+  retry=$(opt push_retry_minutes); retry=${retry:-60}
+  [ -n "$(find "$AGENT_HOME/push-pending" -mmin -"$retry" 2> /dev/null)" ] && return 0
   git -C "$s" add -A
   if git -C "$s" rev-parse -q --verify HEAD > /dev/null; then
     git -C "$s" diff --cached --quiet && [ ! -f "$AGENT_HOME/push-pending" ] && return 0
-    # One amended commit: the branch holds only the latest snapshot, and the
-    # push stays a small delta against the commit the remote already has.
-    git -C "$s" commit -q --amend --allow-empty -m "sessions snapshot ($AGENT_HOST)"
-  else
-    git -C "$s" commit -q --allow-empty -m "sessions snapshot ($AGENT_HOST)"
   fi
+  # Each snapshot's parent is the one the remote holds: git leaves out only what a pushed commit's
+  # ancestors have, so a parentless snapshot re-sent every transcript (880MB) on every turn. A fresh
+  # root once that chain is sessions_chain_hours old keeps the branch's history short.
+  local tree base root hours parent=() commit
+  tree=$(git -C "$s" write-tree)
+  hours=$(opt sessions_chain_hours); hours=${hours:-24}
+  if base=$(git -C "$s" rev-parse -q --verify "refs/remotes/origin/$SESSIONS_BRANCH^{commit}"); then
+    root=$(git -C "$s" rev-list --max-parents=0 "$base" | head -1)
+    [ $(($(date +%s) - $(git -C "$s" log -1 --format=%ct "$root"))) -lt $((hours * 3600)) ] && parent=(-p "$base")
+  fi
+  commit=$(git -C "$s" commit-tree "$tree" ${parent[@]+"${parent[@]}"} -m "sessions snapshot ($AGENT_HOST)")
+  git -C "$s" update-ref HEAD "$commit"
   local err
   if [ -z "$AGENT_BOX_REPO_URL" ]; then
     rm -f "$AGENT_HOME/push-pending"
@@ -103,14 +115,14 @@ sync_sessions() {
     prune_remote
   else
     touch "$AGENT_HOME/push-pending"
-    log "push failed, retrying on the next turn: $err"
+    log "push failed, next try in ${retry}m: $err"
     sync_status "" "$err"
     # Over the cap, no push succeeds, so the prune after one never comes: prune now (every 15 minutes at most).
     case $err in *"exceeded the allocated storage"*) prune_remote 15 ;; esac
   fi
 }
 
-# Each push replaces the last snapshot, and GitLab keeps every replaced one until a prune: they
+# A fresh root replaces the last snapshot chain, and GitLab keeps every replaced one until a prune: they
 # passed its 10GB cap, which refuses every push (state included). So a prune every remote_prune_hours,
 # or every $1 minutes when given.
 prune_remote() {

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["protocol", "daemon", "app", "script-sdk"]
+members = ["protocol", "daemon", "app", "script-sdk", "ext-api", "ext-daemon", "exts", "exts-daemon", "ext/*", "ext/*/daemon"]
 
 [workspace.package]
 edition = "2021"
@@ -12,8 +12,35 @@ serde_json = "1"
 anyhow = "1"
 
 [profile.release]
+# ThinLTO + codegen-units=4 forced bitcode emission on every dep (blocking sccache)
+# and added 15-25+ min to release builds for negligible local desktop gain.
+# Use `--profile release-lto` when ThinLTO is explicitly wanted.
+lto = false
+codegen-units = 16
+
+[profile.release-lto]
+inherits = "release"
 lto = "thin"
 codegen-units = 4
+
+[profile.fast]
+# Fast optimized build for previews, benchmarks, and rapid local iteration:
+# smooth 60-120fps UI + wasmtime speed, full sccache reuse for third-party deps, and
+# fast incremental rebuilds on 1-file edits.
+inherits = "release"
+opt-level = 2
+lto = false
+codegen-units = 16
+debug = false
+incremental = true
+
+[profile.dev]
+# Line tables keep full file:line backtraces while cutting debug compile/link time and target/ size.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# Third-party crates (gpui-component, wasmtime, cranelift, objc2, ...) never need multi-GB DWARF.
+debug = false
 
 # gpui-base with textarea and table changes (vendor/gpui-base/PATCHES.md); gpui-component with one
 # pass-through to it (vendor/gpui-component/PATCHES.md).

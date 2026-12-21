@@ -2,7 +2,7 @@
 # Merge agent-box's Claude Code hooks into ~/.claude/settings.json, keeping every
 # other hook: turn sync, session start, and agent-boxd's event log (chat states
 # and the prompts a chat waits on, on the agent's `hook_events`), then this
-# host's `claude_settings` over the file (the box's bypass-permissions defaults).
+# host's `claude_settings` over the file (what the person set for this machine, if anything).
 set -u
 . "$(dirname "$0")/env.sh"
 
@@ -14,9 +14,8 @@ boxd="$AGENT_BOX_DIR/rust/target/release/agent-boxd"
 events=$(python3 "$AGENT_BOX_DIR/bin/chat" _agent claude 2> /dev/null | jq -c '.hook_events // empty' 2> /dev/null)
 [ -n "$events" ] || events='["UserPromptSubmit","PreToolUse","PostToolUse","Notification","PermissionRequest","Stop","SubagentStop","SessionStart","SessionEnd"]'
 overlay=$(cfg claude_settings 2> /dev/null)
-if [ -z "$overlay" ] || [ "$overlay" = null ]; then
-  overlay=$([ "$AGENT_HOST" = box ] && echo '{"enableAllProjectMcpServers":true,"permissions":{"defaultMode":"bypassPermissions"},"skipDangerousModePermissionPrompt":true}' || echo '{}')
-fi
+# Not known: what the file has stays.
+if [ -z "$overlay" ] || [ "$overlay" = null ]; then overlay='{}'; fi
 jq --arg sync "$AGENT_BOX_DIR/bin/turn-sync" --arg start "$AGENT_BOX_DIR/bin/session-start" \
   --arg boxd "$boxd hook 2> /dev/null || true" --argjson events "$events" --argjson overlay "$overlay" '
   def ensure(event; cmd):

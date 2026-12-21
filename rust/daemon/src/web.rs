@@ -184,7 +184,7 @@ enum Shaped {
 }
 
 /** A daemon line as the phone gets it: models slimmed, tool input and output cut to `phone_text_max`, and
-events it has no use for (hooks, terminals, app actions) dropped. */
+events it has no use for (hooks, app actions, extensions') dropped. */
 fn shape(line: &str) -> Shaped {
     let Ok(mut v) = serde_json::from_str::<Value>(line) else { return Shaped::Drop };
     let max = config::count("phone_text_max", 1500);

@@ -1,16 +1,101 @@
 #!/usr/bin/env bash
-# Install Turtwig on this Mac from this checkout: build the app and its daemon, put the app in
-# ~/Applications, and open it. The app's setup guide does the rest. Safe to run again to update.
+# Install Turtwig on this Mac from this checkout: checks what building it needs, builds the app and its daemon, puts the
+# app in ~/Applications and opens it. Safe to run again to rebuild.
+#   --check   only say what is missing
+#   --yes     go on without asking when there is a Turtwig here already
 set -euo pipefail
-dir="$(cd "$(dirname "$0")/.." && pwd)"
-if ! command -v cargo > /dev/null && [ ! -x "$HOME/.cargo/bin/cargo" ]; then
-  echo "Turtwig is built with Rust. Install it first, then run this again:"
-  echo "  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
+dir="$(cd "$(dirname "$0")/.." && pwd -P)"
+check= yes=
+for a in "$@"; do
+  case "$a" in
+    --check) check=1 ;;
+    --yes) yes=1 ;;
+    *) sed -n '2,5s/^# \{0,1\}//p' "$0"; exit 2 ;;
+  esac
+done
+export PATH="$HOME/.cargo/bin:$PATH:/opt/homebrew/bin:/usr/local/bin"
+
+if [ "$(uname -s)" != Darwin ]; then
+  echo "The Turtwig app runs on a Mac. On another machine, $dir/bin/boot sets up the part the app connects to."
   exit 1
 fi
-if [ "$dir" != "$HOME/dev/turtwig" ]; then
-  echo "note: Turtwig looks for its source at ~/dev/turtwig (settings app.source_dir); this checkout is $dir"
+
+# ---- what building needs: everything missing at once, each with how to get it
+missing=0
+need() { # WHAT, then the commands that get it
+  missing=$((missing + 1))
+  echo "Missing: $1"
+  shift
+  printf '  %s\n' "$@"
+}
+xcode-select -p > /dev/null 2>&1 || need "Apple's command line tools (git, a C compiler)" "xcode-select --install"
+if ! command -v cargo > /dev/null; then
+  need "Rust" "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh" "rustup target add wasm32-unknown-unknown"
+elif [ ! -d "$(rustc --print sysroot 2> /dev/null)/lib/rustlib/wasm32-unknown-unknown" ]; then
+  need "Rust's wasm target (Turtwig compiles its scripts to it)" "rustup target add wasm32-unknown-unknown"
 fi
+command -v cmake > /dev/null || need "cmake (speech to text is built with it)" "brew install cmake"
+if [ "$missing" -gt 0 ]; then
+  echo "Then run this again: $dir/bin/install"
+  exit 1
+fi
+if [ -n "$check" ]; then
+  echo "Everything building Turtwig needs is here."
+  exit 0
+fi
+
+# ---- a Turtwig that is here already: they would share one settings folder and one app
+settings="${AGENT_BOX_SETTINGS_DIR:-$HOME/.agent-box/state/settings}"
+source_of() { # the checkout the Turtwig here is built from
+  python3 -B - "$dir/bin" "$settings/settings.jsonc" << 'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import abxcfg
+try:
+    app = abxcfg.jsonc(Path(sys.argv[2]).read_text()).get("app") or {}
+except (OSError, ValueError, AttributeError):
+    app = {}
+print(Path(app.get("source_dir") or "~/dev/turtwig").expanduser().resolve())
+PY
+}
+theirs="$(source_of)"
+had=
+for f in "$settings/settings.jsonc" "$settings/ui-state.json" "$settings/box.json" "$HOME/Applications/Turtwig.app" "$HOME/Applications/Turtwig.app"; do
+  if [ -e "$f" ]; then had=1; fi
+done
+from="$theirs"
+# Settings that don't name a checkout mean ~/dev/turtwig. When that is this one and it was never built, the app here came from another.
+if [ "$theirs" = "$dir" ] && [ ! -e "$dir/rust/target/release/agent-box" ]; then from="another folder"; fi
+if [ -n "$had" ] && [ "$from" != "$dir" ] && [ -z "$yes" ]; then
+  echo "There is a Turtwig on this Mac already, built from $from."
+  echo "To move it onto core with your changes and settings (look first, nothing changes until you say so):"
+  if [ "$from" = "$theirs" ]; then echo "  $dir/bin/core move plan --from $theirs"; else echo "  $dir/bin/core move plan --from THAT_FOLDER"; fi
+  if [ ! -t 0 ]; then
+    echo "Nothing was changed. To replace that app with this checkout's anyway: $dir/bin/install --yes"
+    exit 1
+  fi
+  printf 'Or replace its app with one built from %s? It keeps its settings. [y/N] ' "$dir"
+  read -r answer
+  case "$answer" in
+    y | Y | yes) ;;
+    *) echo "Nothing was changed."; exit 1 ;;
+  esac
+fi
+
 echo "Building Turtwig (the first build takes a few minutes)…"
 "$dir/rust/app/bundle.sh"
+
+# ---- a checkout that isn't at ~/dev/turtwig: a new box's settings say where it is
+if [ "$theirs" != "$dir" ]; then
+  if [ -z "$had" ]; then
+    mkdir -p "$settings"
+    printf '{"version": 1, "existing": false}\n' > "$settings/box.json" # a settings file alone would look like an old box's
+    printf '{\n  // Where this Turtwig is built from, and its daemon.\n  "app": { "source_dir": "%s" },\n  "local": { "daemon": "%s/rust/target/release/agent-boxd" }\n}\n' "$dir" "$dir" > "$settings/settings.jsonc"
+  else
+    echo "Its settings still name $theirs. To have it update from here, set app.source_dir to $dir and local.daemon to"
+    echo "$dir/rust/target/release/agent-boxd in $settings/settings.jsonc"
+  fi
+fi
 open "$HOME/Applications/Turtwig.app"
+echo "Turtwig is open. Your settings are in $settings; $dir/bin/core status says which core it's on."

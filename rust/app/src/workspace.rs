@@ -1,14 +1,13 @@
-/*! The window's state: the daemon connection, the model, selection, UI state, transcripts, composers,
-and terminals. What it looks like and does comes entirely from settings (see `ui`). */
+/*! The window's state: the daemon connection, the model, selection, UI state, transcripts and
+composers. What it looks like and does comes entirely from settings (see `ui`). */
 
 use crate::remote::{Incoming, Remote, RemoteGuard};
 use crate::settings::{self, parse_color, Settings};
-use crate::terminal::TerminalView;
 use crate::transcript::{Item, Transcript};
 use crate::ui::expr::{to_val, Exprs};
 use crate::ui::render::{value_text, Transition};
 use crate::ui::style;
-use agent_box_protocol::{Call, Chat, Event, Model, Worktree};
+use agent_box_protocol::{Call, Chat, Event, Model, Section, Worktree};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -76,7 +75,7 @@ pub(crate) fn resolve_menus(settings: &Settings, exprs: &crate::ui::expr::Exprs,
             };
             let label = value_text(&exprs.resolve(it.get("label").unwrap_or(&Value::Null), ctx)).replace("{app}", app_name);
             let id = it.get("id").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| format!("{path}{i}"));
-            let mut item = json!({"id": id, "label": label, "checked": flag("checked"), "disabled": flag("disabled"), "shortcut": it.get("shortcut"), "do": it.get("do")});
+            let mut item = json!({"id": id, "label": label, "checked": flag("checked"), "disabled": flag("disabled"), "shortcut": it.get("shortcut"), "do": it.get("do"), "os": it.get("os")});
             if let Some(sub) = it.get("items").and_then(Value::as_array) {
                 item["items"] = Value::Array(items(sub, settings, exprs, ctx, app_name, &format!("{id}.")));
             }
@@ -106,6 +105,21 @@ fn menu_items(list: &[Value], actions: &mut HashMap<String, Value>, cx: &mut App
                 return MenuItem::submenu(Menu { name: label.into(), items: menu_items(sub, actions, cx), disabled: it["disabled"] == true });
             }
             let id = it["id"].as_str().unwrap_or("").to_string();
+            // `os`: a standard Edit item. macOS adds Start Dictation and Emoji & Symbols to the menu that has them.
+            if let Some(os) = it["os"].as_str() {
+                use gpui::OsAction;
+                use gpui_kit::component::input as i;
+                let item = match os {
+                    "undo" => MenuItem::os_action(label, i::Undo, OsAction::Undo),
+                    "redo" => MenuItem::os_action(label, i::Redo, OsAction::Redo),
+                    "cut" => MenuItem::os_action(label, i::Cut, OsAction::Cut),
+                    "copy" => MenuItem::os_action(label, i::Copy, OsAction::Copy),
+                    "paste" => MenuItem::os_action(label, i::Paste, OsAction::Paste),
+                    "select_all" => MenuItem::os_action(label, i::SelectAll, OsAction::SelectAll),
+                    _ => return MenuItem::separator(),
+                };
+                return item.disabled(it["disabled"] == true);
+            }
             let item = match it["do"].as_str() {
                 // These keep working while no window is open.
                 Some("app.quit") => MenuItem::action(label, Quit),
@@ -147,6 +161,14 @@ fn build_menu_bar(settings: &Settings, spec: &Value, cx: &mut App) {
     MENU_ACTIONS.with(|a| *a.borrow_mut() = actions);
     cx.set_menus(menus);
     cx.set_dock_menu(dock_items);
+    // macOS adds its Edit items a moment after each menu bar is set.
+    cx.spawn(async |cx| {
+        for ms in [300, 1500] {
+            cx.background_executor().timer(std::time::Duration::from_millis(ms)).await;
+            cx.update(|_| crate::macos::dedupe_menu_extras());
+        }
+    })
+    .detach();
 }
 
 /** The menu bar before the window exists (its templates see only `.settings`). */
@@ -157,18 +179,23 @@ pub fn set_menu_bar(settings: &Settings, cx: &mut App) {
     build_menu_bar(settings, &spec, cx);
 }
 
-/** The component kit's light or dark look from settings `window.appearance` ("dark" | "light" | "system",
-which follows the OS). */
-pub fn apply_appearance(settings: &Settings, os: WindowAppearance, cx: &mut App) {
-    let mode = match settings.get("window.appearance").and_then(Value::as_str) {
-        Some("light") => gpui_kit::component::ThemeMode::Light,
-        Some("system") => match os {
-            WindowAppearance::Light | WindowAppearance::VibrantLight => gpui_kit::component::ThemeMode::Light,
-            _ => gpui_kit::component::ThemeMode::Dark,
-        },
-        _ => gpui_kit::component::ThemeMode::Dark,
-    };
+/** Whether settings `window.appearance` ("dark" | "light" | "system", which follows the OS) comes out light. */
+pub fn effective_light(settings: &Settings, os: WindowAppearance) -> bool {
+    match settings.get("window.appearance").and_then(Value::as_str) {
+        Some("light") => true,
+        Some("system") => matches!(os, WindowAppearance::Light | WindowAppearance::VibrantLight),
+        _ => false,
+    }
+}
+
+/** Sets the component kit's light or dark look from settings `window.appearance` and records it
+(`settings::set_light`), so settings built from now on resolve `theme.light` for it. Returns whether it is light. */
+pub fn apply_appearance(settings: &Settings, os: WindowAppearance, cx: &mut App) -> bool {
+    let light = effective_light(settings, os);
+    settings::set_light(light);
+    let mode = if light { gpui_kit::component::ThemeMode::Light } else { gpui_kit::component::ThemeMode::Dark };
     gpui_kit::component::Theme::change(mode, None, cx);
+    light
 }
 
 pub struct Drag {
@@ -179,6 +206,10 @@ pub struct Drag {
     pub start_size: f32,
     pub min: f32,
     pub max: f32,
+    /** `props.collapse`: the state key set to false when the drag ends below a quarter of `min`. */
+    pub collapse: Option<String>,
+    /** The size the pointer asks for, before min/max clamp it. */
+    pub raw: f32,
 }
 
 /** A connection the app keeps: what it was started with, and what closes it. */
@@ -202,6 +233,18 @@ struct ScriptOverlay {
     patches: Vec<Value>,
     keys: Vec<Value>,
     commands: Vec<Value>,
+    /** State key prefixes scripts declared their own (`ab::light_state`): see `light_key`. */
+    light_state: Vec<String>,
+}
+
+/** First-class 2-stage impact frame state (`stage == 1`: hitstop-hold + crisp flash; `stage == 2`: tinted settle). */
+#[derive(Default, Clone, Debug)]
+pub(crate) struct ImpactState {
+    pub(crate) serial: u64,
+    pub(crate) key: String,
+    pub(crate) kind: String,
+    pub(crate) label: String,
+    pub(crate) stage: u8,
 }
 
 /** The palette while it's drawn from settings (`views.palette`): the highlighted entry (what's typed is
@@ -209,6 +252,12 @@ state `palette_query`). */
 #[derive(Default, Clone)]
 pub(crate) struct PaletteView {
     pub(crate) selected: usize,
+}
+
+/** Dictation into a chat's message box (`dictation.toggle`). */
+enum Dictation {
+    Recording { chat: String, rec: crate::dictation::Recorder },
+    Transcribing { chat: String },
 }
 
 pub struct Workspace {
@@ -231,8 +280,20 @@ pub struct Workspace {
     pub(crate) history: Vec<Value>,
     pub(crate) history_loading: bool,
     pub(crate) inputs: HashMap<String, Entity<gpui_kit::component::input::InputState>>,
+    /** Each field's region and when that region was last placed: a field whose region is gone (a hidden
+    app) is let go after a while, with its text layout. */
+    pub(crate) field_owners: HashMap<String, (String, std::time::Instant)>,
     /** Each `input` node's `on.submit` action and the context it was drawn in. */
     pub(crate) input_submits: HashMap<String, (Value, jaq_json::Val)>,
+    /** A markdown node's `on.link` and the context it was drawn in, by node id (resolved with `.url`). */
+    pub(crate) link_actions: HashMap<String, (Value, jaq_json::Val)>,
+    /** An input's on.change waiting out its `change_ms`, by node id. */
+    /** A field's pending `change_ms` on.change and the text it carries. */
+    pub(crate) change_timers: HashMap<String, (Task<()>, String)>,
+    /** An input's `on` (focus, blur) and its context, by node id. */
+    pub(crate) input_on: HashMap<String, (Value, jaq_json::Val)>,
+    /** A virtual list's on.reach_start and its context, by node id. */
+    pub(crate) reach_actions: HashMap<String, (Value, jaq_json::Val)>,
     /** Chats whose older lines are being fetched. */
     /** Chats loading older lines; true: filling in after a quick first page, with no chip. */
     pub(crate) loading_earlier: HashMap<String, bool>,
@@ -256,15 +317,19 @@ pub struct Workspace {
     pub(crate) sub_chats: Vec<(String, Chat)>,
     queue_saved: String,
     pub(crate) usage: crate::usage::Usage,
+    /** CPU, memory and disk on each host, for `.system`. */
+    system: crate::system::Meters,
     /** Drafts read at startup, waiting for their chat's message box; and what drafts.json holds. */
     drafts_loaded: HashMap<String, String>,
     drafts_saved: String,
     /** Chats sent a message in the last few seconds whose hook hasn't said they're working yet. */
-    just_sent: HashMap<String, std::time::Instant>,
+    pub(crate) just_sent: HashMap<String, std::time::Instant>,
     /** Where you've been, browser-style: (worktree, chat) visits and the one showing now. */
     nav: Vec<(String, Option<String>)>,
     /** Recent notices of every kind (in-window, banners, sounds): {at, kind, text, title?}. */
     pub(crate) notices: Vec<Value>,
+    /** The last notice's `id`. */
+    notice_seq: u64,
     /** Recent hook events from every daemon (for inspect.json). */
     pub(crate) hooks: Vec<Value>,
     /** The open text dialog (rename, new worktree, project settings, prompt), for agents. */
@@ -281,6 +346,8 @@ pub struct Workspace {
     queue_sent: HashMap<String, std::time::Instant>,
     pub(crate) settings: std::rc::Rc<Settings>,
     pub(crate) settings_error: Option<String>,
+    /** What the first start on this settings folder couldn't do (`first_start`). */
+    start_problems: Vec<String>,
     pub(crate) remote: Remote,
     pub(crate) connected: bool,
     pub(crate) status: String,
@@ -300,6 +367,8 @@ pub struct Workspace {
     pub(crate) motion: std::rc::Rc<std::cell::RefCell<crate::ui::motion::MotionStore>>,
     pub(crate) pending_motion: bool,
     pub(crate) designer: crate::designer::Designer,
+    /** Which agent the designer and the store are connected to (agent.rs). */
+    pub(crate) agents: crate::agent::Connected,
     /** The latest press: the innermost node with a handler under it, when, and where; and the node the
     latest single press (the first half of any double) landed on. */
     pub(crate) press: Option<(String, std::time::Instant, Point<Pixels>)>,
@@ -308,13 +377,15 @@ pub struct Workspace {
     pub(crate) first_press: Option<String>,
     /** The designer's conversations, as the history list last read them. */
     pub(crate) designer_sessions: Vec<Value>,
-    designer_tx: flume::Sender<crate::designer::Out>,
+    designer_tx: flume::Sender<crate::designer::Said>,
     problems_written: String,
     pub(crate) render_generation: u64,
     pub(crate) scroll_handles: HashMap<String, ScrollHandle>,
     pub(crate) drag: Option<Drag>,
     pub(crate) pending_actions: Vec<Value>,
     pub(crate) pending_select: Option<String>,
+    /** A chat being switched to another agent (`chat.switch_model`): the chat that replaces it takes its tab. */
+    pub(crate) pending_replace: Option<String>,
     /** Chats opened as tabs this session (their process may still be starting). */
     pub(crate) opened: HashSet<String>,
     /** Chats closed this session: no tab even while their process winds down. */
@@ -323,8 +394,11 @@ pub struct Workspace {
     pub(crate) confirm: Option<Value>,
     /** Worktree a `chat.new` is starting in, for a placeholder tab until the chat shows up. */
     pub(crate) starting: Option<String>,
+    /** In-flight idempotent Main Session launches by scope (`feature:<id>` or `*`), guarding rapid double-clicks. */
+    pub(crate) starting_main_scopes: HashMap<String, std::time::Instant>,
     pub(crate) transcripts: HashMap<String, Transcript>,
-    watching: HashSet<String>,
+    /** Watched chat IDs mapped to the host daemon watching them (so one host reconnecting never unwatches others). */
+    watching: HashMap<String, String>,
     pub(crate) composers: HashMap<String, Entity<TextareaState>>,
     /** Each composer's formatting turned back into plain text, and where its last typing ended (live_markdown). */
     live_md: HashMap<String, (HashSet<usize>, Option<usize>, Vec<(std::ops::Range<usize>, String)>)>,
@@ -333,8 +407,8 @@ pub struct Workspace {
     spelling: HashMap<String, (Vec<std::ops::Range<usize>>, u64, String)>,
     /** Words "Ignore spelling" took out of the marks until Turtwig quits. */
     spell_ignored: HashSet<String>,
-    pub(crate) terminals: HashMap<String, Entity<TerminalView>>,
-    pub(crate) term_by_id: HashMap<(String, u64), Entity<TerminalView>>,
+    /** Chats whose own screen a `screen` node opened (`chat_screen`). */
+    screens: HashSet<String>,
     pub(crate) expanded_tools: HashSet<String>,
     pub(crate) thumbs: crate::ui::thumbs::Thumbs,
     /** The image shown full size over the window (`image.view`): what it is (a path or chat:index) and its source. */
@@ -357,6 +431,8 @@ pub struct Workspace {
     pub(crate) mirror_at: Option<std::time::Instant>,
     /** Worktree moves not yet in their machine's model (keep_pending_moves). */
     pub(crate) pending_moves: Vec<PendingMove>,
+    /** A section reorder not yet in its machine's model (keep_pending_section_move). */
+    pub(crate) pending_section_move: Option<PendingSectionMove>,
     /** When each other machine last relayed an action here: the app's files go only to those using it. */
     pub(crate) relayed_at: HashMap<String, std::time::Instant>,
     /** A chat being moved and where to: selected there once it shows up. */
@@ -377,6 +453,8 @@ pub struct Workspace {
     pub(crate) live_regions: HashSet<String>,
     /** Draw every region this frame: an input event's handlers may have changed what no fingerprint covers. */
     pub(crate) refresh_regions: bool,
+    /** The regions each region placed when it last drew: a reused region places none, and they stay. */
+    pub(crate) region_children: HashMap<String, Vec<String>>,
     pub(crate) refresh_now: bool,
     pub(crate) settings_rev: u64,
     /** Components with what their uses set on top (style, id, on, ...), by component and use, as of
@@ -392,6 +470,8 @@ pub struct Workspace {
     pub(crate) in_row: bool,
     /** The context each virtual list was last measured against. */
     pub(crate) list_generations: HashMap<String, (u64, u64)>,
+    /** What each virtual list's rows were last built from. */
+    pub(crate) lists_built: HashMap<String, crate::ui::render::ListBuilt>,
     pub(crate) anim_epoch: std::time::Instant,
     /** Each chat's transcript list: only the rows on screen are built and laid out. */
     pub(crate) lists: HashMap<String, TranscriptList>,
@@ -405,14 +485,28 @@ pub struct Workspace {
     pub(crate) menus: Vec<(String, String, std::rc::Rc<Vec<Value>>, jaq_json::Val)>,
     /** Last frame's, complete (virtual-list rows included), for inspect.json and agent clicks. */
     pub(crate) clickables_last: Vec<(String, String, Value)>,
+    /** Clickables whose action reads `.event` (`.event.mods`): by id, the drawn action and the spec with
+    the context it was drawn in, so agents' `ui.click {id, mods}` can click with modifiers. */
+    pub(crate) late_clicks: HashMap<String, (Value, std::rc::Rc<(Value, Val)>)>,
+    /** The modifier keys down now (`.app.mods`), and the timer that marks them held. */
+    pub(crate) mods: crate::ui::mods::ModsState,
+    mods_timer: Option<Task<()>>,
     pub(crate) menus_last: Vec<(String, String, std::rc::Rc<Vec<Value>>, jaq_json::Val)>,
     pub(crate) scripts: Option<crate::script::Scripts>,
     pub(crate) script_data: Map<String, Value>,
     script_timers: HashMap<u64, Task<()>>,
     pub(crate) ctx_rev: u64,
-    ctx_cache: Option<(u64, std::time::Instant, std::rc::Rc<str>)>,
-    /** Counts the script context texts built (see `script_context_gen`). */
-    ctx_text_gen: u64,
+    /** Like ctx_rev, for what the daemons push: a context rebuild for it may wait out input in progress. */
+    push_rev: u64,
+    /** Bumped by script data and light state keys (`perf.light_state_prefixes`), which `context()` lays over
+    the context instead of rebuilding all of it. */
+    pub(crate) light_rev: u64,
+    light_vals: std::cell::RefCell<Option<((u64, u64), Val, Val)>>,
+    /** A context rebuild was put off for input in progress (`perf.defer_context_ms`); a wake is due. */
+    pub(crate) ctx_deferred: std::cell::Cell<bool>,
+    ctx_wake_pending: bool,
+    /** For scripts: built at (`any_rev`, `light_rev`), with the layout as of `bounds_rev`, when. */
+    ctx_cache: Option<(u64, u64, u64, std::time::Instant, crate::script::Ctx)>,
     /** The regions drawing each chat's transcript, so a streamed reply redraws just those. */
     pub(crate) transcript_regions: HashMap<String, HashSet<String>>,
     /** The chat whose opening frame already put scripts off to the next one. */
@@ -420,6 +514,8 @@ pub struct Workspace {
     /** context_data, and what it was built for: (ctx_rev, model seq, transcript revisions, frame). */
     ctx_data: std::cell::RefCell<Option<((u64, u64, u64, u64), std::time::Instant, Val)>>,
     chat_json_memo: std::cell::RefCell<Option<HashMap<String, Value>>>,
+    /** Each chat's context value with what it was built from: a rebuild redoes only the chats that changed. */
+    chat_val_cache: std::cell::RefCell<HashMap<String, (Chat, Value, jaq_json::Val)>>,
     /** The sidebar's order as last written to ~/.agent-box/sidebar-order.json, for the phone app. */
     sidebar_order_written: std::cell::RefCell<String>,
     /** While the context is built: the selected chat, found once for every chat it shows. */
@@ -436,7 +532,23 @@ pub struct Workspace {
     pending_inbox_reads: HashMap<String, Vec<Call>>,
     /** Agents' requests (run.json, run.d, relayed): run in order, each with its result written. */
     pending_requests: Vec<(crate::behavior::Request, Option<String>)>,
+    /** Optimistic mutations overlaid onto `self.model` until confirmed by the daemon or rolled back on error. */
+    pub(crate) pending_mutations: Vec<crate::optimistic::PendingMutation>,
+    mutation_serial: u64,
+    /** Linearizability fencing: highest seen per-host `model_rev` and `factory.rev` in the current connection. */
+    host_model_rev: HashMap<String, u64>,
+    host_factory_rev: HashMap<String, i64>,
+    stale_snapshots_dropped: u64,
+    /** Coyote time: last valid drop target + timestamp so releasing slightly after leaving a zone still lands. */
+    pub(crate) coyote_drop: Option<(crate::ui::render::DropHint, std::time::Instant)>,
+    /** Coyote time: pending hover-end grace timers per node id (cancelled if pointer re-enters in time). */
+    pub(crate) hover_coyote: HashMap<String, Task<()>>,
+    /** First-class 2-stage impact frame state (exposed as `.app.impact`). */
+    pub(crate) impact: ImpactState,
+    impact_serial: u64,
     pub(crate) pending_script: Vec<Value>,
+    /** Carries native extensions' wakes into the app. */
+    pub(crate) ext_pump: Option<Task<()>>,
     /** Which load of the scripts is current (a build for an older one is dropped). */
     pub(crate) script_generation: u64,
     /** Banners' own click actions (`notify.system {do}`), by notification id. */
@@ -449,6 +561,13 @@ pub struct Workspace {
     pub(crate) window_size: (f32, f32),
     /** Each composer's text as of the last change, for `.composers`. */
     pub(crate) composer_texts: HashMap<String, String>,
+    /** When a message box was last typed in: an app update waits for typing to pause before restarting. */
+    last_typed: Option<std::time::Instant>,
+    /** What a pulled update rebuilt when the new app build waits for a restart (`app.update_restart`). */
+    update_ready: Option<String>,
+    restart_task: Option<Task<()>>,
+    /** Dictation into a chat's message box: recording, or turning the recording into text. */
+    dictation: Option<Dictation>,
     /** Where `composer.recall` is in each chat's sent messages (0: the newest). */
     recall: HashMap<String, usize>,
     pub(crate) palette_view: Option<PaletteView>,
@@ -464,12 +583,12 @@ pub struct Workspace {
     /** Settings to apply to the window at the next chance (a reload has no window at hand). */
     window_dirty: bool,
     hosts_dirty: bool,
-    /** `.settings` and `.app.layout`, rebuilt only when settings or a frame changes them. */
+    /** `.settings` and `.app.layout`, rebuilt only when settings change or a frame draws a node elsewhere (`bounds_rev`). */
     settings_val: Val,
     layout_val: std::cell::RefCell<Option<(u64, Val)>>,
     pub(crate) notify_count: u64,
     /** Updates made to the workspace when this frame began drawing it: unchanged, a view inside it (a
-    scrolled list, a terminal) asked for the frame, so regions holding built-ins can be reused. */
+    scrolled list, an extension's) asked for the frame, so regions holding built-ins can be reused. */
     pub(crate) updates: u64,
     badge: Option<String>,
     dock_icon: Option<Vec<u8>>,
@@ -478,8 +597,39 @@ pub struct Workspace {
     pub(crate) diff_geom: std::rc::Rc<std::cell::RefCell<Value>>,
     pub(crate) diff_scroll: HashMap<String, crate::ui::diff_view::DiffScroll>,
     focus: FocusHandle,
+    /** A look due at the `image` pictures held off screen (`trim_image_nodes`). */
+    pub(crate) image_trim: Option<Task<()>>,
+    /** The focused node, once a frame has drawn it (`watch_focus`). */
+    focus_drawn: Option<FocusHandle>,
     _tasks: Vec<Task<()>>,
     pub(crate) _subscriptions: Vec<Subscription>,
+}
+
+/** The settings file as the app itself left it, right before loading it (`settings.set`, the settings panel's Save,
+a first start). The app has loaded that already, so the file watcher doesn't load
+it (and start every script) a second time. */
+pub(crate) struct OwnWrite;
+
+static OWN_WRITE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+impl OwnWrite {
+    /** Runs `write` with the watcher held off, and remembers what it left in the file. */
+    pub fn during<T>(write: impl FnOnce() -> T) -> T {
+        let mut own = OWN_WRITE.lock().unwrap();
+        let out = write();
+        *own = std::fs::read_to_string(settings::path()).ok();
+        out
+    }
+
+    /** False once someone else changed the file, also if they later put the same text back. */
+    fn is_it() -> bool {
+        let mut own = OWN_WRITE.lock().unwrap();
+        let same = own.is_some() && std::fs::read_to_string(settings::path()).ok() == *own;
+        if !same {
+            *own = None;
+        }
+        same
+    }
 }
 
 impl Workspace {
@@ -498,11 +648,26 @@ impl Workspace {
         set_upload_options(&settings);
         crate::designer::configure(&settings.designer, &crate::behavior::path_env(&settings.strings("app.path", DEFAULT_PATH), &std::env::var("HOME").unwrap_or_default()));
         let watch = Self::watch_settings(window, cx);
-        // Usage and plan limits: refreshed every `usage.refresh_secs`.
+        // Usage and plan limits: refreshed every `usage.refresh_secs` (no `usage` settings, as in core alone: never).
         let usage_loop = cx.spawn(async move |this, cx| loop {
             let every = this.update(cx, |ws, cx| {
-                ws.refresh_usage(false, None, cx);
+                if ws.settings.get("usage").is_some() {
+                    ws.refresh_usage(false, None, cx);
+                }
                 ws.settings.num("usage.refresh_secs", 120.).max(ws.settings.num("usage.min_refresh_secs", 15.))
+            });
+            let Ok(every) = every else { break };
+            cx.background_executor().timer(Duration::from_secs_f64(every)).await;
+        });
+        // System meters (with `system` settings): every `system.poll_secs`, or `system.open_poll_secs` with the busiest processes while
+        // their panel is open.
+        let system_loop = cx.spawn(async move |this, cx| loop {
+            let every = this.update(cx, |ws, cx| {
+                let open = ws.state.get("system_open").and_then(Value::as_bool) == Some(true);
+                if ws.settings.get("system").is_some() {
+                    ws.refresh_system(open, cx);
+                }
+                if open { ws.settings.num("system.open_poll_secs", 2.) } else { ws.settings.num("system.poll_secs", 5.) }.max(1.)
             });
             let Ok(every) = every else { break };
             cx.background_executor().timer(Duration::from_secs_f64(every)).await;
@@ -513,14 +678,15 @@ impl Workspace {
             let plan = this.update(cx, |ws, _| {
                 let on = ws.settings.get("app.auto_update").and_then(Value::as_bool) != Some(false);
                 let every = if on { ws.settings.num("app.update_check_secs", 60.).max(ws.settings.num("app.min_update_check_secs", 15.)) } else { ws.settings.num("app.update_off_check_secs", 300.) };
-                (on, every, ws.settings.get("app.update_command").and_then(Value::as_str).unwrap_or(UPDATE_SCRIPT).to_string(), ws.path_env(), settings::source_dir().to_string_lossy().into_owned())
+                let store = if ws.settings.get("store.orders").and_then(Value::as_bool) != Some(false) && connected_to_store() { "1" } else { "" };
+                (on, every, ws.settings.get("app.update_command").and_then(Value::as_str).unwrap_or(UPDATE_SCRIPT).to_string(), ws.path_env(), settings::source_dir().to_string_lossy().into_owned(), store)
             });
-            let Ok((on, every, script, path, source)) = plan else { break };
+            let Ok((on, every, script, path, source, store)) = plan else { break };
             cx.background_executor().timer(Duration::from_secs_f64(every.max(1.))).await;
             if !on {
                 continue;
             }
-            let out = cx.background_spawn(async move { std::process::Command::new("/bin/sh").arg("-c").arg(script).env("PATH", path).env("AGENT_BOX_SOURCE", source).output() }).await;
+            let out = cx.background_spawn(async move { std::process::Command::new("/bin/sh").arg("-c").arg(script).env("PATH", path).env("AGENT_BOX_SOURCE", source).env("ABOX_STORE_UPDATES", store).output() }).await;
             let text = out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
             if !text.starts_with("updated") {
                 continue;
@@ -534,14 +700,26 @@ impl Workspace {
                 ws.pending_events.push(("app.updated".into(), extra));
                 cx.notify();
                 if app {
-                    ws.save_drafts(cx);
+                    ws.update_ready = Some(text.clone());
+                    ws.ctx_rev += 1;
+                    ws.wait_to_restart(cx);
                 }
-                ws.settings.get("app.restart_command").and_then(Value::as_str).unwrap_or(RESTART_COMMAND).to_string()
             });
-            let Ok(restart) = restart else { break };
-            if app {
-                let _ = std::process::Command::new("/bin/sh").arg("-c").arg(restart).spawn();
-                let _ = this.update(cx, |_, cx| cx.quit());
+            if restart.is_err() {
+                break;
+            }
+        });
+        let liveness_loop = cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let keep = this.update(cx, |ws, cx| {
+                ws.save_drafts(cx);
+                if crate::optimistic::prune_expired(&mut ws.pending_mutations) > 0 {
+                    ws.merge_models();
+                    ws.ctx_rev += 1;
+                    cx.notify();
+                }
+            });
+            if keep.is_err() {
                 break;
             }
         });
@@ -557,8 +735,11 @@ impl Workspace {
         });
         let (designer_tx, designer_rx) = flume::unbounded();
         let designer_listen = cx.spawn(async move |this, cx| {
-            while let Ok(out) = designer_rx.recv_async().await {
-                if this.update(cx, |ws, cx| ws.on_designer(out, cx)).is_err() {
+            if this.update(cx, |ws, cx| ws.refresh_agent(cx)).is_err() {
+                return;
+            }
+            while let Ok(said) = designer_rx.recv_async().await {
+                if this.update(cx, |ws, cx| ws.on_designer(said, cx)).is_err() {
                     break;
                 }
             }
@@ -576,10 +757,10 @@ impl Workspace {
         #[cfg(not(target_os = "macos"))]
         let clicks: Option<Task<()>> = None;
         let mut transcripts: HashMap<String, Transcript> = HashMap::new();
-        transcripts.entry(crate::designer::CHAT_ID.into()).or_default().append(0, &crate::designer::past_entries());
+        transcripts.entry(crate::designer::CHAT_ID.into()).or_default().append(0, &crate::designer::setup().past_entries());
         let mut user_state = load_state();
         // A fresh install opens the setup guide (the Setup component); the palette's "Set up Turtwig" reopens it.
-        if fresh && !user_state.contains_key("setup_step") {
+        if fresh && settings.components.contains_key("Setup") && !user_state.contains_key("setup_step") {
             user_state.insert("setup_step".into(), json!("welcome"));
             let _ = std::fs::write(settings::dir().join("ui-state.json"), serde_json::to_string_pretty(&user_state).unwrap_or_default());
         }
@@ -596,10 +777,15 @@ impl Workspace {
             cache_saved: HashMap::new(),
             project_hosts: vec![],
             section_hosts: HashMap::new(),
-            history: vec![],
+            history: crate::persist::load_history(),
             history_loading: false,
             inputs: HashMap::new(),
+            field_owners: HashMap::new(),
             input_submits: HashMap::new(),
+            link_actions: HashMap::new(),
+            change_timers: HashMap::new(),
+            input_on: HashMap::new(),
+            reach_actions: HashMap::new(),
             loading_earlier: Default::default(),
             chat_seen: HashMap::new(),
             worktree_seen: HashMap::new(),
@@ -608,11 +794,13 @@ impl Workspace {
             queued: std::fs::read_to_string(settings::dir().join("queued.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
             queue_saved: String::new(),
             usage: Default::default(),
+            system: Default::default(),
             drafts_loaded: std::fs::read_to_string(settings::dir().join("drafts.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
             drafts_saved: String::new(),
             just_sent: HashMap::new(),
             nav: vec![],
             notices: vec![],
+            notice_seq: 0,
             hooks: vec![],
             dialog: None,
             palette_open: false,
@@ -631,6 +819,7 @@ impl Workspace {
             layout_val: Default::default(),
             settings: std::rc::Rc::new(settings),
             settings_error,
+            start_problems: crate::first_start::run(),
             remote: Remote::detached(),
             connected: false,
             status: connecting,
@@ -647,6 +836,7 @@ impl Workspace {
             motion: Default::default(),
             pending_motion: false,
             designer: Default::default(),
+            agents: Default::default(),
             designer_sessions: vec![],
             press: None,
             motion_off: 0,
@@ -658,15 +848,16 @@ impl Workspace {
             drag: None,
             pending_actions: vec![],
             pending_select: None,
+            pending_replace: None,
             opened: HashSet::new(),
             closed: HashSet::new(),
             confirm: None,
             starting: None,
+            starting_main_scopes: HashMap::new(),
             transcripts,
-            watching: HashSet::new(),
+            watching: HashMap::new(),
             composers: HashMap::new(),
-            terminals: HashMap::new(),
-            term_by_id: HashMap::new(),
+            screens: HashSet::new(),
             expanded_tools: HashSet::new(),
             thumbs: Default::default(),
             image_view: None,
@@ -683,6 +874,7 @@ impl Workspace {
             inspect_at: None,
             mirror_at: None,
             pending_moves: vec![],
+            pending_section_move: None,
             relayed_at: HashMap::new(),
             pending_move: None,
             moves: vec![],
@@ -696,6 +888,7 @@ impl Workspace {
             regions_placed: HashSet::new(),
             live_regions: HashSet::new(),
             refresh_regions: true,
+            region_children: HashMap::new(),
             refresh_now: true,
             settings_rev: 0,
             component_uses: HashMap::new(),
@@ -705,6 +898,7 @@ impl Workspace {
             region_debug: HashMap::new(),
             in_row: false,
             list_generations: HashMap::new(),
+            lists_built: HashMap::new(),
             anim_epoch: std::time::Instant::now(),
             lists: HashMap::new(),
             virtual_lists: HashMap::new(),
@@ -713,17 +907,25 @@ impl Workspace {
             clickables: vec![],
             menus: vec![],
             clickables_last: vec![],
+            late_clicks: HashMap::new(),
+            mods: Default::default(),
+            mods_timer: None,
             menus_last: vec![],
             scripts: None,
             script_data: Map::new(),
             script_timers: HashMap::new(),
             ctx_rev: 0,
+            push_rev: 0,
+            light_rev: 0,
+            light_vals: Default::default(),
+            ctx_deferred: Default::default(),
+            ctx_wake_pending: false,
             ctx_cache: None,
-            ctx_text_gen: 0,
             transcript_regions: HashMap::new(),
             deferred_open: None,
             ctx_data: Default::default(),
             chat_json_memo: Default::default(),
+            chat_val_cache: Default::default(),
             sidebar_order_written: Default::default(),
             building_current: Default::default(),
             chat_index: Default::default(),
@@ -733,7 +935,17 @@ impl Workspace {
             pending_events: vec![("app.start".into(), Map::new())],
             pending_inbox_reads: HashMap::new(),
             pending_requests: vec![],
+            pending_mutations: vec![],
+            mutation_serial: 0,
+            host_model_rev: HashMap::new(),
+            host_factory_rev: HashMap::new(),
+            stale_snapshots_dropped: 0,
+            coyote_drop: None,
+            hover_coyote: HashMap::new(),
+            impact: ImpactState::default(),
+            impact_serial: 0,
             pending_script: vec![],
+            ext_pump: None,
             script_generation: 0,
             notify_actions: HashMap::new(),
             overlay: Default::default(),
@@ -742,6 +954,10 @@ impl Workspace {
             fs_watchers: HashMap::new(),
             window_size: (0., 0.),
             composer_texts: HashMap::new(),
+            last_typed: None,
+            update_ready: None,
+            restart_task: None,
+            dictation: None,
             recall: HashMap::new(),
             palette_view: None,
             settings_sheet: false,
@@ -760,7 +976,9 @@ impl Workspace {
             diff_geom: Default::default(),
             diff_scroll: HashMap::new(),
             focus: cx.focus_handle(),
-            _tasks: [watch, env_push, designer_listen, usage_loop, update_loop].into_iter().chain(clicks).collect(),
+            focus_drawn: None,
+            image_trim: None,
+            _tasks: [watch, env_push, liveness_loop, designer_listen, usage_loop, system_loop, update_loop].into_iter().chain(clicks).collect(),
             _subscriptions: vec![],
             live_md: HashMap::new(),
             spelling: HashMap::new(),
@@ -782,6 +1000,7 @@ impl Workspace {
             }
         }));
         ws.settings_val = ws.settings_context();
+        ws.ext_settings_changed(cx);
         ws.sync_hosts(window, cx);
         ws.configure_motion();
         ws.load_scripts();
@@ -803,6 +1022,7 @@ impl Workspace {
             self.host_up.remove(&h);
             self.down_since.remove(&h);
             self.models.remove(&h);
+            crate::ext::daemon_lost(&h, cx);
         }
         for spec in specs {
             if self.conns.get(&spec.name).is_some_and(|c| c.spec == spec && c.path == path) {
@@ -813,12 +1033,11 @@ impl Workspace {
             let name = host.clone();
             let listen = cx.spawn_in(window, async move |this, cx| {
                 while let Ok(msg) = incoming.recv_async().await {
-                    // Terminal output goes straight to its terminal: the workspace only reads which one
-                    // (an update of it would draw it again).
-                    if let Incoming::Event(Event::TermOutput { term_id, data }) = &msg {
-                        let Ok(t) = this.read_with(cx, |ws, _| ws.term_by_id.get(&(name.clone(), *term_id)).cloned()) else { break };
-                        if let Some(t) = t {
-                            let _ = cx.update(|_, cx| t.update(cx, |t, cx| t.output(data, cx)));
+                    // An extension's goes straight to it: an update of the workspace would draw it again, and a
+                    // terminal's output is many a second.
+                    if let Incoming::Ext(e) = &msg {
+                        if cx.update(|_, cx| crate::ext::daemon_event(&name, e, cx)).is_err() {
+                            break;
                         }
                         continue;
                     }
@@ -829,6 +1048,7 @@ impl Workspace {
             });
             if self.host_up.insert(host.clone(), false) == Some(true) {
                 self.went_down(&host, cx);
+                crate::ext::daemon_lost(&host, cx);
             }
             if !self.models.contains_key(&host) {
                 if let Some((m, at)) = load_cached_model(&host) {
@@ -858,6 +1078,10 @@ impl Workspace {
                 ws.focused = now;
                 ws.ctx_rev += 1;
                 ws.pending_events.push((if now { "app.focus" } else { "app.blur" }.into(), Map::new()));
+                if !now {
+                    // Keys let go of in another app never reach this window: ⌘-Tab away mustn't leave ⌘ down.
+                    ws.set_mods(Default::default(), window, cx);
+                }
                 cx.notify();
             }
         });
@@ -871,12 +1095,16 @@ impl Workspace {
         });
         let appearance = cx.observe_window_appearance(window, |ws, window, cx| {
             if ws.settings.get("window.appearance").and_then(Value::as_str) == Some("system") {
-                apply_appearance(&ws.settings, window.appearance(), cx);
+                ws.sync_appearance(window.appearance(), cx);
                 ws.ctx_rev += 1;
                 cx.notify();
             }
         });
         self._subscriptions.extend([activation, bounds, appearance]);
+        self._subscriptions.push(cx.on_app_quit(|ws, cx| {
+            ws.flush_for_quit(cx);
+            async {}
+        }));
         let view = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_, cx| {
             let what = view.upgrade().map(|v| v.read(cx).settings.text_at("window.on_close", "close")).unwrap_or_else(|| "close".into());
@@ -895,11 +1123,33 @@ impl Workspace {
         });
     }
 
-    /** Settings `window` again after a reload: the title and the component kit's appearance. */
+    /** Settings `window` again after a reload: the title and the appearance. */
     fn apply_window_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let title = self.settings.text_at("window.title", "Turtwig");
         window.set_window_title(&title);
-        apply_appearance(&self.settings, window.appearance(), cx);
+        self.sync_appearance(window.appearance(), cx);
+    }
+
+    /** Applies the effective appearance and, when it differs from the one `settings.theme` was resolved for,
+    resolves the theme again (`theme.light` over the rest in light) so every `@token` follows it. */
+    fn sync_appearance(&mut self, os: WindowAppearance, cx: &mut Context<Self>) {
+        let light = apply_appearance(&self.settings, os, cx);
+        if light == self.settings.light {
+            return;
+        }
+        match self.settings.rebuilt(self.settings.raw.clone()) {
+            Ok(s) => {
+                self.settings = std::rc::Rc::new(s);
+                self.settings_rev += 1;
+                self.settings_val = self.settings_context();
+                self.ctx_rev += 1;
+                self.shown_rev = u64::MAX;
+                crate::logo::clear_cache();
+                self.update_dock_icon();
+                cx.notify();
+            }
+            Err(e) => self.exprs.note(format!("theme.light: {e:#}")),
+        }
     }
 
     /** (Re)starts the scripts: fresh instances, so edits take effect at once and old timers stop; scripts that
@@ -918,7 +1168,26 @@ impl Workspace {
             self.apply_overlay();
         }
         self.script_generation += 1;
-        self.scripts = crate::script::Scripts::load(&self.settings.scripts, self.script_options(), self.script_generation);
+        let mut scripts_map = self.settings.scripts.clone();
+        // A script of yours with a built-in one's name runs in its place.
+        let custom = |map: &Map<String, Value>, name: &str| map.contains_key(name) || map.contains_key(name.trim_end_matches(".rs")) || crate::script::scripts_dir().join(name).exists();
+        let context = crate::ui::expr::with(&crate::ui::expr::to_val(&json!({})), vec![("settings".into(), crate::ui::expr::to_val(&self.settings.raw))]);
+        for s in self.settings.layers.iter().flat_map(|l| &l.scripts) {
+            if !custom(&scripts_map, &s.name) && s.when.as_ref().is_none_or(|w| self.exprs.truthy(w, &context)) {
+                scripts_map.insert(s.name.clone(), Value::String(s.source.clone()));
+            }
+        }
+        let held = self.scripts.as_mut().map(|s| s.take_held()).unwrap_or_default();
+        if !custom(&scripts_map, "store_orders.rs") && self.settings.get("store.orders").and_then(Value::as_bool) != Some(false) {
+            scripts_map.insert("store_orders.rs".into(), Value::String(include_str!("../../../scripts/store_orders.rs").into()));
+        }
+        if !custom(&scripts_map, "store_screen.rs") && self.settings.get("store.orders").and_then(Value::as_bool) != Some(false) {
+            scripts_map.insert("store_screen.rs".into(), Value::String(include_str!("../../../scripts/store_screen.rs").into()));
+        }
+        self.scripts = crate::script::Scripts::load(&scripts_map, self.script_options(), self.script_generation);
+        if let Some(s) = self.scripts.as_mut() {
+            held.into_iter().for_each(|m| s.hold(m));
+        }
         self.pending_script.push(json!({"type": "event", "name": "start", "payload": null}));
     }
 
@@ -933,7 +1202,7 @@ impl Workspace {
         if let Some(Value::Array(c)) = raw.get_mut("commands") {
             c.extend(self.overlay.commands.iter().cloned());
         }
-        match settings::from_raw(raw) {
+        match self.settings.rebuilt(raw) {
             Ok(mut s) => {
                 let mut w = base.1;
                 w.extend(warnings.drain(..).map(|x| format!("ab.patch: {x}")));
@@ -1037,48 +1306,45 @@ impl Workspace {
         }
     }
 
-    /** The context as JSON for scripts, reused until something changes it (`ctx_rev`) or 250ms pass. */
-    fn script_context(&mut self) -> std::rc::Rc<str> {
-        if let Some((rev, at, text)) = &self.ctx_cache {
-            if *rev == self.ctx_rev && (at.elapsed().as_millis() as f64) < self.settings.num("scripts_options.context_cache_ms", 250.) {
-                return text.clone();
+    /** The context as JSON for scripts, reused until something changes it (`ctx_rev`) or 250ms pass. Where nodes are
+    drawn (`.app.layout`) changes with neither: a script waiting for a node to be drawn gets it as of the last frame. */
+    fn script_context(&mut self) -> crate::script::Ctx {
+        let drawn = self.motion.borrow().bounds_rev;
+        if let Some((rev, light, layout, at, c)) = &self.ctx_cache {
+            if *rev == self.any_rev() && *light == self.light_rev && (at.elapsed().as_millis() as f64) < self.settings.num("scripts_options.context_cache_ms", 250.) {
+                if *layout == drawn {
+                    return c.clone();
+                }
+                let (rev, light, at, c) = (*rev, *light, *at, c.with_layout(self.layout_context()));
+                self.ctx_cache = Some((rev, light, drawn, at, c.clone()));
+                return c;
             }
         }
-        let mut ctx = crate::ui::expr::to_json(&self.context());
-        // Where every node is drawn is big and changes every frame; scripts get it from ab.inspect.
-        if let Some(Value::Object(app)) = ctx.get_mut("app") {
-            app.remove("layout");
-        }
-        // Chats are listed once, at `.chats`: a worktree's `chats` (under `.worktrees`, `.projects[].items`
-        // and `.selected`) hold their ids, so every script doesn't parse each chat four times over.
-        let ids = |v: &mut Value| {
-            if let Some(Value::Array(chats)) = v.get_mut("chats") {
-                *chats = chats.iter().map(|c| c.get("id").cloned().unwrap_or(Value::Null)).collect();
-            }
-        };
-        for w in ctx.get_mut("worktrees").and_then(Value::as_array_mut).into_iter().flatten() {
-            ids(w);
-        }
-        for p in ctx.get_mut("projects").and_then(Value::as_array_mut).into_iter().flatten() {
-            for w in p.get_mut("items").and_then(Value::as_array_mut).into_iter().flatten() {
-                ids(w);
-            }
-        }
-        if let Some(sel) = ctx.get_mut("selected") {
-            ids(sel);
-            if let Some(w) = sel.get_mut("worktree") {
-                ids(w);
-            }
-        }
-        let text: std::rc::Rc<str> = std::rc::Rc::from(ctx.to_string());
-        self.ctx_text_gen += 1;
-        self.ctx_cache = Some((self.ctx_rev, std::time::Instant::now(), text.clone()));
-        text
+        let c = crate::script::Ctx::new(self.context());
+        self.ctx_cache = Some((self.any_rev(), self.light_rev, drawn, std::time::Instant::now(), c.clone()));
+        c
     }
 
-    /** Which context text scripts hold now: the same number again means `ab::context()` can keep its parse. */
-    pub(crate) fn script_context_gen(&self) -> u64 {
-        self.ctx_text_gen
+    /** `script.suspend`: drops the script's instance and ends what it had running in the app. */
+    pub(crate) fn suspend_script(&mut self, name: &str) {
+        let Some(owned) = self.scripts.as_mut().and_then(|s| s.suspend(name)) else { return };
+        for id in owned {
+            self.script_timers.remove(&id);
+            self.fs_watchers.remove(&id);
+            if let Some(p) = self.procs.remove(&id) {
+                kill_pid(p.pid);
+            }
+        }
+        self.light_rev += 1;
+    }
+
+    pub(crate) fn resume_script(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let ctx = self.script_context();
+        let outs = self.scripts.as_mut().and_then(|s| s.resume(name, ctx)).unwrap_or_default();
+        for m in outs {
+            self.script_out(m, window, cx);
+        }
+        cx.notify();
     }
 
     pub(crate) fn script_deliver(&mut self, message: Value, window: &mut Window, cx: &mut Context<Self>) {
@@ -1086,9 +1352,8 @@ impl Workspace {
             return;
         }
         let ctx = self.script_context();
-        let gen = self.script_context_gen();
         let Some(scripts) = self.scripts.as_mut() else { return };
-        let outs = scripts.deliver(message, ctx, gen);
+        let outs = scripts.deliver(message, ctx);
         for m in outs {
             self.script_out(m, window, cx);
         }
@@ -1098,9 +1363,19 @@ impl Workspace {
     fn script_out(&mut self, m: Value, window: &mut Window, cx: &mut Context<Self>) {
         let id = m["id"].as_u64().unwrap_or(0);
         match m["type"].as_str().unwrap_or("") {
-            "do" => self.run_action(&m["action"], window, cx),
+            "do" => {
+                // An extension's action hears which script ran it, when a script ran it itself.
+                let (action, script) = (&m["action"], m["script"].as_str().unwrap_or(""));
+                let own = match (action["do"].as_str(), action.as_object()) {
+                    (Some(name), Some(args)) if !script.is_empty() => self.ext_action(name, args, abox_ext::Caller::Script(script), window, cx),
+                    _ => false,
+                };
+                if !own {
+                    self.run_action(action, window, cx);
+                }
+            }
             "data" => {
-                self.ctx_rev += 1;
+                self.light_rev += 1;
                 if let Some(n) = m["name"].as_str() {
                     self.script_data.insert(n.to_string(), m["value"].clone());
                     self.bridge_sdk_script_data();
@@ -1133,19 +1408,22 @@ impl Workspace {
                 self.start_shell(job, window, cx, move |ws, result, window, cx| ws.script_deliver(json!({"type": "reply", "id": id, "result": result}), window, cx));
             }
             "box" => {
+                // A method core has no `Call` for is an extension's (or a newer daemon's): the daemon says when it's not.
                 let call = serde_json::from_value::<Call>(json!({"method": m["method"], "params": m["params"]}));
                 let remote = match (m["host"].as_str(), &call) {
                     (Some(h), _) => self.remote_for_host(h),
                     (None, Ok(c)) => self.route(c),
-                    _ => self.remote.clone(),
+                    (None, Err(_)) => m["params"]["cwd"].as_str().map(|p| self.remote_for_host(&self.host_of_path(p))).unwrap_or_else(|| self.remote.clone()),
+                };
+                let answer = match call {
+                    Ok(call) => remote.start_call(call).1,
+                    Err(_) => remote.start_ext_call(m["method"].as_str().unwrap_or(""), m["params"].clone()),
                 };
                 cx.spawn_in(window, async move |this, cx| {
-                    let (result, error) = match call {
-                        Ok(call) => match remote.call(call).await {
-                            Ok(v) => (v, Value::Null),
-                            Err(e) => (Value::Null, Value::String(e.to_string())),
-                        },
-                        Err(e) => (Value::Null, Value::String(format!("unknown box call: {e}"))),
+                    let (result, error) = match answer.recv_async().await {
+                        Ok(Ok(v)) => (v, Value::Null),
+                        Ok(Err(e)) => (Value::Null, Value::String(e.to_string())),
+                        Err(_) => (Value::Null, Value::String("disconnected".into())),
                     };
                     this.update_in(cx, |ws, window, cx| ws.script_deliver(json!({"type": "reply", "id": id, "result": result, "error": error}), window, cx)).ok();
                 })
@@ -1175,6 +1453,13 @@ impl Workspace {
                 self.overlay.patches.extend(m["ops"].as_array().cloned().unwrap_or_default());
                 self.apply_overlay();
             }
+            "light_state" => {
+                if let Some(p) = m["prefix"].as_str().filter(|p| !p.is_empty()) {
+                    if !self.overlay.light_state.iter().any(|x| x == p) {
+                        self.overlay.light_state.push(p.to_string());
+                    }
+                }
+            }
             "key" | "command" => {
                 let item = m[m["type"].as_str().unwrap_or("")].clone();
                 if m["type"] == "key" { self.overlay.keys.push(item) } else { self.overlay.commands.push(item) }
@@ -1193,6 +1478,39 @@ impl Workspace {
                 }
             }
             other => self.exprs.note(format!("script: unknown message type `{other}`")),
+        }
+    }
+
+    /** Puts typing in the `input` (or textarea) node `id`; false when none is drawn. */
+    /** Puts typing in the `input` (or textarea) or `focusable` node `id` (`start*end`: the one whose id starts
+    and ends so, for a repeated node, whose id has its item keys added); false when none is drawn. */
+    pub(crate) fn focus_field(&mut self, id: &str, select: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        crate::ext::keyboard_taken(window);
+        let mut id = id.to_string();
+        if let Some((start, end)) = id.split_once('*').map(|(a, b)| (a.to_string(), b.to_string())) {
+            let hit = |k: &&String| k.starts_with(&start) && k.ends_with(&end);
+            let found = self.inputs.keys().find(hit).cloned().or_else(|| crate::ui::drive::ui(|u| u.focus.keys().find(hit).cloned()));
+            match found {
+                Some(k) => id = k,
+                None => return false,
+            }
+        }
+        if let Some(e) = self.inputs.get(&id).cloned() {
+            e.update(cx, |st, cx| {
+                st.focus(window, cx);
+                if select {
+                    st.select_all(window, cx);
+                }
+            });
+            true
+        } else if let Some(t) = crate::ui::widgets::textarea(&id) {
+            t.update(cx, |st, cx| st.focus(window, cx));
+            true
+        } else if let Some(h) = crate::ui::drive::ui(|u| u.focus.get(&id).cloned()) {
+            h.focus(window, cx);
+            true
+        } else {
+            false
         }
     }
 
@@ -1283,6 +1601,7 @@ impl Workspace {
             other => match crate::script::pure_call(other, &args) {
                 Some(Ok(v)) => reply(self, v, None),
                 Some(Err(e)) => reply(self, Value::Null, Some(e)),
+                None if self.ext_call(other, &args, id, window, cx) => {}
                 None => {
                     self.exprs.note(format!("ab.call: unknown call `{other}`"));
                     reply(self, Value::Null, Some(format!("unknown call `{other}`")));
@@ -1409,67 +1728,79 @@ impl Workspace {
         let m = &self.settings.motion;
         let mut store = self.motion.borrow_mut();
         store.enabled = m.get("enabled").and_then(Value::as_bool) != Some(false) && self.settings.theme.get("animations").and_then(Value::as_bool) != Some(false);
+        store.log_moves = self.settings.get("inspect.log_moves").and_then(Value::as_array).map(|l| l.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
         store.duration_ms = m.get("move").and_then(|x| x.get("duration")).and_then(Value::as_f64).unwrap_or(280.) as f32;
         store.easing = crate::ui::motion::Easing::parse(m.get("move").and_then(|x| x.get("easing")).and_then(Value::as_str)).with_spring(m.get("move").and_then(|x| x.get("spring")));
     }
 
-    fn on_designer(&mut self, out: crate::designer::Out, cx: &mut Context<Self>) {
-        use crate::designer::{Out, CHAT_ID};
-        let t = self.transcripts.entry(CHAT_ID.into()).or_default();
-        match out {
-            Out::Entry(e) => {
-                let from = t.lines;
-                t.append(from, &[e]);
-            }
-            Out::Done { error } => {
-                self.designer.working = false;
+    fn on_designer(&mut self, said: crate::designer::Said, cx: &mut Context<Self>) {
+        use crate::designer::Out;
+        match self.designer.receive(&crate::designer::setup(), said) {
+            Some(Out::Entry(e)) => self.designer_entry(e),
+            Some(Out::Done { error }) => {
                 self.pending_events.push(("designer.finished".into(), Map::new()));
                 if let Some(text) = error {
-                    let from = t.lines;
-                    t.append(from, &[json!({"type": "system", "level": "error", "content": text})]);
+                    self.designer_entry(json!({"type": "system", "level": "error", "content": text}));
                 }
             }
-            Out::Exited => self.designer.reset_process(),
+            _ => {}
         }
         cx.notify();
     }
 
-    pub(crate) fn designer_send(&mut self, text: String, cx: &mut Context<Self>) {
-        use crate::designer::CHAT_ID;
-        crate::designer::snapshot();
-        let t = self.transcripts.entry(CHAT_ID.into()).or_default();
+    fn designer_entry(&mut self, e: Value) {
+        let t = self.transcripts.entry(crate::designer::CHAT_ID.into()).or_default();
         let from = t.lines;
-        t.append(from, &[json!({"type": "user", "message": {"role": "user", "content": text}})]);
-        if let Err(e) = self.designer.send(&text, self.designer_tx.clone()) {
-            let t = self.transcripts.entry(CHAT_ID.into()).or_default();
-            let from = t.lines;
-            t.append(from, &[json!({"type": "system", "level": "error", "content": e})]);
+        t.append(from, &[e]);
+    }
+
+    /** Asks the designer for a change. With no agent connected nothing starts: the panel asks for one, with the message
+    back in its box. */
+    pub(crate) fn designer_send(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(agent) = self.designer_agent_now(cx) else { return self.ask_for_agent(&text, window, cx) };
+        crate::designer::snapshot();
+        self.designer_entry(json!({"type": "user", "message": {"role": "user", "content": text}}));
+        if let Err(e) = self.designer.send(&crate::designer::setup(), &agent, &text, self.designer_tx.clone()) {
+            self.designer_entry(json!({"type": "system", "level": "error", "content": e}));
         }
-        self.jump_to_latest(CHAT_ID);
+        self.jump_to_latest(crate::designer::CHAT_ID);
         cx.notify();
+    }
+
+    /** The designer's agent is another one now (or none). */
+    pub(crate) fn designer_agent(&mut self, agent: Option<crate::agent::Agent>, cx: &mut Context<Self>) {
+        self.designer.set_agent(&crate::designer::setup(), agent.as_ref());
+        self.designer_show(cx);
     }
 
     pub(crate) fn designer_reset(&mut self, cx: &mut Context<Self>) {
-        self.designer.reset();
-        self.transcripts.remove(crate::designer::CHAT_ID);
-        self.lists.remove(crate::designer::CHAT_ID);
-        self.designer_sessions = crate::designer::sessions();
-        self.ctx_rev += 1;
-        cx.notify();
+        self.designer.reset(&crate::designer::setup());
+        self.designer_show(cx);
     }
 
     /** Switch the designer panel to an earlier conversation (`designer.open`). */
     pub(crate) fn designer_open(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.designer.working || crate::designer::current().as_deref() == Some(id) {
+        let s = crate::designer::setup();
+        if self.designer.working || s.current().as_deref() == Some(id) {
             return;
         }
-        self.designer.switch_to(id);
+        self.designer.switch_to(&s, id);
+        self.designer_show(cx);
+    }
+
+    /** Shows the current conversation, from its file. */
+    fn designer_show(&mut self, cx: &mut Context<Self>) {
         let mut t = Transcript::default();
-        t.append(0, &crate::designer::past_entries());
+        t.append(0, &crate::designer::setup().past_entries());
         self.transcripts.insert(crate::designer::CHAT_ID.into(), t);
         // The panel's rows were laid out for the other conversation; a new list lays these out from scratch.
         self.lists.remove(crate::designer::CHAT_ID);
-        self.designer_sessions = crate::designer::sessions();
+        self.designer_history(cx);
+    }
+
+    /** Rereads the conversations held with the connected kind of agent: only that kind can go on with them. */
+    pub(crate) fn designer_history(&mut self, cx: &mut Context<Self>) {
+        self.designer_sessions = self.agents.designer.as_ref().map(|a| crate::designer::setup().sessions(&a.kind)).unwrap_or_default();
         self.ctx_rev += 1;
         cx.notify();
     }
@@ -1482,11 +1813,20 @@ impl Workspace {
         let defaults = settings::live_defaults_path();
         let defaults_name = defaults.as_ref().and_then(|p| p.file_name()).map(|n| n.to_owned());
         let defaults_dir = defaults.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf());
+        let layers = crate::layers::folder();
+        let layers_dir = layers.clone();
         let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             if let Ok(ev) = res {
                 for p in &ev.paths {
+                    if p.file_name().map(|n| n.to_owned()) == name && OwnWrite::is_it() {
+                        continue;
+                    }
                     if p.file_name().map(|n| n.to_owned()) == name || (defaults_name.is_some() && p.file_name().map(|n| n.to_owned()) == defaults_name) {
                         let _ = tx.send(false);
+                    } else if layers.as_ref().is_some_and(|d| p.starts_with(d)) {
+                        if p.extension().is_some_and(|e| e == "json" || e == "jsonc" || e == "rs") {
+                            let _ = tx.send(false);
+                        }
                     } else if p.extension().is_some_and(|e| e == "svg") {
                         let _ = tx.send(false);
                     } else if p.extension().is_some_and(|e| e == "rs") && p.parent().is_some_and(|d| d.ends_with("scripts")) {
@@ -1505,6 +1845,9 @@ impl Workspace {
             }
             if let Some(d) = &defaults_dir {
                 let _ = watcher.watch(d, RecursiveMode::NonRecursive);
+            }
+            if let Some(d) = &layers_dir {
+                let _ = watcher.watch(d, RecursiveMode::Recursive);
             }
             let scripts = crate::script::scripts_dir();
             let _ = std::fs::create_dir_all(&scripts);
@@ -1607,6 +1950,7 @@ impl Workspace {
     }
 
     pub(crate) fn reload_settings(&mut self, cx: &mut Context<Self>) {
+        self.start_problems = crate::first_start::run();
         crate::ui::docs::write_reference();
         self.settings_rev += 1;
         match settings::load() {
@@ -1619,6 +1963,7 @@ impl Workspace {
                 crate::transcript::set_options(&self.settings.chat);
                 set_upload_options(&self.settings);
                 crate::designer::configure(&self.settings.designer, &self.path_env());
+                self.refresh_agent(cx);
                 self.configure_usage();
                 self.menu_sig = 0;
                 self.shown_rev = u64::MAX;
@@ -1635,10 +1980,7 @@ impl Workspace {
                 self.pending_motion = true;
                 crate::logo::clear_cache();
                 self.update_dock_icon();
-                let ts = self.settings.terminal.clone();
-                for t in self.terminals.values() {
-                    t.update(cx, |t, _| t.apply_settings(&ts));
-                }
+                self.ext_settings_changed(cx);
                 self.pending_script.push(json!({"type": "event", "name": "model", "payload": null}));
                 let up: Vec<String> = self.host_up.iter().filter(|(_, u)| **u).map(|(h, _)| h.clone()).collect();
                 for h in up {
@@ -1669,6 +2011,13 @@ impl Workspace {
             }
         }
         for (event, chat, from) in fired {
+            if event == "chat.finished" {
+                let hs = self.hitstop_ms();
+                self.trigger_impact(chat.id.clone(), "success".into(), "DONE".into(), (hs * 4 / 5).max(35), cx);
+            } else if event == "chat.waiting" {
+                let hs = self.hitstop_ms();
+                self.trigger_impact(chat.id.clone(), "warning".into(), "NEEDS YOU".into(), (hs * 4 / 5).max(35), cx);
+            }
             self.fire_event(&event, vec![("chat".into(), to_val(&self.chat_json(&chat))), ("from".into(), to_val(&Value::String(from)))], window, cx);
         }
     }
@@ -1702,6 +2051,19 @@ impl Workspace {
         for i in new.inbox.iter().filter(|i| !old.inbox.iter().any(|o| o.id == i.id && o.rev == i.rev)) {
             events.push(("inbox.added", ext(vec![("item", inbox_item_json(i, host, &self.age_format()))])));
         }
+        // Factory state changes and newly opened Needs-you items.
+        if let Some(nf) = &new.factory {
+            let old_rev = old.factory.as_ref().map(|f| f.rev).unwrap_or(-1);
+            if nf.rev != old_rev {
+                events.push(("factory.changed", ext(vec![("rev", json!(nf.rev)), ("host", json!(host))])));
+            }
+            for n in &nf.needs {
+                let existed = old.factory.as_ref().is_some_and(|of| of.needs.iter().any(|o| o.id == n.id));
+                if !existed {
+                    events.push(("factory.need.added", ext(vec![("need", serde_json::to_value(n).unwrap_or_default()), ("host", json!(host))])));
+                }
+            }
+        }
         self.pending_events.extend(events.into_iter().map(|(e, x)| (e.to_string(), x)));
     }
 
@@ -1712,6 +2074,9 @@ impl Workspace {
         let fmt = self.age_format();
         for (host, m) in &self.models {
             for i in &m.inbox {
+                if crate::optimistic::inbox_item_hidden(&self.pending_mutations, host, i) {
+                    continue;
+                }
                 items.push((i.updated_at, inbox_item_json(i, host, &fmt), i.key.clone()));
             }
         }
@@ -1731,18 +2096,26 @@ impl Workspace {
             if ids.is_empty() && chat.is_none() && !all {
                 continue;
             }
-            // Shown read at once; the host's next model confirms it.
+            // Shown read at once; overlaid via pending_mutations so an in-flight Event::Model cannot resurrect it.
+            let kind = crate::optimistic::Mutation::InboxRead { ids: ids.clone(), chat: chat.clone(), all };
             if let Some(m) = self.models.get_mut(&host) {
-                m.inbox.retain(|i| !(all || ids.contains(&i.id) || (chat.is_some() && i.chat == chat)));
+                m.inbox.retain(|i| !kind.hides_inbox_item(i));
             }
             let call = Call::InboxRead { ids, chat: chat.clone(), all };
             if self.host_up.get(&host).copied().unwrap_or(false) {
                 let remote = self.remote_for_host(&host);
-                cx.spawn(async move |_, _| {
-                    let _ = remote.call(call).await;
+                let (req_id, rx) = remote.start_call(call);
+                let serial = self.push_optimistic(host.clone(), Some(req_id), kind, true, 15.0);
+                cx.spawn(async move |this, cx| {
+                    let res = rx.recv_async().await;
+                    let _ = this.update(cx, |ws, cx| match res {
+                        Ok(Ok(_)) => ws.confirm_optimistic(serial),
+                        _ => ws.rollback_optimistic(serial, cx),
+                    });
                 })
                 .detach();
             } else {
+                self.push_optimistic(host.clone(), None, kind, true, 600.0);
                 self.pending_inbox_reads.entry(host).or_default().push(call);
             }
         }
@@ -1775,7 +2148,14 @@ impl Workspace {
                 let action = self.exprs.resolve_action(&action, &ctx);
                 self.run_action(&action, window, cx);
             }
-            None => self.fire_event("notification.click", extra, window, cx),
+            None if self.settings.events.contains_key("notification.click") => self.fire_event("notification.click", extra, window, cx),
+            // Nothing says what a click does: come to the front, with the designer open if it was the one calling.
+            None => {
+                self.run_action(&json!("app.activate"), window, cx);
+                if chat_id == crate::designer::CHAT_ID {
+                    self.show_chat(&chat_id, window, cx);
+                }
+            }
         }
         cx.notify();
     }
@@ -1808,6 +2188,18 @@ impl Workspace {
             crate::macos::set_badge(label.as_deref());
             self.badge = label;
         }
+    }
+
+    /** A URL the system opened in a.box: the `url` event (`.url {url, host, path, query}`) for scripts and settings handlers. */
+    pub(crate) fn open_system_url(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let payload = url_parts(url);
+        if payload["host"] == "store" && self.scripts.is_some() && self.settings.get("store.orders").and_then(Value::as_bool) == Some(false) {
+            let t = self.tr("store_off", "Store orders are off in settings (store.orders), so this box can't connect", &[]);
+            self.toast(t, window, cx);
+        }
+        self.fire_event_as("url", vec![("url".into(), crate::ui::expr::to_val(&payload))], Some(payload), window, cx);
+        self.flush(window, cx);
+        cx.notify();
     }
 
     pub(crate) fn fire_event(&mut self, event: &str, extra: Vec<(String, Val)>, window: &mut Window, cx: &mut Context<Self>) {
@@ -1862,6 +2254,7 @@ impl Workspace {
     /** problems.txt lets an agent that just edited settings see what broke. */
     fn write_problems(&mut self) {
         let mut lines: Vec<String> = self.settings_error.iter().cloned().collect();
+        lines.extend(self.start_problems.iter().cloned());
         lines.extend(self.settings.warnings.iter().cloned());
         lines.extend(self.scripts.iter().flat_map(|s| s.errors.iter().cloned()));
         lines.extend(self.exprs.errors.borrow().iter().cloned());
@@ -1876,7 +2269,11 @@ impl Workspace {
     }
 
     pub(crate) fn set_state(&mut self, key: String, value: Value) {
-        self.ctx_rev += 1;
+        if self.light_key(&key) {
+            self.light_rev += 1;
+        } else {
+            self.ctx_rev += 1;
+        }
         let regroup = key == "sidebar_projects" || key == "moving";
         // null forgets the key: back to the settings' starting value, if any.
         if value.is_null() {
@@ -1895,26 +2292,58 @@ impl Workspace {
         }
     }
 
+    /** State keys the app's own code never reads: prefixes scripts declare with `ab::light_state` plus settings
+    `perf.light_state_prefixes`. Setting one lays the new state over the context rather than rebuilding it, so
+    typing into a bound field stays cheap. Core names no prefix of its own. */
+    fn light_key(&self, key: &str) -> bool {
+        let declared = self.overlay.light_state.iter().any(|p| key.starts_with(p.as_str()));
+        declared
+            || matches!(self.settings.get("perf.light_state_prefixes"), Some(Value::Array(p))
+                if p.iter().filter_map(Value::as_str).any(|p| !p.is_empty() && key.starts_with(p)))
+    }
+
+    /** `.state` and `.data` as they are now, rebuilt only when they changed (`light_rev`, `ctx_rev`). */
+    fn light_context(&self) -> (Val, Val) {
+        let rev = (self.light_rev, self.any_rev());
+        if let Some((r, st, data)) = self.light_vals.borrow().as_ref() {
+            if *r == rev {
+                return (st.clone(), data.clone());
+            }
+        }
+        let st = to_val(&Value::Object(self.state.clone()));
+        let data = to_val(&Value::Object(self.script_data.clone()));
+        self.ctx_generation.set(self.ctx_generation.get() + 1);
+        *self.light_vals.borrow_mut() = Some((rev, st.clone(), data.clone()));
+        (st, data)
+    }
+
     fn save_state(&self) {
         if self.baseline_reset {
             return;
         }
-        let _ = std::fs::write(settings::dir().join("ui-state.json"), serde_json::to_string_pretty(&self.user_state).unwrap_or_default());
+        if let Ok(text) = serde_json::to_string_pretty(&self.user_state) {
+            crate::persist::write_async(settings::dir().join("ui-state.json"), text);
+        }
     }
 
     fn on_incoming(&mut self, host: &str, msg: Incoming, window: &mut Window, cx: &mut Context<Self>) {
-        // Terminal output isn't in the context, transcripts count by their own revision, and hook events
-        // (many a second while agents work) show in it only for inspecting: none rebuild it.
-        if !matches!(msg, Incoming::Event(Event::TermOutput { .. } | Event::Transcript { .. } | Event::Hook(_))) {
-            self.ctx_rev += 1;
+        // Transcripts count by their own revision, and hook events (many a second while agents work) show in the
+        // context only for inspecting: neither rebuilds it.
+        if !matches!(msg, Incoming::Event(Event::Transcript { .. } | Event::Hook(_))) {
+            self.push_rev += 1;
         }
         match msg {
+            // Never gets here (see `sync_hosts`).
+            Incoming::Ext(_) => return,
             Incoming::Connected => {
                 self.host_up.insert(host.to_string(), true);
                 self.down_since.remove(host);
+                // Fresh connection epoch: reset linearizability watermarks for this host.
+                self.host_model_rev.remove(host);
+                self.host_factory_rev.remove(host);
                 self.connected = self.host_up.values().any(|u| *u);
                 self.status = self.tr("connected", "Connected", &[]);
-                self.watching.clear();
+                self.watching.retain(|_, h| h != host);
                 self.configure_host(host);
                 self.pending_events.push(("host.connected".into(), [("host".to_string(), json!(host))].into_iter().collect()));
                 let remote = self.remote_for_host(host);
@@ -1935,17 +2364,28 @@ impl Workspace {
                 }
                 self.connected = self.host_up.values().any(|u| *u);
                 self.status = self.tr("reconnecting", "Reconnecting to {host}… ({why})", &[("host", host), ("why", &why)]);
-                self.terminals.retain(|_, t| t.read(cx).host != host);
-                self.term_by_id.retain(|(h, _), _| h != host);
+                crate::ext::daemon_lost(host, cx);
                 // Once per drop, not on every retry while it stays down (`.app.host_errors` says why).
                 if was_up {
                     self.pending_events.push(("host.disconnected".into(), [("host".to_string(), json!(host)), ("why".to_string(), json!(why))].into_iter().collect()));
                 }
             }
             Incoming::Event(Event::Model(m)) => {
+                // Linearizability fence: drop any out-of-order / stale snapshot so state never regresses.
+                if is_stale_snapshot(&self.host_model_rev, &self.host_factory_rev, host, &m) {
+                    self.stale_snapshots_dropped += 1;
+                    return;
+                }
+                if m.model_rev > 0 {
+                    self.host_model_rev.insert(host.to_string(), m.model_rev);
+                }
+                if let Some(f) = &m.factory {
+                    self.host_factory_rev.insert(host.to_string(), f.rev);
+                }
                 let before: HashMap<String, String> = self.model.chats.iter().map(|c| (c.id.clone(), c.state.clone())).collect();
                 let unbacked = no_backup(&m).map(str::to_string);
                 let was_unbacked = self.models.get(host).and_then(no_backup).is_some();
+                crate::optimistic::reconcile(&mut self.pending_mutations, host, &m);
                 let old = self.models.insert(host.to_string(), m);
                 self.last_seen.insert(host.to_string(), now_secs());
                 self.cache_model(host, false);
@@ -1954,6 +2394,19 @@ impl Workspace {
                 }
                 self.merge_models();
                 self.bridge_sdk_script_data();
+                // Clear any in-flight Main Session scope guard once its scoped chat appears in the model.
+                if !self.starting_main_scopes.is_empty() {
+                    let live_scopes: Vec<String> = self
+                        .model
+                        .chats
+                        .iter()
+                        .filter_map(|c| c.scope.as_deref())
+                        .flat_map(|sc| sc.split(',').map(|p| p.trim().to_string()))
+                        .collect();
+                    self.starting_main_scopes.retain(|k, at| {
+                        at.elapsed().as_secs() < 30 && !live_scopes.iter().any(|s| s == k)
+                    });
+                }
                 self.drop_screens(window, cx);
                 if let Some(old) = old {
                     // A chat that left this host (moved to another machine) is read from where it went now.
@@ -1987,7 +2440,10 @@ impl Workspace {
                 if let Some(id) = self.pending_select.clone() {
                     if let Some(path) = self.all_worktrees().iter().find(|w| w.chat_ids.contains(&id)).map(|w| w.path.clone()) {
                         self.opened.insert(id.clone());
-                        self.tab_to_end(&id);
+                        match self.pending_replace.take() {
+                            Some(old) => self.replace_tab(&path, &old, &id, window, cx),
+                            None => self.tab_to_end(&id),
+                        }
                         self.active_chat.insert(path.clone(), id);
                         self.selected = Some(path);
                         self.pending_select = None;
@@ -2010,6 +2466,9 @@ impl Workspace {
                 let t = self.transcripts.entry(chat_id.clone()).or_insert_with(|| crate::transcript::Transcript::for_chat(&chat_id));
                 let had = t.items.len();
                 t.append(from, &entries);
+                if let Some((rs, re)) = t.raw_tail() {
+                    crate::persist::save_transcript(&chat_id, rs, re);
+                }
                 // New messages as they arrive (not loads of older ones): `.chat`, `.message {kind, text}`.
                 let new: Vec<Value> = t.items.iter().skip(had).filter_map(|i| match i {
                     Item::Assistant { text } => Some(json!({"kind": "assistant", "text": text})),
@@ -2036,10 +2495,62 @@ impl Workspace {
                     }
                 }
             }
-            Incoming::Event(Event::TermOutput { term_id, data }) => {
-                if let Some(t) = self.term_by_id.get(&(host.to_string(), term_id)).cloned() {
-                    t.update(cx, |t, cx| t.output(&data, cx));
+            Incoming::Event(Event::HostExecRequest { req_id, target_host, cmd, cwd, timeout_secs, env }) => {
+                let from_host = host.to_string();
+                let allowed = self.settings.get("inspect.host_exec").and_then(Value::as_bool).unwrap_or(true);
+                let reply_remote = self.remote_for_host(&from_host);
+                if !allowed {
+                    reply_remote.send(Call::HostExecReply {
+                        req_id,
+                        ok: false,
+                        code: 1,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        duration_ms: 0,
+                        error: Some("cross-host exec is disabled (inspect.host_exec = false)".into()),
+                    });
+                    return;
                 }
+                let target_remote = self.remote_for_host(&target_host);
+                let wait = Duration::from_secs(timeout_secs.unwrap_or(120).saturating_add(15));
+                let (_id, rx) = target_remote.start_call_with_timeout(
+                    Call::HostExec { host: target_host.clone(), cmd, cwd, timeout_secs, env },
+                    wait,
+                );
+                let t0 = std::time::Instant::now();
+                cx.spawn(async move |_, _| {
+                    let reply = match rx.recv_async().await {
+                        Ok(Ok(val)) => Call::HostExecReply {
+                            req_id,
+                            ok: val.get("ok").and_then(Value::as_bool).unwrap_or_else(|| val.get("code").and_then(Value::as_i64) == Some(0)),
+                            code: val.get("code").and_then(Value::as_i64).unwrap_or(0) as i32,
+                            stdout: val.get("stdout").and_then(Value::as_str).unwrap_or("").to_string(),
+                            stderr: val.get("stderr").and_then(Value::as_str).unwrap_or("").to_string(),
+                            duration_ms: val.get("duration_ms").and_then(Value::as_u64).unwrap_or_else(|| t0.elapsed().as_millis() as u64),
+                            error: val.get("error").and_then(Value::as_str).map(str::to_string),
+                        },
+                        Ok(Err(err)) => Call::HostExecReply {
+                            req_id,
+                            ok: false,
+                            code: 1,
+                            stdout: String::new(),
+                            stderr: String::new(),
+                            duration_ms: t0.elapsed().as_millis() as u64,
+                            error: Some(format!("target host '{target_host}' error: {err}")),
+                        },
+                        Err(_) => Call::HostExecReply {
+                            req_id,
+                            ok: false,
+                            code: 124,
+                            stdout: String::new(),
+                            stderr: String::new(),
+                            duration_ms: t0.elapsed().as_millis() as u64,
+                            error: Some(format!("target host '{target_host}' channel closed")),
+                        },
+                    };
+                    reply_remote.send(reply);
+                })
+                .detach();
                 return;
             }
             Incoming::Event(Event::AppAction { action }) => {
@@ -2181,6 +2692,18 @@ impl Workspace {
             }
             merged.chats.extend(m.chats.iter().cloned());
         }
+        // Pick the authoritative factory snapshot: configured factory_host (default box), else newest rev.
+        let factory_owner = self.factory_host();
+        if let Some(f) = self.models.get(&factory_owner).and_then(|m| m.factory.clone()) {
+            merged.factory = Some(f);
+        } else {
+            merged.factory = self
+                .models
+                .values()
+                .filter_map(|m| m.factory.as_ref())
+                .max_by_key(|f| f.rev)
+                .cloned();
+        }
         for (p, hosts) in merged.projects.iter_mut().zip(&project_hosts) {
             if let Some(saved) = self.state.get(&format!("worktree_order:{}", p.repo)).and_then(Value::as_array).filter(|_| hosts.len() > 1) {
                 let saved: Vec<&str> = saved.iter().filter_map(Value::as_str).collect();
@@ -2206,13 +2729,15 @@ impl Workspace {
                 switch_rows(list, to, &branches, &arrived);
             }
         }
+        self.keep_pending_section_move(&mut merged.sections, &section_hosts);
         self.model = merged;
-        self.chat_index.borrow_mut().clear();
-        self.worktree_index.borrow_mut().clear();
         self.apply_just_sent();
         self.project_hosts = project_hosts;
         self.section_hosts = section_hosts;
         self.keep_pending_moves();
+        crate::optimistic::apply_all(&mut self.model, &self.pending_mutations);
+        self.chat_index.borrow_mut().clear();
+        self.worktree_index.borrow_mut().clear();
     }
 
     /** Worktrees dragged into place stay there until their machine's model shows them there (or
@@ -2239,7 +2764,20 @@ impl Workspace {
         }
     }
 
-    /** Asks every connected host (or those in `hosts`) for its past chats; `.history` holds them newest first. */
+    /** A section dragged into place stays there until its machine's model shows it there (or
+    `sidebar.move_hold_secs` pass), like a worktree (keep_pending_moves). */
+    fn keep_pending_section_move(&mut self, sections: &mut Vec<Section>, hosts: &HashMap<String, String>) {
+        let Some(mv) = &self.pending_section_move else { return };
+        let shown = self.models.get(&mv.host).is_some_and(|m| m.sections.iter().position(|s| s.id == mv.id) == Some(mv.index));
+        if shown || mv.at.elapsed().as_secs_f64() >= self.settings.num("sidebar.move_hold_secs", 15.) {
+            self.pending_section_move = None;
+            return;
+        }
+        let order: Vec<&str> = mv.order.iter().map(String::as_str).collect();
+        apply_order(sections, &order, |s| (s.id.clone(), hosts.get(&s.id).cloned().unwrap_or_default()));
+    }
+
+    /** Asks every connected host (or those in `hosts`) in parallel for its past chats; `.history` holds them newest first. */
     pub(crate) fn load_history(&mut self, hosts: Option<Vec<String>>, limit: Option<usize>, cx: &mut Context<Self>) {
         self.history_loading = true;
         let remotes: Vec<(String, Remote)> = self
@@ -2250,23 +2788,37 @@ impl Workspace {
             .collect();
         let limit = limit.unwrap_or(self.settings.num("history.limit", 300.) as usize);
         let age_fmt = self.age_format();
+        let total_hosts = remotes.len();
         cx.spawn(async move |this, cx| {
-            let mut all: Vec<Value> = vec![];
+            let (tx, rx) = flume::bounded::<Vec<Value>>(total_hosts.max(1));
             for (host, r) in remotes {
-                if let Ok(v) = r.call(Call::History { limit: Some(limit) }).await {
-                    for mut c in v["chats"].as_array().cloned().unwrap_or_default() {
-                        if let Value::Object(o) = &mut c {
-                            o.entry("host").or_insert(Value::String(host.clone()));
-                            let age = o.get("last_activity").and_then(Value::as_f64);
-                            o.insert("age_text".into(), Value::String(age_text(age, &age_fmt)));
-                            let folder = o.get("dir").and_then(Value::as_str).and_then(|d| d.rsplit('/').next()).unwrap_or("").to_string();
-                            o.insert("folder".into(), Value::String(folder));
+                let tx = tx.clone();
+                let age_fmt = age_fmt.clone();
+                cx.background_spawn(async move {
+                    let mut out = vec![];
+                    if let Ok(v) = r.call(Call::History { limit: Some(limit) }).await {
+                        for mut c in v["chats"].as_array().cloned().unwrap_or_default() {
+                            if let Value::Object(o) = &mut c {
+                                o.entry("host").or_insert(Value::String(host.clone()));
+                                let age = o.get("last_activity").and_then(Value::as_f64);
+                                o.insert("age_text".into(), Value::String(age_text(age, &age_fmt)));
+                                let folder = o.get("dir").and_then(Value::as_str).and_then(|d| d.rsplit('/').next()).unwrap_or("").to_string();
+                                o.insert("folder".into(), Value::String(folder));
+                            }
+                            out.push(c);
                         }
-                        all.push(c);
                     }
-                }
+                    let _ = tx.send(out);
+                })
+                .detach();
+            }
+            drop(tx);
+            let mut all: Vec<Value> = vec![];
+            while let Ok(chunk) = rx.recv_async().await {
+                all.extend(chunk);
             }
             all.sort_by(|a, b| b["last_activity"].as_f64().unwrap_or(0.).total_cmp(&a["last_activity"].as_f64().unwrap_or(0.)));
+            crate::persist::save_history(&all);
             this.update(cx, |ws, cx| {
                 ws.history = all;
                 ws.history_loading = false;
@@ -2292,8 +2844,23 @@ impl Workspace {
         crate::behavior::host_name(&self.settings.raw, "default_host", "box")
     }
 
+    /** The repo a new chat, worktree or Main Session goes in when nothing says which: `worktree.default_repo`, else
+    `daemon.default_repo`, else the first project. None: there is no project yet. */
+    pub(crate) fn default_repo(&self) -> Option<String> {
+        let named = |k: &str| self.settings.get(k).and_then(Value::as_str).filter(|r| !r.is_empty()).map(str::to_string);
+        named("worktree.default_repo")
+            .or_else(|| named("daemon.default_repo"))
+            .or_else(|| self.settings.get("daemon.repos").and_then(Value::as_object).and_then(|r| r.keys().next().cloned()))
+            .or_else(|| self.model.projects.first().map(|p| p.repo.clone()))
+    }
+
     pub(crate) fn is_local_host(&self, host: &str) -> bool {
         host == self.local_host() || self.conns.get(host).is_some_and(|c| c.spec.ssh_host.is_empty())
+    }
+
+    /** What a machine is called (`hosts.<name>.label`), else its name. */
+    pub(crate) fn host_label(&self, host: &str) -> String {
+        self.settings.get(&format!("hosts.{host}.label")).and_then(Value::as_str).unwrap_or(host).to_string()
     }
 
     /** The ssh host a machine is reached at ("" for this one). */
@@ -2323,6 +2890,16 @@ impl Workspace {
 
     /** Compiles waiting scripts off the UI thread; each starts (and gets `start`) when its build lands. */
     fn spawn_script_builds(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Scripts that started from the build cache: their `init` ran inside `load`, so carry out what it sent
+        // (ab::key, ab::command, ab::patch, ab::run) here, as a fresh build's is below.
+        let started = self.scripts.as_mut().map(|s| s.take_started()).unwrap_or_default();
+        if !started.is_empty() {
+            for m in started {
+                self.script_out(m, window, cx);
+            }
+            self.ctx_rev += 1;
+            cx.notify();
+        }
         let Some(scripts) = self.scripts.as_mut() else { return };
         let generation = scripts.generation;
         for (build, options) in scripts.take_builds() {
@@ -2331,12 +2908,19 @@ impl Workspace {
                 let result = cx.background_spawn(async move { crate::script::build(&build, &options) }).await;
                 this.update_in(cx, |ws, window, cx| {
                     let ctx = ws.script_context();
-                    let gen = ws.script_context_gen();
                     let Some(s) = ws.scripts.as_mut().filter(|s| s.generation == generation) else { return };
-                    let mut outs = s.built(&name, result, ctx.clone(), gen);
-                    outs.extend(s.deliver_named(&name, json!({"type": "event", "name": "start", "payload": null}), ctx, gen));
+                    let mut outs = s.built(&name, result, ctx.clone());
+                    outs.extend(s.deliver_named(&name, json!({"type": "event", "name": "start", "payload": null}), ctx));
+                    let (ready, unowned) = s.release_held();
                     for m in outs {
                         ws.script_out(m, window, cx);
+                    }
+                    // Actions that came in while this script built.
+                    for m in ready {
+                        ws.script_deliver(m, window, cx);
+                    }
+                    for n in unowned {
+                        ws.exprs.note(format!("unknown action `{n}`"));
                     }
                     ws.ctx_rev += 1;
                     cx.notify();
@@ -2380,10 +2964,45 @@ impl Workspace {
         self.chat(id).map(|c| c.host.clone()).filter(|h| self.remotes.contains_key(h)).unwrap_or_else(|| self.default_host())
     }
 
-    /** The daemon a call belongs to, from the chat, worktree, or section it names. */
-    pub(crate) fn route(&self, call: &Call) -> Remote {
-        let host = match call {
-            Call::ChatFork { chat_id } => self.host_of_chat(chat_id),
+    /** Authoritative host for factory state (`daemon.factory_host`, else `daemon.inbox_host`, else `"box"`). */
+    pub(crate) fn factory_host(&self) -> String {
+        let owner = self
+            .settings
+            .raw
+            .pointer("/daemon/factory_host")
+            .or_else(|| self.settings.raw.pointer("/daemon/inbox_host"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("box")
+            .to_string();
+        if self.host_up.get(&owner).copied().unwrap_or(false) || self.models.contains_key(&owner) {
+            owner
+        } else {
+            self.local_host()
+        }
+    }
+
+    /** The host name a call belongs to, from the chat, worktree, or section it names. */
+    pub(crate) fn route_host(&self, call: &Call) -> String {
+        match call {
+            Call::ChatFork { chat_id }
+            | Call::ChatModel { chat_id, .. }
+            | Call::ChatPermissions { chat_id, .. }
+            | Call::ChatSetScope { chat_id, .. }
+            | Call::ChatHandoff { chat_id, .. } => self.host_of_chat(chat_id),
+            Call::HostExec { host, .. } => host.clone(),
+            Call::FactorySnapshot
+            | Call::FactoryUpsertFeature { .. }
+            | Call::FactoryUpsertLeg { .. }
+            | Call::FactoryDeleteLeg { .. }
+            | Call::FactoryDeleteFeature { .. }
+            | Call::FactoryNeedPost { .. }
+            | Call::FactoryNeedResolve { .. }
+            | Call::FactoryNeedMarkRaised { .. }
+            | Call::FactoryClaimLeg { .. }
+            | Call::FactoryReleaseLeg { .. }
+            | Call::FactorySetReload { .. }
+            | Call::FactoryReorderFeatures { .. }
+            | Call::FactoryRefresh { .. } => self.factory_host(),
             Call::TranscriptRead { chat_id, .. }
             | Call::TranscriptUnwatch { chat_id }
             | Call::ChatStart { chat_id }
@@ -2401,9 +3020,13 @@ impl Workspace {
             Call::SectionAssign { path, .. } | Call::WorktreeDelete { path } | Call::WorktreeMove { path, .. } | Call::WorktreeLabel { path, .. } | Call::WorktreeRenameBranch { path, .. } | Call::WorktreeDiff { path, .. } => {
                 self.host_of_path(path)
             }
-            Call::TermOpen { cwd: Some(c), .. } => self.host_of_path(c),
             _ => self.default_host(),
-        };
+        }
+    }
+
+    /** The daemon a call belongs to, from the chat, worktree, or section it names. */
+    pub(crate) fn route(&self, call: &Call) -> Remote {
+        let host = self.route_host(call);
         self.remote_for_host(&host)
     }
 
@@ -2446,95 +3069,26 @@ impl Workspace {
         self.sub_chats.iter().find(|(_, c)| c.id == id).map(|(_, c)| c)
     }
 
-    /** A worktree's terminal tabs (`state.terms:PATH`): [{id, label, command?}]; the first shell has id "1". */
-    pub(crate) fn term_tabs(&self, path: &str) -> Vec<Value> {
-        match self.state.get(&format!("terms:{path}")).and_then(Value::as_array) {
-            Some(t) if !t.is_empty() => t.clone(),
-            _ => vec![json!({"id": "1", "label": self.tr("terminal", "Terminal", &[])})],
+    /** The live terminal on a chat's own session while its agent shows a screen of its own (`screen`): the terminal
+    extension's node on that session, given the typing when it opens. */
+    pub(crate) fn chat_screen(&mut self, chat: &str, id: &str, props: &Map<String, Value>, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(c) = self.chat(chat).filter(|c| c.screen && c.alive && !c.tmux.is_empty()) else { return vec![] };
+        let mut props = props.clone();
+        for (k, v) in [("session", json!(c.tmux)), ("host", json!(c.host)), ("key", json!(format!("screen:{chat}"))), ("focus", json!(true))] {
+            props.insert(k.into(), v);
         }
-    }
-
-    pub(crate) fn term_active(&self, path: &str) -> String {
-        let tabs = self.term_tabs(path);
-        let want = self.state.get(&format!("term_active:{path}")).and_then(Value::as_str).unwrap_or("1");
-        let has = |id: &str| tabs.iter().any(|t| t["id"].as_str() == Some(id));
-        if has(want) { want.to_string() } else { tabs[0]["id"].as_str().unwrap_or("1").to_string() }
-    }
-
-    /** Where a terminal tab's view is kept: the first shell under the worktree's path, others under PATH#ID. */
-    pub(crate) fn term_key(path: &str, id: &str) -> String {
-        if id == "1" { path.to_string() } else { format!("{path}#{id}") }
-    }
-
-    /** The view for a worktree's active terminal tab, made on first show (the first shell only once the
-    worktree opened it). */
-    pub(crate) fn active_terminal(&mut self, path: &str, cx: &mut Context<Self>) -> Option<Entity<TerminalView>> {
-        let id = self.term_active(path);
-        if id == "1" {
-            return self.terminals.get(path).cloned();
-        }
-        self.worktree(path)?;
-        self.terminal_tab(path, &id, None, None, cx)
-    }
-
-    /** The view for one terminal tab (a `terminal` node's `id`), made on first show: the tab's own command,
-    folder and machine (`terminal.new`), else `cwd` and `command` given here, else a login shell in the
-    worktree's folder (a path that is no worktree: in it, on the default host). Each id is its own shell. */
-    pub(crate) fn terminal_tab(&mut self, path: &str, id: &str, cwd: Option<String>, command: Option<String>, cx: &mut Context<Self>) -> Option<Entity<TerminalView>> {
-        let key = Self::term_key(path, id);
-        if let Some(t) = self.terminals.get(&key) {
-            return Some(t.clone());
-        }
-        if !self.connected {
-            return None;
-        }
-        let (w_host, w_path) = match self.worktree(path) {
-            Some(w) => (w.host.clone(), w.path.clone()),
-            None => (self.default_host(), path.to_string()),
-        };
-        let tab = self.term_tabs(path).into_iter().find(|t| t["id"].as_str() == Some(id));
-        let given = |k: &str| tab.as_ref().and_then(|t| t.get(k)).and_then(Value::as_str).map(str::to_string);
-        let host = given("host").unwrap_or(w_host);
-        let cwd = given("cwd").or(cwd).unwrap_or(w_path);
-        let command = given("command").or(command);
-        let (remote, ts) = (self.remote_for_host(&host), self.settings.terminal.clone());
-        let name = (id != "1").then(|| id.to_string());
-        let view = cx.new(|cx| TerminalView::shell(remote, host, None, Some(cwd), name, command, &ts, cx));
-        self.terminals.insert(key, view.clone());
-        Some(view)
-    }
-
-    /** The live terminal on a chat's own session while its agent shows a screen of its own (`screen`), made
-    (and given the typing) when it first shows. */
-    pub(crate) fn chat_screen(&mut self, chat: &str, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<TerminalView>> {
-        let key = format!("screen:{chat}");
-        if let Some(t) = self.terminals.get(&key) {
-            return Some(t.clone());
-        }
-        let c = self.chat(chat).filter(|c| c.screen && c.alive && !c.tmux.is_empty())?.clone();
-        if !self.host_up.get(&c.host).copied().unwrap_or(false) {
-            return None;
-        }
-        let (remote, ts) = (self.remote_for_host(&c.host), self.settings.terminal.clone());
-        let view = cx.new(|cx| TerminalView::shell(remote, c.host.clone(), Some(c.tmux.clone()), None, None, None, &ts, cx));
-        view.read(cx).focus_handle(cx).focus(window, cx);
-        self.terminals.insert(key, view.clone());
-        Some(view)
+        self.screens.insert(chat.to_string());
+        self.ext_node_or_note("terminal", id, &props, window, cx)
     }
 
     /** Detaches the screens of chats back at their input box; one that had the typing hands it to the composer. */
     fn drop_screens(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let done: Vec<String> = self.terminals.keys()
-            .filter(|k| k.strip_prefix("screen:").is_some_and(|id| !self.chat(id).is_some_and(|c| c.screen && c.alive)))
-            .cloned()
-            .collect();
-        for k in done {
-            let Some(t) = self.terminals.remove(&k) else { continue };
-            let focused = t.read(cx).is_focused(window);
-            t.read(cx).kill();
-            if focused {
-                self.focus_area_action("composer", k.strip_prefix("screen:").map(str::to_string), window, cx);
-            }
+        let done: Vec<String> = self.screens.iter().filter(|id| !self.chat(id).is_some_and(|c| c.screen && c.alive)).cloned().collect();
+        for chat in done {
+            self.screens.remove(&chat);
+            let then = json!({"do": "focus", "area": "composer", "chat": chat});
+            let args = json!({"key": format!("screen:{chat}"), "then": then});
+            self.ext_action("terminal.detach", args.as_object().unwrap_or(&Map::new()), abox_ext::Caller::App, window, cx);
         }
     }
 
@@ -2546,10 +3100,8 @@ impl Workspace {
             return;
         }
         let path = std::path::PathBuf::from(crate::script::expand("~/.agent-box/sidebar-order.json"));
-        let tmp = path.with_extension("tmp");
-        if std::fs::write(&tmp, &text).and_then(|_| std::fs::rename(&tmp, &path)).is_ok() {
-            *self.sidebar_order_written.borrow_mut() = text;
-        }
+        *self.sidebar_order_written.borrow_mut() = text.clone();
+        crate::persist::write_async(path, text);
     }
 
     /** A worktree's chats in tab order (`state.tab_order[path]`, set by dragging tabs), the rest after. */
@@ -2579,6 +3131,69 @@ impl Workspace {
         self.set_state("tab_order".into(), Value::Object(order));
     }
 
+    /** The chat `new` takes `old`'s tab: its place in the tab bar, its key (`state.tab_key_alias`), and
+    any unsent draft/attachments/quotes/queued messages in its input box; `old` closes. */
+    pub(crate) fn replace_tab(&mut self, path: &str, old: &str, new: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let mut ids = self.chats_of_path(path);
+        ids.retain(|x| x != new);
+        match ids.iter().position(|x| x == old) {
+            Some(i) => ids[i] = new.to_string(),
+            None => ids.push(new.to_string()),
+        }
+        let mut order = self.state.get("tab_order").and_then(Value::as_object).cloned().unwrap_or_default();
+        order.insert(path.to_string(), json!(ids));
+        self.set_state("tab_order".into(), Value::Object(order));
+        let mut alias = self.state.get("tab_key_alias").and_then(Value::as_object).cloned().unwrap_or_default();
+        let key = alias.remove(old).and_then(|k| k.as_str().map(str::to_string)).unwrap_or_else(|| old.to_string());
+        alias.insert(new.to_string(), json!(key));
+        self.set_state("tab_key_alias".into(), Value::Object(alias));
+        self.closed.insert(old.to_string());
+        self.opened.remove(old);
+        // Carry unsent input (draft, formatting, attachments, quotes, queued messages, and focus) over to `new`.
+        let had_focus = self.composers.get(old).is_some_and(|c| c.read(cx).focus_handle(cx).is_focused(window));
+        let draft = self
+            .composers
+            .get(old)
+            .map(|c| c.read(cx).value().to_string())
+            .or_else(|| self.drafts_loaded.remove(old))
+            .unwrap_or_default();
+        if let Some(c) = self.composers.get(old).cloned() {
+            if !draft.is_empty() {
+                c.update(cx, |s, cx| s.set_value("", window, cx));
+            }
+        }
+        self.drafts_loaded.remove(old);
+        self.composer_texts.remove(old);
+        if let Some(a) = self.attachments.remove(old) {
+            self.attachments.entry(new.to_string()).or_default().extend(a);
+        }
+        if let Some(q) = self.quotes.remove(old) {
+            self.quotes.entry(new.to_string()).or_default().extend(q);
+        }
+        if let Some(q) = self.queued.remove(old) {
+            self.queued.entry(new.to_string()).or_default().extend(q);
+        }
+        if let Some(md) = self.live_md.remove(old) {
+            self.live_md.insert(new.to_string(), md);
+        }
+        if !draft.is_empty() {
+            if let Some(c) = self.composers.get(new).cloned() {
+                c.update(cx, |s, cx| s.set_value(draft, window, cx));
+                self.sync_markdown(new, window, cx);
+            } else {
+                self.drafts_loaded.insert(new.to_string(), draft);
+                self.ensure_composer(new, window, cx);
+            }
+        }
+        if had_focus {
+            self.ensure_composer(new, window, cx);
+            if let Some(c) = self.composers.get(new).cloned() {
+                c.read(cx).focus_handle(cx).focus(window, cx);
+                window.dispatch_action(Box::new(gpui_kit::component::input::MoveToEnd), cx);
+            }
+        }
+    }
+
     pub(crate) fn chats_of_path(&self, path: &str) -> Vec<String> {
         self.worktree(path).map(|w| self.chats_of(w).into_iter().map(|c| c.id.clone()).collect()).unwrap_or_default()
     }
@@ -2597,7 +3212,19 @@ impl Workspace {
             || (has("working") && c.state == "working")
             || (has("waiting") && c.state == "waiting")
             || (has("running_elsewhere") && c.status == "running_elsewhere")
+            || (has("paused") && c.paused)
             || self.chat_moving_to(c).is_some()
+    }
+
+    /** The worktrees selected since the app started, newest first. */
+    pub(crate) fn recent_worktrees(&self) -> Vec<String> {
+        let mut seen: Vec<(&String, &std::time::Instant)> = self.worktree_seen.iter().collect();
+        seen.sort_by(|a, b| b.1.cmp(a.1));
+        seen.into_iter().map(|(p, _)| p.clone()).collect()
+    }
+
+    pub(crate) fn host_is_up(&self, host: &str) -> bool {
+        self.host_up.get(host).copied().unwrap_or(false)
     }
 
     pub(crate) fn current_worktree(&self) -> Option<&Worktree> {
@@ -2639,16 +3266,31 @@ impl Workspace {
     /** Everything expressions can read: model, state, theme, selection, app. The bulk is rebuilt only when
     something it shows changed (`ctx_rev`, a model push, a transcript) or `perf.context_max_age_ms` passed,
     so frames that only animate (spinners, motion) reuse it; layout is fresh every frame. */
+    /** Changes with ctx_rev or push_rev. */
+    pub(crate) fn any_rev(&self) -> u64 {
+        self.ctx_rev.wrapping_add(self.push_rev)
+    }
+
     pub(crate) fn context(&self) -> Val {
         let transcripts: u64 = self.transcripts.values().map(|t| t.revision).fold(0, u64::wrapping_add);
-        let key = (self.ctx_rev, self.model.last_seq as u64, transcripts, self.render_generation);
+        let key = (self.ctx_rev, (self.model.last_seq as u64).wrapping_add(self.push_rev), transcripts, self.render_generation);
         let max_age = self.settings.num("perf.context_max_age_ms", 500.);
         let fresh = |k: &(u64, u64, u64, u64), at: &std::time::Instant| {
-            (k.0, k.1, k.2) == (key.0, key.1, key.2) && (at.elapsed().as_secs_f64() * 1000.) < max_age
+            (k.0, k.1, k.2) == (key.0, key.1, key.2) && (self.drag.is_some() || (at.elapsed().as_secs_f64() * 1000.) < max_age)
+        };
+        // While you scroll or type, a rebuild for a daemon push, a transcript or the clock waits for the pause
+        // (at most perf.defer_context_max_ms), so it never lands on a frame mid-gesture. Your own actions don't wait.
+        let defer_ms = self.settings.num("perf.defer_context_ms", 250.);
+        let deferred = |k: &(u64, u64, u64, u64), at: &std::time::Instant| {
+            k.0 == key.0 && defer_ms > 0. && since_input_ms() < defer_ms && (at.elapsed().as_secs_f64() * 1000.) < self.settings.num("perf.defer_context_max_ms", 2000.)
         };
         let data = match self.ctx_data.borrow().as_ref() {
             // The same frame asks more than once (render, flush): reuse it then too.
             Some((k, at, v)) if fresh(k, at) || *k == key => Some(v.clone()),
+            Some((k, at, v)) if deferred(k, at) => {
+                self.ctx_deferred.set(true);
+                Some(v.clone())
+            }
             _ => None,
         };
         let data = data.unwrap_or_else(|| {
@@ -2663,7 +3305,20 @@ impl Workspace {
         match &data {
             Val::Obj(_) => {
                 let app = crate::ui::expr::with(&crate::ui::expr::first_field(&data, "app"), vec![("layout".into(), layout)]);
-                crate::ui::expr::with(&data, vec![("app".into(), app)])
+                let composers = Val::obj(
+                    self.composer_texts
+                        .iter()
+                        .map(|(k, v)| (Val::from(k.clone()), Val::from(v.clone())))
+                        .collect(),
+                );
+                let (state, script_data) = self.light_context();
+                let mut fields = vec![("app".into(), app), ("composers".into(), composers), ("data".into(), script_data)];
+                // Overlay the live resize_handle value without rebuilding all of context_data() every drag pixel.
+                match self.drag.as_ref().and_then(|d| self.state.get(&d.key).map(|v| (d, v))) {
+                    Some((d, v)) => fields.push(("state".into(), crate::ui::expr::with(&state, vec![(d.key.clone(), to_val(v))]))),
+                    None => fields.push(("state".into(), state)),
+                }
+                crate::ui::expr::with(&data, fields)
             }
             _ => data,
         }
@@ -2673,7 +3328,9 @@ impl Workspace {
         *self.chat_json_memo.borrow_mut() = Some(HashMap::new());
         *self.building_current.borrow_mut() = Some(self.current_chat().map(|c| c.id.clone()));
         // Each chat and worktree is built once and shared (by reference) by every list that shows it.
-        let chat_vals: HashMap<&str, Val> = self.model.chats.iter().chain(self.sub_chats.iter().map(|(_, c)| c)).map(|c| (c.id.as_str(), to_val(&self.chat_json(c)))).collect();
+        let chat_vals: HashMap<&str, Val> = self.model.chats.iter().chain(self.sub_chats.iter().map(|(_, c)| c)).map(|c| (c.id.as_str(), self.chat_val(c))).collect();
+        let live: HashSet<&str> = chat_vals.keys().copied().collect();
+        self.chat_val_cache.borrow_mut().retain(|id, _| live.contains(id.as_str()));
         let worktrees: Vec<(*const Worktree, Val)> = self
             .model
             .projects
@@ -2745,16 +3402,6 @@ impl Workspace {
         let selected_w = self.current_worktree().and_then(|w| worktree_val.get(&(w as *const Worktree))).map(|v| crate::ui::expr::with(v, vec![("section".into(), Val::Null)])).unwrap_or(Val::Null);
         let selected_diff = self.selected.as_deref().map(|p| self.diff_summary(p)).unwrap_or(Value::Null);
         let selected_c = self.current_chat().and_then(|c| chat_vals.get(c.id.as_str()).cloned()).unwrap_or(Val::Null);
-        let terminals: Vec<Value> = self.selected.as_deref().map(|p| {
-            let active = self.term_active(p);
-            self.term_tabs(p).into_iter().map(|mut t| {
-                let on = t["id"].as_str() == Some(active.as_str());
-                if let Value::Object(o) = &mut t {
-                    o.insert("active".into(), Value::Bool(on));
-                }
-                t
-            }).collect()
-        }).unwrap_or_default();
         let background: Vec<Value> = self
             .current_chat()
             .filter(|c| c.alive || c.state == "working" || c.state == "waiting")
@@ -2781,21 +3428,28 @@ impl Workspace {
         let host_errors: Map<String, Value> = self.remotes.iter().map(|(h, r)| (h.clone(), json!(r.stderr()))).filter(|(_, v)| v.as_array().is_some_and(|a| !a.is_empty())).collect();
         let arr = |v: Vec<Val>| Val::Arr(std::rc::Rc::new(v));
         let all_chats: Vec<Val> = self.model.chats.iter().chain(self.sub_chats.iter().map(|(_, c)| c)).filter_map(|c| chat_vals.get(c.id.as_str()).cloned()).collect();
-        let selected = crate::ui::expr::with(
-            &to_val(&json!({"diff": selected_diff, "terminals": terminals, "background": background, "move": self.move_plan(), "transcript": transcript})),
-            vec![("worktree".into(), selected_w), ("chat".into(), selected_c), ("chats".into(), arr(chats_here))],
-        );
-        let shared = vec![
+        // Extensions' values: `selected.NAME`, or a name of their own.
+        let (mut of_selected, mut of_ext) = (vec![], vec![]);
+        for (path, v) in self.ext_context() {
+            match path.strip_prefix("selected.") {
+                Some(name) => of_selected.push((name.to_string(), to_val(&v))),
+                None => of_ext.push((path.to_string(), to_val(&v))),
+            }
+        }
+        of_selected.extend([("worktree".to_string(), selected_w), ("chat".into(), selected_c), ("chats".into(), arr(chats_here))]);
+        let selected = crate::ui::expr::with(&to_val(&json!({"diff": selected_diff, "background": background, "move": self.move_plan(), "transcript": transcript})), of_selected);
+        let mut shared = vec![
             ("projects".to_string(), arr(projects)),
             ("sections".to_string(), arr(sections)),
             ("worktrees".to_string(), arr(worktrees.into_iter().map(|(_, v)| v).collect())),
             ("chats".to_string(), arr(all_chats)),
             ("selected".to_string(), selected),
         ];
+        shared.extend(of_ext);
         let ctx = to_val(&json!({
             "inbox": self.inbox_json(),
+            "factory": serde_json::to_value(self.model.factory.as_ref().cloned().unwrap_or_default()).unwrap_or(Value::Null),
             "composers": self.composer_texts,
-            "state": self.state,
             "theme": self.settings.theme,
             "hosts": self.settings.hosts,
             "agents": self.settings.get("daemon.agents").cloned().unwrap_or(Value::Null),
@@ -2808,15 +3462,19 @@ impl Workspace {
                 "completion": self.completion.as_ref().map(|(chat, trigger, items, selected)| json!({
                     "chat": chat, "trigger": trigger, "items": crate::completions::to_json(items), "selected": selected
                 })),
+                "dictation": self.dictation_json(),
                 "history_loading": self.history_loading,
                 "connected": self.connected,
                 "removed_projects": removed,
                 "notifications": self.notices,
+                "mods": self.mods.to_json(),
                 "window": {"width": self.window_size.0, "height": self.window_size.1},
                 "hooks": self.hooks,
                 "host_errors": host_errors,
                 "local_host": self.local_host(),
                 "default_host": self.default_host(),
+                "default_repo": self.default_repo(),
+                "update_ready": self.update_ready,
                 "script_actions": self.scripts.as_ref().map(|s| s.actions.clone()).unwrap_or_default(),
                 "palette": self.palette_view.as_ref().map(|p| self.palette_json(p)),
                 "image_view": self.image_view.as_ref().map(|(k, _)| k.clone()),
@@ -2825,7 +3483,7 @@ impl Workspace {
                     "text": std::fs::read_to_string(settings::path()).unwrap_or_default(),
                     "error": self.settings_error,
                 })),
-                "dialog": self.dialog.as_ref().map(|d| json!({"title": d.title, "fields": d.labels, "view": d.view,
+                "dialog": self.dialog.as_ref().map(|d| json!({"title": d.title, "fields": d.labels, "view": d.view, "button": d.button,
                     "values": d.view.then(|| (0..d.labels.len()).map(|i| self.state.get(&format!("dialog_field:{i}")).map(crate::ui::render::value_text).unwrap_or_default()).collect::<Vec<_>>())})),
                 "palette_open": self.palette_open,
                 "focus_area": self.focus_now,
@@ -2835,14 +3493,32 @@ impl Workspace {
                 "drop": self.drop_hint.as_ref().map(|h| json!({"key": h.key, "zone": h.zone, "kind": h.kind})),
                 "drag": self.drag_item.borrow().as_ref().map(|(k, v)| json!({"kind": k, "value": v, "into": into.as_ref().map(|x| &x.1), "into_key": into.as_ref().map(|x| &x.0)})),
                 "focused": self.focused,
+                "appearance": if self.settings.light { "light" } else { "dark" },
                 "status": self.status,
                 "ssh_host": self.model.ssh_host,
                 "settings_error": self.settings_error,
+                "liveness": {
+                    "pending_mutations": self.pending_mutations.len(),
+                    "inflight_rpcs": self.remotes.values().map(|r| r.inflight_count()).sum::<usize>(),
+                    "stale_fenced": self.stale_snapshots_dropped,
+                    "model_revs": self.host_model_rev,
+                    "healthy": self.connected && self.pending_mutations.len() < 16,
+                },
+                "impact": {
+                    "active": self.impact.stage > 0,
+                    "flash": self.impact.stage == 1,
+                    "settle": self.impact.stage == 2,
+                    "stage": self.impact.stage,
+                    "key": self.impact.key,
+                    "kind": self.impact.kind,
+                    "label": self.impact.label,
+                },
                 "errors": self.exprs.errors.borrow().iter().chain(self.settings.warnings.iter()).cloned().collect::<Vec<_>>(),
             },
             "now": now,
             "usage": usage,
-            "data": self.script_data,
+            "system": self.system_json(now),
+            "connected_agent": self.agents.json(),
             "designer": {
                 "working": self.designer.working,
                 "attachments": self.attachments_json(crate::designer::CHAT_ID),
@@ -2876,14 +3552,15 @@ impl Workspace {
 
     /** `.app.layout`: where each node with an id was drawn last frame, `{id: {x, y, w, h}}`. */
     fn layout_context(&self) -> Val {
-        if let Some((gen, v)) = self.layout_val.borrow().as_ref() {
-            if *gen == self.render_generation {
+        let drawn = self.motion.borrow().bounds_rev;
+        if let Some((rev, v)) = self.layout_val.borrow().as_ref() {
+            if *rev == drawn {
                 return v.clone();
             }
         }
         let bounds: Map<String, Value> = self.motion.borrow().bounds.iter().map(|(k, b)| (k.clone(), json!({"x": b[0], "y": b[1], "w": b[2], "h": b[3]}))).collect();
         let v = to_val(&Value::Object(bounds));
-        *self.layout_val.borrow_mut() = Some((self.render_generation, v.clone()));
+        *self.layout_val.borrow_mut() = Some((drawn, v.clone()));
         v
     }
 
@@ -2900,7 +3577,7 @@ impl Workspace {
                 Item::User { text } => json!({"kind": "user", "text": cut(text)}),
                 Item::Assistant { text } => json!({"kind": "assistant", "text": cut(text)}),
                 Item::Thinking { text } => json!({"kind": "thinking", "text": cut(text)}),
-                Item::Notice { text } => json!({"kind": "notice", "text": cut(text)}),
+                Item::Notice { text, error } => json!({"kind": "notice", "text": cut(text), "error": error}),
                 Item::Image { .. } => json!({"kind": "image"}),
                 Item::Wake => json!({"kind": "wake"}),
                 Item::Tool { name, summary, result, is_error, .. } => json!({"kind": "tool", "tool": name, "summary": summary, "text": result.as_deref().map(cut), "is_error": is_error, "done": result.is_some()}),
@@ -3050,7 +3727,7 @@ impl Workspace {
             "uncommitted": w.uncommitted, "unpushed": w.unpushed, "behind": w.behind, "mr": w.mr,
             "age": w.age, "age_text": age_text(w.age, &self.age_format()), "status": status, "section": section,
             "selected": self.selected.as_deref() == Some(&w.path),
-            "host": w.host, "offline": offline, "moving": moving,
+            "host": w.host, "offline": offline, "moving": moving, "root": w.root,
         })
     }
 
@@ -3064,6 +3741,26 @@ impl Workspace {
         if let Some(m) = self.chat_json_memo.borrow_mut().as_mut() {
             m.insert(c.id.clone(), v.clone());
         }
+        v
+    }
+
+    /** A chat's context value, reused while the chat and everything chat_json_fresh reads about it are the
+    same (serializing ~600 chats was half of every context build). */
+    fn chat_val(&self, c: &Chat) -> Val {
+        let active = match self.building_current.borrow().as_ref() {
+            Some(cur) => cur.as_deref() == Some(c.id.as_str()),
+            None => self.current_chat().is_some_and(|x| x.id == c.id),
+        };
+        let t = self.transcripts.get(&c.id);
+        let extras = json!([active, self.chat_open(c), self.chat_moving_to(c), self.queued.get(&c.id), age_text(c.last_activity, &self.age_format()),
+            self.attachments_json(&c.id), t.map(|t| t.revision), self.dropped.get(&c.id), self.host_offline(&c.host), self.settings_rev]);
+        if let Some((chat, ex, v)) = self.chat_val_cache.borrow().get(&c.id) {
+            if *ex == extras && chat == c {
+                return v.clone();
+            }
+        }
+        let v = to_val(&self.chat_json(c));
+        self.chat_val_cache.borrow_mut().insert(c.id.clone(), (c.clone(), extras, v.clone()));
         v
     }
 
@@ -3126,6 +3823,85 @@ impl Workspace {
         cx.notify();
     }
 
+    /** Hydrates a chat's transcript from local disk cache immediately (frame 0), then fetches any
+    newer lines from its host daemon and subscribes for live updates. */
+    pub(crate) fn watch_chat(&mut self, chat_id: &str, cx: &mut Context<Self>) {
+        if chat_id.is_empty() || chat_id == crate::designer::CHAT_ID {
+            return;
+        }
+        // Frame-0 hydration from local disk cache so switching to any previously viewed chat is instant.
+        if !self.transcripts.contains_key(chat_id) {
+            if let Some((start, entries)) = crate::persist::load_transcript(chat_id) {
+                let mut t = crate::transcript::Transcript::for_chat(chat_id);
+                t.append(start, &entries);
+                self.transcripts.insert(chat_id.to_string(), t);
+            }
+        }
+        if self.watching.contains_key(chat_id) {
+            return;
+        }
+        let host = self.host_of_chat(chat_id);
+        self.watching.insert(chat_id.to_string(), host.clone());
+        let from = self.transcripts.get(chat_id).map(|t| t.lines).unwrap_or(0);
+        let remote = self.remote_for_host(&host);
+        let id = chat_id.to_string();
+        // Only the newest `chat.transcript_tail` entries on first load (dispatcher transcripts run to 80MB),
+        // the last `transcript_first` of them first, to show sooner; the rest come right after.
+        let n = |k: &str| self.settings.chat.get(k).and_then(Value::as_u64).map(|n| n as usize);
+        let (all, first) = (n("transcript_tail"), n("transcript_first"));
+        let tail = first.zip(all).map(|(f, a)| f.min(a)).or(all).filter(|_| from == 0);
+        let rest = all.zip(tail).map(|(a, t)| a - t).filter(|r| *r > 0);
+        let remote_host = !self.is_local_host(&host);
+        cx.spawn(async move |this, cx| {
+            let asked = std::time::Instant::now();
+            if let Ok(v) = remote.call(Call::TranscriptRead { chat_id: id.clone(), from, tail, before: None }).await {
+                let fetched = asked.elapsed();
+                let entries = v["entries"].as_array().cloned().unwrap_or_default();
+                let start = v["from"].as_u64().unwrap_or(from as u64) as usize;
+                let next_line = v["next"].as_u64().map(|n| n as usize);
+                this.update(cx, |ws, cx| {
+                    // If the remote transcript shrank since our local disk cache was written, discard cache and reload fresh.
+                    if from > 0 && next_line.is_some_and(|next| next < from) {
+                        crate::persist::remove_transcript(&id);
+                        ws.transcripts.remove(&id);
+                        ws.watching.remove(&id);
+                        ws.watch_chat(&id, cx);
+                        return;
+                    }
+                    let t = std::time::Instant::now();
+                    let tr = ws.transcripts.entry(id.clone()).or_insert_with(|| crate::transcript::Transcript::for_chat(&id));
+                    tr.append(start, &entries);
+                    if let Some((rs, re)) = tr.raw_tail() {
+                        crate::persist::save_transcript(&id, rs, re);
+                    }
+                    ws.perf.borrow_mut().fetched(&id, fetched, t.elapsed(), entries.len());
+                    if let Some(page) = rest.filter(|_| start > 0) {
+                        // Over a slow link the rest waits a moment, and only if the chat's still shown,
+                        // so switching through chats doesn't queue big pages ahead of the next one's first.
+                        let wait = if remote_host { ws.settings.num("chat.transcript_rest_delay_ms", 1500.) } else { 0. };
+                        if wait <= 0. {
+                            ws.load_earlier(&id, Some(page), cx);
+                        } else {
+                            let id = id.clone();
+                            cx.spawn(async move |this, cx| {
+                                cx.background_executor().timer(Duration::from_millis(wait as u64)).await;
+                                let _ = this.update(cx, |ws, cx| {
+                                    if ws.current_chat().is_some_and(|c| c.id == id) {
+                                        ws.load_earlier(&id, Some(page), cx);
+                                    }
+                                });
+                            })
+                            .detach();
+                        }
+                    }
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
     pub(crate) fn sync_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(w) = self.current_worktree().cloned() else { return };
         if let Some(chat) = self.current_chat().cloned() {
@@ -3135,66 +3911,10 @@ impl Workspace {
                 seen.retain(|c| c != &chat.id);
                 seen.push(chat.id.clone());
             }
-            if !self.watching.contains(&chat.id) {
-                self.watching.insert(chat.id.clone());
-                let from = self.transcripts.get(&chat.id).map(|t| t.lines).unwrap_or(0);
-                let remote = self.route(&Call::TranscriptUnwatch { chat_id: chat.id.clone() });
-                let id = chat.id.clone();
-                // Only the newest `chat.transcript_tail` entries on first load (dispatcher transcripts run to 80MB),
-                // the last `transcript_first` of them first, to show sooner; the rest come right after.
-                let n = |k: &str| self.settings.chat.get(k).and_then(Value::as_u64).map(|n| n as usize);
-                let (all, first) = (n("transcript_tail"), n("transcript_first"));
-                let tail = first.zip(all).map(|(f, a)| f.min(a)).or(all).filter(|_| from == 0);
-                let rest = all.zip(tail).map(|(a, t)| a - t).filter(|r| *r > 0);
-                let remote_host = !self.is_local_host(&chat.host);
-                cx.spawn(async move |this, cx| {
-                    let asked = std::time::Instant::now();
-                    if let Ok(v) = remote.call(Call::TranscriptRead { chat_id: id.clone(), from, tail, before: None }).await {
-                        let fetched = asked.elapsed();
-                        let entries = v["entries"].as_array().cloned().unwrap_or_default();
-                        let start = v["from"].as_u64().unwrap_or(from as u64) as usize;
-                        this.update(cx, |ws, cx| {
-                            let t = std::time::Instant::now();
-                            ws.transcripts.entry(id.clone()).or_insert_with(|| crate::transcript::Transcript::for_chat(&id)).append(start, &entries);
-                            ws.perf.borrow_mut().fetched(&id, fetched, t.elapsed(), entries.len());
-                            if let Some(page) = rest.filter(|_| start > 0) {
-                                // Over a slow link the rest waits a moment, and only if the chat's still shown,
-                                // so switching through chats doesn't queue big pages ahead of the next one's first.
-                                let wait = if remote_host { ws.settings.num("chat.transcript_rest_delay_ms", 1500.) } else { 0. };
-                                if wait <= 0. {
-                                    ws.load_earlier(&id, Some(page), cx);
-                                } else {
-                                    let id = id.clone();
-                                    cx.spawn(async move |this, cx| {
-                                        cx.background_executor().timer(Duration::from_millis(wait as u64)).await;
-                                        let _ = this.update(cx, |ws, cx| {
-                                            if ws.current_chat().is_some_and(|c| c.id == id) {
-                                                ws.load_earlier(&id, Some(page), cx);
-                                            }
-                                        });
-                                    })
-                                    .detach();
-                                }
-                            }
-                            cx.notify();
-                        })
-                        .ok();
-                    }
-                })
-                .detach();
-            }
+            self.watch_chat(&chat.id, cx);
             self.ensure_composer(&chat.id, window, cx);
         }
-        // `terminal.open_on_select`: false leaves the terminal until it's shown (a `terminal` node draws it).
-        let eager = self.settings.get("terminal.open_on_select").and_then(Value::as_bool) != Some(false);
-        if eager && !self.terminals.contains_key(&w.path) && self.connected {
-            let remote = self.remote_for_host(&w.host);
-            let ts = self.settings.terminal.clone();
-            let path = w.path.clone();
-            let host = w.host.clone();
-            let view = cx.new(|cx| TerminalView::new(remote, host, None, Some(path.clone()), &ts, cx));
-            self.terminals.insert(w.path.clone(), view);
-        }
+        self.ext_place_selected(window, cx);
     }
 
     /** Remembers a worktree's open tab across restarts (`state.active_tabs`, {path: chat id}, for the
@@ -3236,6 +3956,7 @@ impl Workspace {
                     }
                 }
                 InputEvent::Change => {
+                    ws.last_typed = Some(std::time::Instant::now());
                     if let Some(c) = ws.composers.get(&id).cloned() {
                         let text = c.read(cx).value().to_string();
                         let old = ws.composer_texts.get(&id).cloned().unwrap_or_default();
@@ -3260,7 +3981,8 @@ impl Workspace {
                             }
                         }
                     }
-                    ws.update_completion(&id, cx)
+                    ws.update_completion(&id, cx);
+                    ws.save_drafts(cx);
                 }
                 _ => {}
             }
@@ -3550,6 +4272,142 @@ impl Workspace {
         window.dispatch_action(action, cx);
     }
 
+    /** `composer.dictate {chat}`: macOS dictation into a chat's composer, once focus has reached it. */
+    pub(crate) fn composer_dictate(&mut self, chat: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(c) = self.composers.get(chat).cloned() else { return };
+        c.update(cx, |s, cx| s.focus(window, cx));
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(60)).await;
+            let _ = this.update(cx, |this, _| {
+                if !crate::macos::start_dictation() {
+                    this.exprs.note("composer.dictate: macOS didn't start dictation".to_string());
+                }
+            });
+        })
+        .detach();
+    }
+
+    /** `dictation.toggle {chat}`: starts recording for a chat's message box, or stops and puts the words in. */
+    pub(crate) fn dictation_toggle(&mut self, chat: &str, wav: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        match self.dictation.take() {
+            None => self.dictation_start(chat, wav, window, cx),
+            Some(Dictation::Recording { chat: c, rec }) => {
+                let audio = rec.finish();
+                self.dictation_transcribe(c, audio, window, cx);
+            }
+            Some(busy) => self.dictation = Some(busy),
+        }
+        cx.notify();
+    }
+
+    /** `dictation.cancel`: stops recording and drops what it heard. */
+    pub(crate) fn dictation_cancel(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.dictation, Some(Dictation::Recording { .. })) {
+            self.dictation = None;
+            cx.notify();
+        }
+    }
+
+    fn dictation_start(&mut self, chat: &str, wav: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let rec = match wav.map_or_else(crate::dictation::Recorder::start, |w| crate::dictation::Recorder::from_wav(&w)) {
+            Ok(r) => r,
+            Err(e) => {
+                let t = self.tr("dictation_failed", "Couldn't dictate: {error}", &[("error", &e)]);
+                self.toast(t, window, cx);
+                return;
+            }
+        };
+        if let Some(c) = self.composers.get(chat).cloned() {
+            c.update(cx, |s, cx| s.focus(window, cx));
+        }
+        self.dictation = Some(Dictation::Recording { chat: chat.to_string(), rec });
+        // The model loads (or downloads) while you talk.
+        let o = crate::dictation::Options::from(self.settings.get("dictation").unwrap_or(&Value::Null));
+        std::thread::spawn(move || {
+            if crate::dictation::ensure_model(&o).is_ok() {
+                let _ = crate::dictation::load(&o.model);
+            }
+        });
+        // The level meter and timer move while it records.
+        cx.spawn_in(window, async move |this, cx| loop {
+            cx.background_executor().timer(std::time::Duration::from_millis(70)).await;
+            let going = this.update(cx, |this, cx| {
+                cx.notify();
+                this.dictation.is_some()
+            });
+            if !matches!(going, Ok(true)) {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    fn dictation_transcribe(&mut self, chat: String, audio: Vec<f32>, window: &mut Window, cx: &mut Context<Self>) {
+        self.dictation = Some(Dictation::Transcribing { chat: chat.clone() });
+        let o = crate::dictation::Options::from(self.settings.get("dictation").unwrap_or(&Value::Null));
+        let (tx, rx) = flume::bounded(1);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::dictation::ensure_model(&o).and_then(|_| crate::dictation::transcribe(&o, &audio)));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = rx.recv_async().await.unwrap_or_else(|_| Err("stopped".into()));
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.dictation = None;
+                match result {
+                    Ok(text) => this.dictation_insert(&chat, &text, window, cx),
+                    Err(e) => {
+                        let t = this.tr("dictation_failed", "Couldn't dictate: {error}", &[("error", &e)]);
+                        this.toast(t, window, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /** Puts dictated words in at the caret, with a space between them and a word before it. */
+    fn dictation_insert(&mut self, chat: &str, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(c) = self.composers.get(chat).cloned() else { return };
+        if text.is_empty() {
+            return;
+        }
+        c.update(cx, |s, cx| {
+            let value = s.value().to_string();
+            let r = s.selected_range();
+            let (from, to) = (r.start.min(value.len()), r.end.min(value.len()));
+            let before = value[..from].chars().last();
+            let after = value[to..].chars().next();
+            let mut words = text.to_string();
+            if before.is_some_and(|b| !b.is_whitespace()) {
+                words.insert(0, ' ');
+            }
+            if after.is_some_and(|a| !a.is_whitespace()) {
+                words.push(' ');
+            }
+            let utf16 = value[..from].encode_utf16().count()..value[..to].encode_utf16().count();
+            gpui_kit::EntityInputHandler::replace_text_in_range(s, Some(utf16), &words, window, cx);
+            s.focus(window, cx);
+        });
+    }
+
+    /** `.app.dictation`: {chat, state: recording | downloading | transcribing, secs, level, progress}. */
+    fn dictation_json(&self) -> Value {
+        match &self.dictation {
+            None => Value::Null,
+            Some(Dictation::Recording { chat, rec }) => json!({
+                "chat": chat, "state": "recording",
+                "secs": rec.started.elapsed().as_secs(),
+                "time": format!("{}:{:02}", rec.started.elapsed().as_secs() / 60, rec.started.elapsed().as_secs() % 60),
+                "level": (rec.level() * 8.).min(1.),
+            }),
+            Some(Dictation::Transcribing { chat }) => match crate::dictation::download_progress() {
+                Some(p) => json!({"chat": chat, "state": "downloading", "progress": p}),
+                None => json!({"chat": chat, "state": "transcribing"}),
+            },
+        }
+    }
+
     /** `spelling.correct {chat, from, to, text}`: puts `text` in place of the misspelled word at from..to. */
     pub(crate) fn spelling_correct(&mut self, chat: &str, from: usize, to: usize, word: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(c) = self.composers.get(chat).cloned() else { return };
@@ -3665,20 +4523,54 @@ impl Workspace {
         }
     }
 
-    /** `focus {area, chat?}`: put typing in a chat's composer ("composer", default the selected chat's) or
-    the selected worktree's terminal ("terminal"); "none" takes focus off both. */
-    pub(crate) fn focus_area_action(&mut self, area: &str, chat: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        match area {
-            "terminal" => {
-                let Some(path) = self.selected.clone() else { return };
-                self.sync_selection(window, cx);
-                let id = self.term_active(&path);
-                if let Some(t) = self.terminals.get(&Self::term_key(&path, &id)).cloned() {
-                    let h = t.read(cx).focus_handle(cx);
-                    h.focus(window, cx);
+    /** No field has the keyboard, the window does: shortcuts hang off its root, so they'd be dead with nothing
+    focused at all. */
+    pub(crate) fn focus_handle_root(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+
+    pub(crate) fn focus_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window, cx);
+    }
+
+    /** After each frame: nothing has the keyboard, or the node that had it left the screen, so the window takes it.
+    One focused ahead of its first frame is left alone. */
+    fn watch_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(f) = window.focused(cx) else {
+            // A new window, or a field that let go: no shortcut would work before the first click.
+            self.focus_drawn = None;
+            return cx.defer_in(window, |ws, window, cx| {
+                if window.focused(cx).is_none() {
+                    ws.focus_root(window, cx);
                 }
+            });
+        };
+        if f == self.focus {
+            self.focus_drawn = None;
+            return;
+        }
+        cx.defer_in(window, move |ws, window, cx| {
+            if window.focused(cx).as_ref() != Some(&f) {
+                return;
             }
-            "none" => self.focus.focus(window, cx),
+            if ws.focus.contains_focused(window, cx) {
+                ws.focus_drawn = Some(f);
+            } else if ws.focus_drawn.take().is_some_and(|d| d == f) {
+                ws.focus_root(window, cx);
+            }
+        });
+    }
+
+    /** `focus {area, chat?, path?}`: put typing in a chat's composer ("composer", default the selected chat's), or in
+    an extension's area ("terminal"); "none" takes focus off them all. */
+    pub(crate) fn focus_area_action(&mut self, area: &str, chat: Option<String>, path: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        match area {
+            _ if self.ext_focus(area, path.as_deref(), window, cx) => {}
+            "none" => self.focus_root(window, cx),
+            _ if crate::ext::offered(area).is_some() => {
+                let ext = crate::ext::offered(area).unwrap_or(area);
+                self.exprs.note(crate::ext::needs(area, ext));
+            }
             _ => {
                 let Some(id) = chat else { return };
                 self.ensure_composer(&id, window, cx);
@@ -3775,7 +4667,7 @@ impl Workspace {
             o.entry("ssh_host").or_insert_with(|| json!(ssh));
         }
         let app = settings::dir().to_string_lossy().into_owned();
-        self.remote_for_host(host).send(Call::Configure { options, own: Some(own), app: Some(app) });
+        self.remote_for_host(host).send(Call::Configure { options, own: Some(own), app: Some(app), host_exec: agent_box_protocol::HOST_EXEC_ACKS });
     }
 
     /** Whether a reply asks you something: it ends with one of `chat.asks_endings` ("?"). */
@@ -3804,7 +4696,7 @@ impl Workspace {
             div()
                 .absolute()
                 .inset_0()
-                .child(div().size_full().opacity(opacity).child(media_element(src, fit)))
+                .child(div().size_full().opacity(opacity).child(media_element(src, fit, 0.)))
                 .when_some(dim, |d, c| d.child(div().absolute().inset_0().bg(c)))
                 .into_any_element(),
         )
@@ -3820,27 +4712,64 @@ impl Workspace {
     }
 
     /** Keeps a notice in `.app.notifications` (the newest `notifications.keep`) for agents: `kind` is
-    "toast", "system" (a banner) or "sound". */
-    pub(crate) fn record_notice(&mut self, kind: &str, text: &str, title: Option<&str>) {
+    "toast", "system" (a banner) or "sound". Returns its `id`. */
+    pub(crate) fn record_notice(&mut self, kind: &str, text: &str, title: Option<&str>) -> u64 {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.);
-        self.notices.push(json!({"at": now, "kind": kind, "text": text, "title": title}));
+        self.notice_seq += 1;
+        self.notices.push(json!({"id": self.notice_seq, "at": now, "kind": kind, "text": text, "title": title}));
         let keep = self.settings.num("notifications.keep", 20.) as usize;
         if self.notices.len() > keep {
             let extra = self.notices.len() - keep;
             self.notices.drain(..extra);
         }
         self.ctx_rev += 1;
+        self.notice_seq
     }
 
     /** An in-window notification, kept in `.app.notifications` too. */
     pub(crate) fn toast(&mut self, text: impl Into<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.toast_with(text.into(), None, None, vec![], window, cx);
+    }
+
+    /** `notify`: an in-window notification with an optional `title`, `variant` (info, success, warning,
+    error: its icon) and `actions` [{label, do}]. The built-in toast shows the first action as a button
+    and then stays until closed; all of them are in `.app.notifications` for a template's own toasts. */
+    pub(crate) fn toast_with(&mut self, text: String, title: Option<String>, variant: Option<String>, actions: Vec<Value>, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui_kit::component::notification::{Notification, NotificationType};
         use gpui_kit::component::WindowExt as _;
-        let text: String = text.into();
-        self.record_notice("toast", &text, None);
-        if self.settings.get("notifications.show").and_then(Value::as_bool) != Some(false) {
-            let autohide = self.settings.get("notifications.autohide").and_then(Value::as_bool) != Some(false);
-            window.push_notification(gpui_kit::component::notification::Notification::new().message(text).autohide(autohide), cx);
+        self.record_notice("toast", &text, title.as_deref());
+        if let Some(n) = self.notices.last_mut() {
+            n["variant"] = json!(variant);
+            n["actions"] = json!(actions);
         }
+        if self.settings.get("notifications.show").and_then(Value::as_bool) == Some(false) {
+            return;
+        }
+        let autohide = self.settings.get("notifications.autohide").and_then(Value::as_bool) != Some(false);
+        let mut n = Notification::new().message(text).autohide(autohide);
+        if let Some(t) = title.filter(|t| !t.is_empty()) {
+            n = n.title(t);
+        }
+        match variant.as_deref() {
+            Some("info") => n = n.with_type(NotificationType::Info),
+            Some("success") => n = n.with_type(NotificationType::Success),
+            Some("warning") => n = n.with_type(NotificationType::Warning),
+            Some("error") => n = n.with_type(NotificationType::Error),
+            _ => {}
+        }
+        if let Some(first) = actions.first() {
+            let label: SharedString = first.get("label").map(value_text).unwrap_or_default().into();
+            let action = first.get("do").cloned().unwrap_or(Value::Null);
+            let view = cx.entity().downgrade();
+            n = n.action(move |_, _, cx| {
+                let (view, action, me) = (view.clone(), action.clone(), cx.entity().downgrade());
+                gpui_kit::component::button::Button::new("notify-action").label(label.clone()).on_click(move |_, window, cx| {
+                    let _ = view.update(cx, |ws, cx| ws.run_action(&action, window, cx));
+                    let _ = me.update(cx, |n, cx| n.dismiss(window, cx));
+                })
+            });
+        }
+        window.push_notification(n, cx);
     }
 
     /** A chat shows as working from the moment you send, not from when its hook reports in a second later. */
@@ -4205,6 +5134,32 @@ impl Workspace {
         .detach();
     }
 
+    /** Asks every connected host for its CPU, memory and disk (`detail`: and its busiest processes). */
+    pub(crate) fn refresh_system(&mut self, detail: bool, cx: &mut Context<Self>) {
+        let hosts: Vec<(String, Remote)> = self.remotes.iter().filter(|(h, _)| self.host_up.get(*h) == Some(&true)).map(|(h, r)| (h.clone(), r.clone())).collect();
+        for (host, r) in hosts {
+            cx.spawn(async move |this, cx| {
+                let Ok(v) = r.call(Call::System { detail }).await else { return };
+                this.update(cx, |ws, cx| {
+                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.);
+                    let keep = ws.settings.num("system.history", 60.) as usize;
+                    ws.system.record(&host, v, now, keep);
+                    ws.ctx_rev += 1;
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
+    /** `.system`, in `sidebar.host_order`. */
+    fn system_json(&self, now: f64) -> Value {
+        let order: Vec<String> = self.settings.get("sidebar.host_order").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+        let s = |k: &str, d: f64| self.settings.num(&format!("system.{k}"), d);
+        self.system.to_json(&order, self.settings.get("system.labels").unwrap_or(&Value::Null), now, s("warning_percent", 80.), s("danger_percent", 90.), s("stale_secs", 30.))
+    }
+
     /** What `usage` reads from settings: which host is this machine, rate fallbacks, strings. */
     fn configure_usage(&mut self) {
         self.usage.local_host = self.local_host();
@@ -4228,7 +5183,8 @@ impl Workspace {
     }
 
     /** Queued messages survive a restart: kept in `queued.json` in the settings folder. */
-    /** Unsent text in each message box survives a restart: `drafts.json` in the settings folder. */
+    /** Unsent text in each message box survives a restart: `drafts.json` in the settings folder, written on
+    every edit and checked once a second (for text set without an edit), so a draft is on disk within a second. */
     fn save_drafts(&mut self, cx: &mut Context<Self>) {
         let mut drafts: std::collections::BTreeMap<String, String> = self.drafts_loaded.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         for (id, c) in &self.composers {
@@ -4241,22 +5197,99 @@ impl Workspace {
         }
         let text = serde_json::to_string_pretty(&drafts).unwrap_or_default();
         if text != self.drafts_saved {
-            let _ = std::fs::write(settings::dir().join("drafts.json"), &text);
-            self.drafts_saved = text;
+            self.drafts_saved = text.clone();
+            crate::persist::write_async(settings::dir().join("drafts.json"), text);
         }
+    }
+
+    /** Before quitting: drafts, queued messages, and everything else still queued go to disk on this thread. */
+    fn flush_for_quit(&mut self, cx: &mut Context<Self>) {
+        self.save_drafts(cx);
+        self.save_queue();
+        crate::persist::flush_pending();
+    }
+
+    /** Why a pulled app update can't restart yet (`app.update_restart`: "idle", the default, waits until
+    no message box holds unsent text and typing has paused `app.update_idle_secs`; "manual" waits for
+    `app.restart`; "now" restarts at once), or None when it can. */
+    fn restart_blocker(&self, cx: &Context<Self>) -> Option<&'static str> {
+        match self.settings.get("app.update_restart").and_then(Value::as_str).unwrap_or("idle") {
+            "now" => None,
+            "manual" => Some("manual"),
+            _ => {
+                if self.composers.values().any(|c| !c.read(cx).value().trim().is_empty()) {
+                    Some("unsent text")
+                } else if self.last_typed.is_some_and(|t| t.elapsed().as_secs_f64() < self.settings.num("app.update_idle_secs", 120.)) {
+                    Some("typing")
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /** A new app build is ready: restart into it once nothing would be lost, checking every few seconds. */
+    fn wait_to_restart(&mut self, cx: &mut Context<Self>) {
+        if self.restart_task.is_some() {
+            return;
+        }
+        self.restart_task = Some(cx.spawn(async move |this, cx| loop {
+            let done = this.update(cx, |ws, cx| {
+                if ws.restart_blocker(cx).is_some() {
+                    return false;
+                }
+                ws.restart_into_update(cx);
+                true
+            });
+            if !matches!(done, Ok(false)) {
+                break;
+            }
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+        }));
+    }
+
+    /** Saves everything, starts the new build (`app.restart_command`) and quits. */
+    pub(crate) fn restart_into_update(&mut self, cx: &mut Context<Self>) {
+        self.flush_for_quit(cx);
+        let restart = self.settings.get("app.restart_command").and_then(Value::as_str).unwrap_or(RESTART_COMMAND).to_string();
+        let _ = std::process::Command::new("/bin/sh").arg("-c").arg(restart).spawn();
+        cx.quit();
     }
 
     fn save_queue(&mut self) {
         self.queued.retain(|_, q| !q.is_empty());
+        if self.queued.is_empty() && (self.queue_saved.is_empty() || self.queue_saved == "{}") {
+            return;
+        }
         let text = serde_json::to_string_pretty(&self.queued).unwrap_or_default();
         if text != self.queue_saved {
-            let _ = std::fs::write(settings::dir().join("queued.json"), &text);
-            self.queue_saved = text;
+            self.queue_saved = text.clone();
+            crate::persist::write_async(settings::dir().join("queued.json"), text);
         }
     }
 
+    /** Whether `id`'s agent supports live steering (messages sent while working join the current turn). */
+    fn agent_steers(&self, id: &str) -> bool {
+        self.chat(id)
+            .and_then(|c| self.settings.get(&format!("daemon.agents.{}.steer", c.agent)))
+            .and_then(Value::as_bool)
+            == Some(true)
+    }
+
     pub(crate) fn send_composer(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.send_composer_mode(id, false, window, cx);
+    }
+
+    pub(crate) fn queue_composer(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.send_composer_mode(id, true, window, cx);
+    }
+
+    fn send_composer_mode(&mut self, id: &str, force_queue: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(state) = self.composers.get(id).cloned() else { return };
+        if id == crate::designer::CHAT_ID && self.designer_agent_now(cx).is_none() {
+            // What was typed, its quotes and its files stay in the box until there is an agent to send it to.
+            return self.ask_for_agent("", window, cx);
+        }
         let typed = state.read(cx).value().trim().to_string();
         let Some(paths) = self.take_attachments(id) else {
             self.send_when_ready.insert(id.to_string());
@@ -4276,13 +5309,17 @@ impl Workspace {
             let ask = json!({"do": "chat.open", "chat": id, "force": true});
             self.run_action(&self.takeover_confirm(&name, ask), window, cx);
             state.update(cx, |s, cx| s.set_value("", window, cx));
+            self.save_drafts(cx);
             return;
         }
-        let busy = self.chat(id).is_some_and(|c| c.state == "working" || c.state == "waiting") || self.queued.get(id).is_some_and(|q| !q.is_empty());
+        let chat_state = self.chat(id).map(|c| c.state.as_str());
+        let has_queued = self.queued.get(id).is_some_and(|q| !q.is_empty());
+        let can_steer = !force_queue && chat_state == Some("working") && !has_queued && self.agent_steers(id);
+        let busy = matches!(chat_state, Some("working" | "waiting")) || has_queued;
         let queue = self.settings.chat.get("queue").and_then(Value::as_bool) != Some(false);
         if id == crate::designer::CHAT_ID {
-            self.designer_send(text, cx);
-        } else if busy && queue {
+            self.designer_send(text, window, cx);
+        } else if force_queue || (busy && queue && !can_steer) {
             self.queued.entry(id.to_string()).or_default().push(text);
             self.ctx_rev += 1;
         } else {
@@ -4291,16 +5328,196 @@ impl Workspace {
         self.jump_to_latest(id);
         self.recall.remove(id);
         state.update(cx, |s, cx| s.set_value("", window, cx));
+        // Now, not at the next second's check: an app that stops in between would come back with the sent text in the box,
+        // where the next message is typed onto it.
+        self.save_drafts(cx);
         cx.notify();
     }
 
-    fn register_terminals(&mut self, cx: &mut Context<Self>) {
-        for t in self.terminals.values() {
-            let t_ref = t.read(cx);
-            if let Some(id) = t_ref.term_id.filter(|id| *id != 0) {
-                self.term_by_id.entry((t_ref.host.clone(), id)).or_insert_with(|| t.clone());
+    pub(crate) fn push_optimistic(
+        &mut self,
+        host: String,
+        req_id: Option<u64>,
+        kind: crate::optimistic::Mutation,
+        retire_on_ack: bool,
+        ttl_secs: f64,
+    ) -> u64 {
+        self.mutation_serial += 1;
+        let serial = self.mutation_serial;
+        self.pending_mutations.push(crate::optimistic::PendingMutation {
+            serial,
+            host,
+            req_id,
+            confirmed: false,
+            retire_on_ack,
+            at: std::time::Instant::now(),
+            ttl_secs,
+            kind,
+        });
+        self.merge_models();
+        self.ctx_rev += 1;
+        self.pending_script.push(json!({"type": "event", "name": "model"}));
+        serial
+    }
+
+    pub(crate) fn confirm_optimistic(&mut self, serial: u64) {
+        if let Some(pm) = self.pending_mutations.iter_mut().find(|p| p.serial == serial) {
+            pm.confirmed = true;
+        }
+    }
+
+    pub(crate) fn rollback_optimistic(&mut self, serial: u64, cx: &mut Context<Self>) {
+        let before = self.pending_mutations.len();
+        self.pending_mutations.retain(|p| p.serial != serial);
+        if self.pending_mutations.len() != before {
+            self.merge_models();
+            self.ctx_rev += 1;
+            self.pending_script.push(json!({"type": "event", "name": "model"}));
+            cx.notify();
+        }
+    }
+
+    /** Configured coyote time forgiveness window (ms) for drag-drop and hover disclosures. */
+    pub(crate) fn coyote_ms(&self) -> u64 {
+        if self.settings.get("motion.enabled").and_then(Value::as_bool) == Some(false) {
+            return 0;
+        }
+        self.settings.num("motion.coyote_ms", 160.).clamp(0., 500.) as u64
+    }
+
+    /** Configured hitstop freeze-frame duration (ms) for high-impact state transitions. */
+    pub(crate) fn hitstop_ms(&self) -> u64 {
+        if self.settings.get("motion.enabled").and_then(Value::as_bool) == Some(false) {
+            return 0;
+        }
+        self.settings.num("motion.hitstop_ms", 55.).clamp(0., 200.) as u64
+    }
+
+    /** Records an active drop target and refreshes its coyote-time window. */
+    pub(crate) fn record_drop_hint(&mut self, hint: crate::ui::render::DropHint) {
+        self.coyote_drop = Some((hint.clone(), std::time::Instant::now()));
+        self.drop_hint = Some(hint);
+    }
+
+    /** Consumes the current drop target, or falls back to the last valid target within `coyote_ms`. */
+    pub(crate) fn take_drop_hint_with_coyote(&mut self, drop_key: &str) -> Option<crate::ui::render::DropHint> {
+        if let Some(h) = self.drop_hint.take() {
+            self.coyote_drop = None;
+            if h.key == drop_key {
+                return Some(h);
             }
         }
+        let grace = self.coyote_ms();
+        if grace > 0 {
+            if let Some((h, at)) = self.coyote_drop.take() {
+                if h.key == drop_key && at.elapsed().as_millis() as u64 <= grace {
+                    return Some(h);
+                }
+            }
+        }
+        None
+    }
+
+    /** Fires the 3-beat game-feel choreography: Hitstop freeze -> High-contrast Flash Frame -> Tinted Settle Frame -> Clear. */
+    pub(crate) fn trigger_impact(
+        &mut self,
+        key: String,
+        kind: String,
+        label: String,
+        hitstop_ms: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.get("motion.enabled").and_then(Value::as_bool) == Some(false) {
+            return;
+        }
+        self.motion.borrow_mut().trigger_hitstop(hitstop_ms);
+        self.impact_serial += 1;
+        let serial = self.impact_serial;
+        self.impact = ImpactState { serial, key, kind, label, stage: 1 };
+        self.ctx_rev += 1;
+        cx.notify();
+
+        let flash_ms = hitstop_ms + 115;
+        let settle_ms = hitstop_ms + 680;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(flash_ms)).await;
+            let cont = this
+                .update(cx, |ws, cx| {
+                    if ws.impact.serial == serial {
+                        ws.impact.stage = 2;
+                        ws.ctx_rev += 1;
+                        cx.notify();
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if !cont {
+                return;
+            }
+            cx.background_executor().timer(Duration::from_millis(settle_ms.saturating_sub(flash_ms))).await;
+            let _ = this.update(cx, |ws, cx| {
+                if ws.impact.serial == serial {
+                    ws.impact = ImpactState::default();
+                    ws.ctx_rev += 1;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /** Applies `kind` to the local model immediately, sends `call` to its daemon with bounded liveness timeout,
+    and rolls back with a toast on failure or timeout. */
+    pub(crate) fn mutate(
+        &mut self,
+        call: Call,
+        kind: crate::optimistic::Mutation,
+        retire_on_ack: bool,
+        ttl_secs: f64,
+        cx: &mut Context<Self>,
+    ) {
+        let host = self.route_host(&call);
+        let remote = self.remote_for_host(&host);
+        let (req_id, rx) = remote.start_call_with_timeout(call, Duration::from_secs_f64(ttl_secs.max(5.0)));
+        let serial = self.push_optimistic(host, Some(req_id), kind, retire_on_ack, ttl_secs);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = rx.recv_async().await;
+            let _ = this.update(cx, |ws, cx| match res {
+                Ok(Ok(_)) => ws.confirm_optimistic(serial),
+                Ok(Err(e)) => {
+                    ws.rollback_optimistic(serial, cx);
+                    ws.pending_actions.push(json!({"do": "notify", "text": ws.tr("action_failed", "That didn't work: {error}", &[("error", &e.to_string())])}));
+                    cx.notify();
+                }
+                Err(_) => {
+                    ws.rollback_optimistic(serial, cx);
+                    ws.pending_actions.push(json!({"do": "notify", "text": ws.tr("action_failed", "That didn't work: {error}", &[("error", "disconnected")])}));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /** Dismisses a waiting card optimistically (state -> working) while sending the answer keys. */
+    pub(crate) fn answer_waiting(&mut self, chat_id: &str, keys: Vec<String>, cx: &mut Context<Self>) {
+        let hs = self.hitstop_ms();
+        self.trigger_impact(chat_id.to_string(), "accent".into(), "SENT".into(), (hs * 4 / 5).max(35), cx);
+        self.mutate(
+            Call::ChatKeys { chat_id: chat_id.to_string(), keys },
+            crate::optimistic::Mutation::ChatState {
+                chat_id: chat_id.to_string(),
+                state: "working".into(),
+                clear_waiting: true,
+                alive: None,
+            },
+            false,
+            8.0,
+            cx,
+        );
     }
 
     pub(crate) fn call(&self, call: Call, cx: &mut Context<Self>) {
@@ -4334,6 +5551,7 @@ impl Workspace {
                     Err(e) => {
                         ws.status = ws.tr("start_failed", "Couldn't start the chat: {error}", &[("error", &e.to_string())]);
                         ws.starting = None;
+                        ws.pending_replace = None;
                     }
                 }
                 cx.notify();
@@ -4353,7 +5571,20 @@ impl Workspace {
         cx: &mut Context<Self>,
         done: impl Fn(&mut Workspace, Vec<String>, &mut Context<Workspace>) + 'static,
     ) {
-        self.open_fields(title, fields, false, window, cx, done);
+        self.open_fields(title, fields, false, None, window, cx, done);
+    }
+
+    /** `fields_dialog` whose submit button says `button` instead of "Save". */
+    pub(crate) fn fields_dialog_button(
+        &mut self,
+        title: &str,
+        fields: Vec<(String, String)>,
+        button: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        done: impl Fn(&mut Workspace, Vec<String>, &mut Context<Workspace>) + 'static,
+    ) {
+        self.open_fields(title, fields, false, button, window, cx, done);
     }
 
     fn open_fields(
@@ -4361,6 +5592,7 @@ impl Workspace {
         title: &str,
         fields: Vec<(String, String)>,
         need_first: bool,
+        button_label: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
         done: impl Fn(&mut Workspace, Vec<String>, &mut Context<Workspace>) + 'static,
@@ -4374,7 +5606,7 @@ impl Workspace {
                 self.state.insert(format!("dialog_field:{i}"), Value::String(v.clone()));
             }
             let done: std::rc::Rc<dyn Fn(&mut Workspace, Vec<String>, &mut Context<Workspace>)> = std::rc::Rc::new(done);
-            self.dialog = Some(OpenDialog { title: title.to_string(), labels, inputs: vec![], need_first, done, view: true });
+            self.dialog = Some(OpenDialog { title: title.to_string(), labels, inputs: vec![], need_first, done, view: true, button: button_label });
             self.ctx_rev += 1;
             return;
         }
@@ -4407,7 +5639,7 @@ impl Workspace {
             }));
         }
         let focus = inputs.first().map(|i| i.1.clone());
-        let save: SharedString = self.tr("dialog_save", "Save", &[]).into();
+        let save: SharedString = button_label.clone().unwrap_or_else(|| self.tr("dialog_save", "Save", &[])).into();
         let shown = inputs.clone();
         let button = submit.clone();
         let single = inputs.len() == 1;
@@ -4425,7 +5657,7 @@ impl Workspace {
             )
         });
         let done: std::rc::Rc<dyn Fn(&mut Workspace, Vec<String>, &mut Context<Workspace>)> = done;
-        self.dialog = Some(OpenDialog { title: title_text, labels, inputs, need_first, done, view: false });
+        self.dialog = Some(OpenDialog { title: title_text, labels, inputs, need_first, done, view: false, button: button_label });
         if let Some(f) = focus {
             use gpui_kit::component::input::RopeExt as _;
             f.update(cx, |s, cx| {
@@ -4445,7 +5677,7 @@ impl Workspace {
         done: impl Fn(&mut Workspace, String, &mut Context<Workspace>) + 'static,
     ) {
         let label = self.tr("dialog_name", "Name", &[]);
-        self.open_fields(title, vec![(label, value.to_string())], true, window, cx, move |ws, mut vals, cx| done(ws, vals.remove(0), cx));
+        self.open_fields(title, vec![(label, value.to_string())], true, None, window, cx, move |ws, mut vals, cx| done(ws, vals.remove(0), cx));
     }
 
     /** `dialog.submit {values?}`: fill the open dialog's fields (in order) and save it. */
@@ -4527,7 +5759,7 @@ impl Workspace {
             "transcript_items": self.transcripts.values().map(|t| t.items.len()).sum::<usize>(),
             "images": self.thumbs.len(),
             "images_kb": self.thumbs.kb(),
-            "terminals": self.terminals.len(),
+            "image_nodes": crate::ui::thumbs::nodes_inspect(),
             "regions": self.regions.len(),
             "kept": self.kept.values().map(|k| k.clickables.len() + k.menus.len() + k.tooltips.len() + k.drops.len() + k.hovers.len() + k.keys.len()).sum::<usize>(),
             "motion": {"entries": motion, "bounds": bounds, "tracked": tracked, "owners": owners},
@@ -4558,6 +5790,7 @@ impl Workspace {
             };
             json!({
                 "title": d.title,
+                "button": d.button,
                 "fields": d.labels.iter().enumerate().map(|(i, l)| json!({"label": l, "value": value(i)})).collect::<Vec<_>>(),
             })
         }).unwrap_or(Value::Null)
@@ -4641,7 +5874,10 @@ impl Workspace {
     (`palette.worktrees`, labeled by `palette.worktree_label`: a template with the worktree as `.w`, or
     `{title}`, `{branch}`, `{project}` placeholders). */
     pub(crate) fn palette_entries(&self) -> Vec<(String, Value)> {
-        let ctx = self.context();
+        // Called while context_data builds `.app.palette`: use the last context built, since context()
+        // would start the same build again and recurse until the stack overflows.
+        let building = self.building_current.borrow().is_some();
+        let ctx = if building { self.ctx_data.borrow().as_ref().map(|(_, _, v)| v.clone()).unwrap_or(Val::Null) } else { self.context() };
         let mut entries: Vec<(String, Value)> = vec![];
         for c in self.settings.commands.clone() {
             if let Some(cond) = c.get("if").and_then(Value::as_str) {
@@ -4807,7 +6043,7 @@ impl Workspace {
             let (editor, view) = (editor.clone(), view.clone());
             let ws = view.read(cx);
             let error = ws.settings_error.clone();
-            let errors = ws.exprs.errors.borrow().clone();
+            let errors: Vec<String> = ws.start_problems.iter().chain(&ws.settings.warnings).cloned().chain(ws.exprs.errors.borrow().iter().cloned()).collect();
             let docs = settings::dir().join("SETTINGS.md");
             sheet
                 .title(ws.tr("settings_title", "Settings", &[]))
@@ -4834,7 +6070,7 @@ impl Workspace {
                         }))
                         .child(gpui_kit::component::button::Button::new("save-settings").label(ws.tr("settings_save", "Save", &[])).on_click(move |_, _, cx| {
                             let text = editor.read(cx).value().to_string();
-                            let _ = std::fs::write(settings::path(), text);
+                            let _ = OwnWrite::during(|| std::fs::write(settings::path(), text));
                             view.update(cx, |ws, cx| ws.reload_settings(cx));
                         })),
                 )
@@ -5110,9 +6346,8 @@ impl Workspace {
 
     pub(crate) fn composer_view(&mut self, chat: Option<String>, props: &Map<String, Value>, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let chat = chat?;
-        if chat == crate::designer::CHAT_ID {
-            self.ensure_composer(&chat, window, cx);
-        }
+        // Also for a chat not opened since the app started: its tile shows the box, with any draft in it.
+        self.ensure_composer(&chat, window, cx);
         let c = self.composers.get(&chat)?.clone();
         // The list closes once the trigger word is gone or the message box loses focus (a click elsewhere).
         if self.completion.as_ref().is_some_and(|x| x.0 == chat) {
@@ -5137,12 +6372,17 @@ impl Workspace {
         let suggestion = (self.settings.chat.get("suggestions").and_then(Value::as_bool) != Some(false))
             .then(|| self.chat(&chat).filter(|c| c.state == "idle").and_then(|c| c.suggestion.clone()))
             .flatten();
-        let fallback = self.settings.chat.get("placeholder").and_then(Value::as_str).unwrap_or("Message the agent…").to_string();
-        let hint = self.settings.get("chat.suggestion_hint").and_then(Value::as_str).unwrap_or("   ⇥ Tab").to_string();
-        let wanted = suggestion.as_ref().map(|s| format!("{s}{hint}")).unwrap_or(fallback);
-        if chat != crate::designer::CHAT_ID && self.placeholders.get(&chat) != Some(&wanted) {
-            self.placeholders.insert(chat.clone(), wanted.clone());
-            c.update(cx, |s, cx| s.set_placeholder(wanted, window, cx));
+        // The node's `props.placeholder` (a template, so it follows the chat: waiting on approval, a question,
+        // no project) comes before `chat.placeholder`; the designer keeps its own unless the node gives one.
+        let own = props.get("placeholder").map(value_text).filter(|p| !p.is_empty());
+        if chat != crate::designer::CHAT_ID || own.is_some() {
+            let fallback = own.unwrap_or_else(|| self.settings.chat.get("placeholder").and_then(Value::as_str).unwrap_or("Message the agent…").to_string());
+            let hint = self.settings.get("chat.suggestion_hint").and_then(Value::as_str).unwrap_or("   ⇥ Tab").to_string();
+            let wanted = suggestion.as_ref().map(|s| format!("{s}{hint}")).unwrap_or(fallback);
+            if self.placeholders.get(&chat) != Some(&wanted) {
+                self.placeholders.insert(chat.clone(), wanted.clone());
+                c.update(cx, |s, cx| s.set_placeholder(wanted, window, cx));
+            }
         }
         let view = cx.entity().downgrade();
         let (paste_view, paste_chat) = (view.clone(), chat.clone());
@@ -5383,11 +6623,11 @@ impl Workspace {
         crate::behavior::answer_key(self.settings.get("daemon.agents").unwrap_or(&Value::Null), agent, n)
     }
 
-    /** Where typing goes now: "terminal", "composer", "input" (another text field), or "" (none). */
+    /** Where typing goes now: an extension's area ("terminal"), "composer", "input" (another text field), or "" (none). */
     pub(crate) fn focus_area(&self, window: &mut Window, cx: &mut Context<Self>) -> &'static str {
         use gpui_kit::component::WindowExt as _;
-        if self.terminals.values().any(|t| t.read(cx).is_focused(window)) {
-            "terminal"
+        if let Some(area) = crate::ext::focused(window, cx) {
+            area
         } else if self.composers.values().any(|c| c.read(cx).focus_handle(cx).is_focused(window)) {
             "composer"
         } else if window.has_focused_input(cx) {
@@ -5415,8 +6655,38 @@ impl Workspace {
             .into_any_element()
     }
 
+    /** The modifier keys changed (`.app.mods`, the `mods` event). Once the same ones stay down for
+    `input.mods_hold_ms` with no other key, they count as held (⌘ held for jump hints, ⌃ for a switcher). */
+    pub(crate) fn set_mods(&mut self, m: crate::ui::mods::Mods, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.mods.change(m) {
+            return;
+        }
+        self.mods_changed(cx);
+        let ms = self.settings.num("input.mods_hold_ms", 200.);
+        self.mods_timer = (m.any() && ms >= 0.).then(|| {
+            let gen = self.mods.gen;
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(ms as u64)).await;
+                let _ = this.update(cx, |ws, cx| {
+                    if ws.mods.hold_elapsed(gen) {
+                        ws.mods_changed(cx);
+                    }
+                });
+            })
+        });
+    }
+
+    fn mods_changed(&mut self, cx: &mut Context<Self>) {
+        self.ctx_rev += 1;
+        self.pending_events.push(("mods".into(), [("mods".to_string(), self.mods.to_json())].into_iter().collect()));
+        cx.notify();
+    }
+
     fn handle_keys(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let pressed = e.keystroke.unparse();
+        let pressed = crate::pressed_key(&e.keystroke);
+        if self.mods.key_pressed() {
+            self.mods_changed(cx);
+        }
         if self.image_view.is_some() && pressed == "escape" {
             self.run_action(&json!({"do": "image.close"}), window, cx);
             cx.notify();
@@ -5427,7 +6697,7 @@ impl Workspace {
         // The composer's completion list: `chat.completion_keys` {next, prev, accept, close}, each a list of keys.
         if let Some(chat) = self.completion.as_ref().map(|c| c.0.clone()) {
             let keys = self.settings.get("chat.completion_keys").cloned().unwrap_or(Value::Null);
-            let hit = |k: &str| keys.get(k).and_then(Value::as_array).is_some_and(|l| l.iter().any(|x| x.as_str() == Some(pressed.as_str())));
+            let hit = |k: &str| keys.get(k).and_then(Value::as_array).is_some_and(|l| l.iter().any(|x| x.as_str().is_some_and(|k| crate::key_matches(k, &pressed))));
             if hit("next") {
                 self.move_completion(1, cx);
             } else if hit("prev") {
@@ -5446,7 +6716,7 @@ impl Workspace {
             }
         }
         // `chat.suggestion_keys`: keys that take Claude's suggestion into an empty composer (Tab works too).
-        if area == "composer" && self.settings.get("chat.suggestion_keys").and_then(Value::as_array).is_some_and(|l| l.iter().any(|x| x.as_str() == Some(pressed.as_str()))) {
+        if area == "composer" && self.settings.get("chat.suggestion_keys").and_then(Value::as_array).is_some_and(|l| l.iter().any(|x| x.as_str().is_some_and(|k| crate::key_matches(k, &pressed)))) {
             if let Some(id) = self.current_chat().map(|c| c.id.clone()) {
                 self.on_tab(&id, window, cx);
                 return;
@@ -5458,7 +6728,7 @@ impl Workspace {
             .settings
             .keys
             .iter()
-            .filter(|k| k.get("key").and_then(Value::as_str) == Some(pressed.as_str()) && !k.get("not_in").and_then(Value::as_array).is_some_and(|l| l.iter().any(|x| x.as_str() == Some(area))))
+            .filter(|k| k.get("key").and_then(Value::as_str).is_some_and(|k| crate::key_matches(k, &pressed)) && !k.get("not_in").and_then(Value::as_array).is_some_and(|l| l.iter().any(|x| x.as_str() == Some(area))))
             .cloned()
             .collect();
         if candidates.is_empty() {
@@ -5483,18 +6753,21 @@ impl Render for Workspace {
         crate::ui::anim::set_fps(if self.motion.borrow().enabled { self.settings.motion.get("animation_fps").and_then(Value::as_f64).unwrap_or(60.) } else { 0. });
         crate::ui::anim::clear("");
         self.thumbs.clear("");
-        self.register_terminals(cx);
         let t = std::time::Instant::now();
-        self.note_selection(cx);
+        self.note_selection(window, cx);
         self.flush(window, cx);
         self.track_nav();
         self.save_queue();
-        self.save_drafts(cx);
         self.refresh_sub_chats();
         self.perf.borrow_mut().spans.insert("flush", t.elapsed().as_secs_f32() * 1000.);
         self.render_generation += 1;
         self.settle_regions();
         self.clickables_last = std::mem::take(&mut self.clickables);
+        if !self.late_clicks.is_empty() {
+            // Only nodes still drawn: each entry holds the context it was drawn with.
+            let live: HashSet<&str> = self.clickables_last.iter().map(|(id, _, _)| id.as_str()).collect();
+            self.late_clicks.retain(|id, _| live.contains(id.as_str()));
+        }
         self.menus_last = std::mem::take(&mut self.menus);
         let generation = self.render_generation;
         // A reused region didn't draw its animations again, but they're still on screen.
@@ -5573,12 +6846,12 @@ impl Render for Workspace {
         if size != self.window_size {
             self.window_size = size;
             self.ctx_rev += 1;
+            self.pending_events.push(("window.resized".into(), [("width".to_string(), json!(size.0)), ("height".to_string(), json!(size.1))].into_iter().collect()));
         }
         let texts: Vec<(String, String)> = self.composers.iter().map(|(k, c)| (k.clone(), c.read(cx).value().to_string())).collect();
         for (k, v) in texts {
             if self.composer_texts.get(&k) != Some(&v) {
                 self.composer_texts.insert(k, v);
-                self.ctx_rev += 1;
             }
         }
         let t = std::time::Instant::now();
@@ -5589,7 +6862,7 @@ impl Render for Workspace {
         let t = std::time::Instant::now();
         let body = self.render_view("main", &ctx, window, cx);
         // Panels drawn from settings views instead of the built-in ones, over everything.
-        let shown: Vec<&str> = [("palette", self.palette_view.is_some()), ("dialog", self.dialog.as_ref().is_some_and(|d| d.view)), ("settings", self.settings_sheet)]
+        let shown: Vec<&str> = [("over", true), ("palette", self.palette_view.is_some()), ("dialog", self.dialog.as_ref().is_some_and(|d| d.view)), ("settings", self.settings_sheet)]
             .into_iter()
             .filter(|(name, on)| *on && self.settings.views.contains_key(*name))
             .map(|(name, _)| name)
@@ -5605,11 +6878,27 @@ impl Render for Workspace {
         self.write_inspect(&ctx, window, cx);
         self.perf.borrow_mut().spans.insert("inspect", t.elapsed().as_secs_f32() * 1000.);
         crate::ui::region::frame_if_wanted("", window);
+        if self.ctx_deferred.take() && !self.ctx_wake_pending {
+            self.ctx_wake_pending = true;
+            let ms = self.settings.num("perf.defer_context_ms", 250.) as u64 + 10;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(ms)).await;
+                this.update(cx, |ws, cx| {
+                    ws.ctx_wake_pending = false;
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
         self.write_problems();
         self.trim_thumbs(window, cx);
         // The chat being opened counts as open on the first frame painted with its transcript loaded.
         let opened = self.perf.borrow().opening.as_ref().map(|o| o.0.clone()).filter(|c| self.transcripts.contains_key(c));
         self.perf.borrow_mut().drew(started.elapsed(), opened);
+        self.watch_focus(window, cx);
+        self.ensure_ext_pump(window, cx);
+        let (ext_layers, ext_last) = self.ext_layers(window, cx);
         let theme = self.settings.theme.clone();
         let bg = style::color(&Value::from("@window"), &theme).unwrap_or(parse_color("#212122"));
         let fg = style::color(&Value::from("@text"), &theme).unwrap_or(parse_color("#f5f5f7"));
@@ -5622,11 +6911,22 @@ impl Render for Workspace {
             .bg(bg)
             .text_color(fg)
             .font_family(font)
+            .capture_key_down(|_, _, _| note_input())
             .capture_key_down(cx.listener(Self::handle_keys))
+            .child(input_watch())
+            .on_modifiers_changed(cx.listener(|ws, e: &ModifiersChangedEvent, window, cx| ws.set_mods(crate::ui::render::mods_of(e.modifiers), window, cx)))
             // A click's handlers can change what a built-in shows (a collapsed file, an expanded step)
             // without anything a region's fingerprint reads: the frame after one draws every region.
-            .capture_any_mouse_down(cx.listener(|ws, _, _, _| ws.refresh_regions = true))
-            .capture_any_mouse_up(cx.listener(|ws, _, _, _| ws.refresh_regions = true))
+            .capture_any_mouse_down(cx.listener(|ws, _, window, _| {
+                ws.refresh_regions = true;
+                crate::ext::keyboard_taken(window);
+            }))
+            .capture_any_mouse_up(cx.listener(|ws, e: &MouseUpEvent, _, cx| {
+                ws.refresh_regions = true;
+                if e.button == MouseButton::Left {
+                    ws.end_drag(cx);
+                }
+            }))
             .on_key_down(cx.listener(Self::type_to_focus))
             .on_action(cx.listener(|ws, _: &OpenSettings, w, cx| ws.open_settings(w, cx)))
             .on_action(cx.listener(|ws, _: &Palette, w, cx| ws.open_palette(w, cx)))
@@ -5652,19 +6952,62 @@ impl Render for Workspace {
             .on_mouse_down(MouseButton::Navigate(NavigationDirection::Back), cx.listener(|ws, _, window, cx| ws.mouse_button("back", window, cx)))
             .on_mouse_down(MouseButton::Navigate(NavigationDirection::Forward), cx.listener(|ws, _, window, cx| ws.mouse_button("forward", window, cx)))
             .on_mouse_down(MouseButton::Middle, cx.listener(|ws, _, window, cx| ws.mouse_button("middle", window, cx)))
-            .on_mouse_up(MouseButton::Left, cx.listener(|ws, _, _, _| {
-                if ws.drag.take().is_some() {
-                    ws.save_state();
-                }
+            .on_mouse_up(MouseButton::Left, cx.listener(|ws, _, _, cx| {
+                ws.end_drag(cx);
             }))
             .relative()
             .children(self.background_layer())
             .child(body)
+            .children(ext_layers)
             .children(overlays)
+            .children(ext_last)
+            .children(self.drag.as_ref().map(|d| {
+                div()
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .cursor(if d.vertical { CursorStyle::ResizeUpDown } else { CursorStyle::ResizeLeftRight })
+                    .on_mouse_move(cx.listener(|ws, e: &MouseMoveEvent, _, cx| {
+                        if e.pressed_button != Some(MouseButton::Left) {
+                            ws.end_drag(cx);
+                            return;
+                        }
+                        if let Some(d) = &mut ws.drag {
+                            let pos = if d.vertical { f32::from(e.position.y) } else { f32::from(e.position.x) };
+                            let delta = if d.invert { d.start - pos } else { pos - d.start };
+                            let raw = d.start_size + delta;
+                            let v = raw.clamp(d.min, d.max);
+                            d.raw = raw;
+                            let key = d.key.clone();
+                            ws.state.insert(key.clone(), Value::from(v as f64));
+                            ws.user_state.insert(key, Value::from(v as f64));
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_up(MouseButton::Left, cx.listener(|ws, _, _, cx| {
+                        ws.end_drag(cx);
+                    }))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(|ws, _, _, cx| {
+                        ws.end_drag(cx);
+                    }))
+            }))
     }
 }
 
 impl Workspace {
+    /** A resize handle's drag ends: save the size, and close what it sizes when it was dragged below a quarter
+    of its min (`props.collapse`). */
+    fn end_drag(&mut self, cx: &mut Context<Self>) {
+        let Some(d) = self.drag.take() else { return };
+        if let Some(key) = d.collapse.filter(|_| d.raw < d.min * 0.25) {
+            self.state.insert(key.clone(), Value::Bool(false));
+            self.user_state.insert(key, Value::Bool(false));
+        }
+        self.ctx_rev += 1;
+        self.save_state();
+        cx.notify();
+    }
+
     /** Typing with nothing focused (not a shortcut) goes to the selected chat's message box
     (`chat.type_to_focus`). */
     fn type_to_focus(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -5715,9 +7058,9 @@ impl Workspace {
             }
             self.lists.remove(&id);
             self.loading_earlier.remove(&id);
-            if self.watching.remove(&id) {
+            if let Some(host) = self.watching.remove(&id) {
                 let call = Call::TranscriptUnwatch { chat_id: id.clone() };
-                let remote = self.route(&call);
+                let remote = self.remote_for_host(&host);
                 cx.background_spawn(async move {
                     let _ = remote.call(call).await;
                 })
@@ -5726,28 +7069,11 @@ impl Workspace {
         }
     }
 
-    /** Lets go of the terminals of worktrees not selected lately (all but `terminal.keep_views` of them);
-    their shells keep running, and selecting one attaches to it again. */
-    fn drop_old_terminals(&mut self, cx: &mut Context<Self>) {
-        let keep_n = self.settings.num("terminal.keep_views", 8.) as usize;
-        let mut recent: Vec<(&std::time::Instant, &String)> = self.worktree_seen.iter().map(|(p, t)| (t, p)).collect();
-        recent.sort_by(|a, b| b.0.cmp(a.0));
-        let keep: HashSet<String> = recent.into_iter().take(keep_n).map(|(_, p)| p.clone()).collect();
-        let path_of = |k: &str| k.split_once('#').map_or(k, |(p, _)| p).to_string();
-        let gone: Vec<String> = self.terminals.keys().filter(|k| !k.starts_with("screen:") && !keep.contains(&path_of(k))).cloned().collect();
-        for k in gone {
-            if let Some(t) = self.terminals.remove(&k) {
-                t.read(cx).detach();
-                self.term_by_id.retain(|_, v| v.entity_id() != t.entity_id());
-            }
-        }
-    }
-
     fn last_reply(t: &Transcript) -> Option<String> {
         t.items.iter().rev().find_map(|i| if let Item::Assistant { text } = i { Some(text.clone()) } else { None })
     }
 
-    fn note_selection(&mut self, cx: &mut Context<Self>) {
+    fn note_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = self.selected.clone() else { return };
         let now = (path, self.current_chat().map(|c| c.id.clone()));
         if self.seen_select.as_ref() != Some(&now) {
@@ -5762,7 +7088,7 @@ impl Workspace {
             }
             self.worktree_seen.insert(now.0.clone(), std::time::Instant::now());
             self.drop_old_transcripts(cx);
-            self.drop_old_terminals(cx);
+            self.ext_place_selected(window, cx);
             if !first {
                 self.pending_events.push(("select".into(), [("worktree".to_string(), json!(now.0)), ("chat".to_string(), json!(now.1))].into_iter().collect()));
             }
@@ -5772,10 +7098,10 @@ impl Workspace {
     /** What follows the context but lives outside the window: the Dock badge, the menu bar, and the usage
     gauge's level (`usage.level` fires when it changes). Rebuilt only when the context changed. */
     pub(crate) fn refresh_shown(&mut self, ctx: &Val, cx: &mut Context<Self>) {
-        if self.shown_rev == self.ctx_rev {
+        if self.shown_rev == self.any_rev() {
             return;
         }
-        self.shown_rev = self.ctx_rev;
+        self.shown_rev = self.any_rev();
         self.update_badge(ctx);
         self.refresh_menu_bar(ctx, cx);
         let level = crate::ui::expr::to_json(&self.exprs.first(".usage.plan.meter.level // null", ctx)).as_str().map(str::to_string);
@@ -5811,6 +7137,35 @@ pub(crate) struct ShellJob {
     pub(crate) host: Option<String>,
     pub(crate) timeout: Option<f64>,
     pub(crate) env: Vec<(String, String)>,
+}
+
+thread_local! {
+    static LAST_INPUT: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/** A key or wheel event just arrived (the context's deferred rebuilds wait for a pause). */
+pub(crate) fn note_input() {
+    LAST_INPUT.with(|l| l.set(Some(std::time::Instant::now())));
+}
+
+pub(crate) fn since_input_ms() -> f64 {
+    LAST_INPUT.with(|l| l.get().map(|t| t.elapsed().as_secs_f64() * 1000.).unwrap_or(f64::MAX))
+}
+
+/** Sees every wheel event before anything handles it, for `note_input`. */
+fn input_watch() -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        |_, _, window, _| {
+            window.on_mouse_event(|_: &ScrollWheelEvent, phase, _, _| {
+                if phase == DispatchPhase::Capture {
+                    note_input();
+                }
+            })
+        },
+    )
+    .absolute()
+    .size_0()
 }
 
 fn kill_pid(pid: u32) {
@@ -5907,6 +7262,8 @@ pub(crate) struct OpenDialog {
     done: std::rc::Rc<dyn Fn(&mut Workspace, Vec<String>, &mut Context<Workspace>)>,
     /** Drawn by `views.dialog` from settings (its fields are state `dialog_field:N`). */
     pub(crate) view: bool,
+    /** The submit button's label, when not "Save". */
+    pub(crate) button: Option<String>,
 }
 
 pub(crate) struct TranscriptList {
@@ -6205,7 +7562,7 @@ pub(crate) fn mode_name(mode: &str) -> String {
 /** A picture from a file (absolute, ~/, or relative to the settings folder) or a URL, fit "cover" |
 "contain" | "fill" | "scale_down" | "none". */
 /** A picture, an animated GIF/WebP, or (on macOS) a video, muted and looping: by the source's extension. */
-pub(crate) fn media_element(src: &str, fit: &str) -> AnyElement {
+pub(crate) fn media_element(src: &str, fit: &str, radius: f32) -> AnyElement {
     #[cfg(target_os = "macos")]
     if crate::video::is_video(src) {
         let path = if src.starts_with("http://") || src.starts_with("https://") {
@@ -6223,7 +7580,7 @@ pub(crate) fn media_element(src: &str, fit: &str) -> AnyElement {
         };
         return crate::video::element(&path, fit);
     }
-    image_element(src, fit).size_full().into_any_element()
+    image_element(src, fit).size_full().rounded(px(radius)).into_any_element()
 }
 
 pub(crate) fn image_element(src: &str, fit: &str) -> Img {
@@ -6234,17 +7591,23 @@ pub(crate) fn image_element(src: &str, fit: &str) -> Img {
         "none" => ObjectFit::None,
         _ => ObjectFit::Cover,
     };
-    let el = if src.starts_with("http://") || src.starts_with("https://") {
-        img(SharedUri::from(src.to_string()))
+    let source = if src.starts_with("http://") || src.starts_with("https://") {
+        Resource::Uri(SharedUri::from(src.to_string()))
     } else {
         let p = std::path::PathBuf::from(crate::script::expand(src));
-        img(if p.is_absolute() { p } else { settings::dir().join(p) })
+        Resource::Path((if p.is_absolute() { p } else { settings::dir().join(p) }).into())
     };
-    el.object_fit(fit)
+    crate::ui::thumbs::bounded(source).object_fit(fit)
 }
 
 /** `app.path` when unset. */
-const DEFAULT_PATH: &[&str] = &["~/.local/bin", "~/.cargo/bin", "~/.super.engineering/bin", "~/dev/redo-monorepo-worktrees/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+const DEFAULT_PATH: &[&str] = &["~/.local/bin", "~/.cargo/bin", "~/.super.engineering/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+
+/** Whether this box has a store that can send it orders (`bin/store-checkout connect` writes store.json). */
+fn connected_to_store() -> bool {
+    let text = std::fs::read_to_string(settings::dir().join("store.json")).unwrap_or_default();
+    serde_json::from_str::<Value>(&text).is_ok_and(|v| v["token"].as_str().is_some_and(|t| !t.is_empty()))
+}
 
 /** One auto-update check in the source checkout (`app.source_dir`, as $AGENT_BOX_SOURCE): fast-forward to origin/main when the checkout is clean, then
 rebuild and restart the daemon if its code changed and bundle the app if the app's did. Prints "updated"
@@ -6253,16 +7616,28 @@ const UPDATE_SCRIPT: &str = r#"cd "${AGENT_BOX_SOURCE:-$HOME/dev/turtwig}" || ex
 export PATH="$HOME/.cargo/bin:$PATH:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 git fetch -q origin main 2>/dev/null || exit 0
 [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] && exit 0
+# Connected to the store, a box gets core as an order, once the store has checked it. Any other origin is still followed here.
+[ -n "$ABOX_STORE_UPDATES" ] && git remote get-url origin | grep -qE '(^|[/:])ade/core(\.git)?/?$' && exit 0
+# The core you took back out (bin/core undo) stays out until core moves on.
+[ "$(git rev-parse -q --verify refs/core/held)" = "$(git rev-parse origin/main)" ] && exit 0
 [ "$(git branch --show-current)" = main ] || exit 0
 [ -z "$(git status --porcelain --untracked-files=no)" ] || exit 0
-git merge-base --is-ancestor HEAD origin/main || exit 0
-changed=$(git diff --name-only HEAD origin/main)
-git merge -q --ff-only origin/main || exit 0
-what=""
-if printf '%s\n' "$changed" | grep -q '^rust/daemon/\|^rust/protocol/'; then
-  (cd rust && cargo build --release -q -p agent-boxd) >/dev/null 2>&1 && pkill -f '[a]gent-boxd run' && what="$what daemon"
+old=$(git rev-parse HEAD)
+if git merge-base --is-ancestor HEAD origin/main; then
+  git merge -q --ff-only origin/main || exit 0
+else
+  # Store adoptions sit on top of origin/main as a patch stack: store-checkout replays them on the new origin/main
+  # (and checks the result) or leaves main alone. With commits of your own on it, bin/core merges the new core in,
+  # builds and checks that in a worktree, and changes nothing when it doesn't work out.
+  git merge-base --is-ancestor origin/main HEAD && exit 0
+  bin/store-checkout --repo "$PWD" restack >/dev/null 2>&1 || bin/core --repo "$PWD" update --auto --no-rebuild >/dev/null 2>&1 || exit 0
 fi
-if printf '%s\n' "$changed" | grep -q '^rust/app/src/\|^rust/app/Cargo\|^rust/protocol/\|^rust/Cargo\|^rust/app/bundle'; then
+changed=$(git diff --name-only "$old" HEAD)
+what=""
+if printf '%s\n' "$changed" | grep -q '^rust/daemon/\|^rust/protocol/\|^rust/ext\|^packages/[^/]*/package.json'; then
+  bin/ext cargo build --release -q -p agent-boxd >/dev/null 2>&1 && bin/ext end-daemon && what="$what daemon"
+fi
+if printf '%s\n' "$changed" | grep -q '^rust/app/src/\|^rust/app/Cargo\|^rust/protocol/\|^rust/Cargo\|^rust/app/bundle\|^rust/ext\|^packages/[^/]*/package.json'; then
   (cd rust/app && ./bundle.sh) >/dev/null 2>&1 && what="$what app"
 fi
 echo "updated$what""#;
@@ -6290,7 +7665,7 @@ fn block_sig(items: &[Item], b: &crate::ui::trace_view::Block) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let mut one = |i: usize| match items.get(i) {
         Some(Item::Tool { id, result, is_error, .. }) => (1u8, id.len(), result.as_ref().map(|r| r.len() + 1).unwrap_or(0), *is_error).hash(&mut h),
-        Some(Item::User { text }) | Some(Item::Assistant { text }) | Some(Item::Thinking { text }) | Some(Item::Notice { text }) => (2u8, i, text.len()).hash(&mut h),
+        Some(Item::User { text }) | Some(Item::Assistant { text }) | Some(Item::Thinking { text }) | Some(Item::Notice { text, .. }) => (2u8, i, text.len()).hash(&mut h),
         Some(Item::Image { data, .. }) => (3u8, data.len()).hash(&mut h),
         Some(Item::Wake) => 4u8.hash(&mut h),
         None => 0u8.hash(&mut h),
@@ -6359,6 +7734,17 @@ fn move_key(w: &Worktree) -> String {
     w.branch.as_ref().map_or_else(|| w.path.clone(), |b| format!("{}\0{b}", w.repo))
 }
 
+/** A section reorder the sidebar shows before its machine confirms it. */
+pub(crate) struct PendingSectionMove {
+    pub id: String,
+    pub host: String,
+    /** Its place among its machine's own sections. */
+    pub index: usize,
+    /** The sidebar's order of sections. */
+    pub order: Vec<String>,
+    pub at: std::time::Instant,
+}
+
 /** A worktree move the sidebar shows before its machine confirms it: `before` is where it went in the sidebar,
 `host_before` where its machine puts it (the next of its own worktrees there). */
 pub(crate) struct PendingMove {
@@ -6368,4 +7754,104 @@ pub(crate) struct PendingMove {
     pub before: Option<String>,
     pub host_before: Option<String>,
     pub at: std::time::Instant,
+}
+
+/** Linearizability fence: returns true when `incoming` has a strictly older monotonic `model_rev`
+or `factory.rev` than a snapshot already accepted from `host` in the current connection epoch. */
+pub(crate) fn is_stale_snapshot(
+    host_model_rev: &HashMap<String, u64>,
+    host_factory_rev: &HashMap<String, i64>,
+    host: &str,
+    incoming: &Model,
+) -> bool {
+    if incoming.model_rev > 0 {
+        if let Some(&prev) = host_model_rev.get(host) {
+            if incoming.model_rev < prev {
+                return true;
+            }
+        }
+    }
+    if let Some(f) = &incoming.factory {
+        if f.rev > 0 {
+            if let Some(&prev_f) = host_factory_rev.get(host) {
+                if f.rev < prev_f {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod linearizability_tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn stale_model_rev_and_factory_rev_are_fenced() {
+        let mut mrev = HashMap::new();
+        let mut frev = HashMap::new();
+        mrev.insert("box".into(), 10u64);
+        frev.insert("box".into(), 5i64);
+
+        let mut stale_model = Model::default();
+        stale_model.model_rev = 9;
+        assert!(is_stale_snapshot(&mrev, &frev, "box", &stale_model));
+
+        let mut stale_factory = Model::default();
+        stale_factory.model_rev = 11;
+        stale_factory.factory = Some(agent_box_protocol::FactorySnapshot { rev: 4, ..Default::default() });
+        assert!(is_stale_snapshot(&mrev, &frev, "box", &stale_factory));
+
+        let mut fresh = Model::default();
+        fresh.model_rev = 11;
+        fresh.factory = Some(agent_box_protocol::FactorySnapshot { rev: 6, ..Default::default() });
+        assert!(!is_stale_snapshot(&mrev, &frev, "box", &fresh));
+    }
+}
+
+/** `scheme://host/path?query` as `{url, scheme, host, path, query: {name: value}}` (values percent-decoded). */
+pub(crate) fn url_parts(url: &str) -> Value {
+    let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
+    let (before, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let before = before.split('#').next().unwrap_or("");
+    let (host, path) = before.find('/').map(|i| (&before[..i], &before[i..])).unwrap_or((before, ""));
+    let decode = |s: &str| {
+        let b = s.replace('+', " ").into_bytes();
+        let mut out = Vec::with_capacity(b.len());
+        let mut i = 0;
+        while i < b.len() {
+            let hex = |c: u8| (c as char).to_digit(16);
+            match (b[i], b.get(i + 1).copied().and_then(hex), b.get(i + 2).copied().and_then(hex)) {
+                (b'%', Some(h), Some(l)) => {
+                    out.push((h * 16 + l) as u8);
+                    i += 3;
+                }
+                (c, _, _) => {
+                    out.push(c);
+                    i += 1;
+                }
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    };
+    let query: serde_json::Map<String, Value> = query.split('#').next().unwrap_or("").split('&').filter(|kv| !kv.is_empty())
+        .map(|kv| kv.split_once('=').unwrap_or((kv, "")))
+        .map(|(k, v)| (decode(k), Value::String(decode(v))))
+        .collect();
+    json!({"url": url, "scheme": scheme.to_ascii_lowercase(), "host": host.to_ascii_lowercase(), "path": path, "query": query})
+}
+
+#[cfg(test)]
+mod url_tests {
+    #[test]
+    fn store_connect_link_parts() {
+        let v = super::url_parts("abox://Store/connect?v=1&store=https%3A%2F%2Fabox.redo.builders&code=abxc_a-b_c#x");
+        assert_eq!(v["scheme"], "abox");
+        assert_eq!(v["host"], "store");
+        assert_eq!(v["path"], "/connect");
+        assert_eq!(v["query"]["store"], "https://abox.redo.builders");
+        assert_eq!(v["query"]["code"], "abxc_a-b_c");
+        assert_eq!(super::url_parts("abox://store")["path"], "");
+    }
 }

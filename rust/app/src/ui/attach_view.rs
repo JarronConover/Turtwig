@@ -257,7 +257,9 @@ impl Workspace {
                 let name = shown.clone();
                 chip = chip.tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(name.clone()).build(w, cx));
             }
-            row = row.child(chip);
+            let key = if p.is_image { "chat.image_menu" } else { "chat.file_menu" };
+            let menu_ctx = serde_json::json!({"chat": chat, "index": index, "name": shown, "path": p.preview.to_string_lossy(), "pending": true});
+            row = row.child(self.with_attachment_menu(format!("attmenu:{id}"), chip.into_any_element(), key, menu_ctx, cx));
         }
         Some(row.into_any_element())
     }

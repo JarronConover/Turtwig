@@ -12,6 +12,12 @@ fn file() -> std::path::PathBuf {
     crate::util::agent_home().join("config.json")
 }
 
+/** Tests set options without writing them: config.json is the real daemon's. */
+#[cfg(test)]
+pub fn set_for_test(options: Value) {
+    *OPTIONS.write().unwrap() = Some(options);
+}
+
 pub fn set(options: Value) {
     let path = file();
     let tmp = path.with_extension("json.tmp");

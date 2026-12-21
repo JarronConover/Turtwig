@@ -245,6 +245,7 @@ impl PartialEq for MarkdownNode {
 #[derive(Clone, Default)]
 pub struct MarkdownExtensions {
     enable_mdx: bool,
+    untrusted: bool,
     enable_frontmatter: bool,
     soft_breaks_as_newlines: bool,
     block_parsers: Vec<Arc<MarkdownBlockParserFn>>,
@@ -287,6 +288,14 @@ impl MarkdownExtensions {
 
     pub(crate) fn keeps_soft_breaks(&self) -> bool {
         self.soft_breaks_as_newlines
+    }
+
+    /// For text someone else wrote: raw HTML and images are read as plain text,
+    /// so nothing in it can load a file or an address.
+    pub fn untrusted(mut self, on: bool) -> Self {
+        self.untrusted = on;
+        self.bump_revision();
+        self
     }
 
     /// Enable MDX JSX/expression constructs.
@@ -365,6 +374,7 @@ impl MarkdownExtensions {
     pub(crate) fn has_same_parser_configuration(&self, other: &Self) -> bool {
         self.parser_revision == other.parser_revision
             && self.enable_mdx == other.enable_mdx
+            && self.untrusted == other.untrusted
             && self.enable_frontmatter == other.enable_frontmatter
             && self.soft_breaks_as_newlines == other.soft_breaks_as_newlines
             && self.block_parsers.len() == other.block_parsers.len()
@@ -419,6 +429,11 @@ impl MarkdownExtensions {
             options.constructs.mdx_expression_text = true;
             options.constructs.mdx_jsx_flow = true;
             options.constructs.mdx_jsx_text = true;
+        }
+        if self.untrusted {
+            options.constructs.html_flow = false;
+            options.constructs.html_text = false;
+            options.constructs.label_start_image = false;
         }
         options
     }

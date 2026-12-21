@@ -1,0 +1,516 @@
+#!/usr/bin/env python3
+"""agent-bridge: cross-subscription agent delegation built into a.box.
+
+Lets any session (e.g. a Neon / Antigravity `agy` Main Session) invoke another subscription's
+agent CLI (e.g. Claude Opus via Anthropic's `claude` CLI, or vice versa) cleanly in-process or
+detached in the background, with full env isolation and multi-turn session continuation.
+
+Usage:
+  agent-bridge run --agent claude [--model opus] [--cwd DIR] [--session SID] [--read-only]
+                   [--effort high] [--timeout 600] [--json] PROMPT
+  agent-bridge start --agent claude [--model opus] [--cwd DIR] [--session SID] [--read-only]
+                     [--effort high] PROMPT
+  agent-bridge status JOB_ID
+  agent-bridge wait JOB_ID [--timeout 300]
+  agent-bridge list [--limit 20]
+  agent-bridge agents
+"""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+BIN_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(BIN_DIR))
+import abxcfg  # noqa: E402
+
+JOBS_DIR = Path.home() / ".local/state/agent-box/bridge/jobs"
+MAX_DEPTH = 2
+
+# Friendly model aliases so callers can pass "opus", "sonnet", "neon", "neon-xhigh", etc.
+MODEL_ALIASES = {
+    "claude": {
+        "opus": "opus",
+        "sonnet": "sonnet",
+        "haiku": "haiku",
+    },
+    "agy": {
+        "neon": "gemini-4-neon-high",
+        "neon-high": "gemini-4-neon-high",
+        "neon-xhigh": "gemini-4-neon-xhigh",
+        "orchestrator": "gemini-pro-orchestrator-neon",
+        "carbon": "gemini-4-carbon-high",
+        "hydrogen": "gemini-4-hydrogen-high",
+    },
+    "codex": {},
+}
+
+DEFAULT_MODEL = {
+    "claude": "opus",
+    "agy": "gemini-4-neon-high",
+    "codex": None,
+}
+
+AGENT_ALIASES = {
+    "opus": ("claude", "opus"),
+    "sonnet": ("claude", "sonnet"),
+    "haiku": ("claude", "haiku"),
+    "anthropic": ("claude", "opus"),
+    "claude": ("claude", None),
+    "neon": ("agy", "gemini-4-neon-high"),
+    "neon-xhigh": ("agy", "gemini-4-neon-xhigh"),
+    "gemini": ("agy", "gemini-4-neon-high"),
+    "antigravity": ("agy", "gemini-4-neon-high"),
+    "agy": ("agy", None),
+    "codex": ("codex", None),
+    "openai": ("codex", None),
+}
+
+UNSET_ENV_PREFIXES = (
+    "CLAUDE_CODE_",
+    "ANTIGRAVITY_",
+)
+UNSET_ENV_KEYS = {
+    "CLAUDECODE",
+    "CLAUDE_PID",
+    "CLAUDE_EFFORT",
+    "AI_AGENT",
+    "AGENT_BOX_CHAT_ID",
+    "MCP_SESSION_ID",
+}
+
+
+def resolve_target(agent_name, model=None):
+    key = (agent_name or "claude").strip().lower()
+    canonical, alias_model = AGENT_ALIASES.get(key, (key, None))
+    raw_model = model or alias_model or DEFAULT_MODEL.get(canonical)
+    if raw_model:
+        raw_model = MODEL_ALIASES.get(canonical, {}).get(raw_model.strip().lower(), raw_model)
+    return canonical, raw_model
+
+
+def find_agent_bin(agent_name):
+    """Locate an agent CLI binary using host `agent_bin_dirs`, `~/.local/bin`, and PATH."""
+    candidates = []
+    try:
+        host = abxcfg.host_cfg() or {}
+        for d in host.get("agent_bin_dirs") or []:
+            candidates.append(Path(os.path.expanduser(d)) / agent_name)
+    except Exception:
+        pass
+    candidates.extend([
+        Path.home() / ".local/bin" / agent_name,
+        Path("/opt/homebrew/bin") / agent_name,
+        Path("/usr/local/bin") / agent_name,
+    ])
+    for p in candidates:
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+    found = shutil.which(agent_name)
+    return found
+
+
+def clean_env(depth):
+    env = {}
+    for k, v in os.environ.items():
+        if k in UNSET_ENV_KEYS or any(k.startswith(pref) for pref in UNSET_ENV_PREFIXES):
+            continue
+        env[k] = v
+    extra_dirs = [str(Path.home() / ".local/bin"), str(BIN_DIR)]
+    try:
+        host = abxcfg.host_cfg() or {}
+        for d in host.get("agent_bin_dirs") or []:
+            extra_dirs.insert(0, os.path.expanduser(d))
+    except Exception:
+        pass
+    path_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+    for d in reversed(extra_dirs):
+        if d and os.path.isdir(d) and d not in path_parts:
+            path_parts.insert(0, d)
+    env["PATH"] = os.pathsep.join(path_parts)
+    env["ABOX_BRIDGE_DEPTH"] = str(depth)
+    return env
+
+
+def build_argv(agent, binary, prompt, model=None, session_id=None, read_only=False, effort=None, max_turns=None, add_dirs=None):
+    if agent == "claude":
+        argv = [binary, "-p", "--output-format", "json"]
+        if read_only:
+            argv += ["--permission-mode", "plan"]
+        else:
+            argv += ["--permission-mode", "bypassPermissions"]
+        if model:
+            argv += ["--model", model]
+        if session_id:
+            argv += ["--resume", session_id]
+        if effort:
+            argv += ["--effort", effort]
+        if max_turns:
+            argv += ["--max-turns", str(max_turns)]
+        for d in add_dirs or []:
+            argv += ["--add-dir", d]
+        argv.append(prompt)
+        return argv
+
+    if agent == "agy":
+        # Non-interactive agy -p calls still block on workspace-outside reads unless
+        # --dangerously-skip-permissions is present; --mode plan enforces read-only.
+        argv = [binary, "-p", prompt, "--output-format", "json", "--dangerously-skip-permissions"]
+        if read_only:
+            argv += ["--mode", "plan"]
+        if model:
+            argv += ["--model", model]
+        if session_id:
+            argv += ["--conversation", session_id]
+        if effort:
+            argv += ["--effort", effort]
+        for d in add_dirs or []:
+            argv += ["--add-dir", d]
+        return argv
+
+    if agent == "codex":
+        argv = [binary, "exec"]
+        if not read_only:
+            argv += ["--dangerously-bypass-approvals-and-sandbox"]
+        if model:
+            argv += ["--model", model]
+        argv.append(prompt)
+        return argv
+
+    raise ValueError(f"unsupported bridge agent: {agent}")
+
+
+def parse_agent_output(agent, stdout, stderr, returncode):
+    text = (stdout or "").strip()
+    session_id = None
+    cost_usd = None
+    result_text = text
+
+    if text:
+        # Handle JSON or trailing JSON line from --output-format json
+        parsed = None
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            for line in reversed(text.splitlines()):
+                line = line.strip()
+                if line.startswith("{") and line.endswith("}"):
+                    try:
+                        parsed = json.loads(line)
+                        break
+                    except ValueError:
+                        continue
+        if isinstance(parsed, dict):
+            session_id = (
+                parsed.get("session_id")
+                or parsed.get("conversation_id")
+                or parsed.get("conversationId")
+            )
+            cost_usd = parsed.get("total_cost_usd")
+            for k in ("result", "response", "text", "message", "output"):
+                val = parsed.get(k)
+                if isinstance(val, str) and val.strip():
+                    result_text = val
+                    break
+
+    if not result_text and stderr:
+        result_text = stderr.strip()
+    return {
+        "ok": returncode == 0,
+        "exit_code": returncode,
+        "result": result_text,
+        "session_id": session_id,
+        "cost_usd": cost_usd,
+        "stderr": (stderr or "").strip()[-1000:] if returncode != 0 else "",
+    }
+
+
+def run_sync(agent_name, prompt, model=None, cwd=None, session_id=None, read_only=False,
+             effort=None, max_turns=None, add_dirs=None, timeout_secs=600):
+    depth = int(os.environ.get("ABOX_BRIDGE_DEPTH", "0") or "0")
+    if depth >= MAX_DEPTH:
+        return {
+            "ok": False,
+            "error": f"Cross-subscription delegation depth limit ({MAX_DEPTH}) reached; refusing recursive loop.",
+            "exit_code": 2,
+        }
+    agent, resolved_model = resolve_target(agent_name, model)
+    binary = find_agent_bin(agent)
+    if not binary:
+        return {
+            "ok": False,
+            "error": f"Agent CLI '{agent}' not found on this host.",
+            "exit_code": 127,
+            "agent": agent,
+            "model": resolved_model,
+        }
+    work_dir = os.path.expanduser(cwd) if cwd else os.getcwd()
+    if not os.path.isdir(work_dir):
+        return {"ok": False, "error": f"Working directory does not exist: {work_dir}", "exit_code": 2}
+
+    argv = build_argv(
+        agent, binary, prompt, model=resolved_model, session_id=session_id,
+        read_only=read_only, effort=effort, max_turns=max_turns, add_dirs=add_dirs,
+    )
+    t0 = time.time()
+    try:
+        proc = subprocess.run(
+            argv,
+            cwd=work_dir,
+            env=clean_env(depth + 1),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout_secs,
+        )
+    except subprocess.TimeoutExpired as e:
+        return {
+            "ok": False,
+            "agent": agent,
+            "model": resolved_model,
+            "cwd": work_dir,
+            "exit_code": 124,
+            "duration_ms": int((time.time() - t0) * 1000),
+            "error": f"Timed out after {timeout_secs}s",
+            "result": (e.stdout.decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or ""))[-2000:],
+        }
+    except OSError as e:
+        return {"ok": False, "agent": agent, "model": resolved_model, "error": str(e), "exit_code": 1}
+
+    out = parse_agent_output(agent, proc.stdout, proc.stderr, proc.returncode)
+    out.update({
+        "agent": agent,
+        "model": resolved_model,
+        "cwd": work_dir,
+        "duration_ms": int((time.time() - t0) * 1000),
+    })
+    return out
+
+
+def save_job(job_id, data):
+    JOBS_DIR.mkdir(parents=True, exist_ok=True)
+    p = JOBS_DIR / f"{job_id}.json"
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2))
+    tmp.replace(p)
+
+
+def load_job(job_id):
+    p = JOBS_DIR / f"{job_id}.json"
+    if not p.exists():
+        return None
+    try:
+        return json.loads(p.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def start_async(agent_name, prompt, model=None, cwd=None, session_id=None, read_only=False,
+                effort=None, max_turns=None, add_dirs=None, timeout_secs=900):
+    agent, resolved_model = resolve_target(agent_name, model)
+    binary = find_agent_bin(agent)
+    if not binary:
+        return {"ok": False, "error": f"Agent CLI '{agent}' not found on this host."}
+    work_dir = os.path.expanduser(cwd) if cwd else os.getcwd()
+    if not os.path.isdir(work_dir):
+        return {"ok": False, "error": f"Working directory does not exist: {work_dir}"}
+
+    JOBS_DIR.mkdir(parents=True, exist_ok=True)
+    job_id = f"{agent}-{uuid.uuid4().hex[:10]}"
+    spec_path = JOBS_DIR / f"{job_id}.spec.json"
+    log_path = JOBS_DIR / f"{job_id}.log"
+    spec = {
+        "job_id": job_id,
+        "agent": agent,
+        "model": resolved_model,
+        "prompt": prompt,
+        "cwd": work_dir,
+        "session_id": session_id,
+        "read_only": bool(read_only),
+        "effort": effort,
+        "max_turns": max_turns,
+        "add_dirs": add_dirs or [],
+        "timeout_secs": timeout_secs,
+    }
+    spec_path.write_text(json.dumps(spec, indent=2))
+    save_job(job_id, {
+        "job_id": job_id,
+        "status": "running",
+        "agent": agent,
+        "model": resolved_model,
+        "cwd": work_dir,
+        "started_at": time.time(),
+        "log": str(log_path),
+    })
+    with open(log_path, "ab") as lf:
+        proc = subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "_job", str(spec_path)],
+            stdin=subprocess.DEVNULL,
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    rec = load_job(job_id) or {}
+    rec["pid"] = proc.pid
+    save_job(job_id, rec)
+    return {
+        "ok": True,
+        "job_id": job_id,
+        "status": "running",
+        "agent": agent,
+        "model": resolved_model,
+        "pid": proc.pid,
+        "log": str(log_path),
+    }
+
+
+def run_job_worker(spec_path):
+    spec = json.loads(Path(spec_path).read_text())
+    job_id = spec["job_id"]
+    rec = load_job(job_id) or {"job_id": job_id, "started_at": time.time()}
+    res = run_sync(
+        spec["agent"],
+        spec["prompt"],
+        model=spec.get("model"),
+        cwd=spec.get("cwd"),
+        session_id=spec.get("session_id"),
+        read_only=spec.get("read_only", False),
+        effort=spec.get("effort"),
+        max_turns=spec.get("max_turns"),
+        add_dirs=spec.get("add_dirs"),
+        timeout_secs=spec.get("timeout_secs", 900),
+    )
+    rec.update(res)
+    rec["status"] = "completed" if res.get("ok") else "failed"
+    rec["finished_at"] = time.time()
+    save_job(job_id, rec)
+    return 0 if res.get("ok") else 1
+
+
+def list_agents():
+    out = []
+    for name, sub, default_m in (
+        ("claude", "Anthropic (Claude Code — Opus/Sonnet/Haiku)", "opus"),
+        ("agy", "Google Antigravity (Neon / Gemini 4)", "gemini-4-neon-high"),
+        ("codex", "OpenAI (Codex)", None),
+    ):
+        binary = find_agent_bin(name)
+        out.append({
+            "agent": name,
+            "subscription": sub,
+            "installed": bool(binary),
+            "binary": binary,
+            "default_model": default_m,
+            "aliases": sorted(MODEL_ALIASES.get(name, {}).keys()),
+        })
+    return out
+
+
+def wait_job(job_id, timeout_secs=300):
+    deadline = time.time() + max(1, timeout_secs)
+    while True:
+        rec = load_job(job_id)
+        if not rec:
+            return {"ok": False, "error": f"Unknown job_id: {job_id}"}
+        if rec.get("status") != "running":
+            return rec
+        if time.time() >= deadline:
+            return {**rec, "timed_out": True}
+        time.sleep(0.5)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="agent-bridge")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    for cname in ("run", "start"):
+        p = sub.add_parser(cname)
+        p.add_argument("--agent", "-a", default="claude", help="claude | opus | sonnet | neon | agy | codex")
+        p.add_argument("--model", "-m")
+        p.add_argument("--cwd", "-C")
+        p.add_argument("--session", "-s", help="Continue a prior session/conversation ID")
+        p.add_argument("--read-only", action="store_true", help="Plan/read-only mode (no edits)")
+        p.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"])
+        p.add_argument("--max-turns", type=int)
+        p.add_argument("--add-dir", action="append", default=[])
+        p.add_argument("--timeout", type=int, default=600)
+        p.add_argument("--json", action="store_true")
+        p.add_argument("prompt", nargs="+")
+
+    st = sub.add_parser("status")
+    st.add_argument("job_id")
+
+    wt = sub.add_parser("wait")
+    wt.add_argument("job_id")
+    wt.add_argument("--timeout", type=int, default=300)
+
+    ls = sub.add_parser("list")
+    ls.add_argument("--limit", type=int, default=20)
+
+    sub.add_parser("agents")
+
+    jb = sub.add_parser("_job")
+    jb.add_argument("spec")
+
+    a = ap.parse_args()
+    if a.cmd == "_job":
+        return run_job_worker(a.spec)
+    if a.cmd == "agents":
+        print(json.dumps({"agents": list_agents()}, indent=2))
+        return 0
+    if a.cmd == "list":
+        jobs = []
+        if JOBS_DIR.exists():
+            for fp in sorted(JOBS_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+                if fp.name.endswith(".spec.json"):
+                    continue
+                try:
+                    j = json.loads(fp.read_text())
+                    jobs.append({k: j.get(k) for k in ("job_id", "status", "agent", "model", "cwd", "started_at", "finished_at", "session_id", "duration_ms")})
+                except (OSError, ValueError):
+                    continue
+                if len(jobs) >= a.limit:
+                    break
+        print(json.dumps({"jobs": jobs}, indent=2))
+        return 0
+    if a.cmd == "status":
+        rec = load_job(a.job_id) or {"ok": False, "error": f"Unknown job_id: {a.job_id}"}
+        print(json.dumps(rec, indent=2))
+        return 0 if rec.get("job_id") else 1
+    if a.cmd == "wait":
+        rec = wait_job(a.job_id, a.timeout)
+        print(json.dumps(rec, indent=2))
+        return 0 if rec.get("ok") else 1
+
+    prompt = " ".join(a.prompt)
+    if a.cmd == "start":
+        res = start_async(
+            a.agent, prompt, model=a.model, cwd=a.cwd, session_id=a.session,
+            read_only=a.read_only, effort=a.effort, max_turns=a.max_turns,
+            add_dirs=a.add_dir, timeout_secs=a.timeout,
+        )
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+
+    res = run_sync(
+        a.agent, prompt, model=a.model, cwd=a.cwd, session_id=a.session,
+        read_only=a.read_only, effort=a.effort, max_turns=a.max_turns,
+        add_dirs=a.add_dir, timeout_secs=a.timeout,
+    )
+    if a.json:
+        print(json.dumps(res, indent=2))
+    else:
+        if res.get("result"):
+            print(res["result"])
+        elif res.get("error"):
+            sys.stderr.write(res["error"] + "\n")
+    return 0 if res.get("ok") else (res.get("exit_code") or 1)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

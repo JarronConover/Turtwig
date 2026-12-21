@@ -28,6 +28,14 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("clipboard.copy", "{text, quiet?}: put text on the clipboard (quiet: no \"Copied\" notice)"),
     ("clipboard.read", "{then}: `then` runs with the clipboard's text as `.input`"),
     ("chat.fork", "{chat}: a new tab in the same worktree that starts from a copy of this chat's conversation"),
+    ("chat.switch_model", "{chat, agent?, model?}: run the chat on another model (empty: the agent's default). Same agent: it restarts on the model, resumed. Another agent (a key of `daemon.agents`): a new chat takes its tab and carries the conversation over (`daemon.handoff_prompt`), renamed \"NAME → MODEL\"; a chat with nothing said yet is just replaced, keeping its name. The old chat stops"),
+    ("chat.skip_permissions", "{chat, skip?}: toggle (or set) whether the chat skips tool permission prompts; a running chat restarts on it, resumed"),
+    ("chat.set_scope", "{chat, scope?}: set or clear a Main Session chat's subscription scope (`leg:<id>`, `feature:<id>`, `*`)"),
+    ("factory.resolve_need", "{id, choice | resolution, next_phase?, note?}: resolve an open factory Needs-you decision optimistically on frame 0"),
+    ("factory.refresh", "{feature?, clear_reload?}: request an immediate live factory refresh (and load pending self-healed changes when clear_reload is true)"),
+    ("factory.set_reload", "{pending, note?}: flag or clear pending self-healed changes awaiting manual Load changes"),
+    ("factory.open_orch", "{chat?, feature?}: attach/open a feature's dormant orchestrator as a live interactive chat"),
+    ("factory.sleep_orch", "{chat?, feature?}: return an opened orchestrator chat back to dormant mode (workers keep running)"),
     ("completion.accept", "{index?}: take an entry from the composer's completion list (`.app.completion`)"),
     ("inbox.post", "{title, text?, chat?, source?, key?, force?}: add an item to the inbox (on the `daemon.inbox_host` machine, default the box; this one while it's down). Same `key` = one item, made unread again when its title or text changes (or with force)"),
     ("inbox.read", "{uid? | uids?: [..], chat?, all?}: mark inbox items read (an item's `uid`, every item of a chat, or all); read items leave `.inbox`"),
@@ -36,7 +44,8 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("confirm", "{title, text?, confirm?, cancel?, then}: ask first; `then` runs if they confirm. Shown by the Confirm component (`.app.confirm`)"),
     ("confirm.accept / confirm.cancel", "answer the open confirm dialog"),
     ("chat.attach", "{chat, paths: [..]}: attach files to a chat (preview chips above its composer; uploaded to the box for box chats; sent with the next message). An `on.drop` action gets the dropped files as `paths`."),
-    ("composer.send", "{chat}: send what's in a chat's composer"),
+    ("composer.send", "{chat}: send what's in a chat's composer (steers mid-turn when the chat's agent sets `steer: true`)"),
+    ("composer.queue", "{chat}: queue what's in a chat's composer to send after the current turn"),
     ("chat.move", "{chat, to?: host (default `app.local_host`), scope?: section|worktree|chat, follow?}: move a chat between machines, with what daemon.move_together (or scope) takes along: `.selected.move` says what that is; follow (default `chat.move_follow`) selects it where it lands"),
     ("section.new", "{name?, assign?: path, host?}: create a section (asks for a name when it's missing) on host (default the worktree's, else `app.default_host`), and move that worktree into it"),
     ("section.rename", "{id, name?}: rename (asks when name is missing)"),
@@ -46,15 +55,13 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("project.move", "{repo?, index? | target: repo with zone}: reorder a project (repo defaults to `dragged`)"),
     ("section.assign", "{path, section}: move a worktree into a section (null = out of it)"),
     ("worktree.delete", "{path}"),
-    ("terminal.new", "{path?, id?, label?, command?, cwd?, host?}: a terminal tab under the worktree (a fresh shell, or `command`), in the worktree's folder on its machine unless cwd / host say otherwise"),
-    ("terminal.select / terminal.close", "{path?, id}: show or close a terminal tab (the last one can't be closed); `.selected.terminals` lists them. Close also ends the shell of a `terminal` node drawn with that `id` (a tile) whether or not it's a tab"),
-    ("shell.open", "{task, output, label?, path?}: a terminal tab following a background shell's output file"),
     ("subagent.open", "{chat, agent, label?}: open a subagent's conversation (read-only) as a tab next to its chat; `.selected.background` lists running ones"),
     ("usage.refresh", "{host?}: fetch token usage from every machine (or one), the plans' limits, and models.dev rates now (`.usage` holds them; they also refresh every usage.refresh_secs)"),
     ("nav.back / nav.forward", "{steps?}: go back or forward through the worktrees and chats you've looked at, like a browser (`.app.nav.back` / `.forward` say whether you can; `.app.nav.visits` lists them)"),
     ("transcript.load_earlier", "{chat?}: load `chat.transcript_page` more of a long chat's older messages (scrolling to the top does this too)"),
     ("worktree.rename_branch", "{path, branch?}: rename the worktree's git branch (asks when branch is missing)"),
     ("worktree.new", "{repo?, host?, branch?, base?, name?, select?, then?}: a worktree on that branch, checked out if it exists, else new from origin/<base> (default the repo's default branch) in a folder named name (asks when branch is missing); repo / host default to `worktree.default_repo` / `worktree.default_host` (else `app.default_host`); select (default `worktree.select`) shows it; `then` runs with its `.path`"),
+    ("project.add", "{path?, host?, then?}: make a git folder one of your projects (saved in your settings' `daemon.repos`, and as the default repo when there is none); without path it asks, with the Mac's folder picker for a folder here. `then` runs with `.path`, the project's main folder"),
     ("project.settings", "{repo}: edit the project's name, badge letter and color (saved in state as project_name:REPO, project_letter:REPO, project_hue:REPO)"),
     ("project.open_remote", "{path}: open the repo's origin (GitLab, GitHub) in the browser, at `project.remote_url_template` ({host}, {path})"),
     ("project.unhide", "{repo}: show the project's hidden worktrees again (hidden ones have state hidden:PATH)"),
@@ -62,17 +69,19 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("worktree.label", "{path, label?}: rename a worktree in the sidebar; a leading emoji becomes its icon (asks when label is missing)"),
     ("worktree.test_local", "{branch}: check the branch out on the Mac with the box's latest work"),
     ("prompt", "{title, placeholder?, value?, then}: ask for text; `then` runs with it as `.input`"),
-    ("form", "{title, fields: [{label, value?} | label], then}: ask for several values at once; `then` runs with them as `.inputs` (in order) and the first as `.input`"),
+    ("form", "{title, fields: [{label, value?} | label], button?, then}: ask for several values at once; `then` runs with them as `.inputs` (in order) and the first as `.input`"),
     ("palette.open", "the command palette (drawn by `views.palette` when settings define one: `.app.palette`)"),
     ("palette.move / palette.confirm / palette.close", "{by?} / {index?}: for a palette drawn by `views.palette`: move the highlight, run an entry (default the highlighted one), close it. What's typed is state `palette_query`"),
     ("steps.expand_all / steps.collapse_all", "{chat?}: open or close every step line in a chat's transcript"),
-    ("ui.click", "{id?, label?, double?, press?}: click a clickable node as if by hand: exact node id, else the first whose id or tooltip contains `label` (inspect.json lists them); `double`/`press` use its double-click or mouse-down action"),
+    ("ui.click", "{id?, label?, double?, press?}: click a clickable node as if by hand: exact node id, else the first whose id or tooltip contains `label` (inspect.json lists them); `double`/`press` use its double-click or mouse-down action; `mods` {cmd, shift, alt, ctrl} clicks with those held (`.event.mods`); a `menu_on: click` node opens its menu (`{id}:menu` when it also has `on.click`)"),
     ("ui.menu", "{id? | node?, item}: run an item of a node's right-click menu (node by exact id, else id or tooltip containing `node`; item by label, exact or containing)"),
     ("dialog.submit", "{values?: [..]}: fill the open dialog's fields in order (`.app.dialog`, values in inspect.json) and save it. With `views.dialog` in settings, text dialogs are drawn by it and each field is state `dialog_field:N`"),
     ("dialog.cancel", "close the open dialog without saving"),
+    ("app.open_url", "{url}: handle an `abox://` URL as if the system opened it in a.box (the `url` event; `abox://store/connect?...` connects to the store)"),
     ("palette.run", "{label | index}: run a command palette entry (label exact, else the first containing it) without opening the palette"),
     ("chat.answer", "{chat?, option: index | label | \"cancel\", question?}: answer a waiting chat's question card (its options are in `.chats[].waiting_on`), with its agent's `answer_key` / `cancel_keys`; on a card of several questions, picks for `question` (0-based; default the first unpicked), then sends every answer and `submit_keys` once each has one"),
     ("chat.jump_to_latest", "{chat?}: scroll to the newest message and keep following"),
+    ("transcript.watch", "{chat?}: hydrate a chat's transcript from local cache and watch it on its daemon without changing selection"),
     ("transcript.scroll", "{chat?, row, offset?}: scroll a chat's transcript so row (see inspect.json `transcripts`) is at the top, offset px into it; stops following new messages"),
     ("completion.move / completion.close", "{by?}: move the composer's completion highlight, or close the list"),
     ("composer.set / composer.type", "{chat?, text}: replace or add to the text in a chat's message box (the designer's is chat `designer`)"),
@@ -81,24 +90,34 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("composer.menu", "{chat?, at?}: open the message box's right-click menu (`chat.composer_menu`), with the caret at byte offset `at` first"),
     ("spelling.correct", "{chat?, from, to, text}: replace the misspelled word at from..to (byte offsets, as `.spelling` gives them) with text"),
     ("spelling.learn / spelling.ignore", "{word}: add a word to the Mac's dictionary, or stop marking it until Turtwig quits"),
+    ("dictation.toggle", "{chat?}: start recording from the microphone for a chat's message box, or stop and put the words in at the caret (Whisper, on this Mac; `dictation` settings). `.app.dictation` shows what it's doing. `wav` (a 16 kHz mono float WAV) plays in place of the microphone, for testing"),
+    ("system.refresh", "{detail?: true}: ask every machine for its CPU, memory and disk now (detail: and its busiest programs) for `.system`"),
+    ("dictation.cancel", "stop recording and drop what it heard"),
+    ("composer.dictate", "{chat?}: start macOS dictation into a chat's message box (what Edit > Start Dictation does there)"),
+    ("composer.insert", "{chat?, text}: type text into a chat's message box at the caret, unsent (it stays a draft)"),
     ("composer.recall", "{chat?, by?: -1 | 1}: put an earlier message you sent back in the box (-1 older, 1 newer; past the newest empties it)"),
-    ("focus", "{area: composer | terminal | none, chat?}: put typing in a chat's message box or the selected worktree's terminal"),
+    ("focus", "{area: composer | none | an extension's (terminal), chat?, path?}: put typing in a chat's message box or in an extension's area of a worktree (a terminal: the active tab at `path`, default the selected worktree's; one just asked for is waited for)"),
     ("chat.attach_clipboard", "{chat?}: attach the files or image on the clipboard to a chat"),
     ("<a script action>", "any name a script registers with ab.action(name, fn) works as an action everywhere"),
     ("inspect.refresh", "write inspect.json now (`abx state` asks first; otherwise it's written every `inspect.interval_ms`)"),
+    ("app.restart", "restart now into the newest build, saving unsent drafts first (what a pulled update otherwise waits for: `app.update_restart`)"),
     ("app.snapshot", "{path?, then?}: capture the window to path (default snapshot.png in the settings folder, for agents to look at); then `then` runs with `.path`, and the `app.snapshot_done` event fires"),
     ("drop.preview", "{key, zone: before|inside|after, kind?, value?}: show a drop target's indicator without dragging (for styling), as if `value` were being dragged; cleared by the next drag"),
     ("diff.refresh", "reload the selected worktree's diff now"),
-    ("designer.send", "{text}: ask the designer (a local agent that edits these settings live) for a change"),
+    ("agent.find", "look for agents on this machine (Claude Code and Codex, on PATH and where installers put them), into `.connected_agent.found`"),
+    ("agent.connect", "{kind: claude | codex} or {command, name?}, {slot?: designer | store}: connect the agent the designer and the store use (slot: only that one), once it answers `--version`. Nothing is connected until you do. It is written to your settings file (`bin/agent connect`)"),
+    ("agent.disconnect", "{slot?: designer | store}: forget the connected agent (slot: only that one's own)"),
+    ("designer.send", "{text}: ask the designer (the agent you connected, editing these settings live) for a change; with none connected, its panel asks for one"),
     ("designer.reset", "end the designer conversation and start fresh"),
-    ("designer.history", "reread the designer's past conversations into `.designer.sessions` (newest first: id, title (the latest message), first, messages, age_text, current)"),
+    ("designer.history", "reread the designer's past conversations with this kind of agent into `.designer.sessions` (newest first: id, title (the latest message), first, messages, age_text, current)"),
     ("designer.open", "{id}: show and continue an earlier designer conversation (one from `.designer.sessions`)"),
     ("settings.undo", "put the settings file back as it was before the last designer request (repeatable)"),
     ("settings.reset_baseline", "move settings.jsonc, scripts/ and ui-state.json to settings.bak-<stamp>/ beside them, seed the built-in baseline (the user-settings/ of the build) again, and relaunch the app"),
     ("settings.open / settings.reload / settings.docs", "edit, reload, or read the settings reference (`views.settings` in settings draws the panel instead: `.app.settings_sheet`)"),
     ("settings.set", "{key, value} or {values: {key: value, ..}}: write values into your settings file and reload; a key is a dotted path (`daemon.state_repo_url`) or a list of keys, and the rest of the file (comments included) is left as it is"),
     ("settings.save / settings.close", "{text} / -: for a settings panel drawn by `views.settings`: write the settings file (and reload), close it"),
-    ("notify", "{text}: a notification inside the window"),
+    ("notify", "{text, title?, kind?: info | success | warning | error (its icon), actions?: [{label, do}]}: a notification inside the window, also kept in `.app.notifications` (`{id, at, kind: toast, text, title, variant, actions}`); the built-in toast shows the first action as a button and stays until closed"),
+    ("notify.dismiss", "{id?}: marks that `.app.notifications` entry (else every one) `dismissed: true`, for a template's own toasts"),
     ("notify.system", "{title, text, subtitle?, group?, chat?, sound?: bool | name, on_click?}: a macOS notification banner (sound: false for none, or a sound's name); clicking it runs `on_click`, else the `notification.click` event (`.chat`, `.id`)"),
     ("dock.bounce", "{critical?}: bounce the Dock icon once (critical: until the app is in front)"),
     ("sound", "{name, volume?}: play a macOS sound by name (Glass, Ping, Funk, Hero, Submarine...) or an audio file path"),
@@ -107,20 +126,78 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("box", "{method, params?, host?, then?}: any daemon call (e.g. `exec` {cmd, cwd?, timeout_secs?}) on host (default: the machine the call belongs to); `then` runs with `.output` (its reply) and `.error`"),
     ("http", "{url, method?, headers?, body?, timeout_secs?, then?}: an HTTP request (no shell; a JSON body is sent as JSON); `then` runs with `.output` {status, ok, headers, body}"),
     ("after", "{ms, then}: run `then` after ms milliseconds (resolved then, against the context at that time)"),
+    ("script.suspend", "{name}: free a script's memory (its timers, watches and processes end); its actions wake it again, as does script.resume"),
+    ("script.resume", "{name}: start a suspended script again; its `start` handlers get `{resumed: true}`"),
     ("emit", "{event, payload?}: raise an event: settings `events.<event>` handlers run with `.payload`, scripts' `ab.on(event)` get the payload"),
-    ("settings.agent", "{request}: a local Claude Code agent reads SETTINGS.md and edits your settings to do what request says; the app reloads when it saves (`settings_agent.command`)"),
+    ("settings.agent", "{request}: the connected agent reads SETTINGS.md and edits your settings to do what request says, in one run; the app reloads when it saves (`settings_agent.command`)"),
     ("window.move / window.zoom / window.minimize / window.fullscreen / window.close", "drag, zoom, minimize, toggle full screen, or close the window"),
     ("window.resize", "{width, height} (or {w, h}): resize the window, in points"),
     ("app.hide / app.activate / app.quit", "hide the app, bring it to the front, or quit"),
     ("image.view", "{path} or {chat, index} (a transcript image): show the image full size over the window; a click or Escape closes it"),
     ("image.close", "close the full-size image"),
+    ("image.copy / image.save / image.save_as / image.open", "{path, name?} or {chat, index} (a transcript image): copy it, save it to Downloads (as name), save it where you pick, or open it in its default app"),
+    ("ui.hitstop", "{ms?}: trigger a tactile motion freeze-frame (default `motion.hitstop_ms`, 55 ms) before spring motion resumes"),
+    ("ui.impact", "{key, kind?: success|warning|accent|danger, label?, hitstop_ms?}: fire a 3-beat hitstop -> flash -> settle impact frame exposed at `.app.impact`"),
+    ("factory.open_main", "{feature?}: jump to the feature's Main Session chat (or `*` for Meta Main), creating one if none exists yet"),
+    ("factory.move_feature / factory.reset_order", "{id?, target?, zone?: before|after, index?, delta?}: reorder feature cards in the Quest Rail (drag-and-drop or menu), or reset to urgency order"),
+    ("factory.resolve_need / factory.refresh / factory.open_orch / factory.sleep_orch", "optimistic factory status mutations with hitstop and impact frames"),
 ];
 
-/** A one-shot local Claude Code run in the settings folder; it may only read and edit files there
-(`settings_agent.command`: `{dir}` is the settings folder, `{claude}` designer.claude, $REQUEST the request). */
-const SETTINGS_AGENT: &str = r#"cd {dir} && {claude} -p "You are customizing the Turtwig app for its user. Read SETTINGS.md in this folder first: it documents every setting and holds the full defaults. Then edit settings.jsonc (only that file) to do what the user asks, keeping their existing overrides. The app reloads on save; problems show up in its settings panel, so keep the file valid JSON with comments. When done, reply with one short sentence saying what you changed. The user's request: $REQUEST" --permission-mode acceptEdits --allowedTools Read Edit Write Glob Grep --settings '{"disableAllHooks": true}' 2>&1 | tail -n 1"#;
+/** The main folder of the git repository {path} is in, then the home folder. Exit 3: no such folder; 4: not in one. */
+const PROJECT_FOLDER: &str = r#"P={path}; case "$P" in "~") P=$HOME ;; "~/"*) P="$HOME/${P#??}" ;; esac
+cd -- "$P" 2>/dev/null || exit 3
+T=$(git worktree list --porcelain 2>/dev/null | sed -n '1s/^worktree //p'); [ -n "$T" ] || exit 4
+printf '%s\n%s\n' "$T" "$HOME""#;
+
+/** A project's key and main folder in `daemon.repos`: the listed one when the folder is there already, else its name
+(with a number when another project has it) and its path, with `~` for the home folder. */
+fn project_entry(repos: &serde_json::Map<String, Value>, folder: &str, home: &str) -> (String, String) {
+    let primary = match folder.strip_prefix(home).filter(|_| !home.is_empty()) {
+        Some(rest) if rest.starts_with('/') => format!("~{rest}"),
+        _ => folder.to_string(),
+    };
+    let is = |r: &Value| r["primary"].as_str().is_some_and(|p| p.trim_end_matches('/') == primary || p.trim_end_matches('/') == folder);
+    if let Some((key, _)) = repos.iter().find(|(_, r)| is(r)) {
+        return (key.clone(), primary);
+    }
+    let name = folder.rsplit('/').find(|p| !p.is_empty()).unwrap_or("project").to_string();
+    let key = std::iter::once(name.clone()).chain((2..).map(|n| format!("{name}-{n}"))).find(|k| !repos.contains_key(k)).unwrap_or(name);
+    (key, primary)
+}
 
 impl Workspace {
+    /** `settings.agent`: the connected agent does it in one run, or `settings_agent.command` does: a shell command where
+    `{dir}` is the settings folder, `{agent}` the connected agent's command, `{claude}` the same when it is Claude Code
+    (older commands pass it Claude Code's flags), and $REQUEST the request. */
+    fn settings_agent(&mut self, request: String, window: &mut Window, cx: &mut Context<Self>) {
+        let template = self.settings.get("settings_agent.command").and_then(Value::as_str).map(str::to_string);
+        let needs = template.as_ref().is_none_or(|t| t.contains("{agent}") || t.contains("{claude}"));
+        let agent = if needs { self.designer_agent_now(cx) } else { None };
+        if needs && agent.is_none() {
+            self.toast(crate::agent::NO_AGENT.to_string(), window, cx);
+            return self.ask_for_agent(&request, window, cx);
+        }
+        if let Some(t) = template {
+            let agent_kind = agent.as_ref().map_or("", |a| a.kind.as_str());
+            if t.contains("{claude}") && agent_kind != "claude" {
+                let name = agent.map(|a| a.name).unwrap_or_default();
+                return self.toast(format!("settings_agent.command is written for Claude Code, and {name} is connected"), window, cx);
+            }
+            let command = agent.map(|a| a.shell()).unwrap_or_default();
+            let script = t.replace("{dir}", &crate::behavior::sh_quote(&crate::settings::dir().to_string_lossy())).replace("{claude}", &command).replace("{agent}", &command);
+            return self.run_shell(script, vec![("REQUEST".into(), request)], true, window, cx);
+        }
+        let Some(agent) = agent else { return };
+        let (working, done) = (self.tr("working", "Working…", &[]), self.tr("done", "Done", &[]));
+        self.toast(working, window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let said = cx.background_spawn(async move { crate::designer::once(&crate::designer::setup(), &agent, &request) }).await;
+            let text = said.unwrap_or_else(|e| e);
+            this.update_in(cx, |ws, window, cx| ws.toast(if text.is_empty() { done } else { text }, window, cx)).ok();
+        })
+        .detach();
+    }
+
     /** The worktree listed after `target` in its list, skipping `moving`; None when `target` is last. */
     fn worktree_after(&self, target: &str, moving: &str) -> Option<String> {
         let m = &self.model;
@@ -160,22 +237,32 @@ impl Workspace {
             return;
         }
         let call = Call::WorktreeRenameBranch { path: path.clone(), branch: branch.clone() };
-        let remote = self.route(&call);
-        let m = &mut self.model;
-        for w in m.projects.iter_mut().flat_map(|p| p.items.iter_mut()).chain(m.sections.iter_mut().flat_map(|s| s.items.iter_mut())) {
-            if w.path == path {
-                w.branch = Some(branch.clone());
-            }
-        }
+        let host = self.route_host(&call);
+        let remote = self.remote_for_host(&host);
+        let (req_id, rx) = remote.start_call(call);
+        let serial = self.push_optimistic(
+            host,
+            Some(req_id),
+            crate::optimistic::Mutation::WorktreeRenameBranch { path, branch },
+            true,
+            15.0,
+        );
         cx.notify();
         cx.spawn(async move |this, cx| {
-            if let Err(e) = remote.call(call).await {
-                this.update(cx, |ws, cx| {
+            let res = rx.recv_async().await;
+            let _ = this.update(cx, |ws, cx| match res {
+                Ok(Ok(_)) => ws.confirm_optimistic(serial),
+                Ok(Err(e)) => {
+                    ws.rollback_optimistic(serial, cx);
                     ws.pending_actions.push(json!({"do": "notify", "text": ws.tr("rename_branch_failed", "Couldn't rename the branch: {error}", &[("error", &e.to_string())])}));
                     cx.notify();
-                })
-                .ok();
-            }
+                }
+                Err(_) => {
+                    ws.rollback_optimistic(serial, cx);
+                    ws.pending_actions.push(json!({"do": "notify", "text": ws.tr("rename_branch_failed", "Couldn't rename the branch: {error}", &[("error", "disconnected")])}));
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }
@@ -220,6 +307,83 @@ impl Workspace {
         .detach();
     }
 
+    /** `project.add`: `path` on `host` as a project, asked for when None; then `then` runs with `.path`. */
+    fn add_project(&mut self, path: Option<String>, host: String, then: Option<Value>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = path else {
+            if !self.is_local_host(&host) {
+                let title = self.tr("add_project_title", "Add a project: its folder on {host}", &[("host", &self.host_label(&host))]);
+                self.name_dialog(&title, "~/", window, cx, move |ws, path, cx| {
+                    ws.pending_actions.push(json!({"do": "project.add", "path": path, "host": host, "then": then}));
+                    cx.notify();
+                });
+                return;
+            }
+            let prompt = Some(self.tr("add_project_button", "Add project", &[]).into());
+            let picked = cx.prompt_for_paths(gpui_kit::PathPromptOptions { files: false, directories: true, multiple: false, prompt });
+            cx.spawn_in(window, async move |this, cx| {
+                let Ok(Ok(Some(paths))) = picked.await else { return };
+                let Some(path) = paths.first().map(|p| p.to_string_lossy().into_owned()) else { return };
+                let _ = this.update_in(cx, |ws, window, cx| ws.add_project(Some(path), host, then, window, cx));
+            })
+            .detach();
+            return;
+        };
+        let remote = self.remote_for_host(&host);
+        let call = Call::Exec { cmd: PROJECT_FOLDER.replace("{path}", &crate::behavior::sh_quote(path.trim())), cwd: None, timeout_secs: Some(15) };
+        cx.spawn(async move |this, cx| {
+            let res = remote.call(call).await;
+            let _ = this.update(cx, |ws, cx| {
+                let out = res.map(|v| (v["code"].as_i64().unwrap_or(-1), v["stdout"].as_str().unwrap_or("").to_string()));
+                let say = match &out {
+                    Ok((0, text)) => match text.split_once('\n') {
+                        Some((folder, home)) => ws.save_project(folder, home.trim(), then, cx),
+                        None => ws.tr("add_project_failed", "Couldn't add the project", &[]),
+                    },
+                    Ok((3, _)) => ws.tr("add_project_missing", "There's no folder {path} on {host}", &[("path", &path), ("host", &ws.host_label(&host))]),
+                    Ok((4, _)) => ws.tr("add_project_not_git", "{path} isn't a git repository, which a project needs", &[("path", &path)]),
+                    Ok(_) => ws.tr("add_project_failed", "Couldn't add the project", &[]),
+                    Err(e) => format!("{}: {e}", ws.tr("add_project_failed", "Couldn't add the project", &[])),
+                };
+                ws.pending_actions.push(json!({"do": "notify", "text": say}));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /** Writes the project into the person's settings; returns what to tell them. */
+    fn save_project(&mut self, folder: &str, home: &str, then: Option<Value>, cx: &mut Context<Self>) -> String {
+        let repos = self.settings.get("daemon.repos").and_then(Value::as_object).cloned().unwrap_or_default();
+        let (key, primary) = project_entry(&repos, folder, home);
+        let listed = repos.contains_key(&key);
+        let set = |k: &[&str], v: &str| crate::settings::set_value(&k.iter().map(|x| x.to_string()).collect::<Vec<_>>(), &json!(v));
+        let first = self.default_repo().is_none();
+        let saved = if listed { Ok(()) } else { set(&["daemon", "repos", &key, "primary"], &primary) }
+            .and_then(|_| if first { set(&["worktree", "default_repo"], &key).and_then(|_| set(&["daemon", "default_repo"], &key)) } else { Ok(()) });
+        if let Err(e) = saved {
+            return format!("{}: {e:#}", self.tr("add_project_failed", "Couldn't add the project", &[]));
+        }
+        self.set_state(format!("removed_project:{key}"), Value::Null);
+        self.reload_settings(cx);
+        if let Some(then) = &then {
+            let c = with(&self.context(), vec![("path".into(), to_val(&json!(folder)))]);
+            let a = self.exprs.resolve_action(then, &c);
+            self.pending_actions.push(a);
+        }
+        if listed {
+            self.tr("add_project_listed", "{name} is already a project", &[("name", &key)])
+        } else {
+            self.tr("add_project_done", "Added {name}", &[("name", &key)])
+        }
+    }
+
+    /** Something needs a project and there is none: says so and asks for one, then runs `then`. */
+    fn need_project(&mut self, then: Option<Value>, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.tr("need_project", "Add a project first: pick the folder of a git repository to work in", &[]);
+        self.toast(text, window, cx);
+        self.add_project(None, self.default_host(), then, window, cx);
+    }
+
     fn project_settings(&mut self, repo: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = self.model.projects.iter().find(|p| p.repo == repo) else { return };
         let (name, letter, hue) = self.project_look(&repo, &p.name, p.hue);
@@ -238,14 +402,13 @@ impl Workspace {
     }
 
     fn label_worktree(&mut self, path: String, label: String, cx: &mut Context<Self>) {
-        let m = &mut self.model;
-        for w in m.projects.iter_mut().flat_map(|p| p.items.iter_mut()).chain(m.sections.iter_mut().flat_map(|s| s.items.iter_mut())) {
-            if w.path == path {
-                w.title = label.clone();
-            }
-        }
-        self.call(Call::WorktreeLabel { path, label }, cx);
-        cx.notify();
+        self.mutate(
+            Call::WorktreeLabel { path: path.clone(), label: label.clone() },
+            crate::optimistic::Mutation::WorktreeLabel { path, label },
+            true,
+            15.0,
+            cx,
+        );
     }
 
     pub(crate) fn run_action(&mut self, action: &Value, window: &mut Window, cx: &mut Context<Self>) {
@@ -272,19 +435,27 @@ impl Workspace {
     fn dispatch(&mut self, name: &str, a: &serde_json::Map<String, Value>, window: &mut Window, cx: &mut Context<Self>) {
         let s = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_string).filter(|x| !x.is_empty());
         let chat = || s("chat").or_else(|| self.current_chat().map(|c| c.id.clone()));
+        // Most actions may change anything the context shows, so it's rebuilt after them. These say themselves what
+        // they change (`set_state`, a script's data, the actions they run), so a key typed or a wheel event that
+        // ends in one doesn't rebuild it all.
+        let mut rebuild = true;
+        let noted = self.exprs.errors.borrow().len();
         match name {
             "state.set" => {
+                rebuild = false;
                 if let Some(k) = s("key") {
                     self.set_state(k, a.get("value").cloned().unwrap_or(Value::Null));
                 }
             }
             "state.toggle" => {
+                rebuild = false;
                 if let Some(k) = s("key") {
                     let v = self.state.get(&k).and_then(Value::as_bool).or_else(|| a.get("default").and_then(Value::as_bool)).unwrap_or(false);
                     self.set_state(k, Value::Bool(!v));
                 }
             }
             "state.cycle" => {
+                rebuild = false;
                 if let (Some(k), Some(Value::Array(vals))) = (s("key"), a.get("values")) {
                     let cur = self.state.get(&k).cloned().unwrap_or(Value::Null);
                     let i = vals.iter().position(|v| *v == cur).map(|i| (i + 1) % vals.len()).unwrap_or(0);
@@ -317,9 +488,34 @@ impl Workspace {
                 }
             }
             "chat.new" => {
+                if s("dir").is_none() && s("repo").is_none() && self.default_repo().is_none() {
+                    let mut then = a.clone();
+                    then.insert("do".into(), json!("chat.new"));
+                    then.insert("dir".into(), json!("{{ .path }}"));
+                    self.need_project(Some(Value::Object(then)), window, cx);
+                    return;
+                }
                 // `select` (default `chat.select_new`): show the new chat once it starts.
                 let select = a.get("select").and_then(Value::as_bool).or_else(|| self.settings.get("chat.select_new").and_then(Value::as_bool)).unwrap_or(true);
                 self.starting = s("dir").filter(|_| s("branch").is_none() && select);
+                let explicit_agent = s("agent").filter(|v| !v.is_empty());
+                let explicit_model = s("model").filter(|v| !v.is_empty());
+                let (agent, model) = if let Some(ag) = explicit_agent {
+                    self.set_state("last_chat_agent".into(), Value::String(ag.clone()));
+                    self.set_state("last_chat_model".into(), Value::String(explicit_model.clone().unwrap_or_default()));
+                    (Some(ag), explicit_model)
+                } else {
+                    let saved_agent = self
+                        .state
+                        .get("last_chat_agent")
+                        .and_then(Value::as_str)
+                        .filter(|v| !v.is_empty() && self.settings.get("daemon.agents").and_then(|m| m.get(*v)).is_some())
+                        .map(str::to_string);
+                    let saved_model = saved_agent
+                        .as_ref()
+                        .and_then(|_| self.state.get("last_chat_model").and_then(Value::as_str).filter(|v| !v.is_empty()).map(str::to_string));
+                    (saved_agent, explicit_model.or(saved_model))
+                };
                 let call = Call::ChatNew {
                     name: s("name").unwrap_or_else(|| self.tr("new_chat_name", "New chat", &[])),
                     kind: s("kind").unwrap_or_else(|| {
@@ -331,15 +527,17 @@ impl Workspace {
                     dir: s("dir"),
                     repo: s("repo"),
                     prompt: s("prompt"),
-                    model: s("model"),
-                    agent: s("agent"),
+                    model,
+                    agent,
                     auto_name: s("name").is_none(),
+                    scope: s("scope"),
+                    idempotent_scope: a.get("idempotent_scope").and_then(Value::as_bool).unwrap_or(false),
                 };
                 self.start_chat(call, select, cx);
             }
             "chat.send" => {
                 if let (Some(id), Some(text)) = (chat(), s("text")) {
-                    self.call(Call::ChatSend { chat_id: id, text }, cx);
+                    self.send_chat(&id, text, window, cx);
                 }
             }
             "chat.keys" => {
@@ -358,6 +556,27 @@ impl Workspace {
             }
             "chat.close" => {
                 if let Some(id) = chat() {
+                    if let Some(feat) = self
+                        .model
+                        .factory
+                        .as_ref()
+                        .and_then(|f| f.features.iter().find(|x| x.orch_chat_id.as_deref() == Some(id.as_str()) && x.orch_state == "live"))
+                        .cloned()
+                    {
+                        self.call(
+                            Call::FactoryUpsertFeature {
+                                id: feat.id,
+                                name: feat.name,
+                                slug: feat.slug,
+                                section_id: feat.section_id,
+                                orch_chat_id: feat.orch_chat_id,
+                                orch_state: Some("dormant".into()),
+                                orch_log_entry: None,
+                                meta: None,
+                            },
+                            cx,
+                        );
+                    }
                     self.closed.insert(id.clone());
                     self.opened.remove(&id);
                     self.active_chat.retain(|_, c| c != &id);
@@ -444,10 +663,379 @@ impl Workspace {
             }
             "inbox.post" => {
                 if let Some(title) = s("title") {
+                    // No layer keeps an inbox here: say it now, with a banner when you're looking elsewhere.
+                    if self.settings.get("daemon.inbox_host").is_none() {
+                        let text = s("text").unwrap_or_default();
+                        self.run_action(&json!({"do": "notify", "title": title, "text": text}), window, cx);
+                        if !self.focused {
+                            self.run_action(&json!({"do": "notify.system", "title": title, "text": text}), window, cx);
+                        }
+                        return;
+                    }
                     let force = a.get("force").and_then(Value::as_bool).unwrap_or(false);
                     let call = agent_box_protocol::Call::InboxPost { title, text: s("text").unwrap_or_default(), chat: s("chat"), source: s("source"), key: s("key"), force };
                     self.inbox_post(call, cx)
                 }
+            }
+            "chat.set_scope" => {
+                if let Some(c) = chat().and_then(|id| self.chat(&id).cloned()) {
+                    let scope = s("scope").filter(|x| !x.is_empty());
+                    self.mutate(
+                        Call::ChatSetScope { chat_id: c.id.clone(), scope: scope.clone() },
+                        crate::optimistic::Mutation::ChatScope { chat_id: c.id, scope },
+                        true,
+                        15.0,
+                        cx,
+                    );
+                }
+            }
+            "ui.hitstop" => {
+                let ms = a.get("ms").and_then(Value::as_u64).unwrap_or_else(|| self.hitstop_ms());
+                self.motion.borrow_mut().trigger_hitstop(ms);
+                cx.notify();
+            }
+            "ui.impact" => {
+                let key = s("key").unwrap_or_else(|| "global".into());
+                let kind = s("kind").unwrap_or_else(|| "accent".into());
+                let label = s("label").unwrap_or_default();
+                let ms = a.get("hitstop_ms").and_then(Value::as_u64).unwrap_or_else(|| self.hitstop_ms());
+                self.trigger_impact(key, kind, label, ms, cx);
+            }
+            "factory.resolve_need" => {
+                if let Some(id) = s("id") {
+                    let resolution = s("resolution").or_else(|| s("choice")).unwrap_or_else(|| "a".into());
+                    let next_phase = s("next_phase");
+                    let note = s("note");
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs_f64())
+                        .unwrap_or(0.0);
+                    let leg_key = self
+                        .model
+                        .factory
+                        .as_ref()
+                        .and_then(|f| f.needs.iter().find(|n| n.id == id).map(|n| n.leg_id.clone()))
+                        .unwrap_or_else(|| id.clone());
+                    let hs = self.hitstop_ms();
+                    self.trigger_impact(leg_key, "warning".into(), "LOCKED IN".into(), hs, cx);
+                    self.mutate(
+                        Call::FactoryNeedResolve {
+                            id: id.clone(),
+                            resolution: resolution.clone(),
+                            next_phase: next_phase.clone(),
+                            note,
+                        },
+                        crate::optimistic::Mutation::FactoryNeedResolve { id, resolution, next_phase, now },
+                        true,
+                        15.0,
+                        cx,
+                    );
+                }
+            }
+            "factory.refresh" => {
+                let clear_reload = a.get("clear_reload").and_then(Value::as_bool)
+                    .unwrap_or_else(|| self.model.factory.as_ref().is_some_and(|f| f.pending_reload));
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0);
+                let hs = self.hitstop_ms();
+                self.trigger_impact(
+                    "factory:refresh".into(),
+                    "success".into(),
+                    if clear_reload { "CHANGES LOADED".into() } else { "SYNCED".into() },
+                    hs,
+                    cx,
+                );
+                self.mutate(
+                    Call::FactoryRefresh { feature_id: s("feature"), clear_reload },
+                    crate::optimistic::Mutation::FactoryRefresh { clear_reload, now },
+                    true,
+                    15.0,
+                    cx,
+                );
+                if clear_reload {
+                    // Reload settings/scripts cleanly in-process when pending hot-reloadable changes are loaded.
+                    self.reload_settings(cx);
+                }
+            }
+            "factory.set_reload" => {
+                let pending = a.get("pending").and_then(Value::as_bool).unwrap_or(false);
+                let call = Call::FactorySetReload { pending, note: s("note") };
+                self.call(call, cx);
+            }
+            "factory.open_main" => {
+                let target = s("feature").unwrap_or_else(|| "*".into());
+                let is_meta = target == "*";
+                let want_scope = if is_meta { "*".to_string() } else { format!("feature:{target}") };
+                let feat = if is_meta {
+                    None
+                } else {
+                    self.model.factory.as_ref().and_then(|f| f.features.iter().find(|x| x.id == target)).cloned()
+                };
+                let orch_id = feat.as_ref().and_then(|f| f.orch_chat_id.as_deref());
+
+                // 1. Find an existing Main Session chat subscribed to this scope (preferring alive, excluding orchestrator).
+                let scope_matches = |c: &agent_box_protocol::Chat| -> bool {
+                    if orch_id == Some(c.id.as_str()) {
+                        return false;
+                    }
+                    c.scope
+                        .as_deref()
+                        .is_some_and(|sc| sc.split(',').any(|part| part.trim() == want_scope))
+                };
+                let existing = self
+                    .model
+                    .chats
+                    .iter()
+                    .filter(|c| scope_matches(c))
+                    .max_by_key(|c| (c.alive, c.last_activity.map(|t| (t * 1000.0) as i64).unwrap_or(0)))
+                    .cloned();
+
+                // The feature's name, else the one the caller passed (a feature too new for the model), else its id.
+                let feat_name = feat.as_ref().map(|f| f.name.clone()).or_else(|| s("name").filter(|n| !n.is_empty())).unwrap_or_else(|| target.clone());
+                if let Some(c) = existing {
+                    let id = c.id.clone();
+                    self.closed.remove(&id);
+                    self.opened.insert(id.clone());
+                    let want_name = format!("Main · {feat_name}");
+                    if !is_meta && feat_name != target && c.name == format!("Main · {target}") {
+                        self.mutate(
+                            Call::ChatRename { chat_id: id.clone(), name: want_name.clone() },
+                            crate::optimistic::Mutation::ChatRename { chat_id: id.clone(), name: want_name },
+                            true,
+                            15.0,
+                            cx,
+                        );
+                    }
+                    if !c.alive {
+                        self.mutate(
+                            Call::ChatStart { chat_id: id.clone() },
+                            crate::optimistic::Mutation::ChatState {
+                                chat_id: id.clone(),
+                                state: "idle".into(),
+                                clear_waiting: false,
+                                alive: Some(true),
+                            },
+                            true,
+                            20.0,
+                            cx,
+                        );
+                    }
+                    let hs = (self.hitstop_ms() * 3 / 4).min(45);
+                    self.trigger_impact(id.clone(), "accent".into(), "MAIN CHAT".into(), hs, cx);
+                    if let Some(p) = self.all_worktrees().iter().find(|w| w.chat_ids.contains(&id)).map(|w| w.path.clone()) {
+                        self.active_chat.insert(p.clone(), id);
+                        self.select(p, window, cx);
+                    } else if let Some(p) = self.selected.clone() {
+                        self.active_chat.insert(p, id);
+                        self.sync_selection(window, cx);
+                    }
+                } else {
+                    let Some(repo) = self.default_repo() else {
+                        self.need_project(None, window, cx);
+                        return;
+                    };
+                    // Idempotency guard: if a Main Session for this scope is already launching in-flight, do not spawn a second one.
+                    self.starting_main_scopes.retain(|_, at| at.elapsed().as_secs() < 30);
+                    if self.starting_main_scopes.contains_key(&want_scope) {
+                        self.status = self.tr("starting_chat", "Starting Main chat…", &[]);
+                        cx.notify();
+                        return;
+                    }
+                    self.starting_main_scopes.insert(want_scope.clone(), std::time::Instant::now());
+
+                    // 2. Always place Main Session chats in the default repo's main checkout so full
+                    // history is preserved and every feature/orchestrator/leg worktree can be deleted cleanly.
+                    let chat_name = if is_meta { "Meta Main".into() } else { format!("Main · {feat_name}") };
+                    let prompt = if is_meta { "/main-session *".into() } else { format!("/main-session {target}") };
+                    let saved_agent = self
+                        .state
+                        .get("last_chat_agent")
+                        .and_then(Value::as_str)
+                        .filter(|v| !v.is_empty() && self.settings.get("daemon.agents").and_then(|m| m.get(*v)).is_some())
+                        .map(str::to_string);
+                    let saved_model = saved_agent
+                        .as_ref()
+                        .and_then(|_| self.state.get("last_chat_model").and_then(Value::as_str).filter(|v| !v.is_empty()).map(str::to_string));
+                    let call = Call::ChatNew {
+                        name: chat_name,
+                        kind: "primary".into(),
+                        branch: None,
+                        base: None,
+                        dir: None,
+                        repo: Some(repo),
+                        prompt: Some(prompt),
+                        model: saved_model,
+                        agent: saved_agent,
+                        auto_name: false,
+                        scope: Some(want_scope),
+                        idempotent_scope: true,
+                    };
+                    let hs = (self.hitstop_ms() * 3 / 4).min(45);
+                    self.trigger_impact(target, "accent".into(), "STARTING MAIN".into(), hs, cx);
+                    self.start_chat(call, true, cx);
+                }
+            }
+            "factory.open_orch" => {
+                let chat_id = s("chat").or_else(|| {
+                    let fid = s("feature")?;
+                    self.model.factory.as_ref()?.features.iter().find(|f| f.id == fid)?.orch_chat_id.clone()
+                });
+                if let Some(id) = chat_id {
+                    self.closed.remove(&id);
+                    self.opened.insert(id.clone());
+                    if let Some(c) = self.chat(&id).cloned() {
+                        if !c.alive {
+                            self.mutate(
+                                Call::ChatStart { chat_id: id.clone() },
+                                crate::optimistic::Mutation::ChatState { chat_id: id.clone(), state: "idle".into(), clear_waiting: false, alive: Some(true) },
+                                true,
+                                20.0,
+                                cx,
+                            );
+                        }
+                    } else {
+                        self.call(Call::ChatStart { chat_id: id.clone() }, cx);
+                    }
+                    if let Some(fid) = s("feature") {
+                        if let Some(feat) = self.model.factory.as_ref().and_then(|f| f.features.iter().find(|x| x.id == fid)).cloned() {
+                            self.mutate(
+                                Call::FactoryUpsertFeature {
+                                    id: feat.id.clone(),
+                                    name: feat.name,
+                                    slug: feat.slug,
+                                    section_id: feat.section_id,
+                                    orch_chat_id: Some(id.clone()),
+                                    orch_state: Some("live".into()),
+                                    orch_log_entry: None,
+                                    meta: None,
+                                },
+                                crate::optimistic::Mutation::FactoryOrchState {
+                                    feature_id: feat.id,
+                                    orch_state: "live".into(),
+                                    orch_chat_id: Some(id.clone()),
+                                },
+                                true,
+                                15.0,
+                                cx,
+                            );
+                        }
+                    }
+                    let hs = (self.hitstop_ms() * 3 / 4).min(45);
+                    self.trigger_impact("factory:orch".into(), "success".into(), "ORCH LIVE".into(), hs, cx);
+                    if let Some(p) = self.all_worktrees().iter().find(|w| w.chat_ids.contains(&id)).map(|w| w.path.clone()) {
+                        self.active_chat.insert(p.clone(), id.clone());
+                        self.select(p, window, cx);
+                    } else if let Some(p) = self.selected.clone() {
+                        self.active_chat.insert(p, id);
+                        self.sync_selection(window, cx);
+                    }
+                }
+            }
+            "factory.sleep_orch" => {
+                let chat_id = s("chat").or_else(|| {
+                    let fid = s("feature")?;
+                    self.model.factory.as_ref()?.features.iter().find(|f| f.id == fid)?.orch_chat_id.clone()
+                });
+                if let Some(id) = chat_id {
+                    self.closed.insert(id.clone());
+                    self.opened.remove(&id);
+                    self.active_chat.retain(|_, c| c != &id);
+                    self.mutate(
+                        Call::ChatStop { chat_id: id.clone() },
+                        crate::optimistic::Mutation::ChatState { chat_id: id, state: "stopped".into(), clear_waiting: true, alive: Some(false) },
+                        true,
+                        15.0,
+                        cx,
+                    );
+                    self.sync_selection(window, cx);
+                }
+                if let Some(fid) = s("feature") {
+                    if let Some(feat) = self.model.factory.as_ref().and_then(|f| f.features.iter().find(|x| x.id == fid)).cloned() {
+                        self.mutate(
+                            Call::FactoryUpsertFeature {
+                                id: feat.id.clone(),
+                                name: feat.name,
+                                slug: feat.slug,
+                                section_id: feat.section_id,
+                                orch_chat_id: feat.orch_chat_id.clone(),
+                                orch_state: Some("dormant".into()),
+                                orch_log_entry: None,
+                                meta: None,
+                            },
+                            crate::optimistic::Mutation::FactoryOrchState {
+                                feature_id: feat.id,
+                                orch_state: "dormant".into(),
+                                orch_chat_id: feat.orch_chat_id,
+                            },
+                            true,
+                            15.0,
+                            cx,
+                        );
+                    }
+                }
+            }
+            "factory.move_feature" => {
+                if let Some(id) = s("id").or_else(|| s("dragged")) {
+                    if let Some(fac) = self.model.factory.as_ref() {
+                        // Start from the currently visible order (custom order first, then urgency).
+                        let custom = &fac.feature_order;
+                        let mut feats: Vec<&agent_box_protocol::FactoryFeature> = fac.features.iter().collect();
+                        feats.sort_by_key(|f| {
+                            let pos = custom.iter().position(|x| x == &f.id);
+                            let rank = if f.needs_count > 0 {
+                                0u8
+                            } else if f.active_count > 0 {
+                                1
+                            } else if f.total_count > 0 {
+                                2
+                            } else {
+                                3
+                            };
+                            (pos.is_none(), pos.unwrap_or(usize::MAX), rank, std::cmp::Reverse(f.needs_count), f.name.clone())
+                        });
+                        let mut order: Vec<String> = feats.into_iter().map(|f| f.id.clone()).collect();
+                        if let Some(from) = order.iter().position(|x| *x == id) {
+                            order.remove(from);
+                            let after = s("zone").as_deref() == Some("after");
+                            let target = s("target").or_else(|| s("before"));
+                            let idx = if let Some(explicit) = a.get("index").and_then(Value::as_u64) {
+                                (explicit as usize).min(order.len())
+                            } else if let Some(delta) = a.get("delta").and_then(Value::as_i64) {
+                                ((from as i64) + delta).clamp(0, order.len() as i64) as usize
+                            } else if let Some(t) = target {
+                                order.iter().position(|x| *x == t).map(|i| i + after as usize).unwrap_or(order.len())
+                            } else {
+                                order.len()
+                            };
+                            order.insert(idx.min(order.len()), id.clone());
+                            let hs = (self.hitstop_ms() / 2).min(30);
+                            self.trigger_impact(id.clone(), "accent".into(), "REORDERED".into(), hs, cx);
+                            self.mutate(
+                                Call::FactoryReorderFeatures { order: order.clone() },
+                                crate::optimistic::Mutation::FactoryReorderFeatures { order },
+                                true,
+                                15.0,
+                                cx,
+                            );
+                            // Deliver immediately in the same frame so Quest Rail & Main Sessions re-sort at 0ms.
+                            self.script_deliver(json!({"type": "event", "name": "model"}), window, cx);
+                        }
+                    }
+                }
+            }
+            "factory.reset_order" => {
+                let hs = (self.hitstop_ms() / 2).min(30);
+                self.trigger_impact("factory:order".into(), "accent".into(), "URGENCY ORDER".into(), hs, cx);
+                self.mutate(
+                    Call::FactoryReorderFeatures { order: vec![] },
+                    crate::optimistic::Mutation::FactoryReorderFeatures { order: vec![] },
+                    true,
+                    15.0,
+                    cx,
+                );
+                self.script_deliver(json!({"type": "event", "name": "model"}), window, cx);
             }
             "history.load" => {
                 let hosts = a.get("hosts").and_then(Value::as_array).map(|h| h.iter().filter_map(Value::as_str).map(str::to_string).collect());
@@ -486,6 +1074,43 @@ impl Workspace {
                     self.run_action(&next, window, cx);
                 }
             }
+            "chat.switch_model" => {
+                let Some(c) = chat().and_then(|id| self.chat(&id).cloned()) else { return };
+                let agent = s("agent").filter(|a| !a.is_empty()).unwrap_or_else(|| c.agent.clone());
+                let model = s("model").unwrap_or_default();
+                self.set_state("last_chat_agent".into(), Value::String(agent.clone()));
+                self.set_state("last_chat_model".into(), Value::String(model.clone()));
+                if agent == c.agent {
+                    self.mutate(
+                        Call::ChatModel { chat_id: c.id.clone(), model: model.clone() },
+                        crate::optimistic::Mutation::ChatModel { chat_id: c.id, model },
+                        true,
+                        20.0,
+                        cx,
+                    );
+                } else {
+                    self.starting = self.all_worktrees().into_iter().find(|w| w.chat_ids.contains(&c.id)).map(|w| w.path.clone());
+                    self.pending_replace = Some(c.id.clone());
+                    let model = Some(model).filter(|m| !m.is_empty());
+                    self.start_chat(Call::ChatHandoff { chat_id: c.id, agent, model }, true, cx);
+                }
+            }
+            "chat.skip_permissions" => {
+                let Some(c) = chat().and_then(|id| self.chat(&id).cloned()) else { return };
+                let skip = match a.get("skip") {
+                    Some(Value::Bool(b)) => *b,
+                    Some(Value::String(v)) if v == "true" => true,
+                    Some(Value::String(v)) if v == "false" => false,
+                    _ => !c.skip_permissions,
+                };
+                self.mutate(
+                    Call::ChatPermissions { chat_id: c.id.clone(), skip },
+                    crate::optimistic::Mutation::ChatSkipPermissions { chat_id: c.id, skip },
+                    true,
+                    20.0,
+                    cx,
+                );
+            }
             "chat.fork" => {
                 if let Some(id) = chat() {
                     self.starting = self.all_worktrees().into_iter().find(|w| w.chat_ids.contains(&id)).map(|w| w.path.clone());
@@ -509,11 +1134,33 @@ impl Workspace {
                     } else {
                         let agent = self.chat(&id).map(|c| c.agent.clone()).unwrap_or_default();
                         let keys = self.agent_keys(&agent, "interrupt_keys");
-                        let remote = self.route(&Call::ChatKeys { chat_id: id.clone(), keys: keys.clone() });
+                        let call = Call::ChatKeys { chat_id: id.clone(), keys };
+                        let host = self.route_host(&call);
+                        let remote = self.remote_for_host(&host);
+                        self.just_sent.remove(&id);
+                        let (req_id, rx) = remote.start_call(call);
+                        let serial = self.push_optimistic(
+                            host,
+                            Some(req_id),
+                            crate::optimistic::Mutation::ChatState {
+                                chat_id: id.clone(),
+                                state: "idle".into(),
+                                clear_waiting: true,
+                                alive: None,
+                            },
+                            false,
+                            6.0,
+                        );
+                        cx.notify();
                         // A message stopped before the agent took it up comes back (`restored`: its first line):
                         // back into the composer to change, and out of the conversation.
                         cx.spawn_in(window, async move |this, cx| {
-                            let Ok(v) = remote.call(Call::ChatKeys { chat_id: id.clone(), keys }).await else { return };
+                            let res = rx.recv_async().await;
+                            let Ok(Ok(v)) = res else {
+                                let _ = this.update(cx, |ws, cx| ws.rollback_optimistic(serial, cx));
+                                return;
+                            };
+                            let _ = this.update(cx, |ws, _| ws.confirm_optimistic(serial));
                             let Some(first) = v["restored"].as_str().map(str::to_string) else { return };
                             let _ = this.update_in(cx, |ws, window, cx| {
                                 let text = ws.transcripts.get_mut(&id).and_then(|t| t.withdraw(&first)).unwrap_or(first);
@@ -598,14 +1245,29 @@ impl Workspace {
             }
             "chat.archive" | "chat.stop" | "chat.start" => {
                 if let Some(id) = chat() {
-                    self.call(
-                        match name {
-                            "chat.archive" => Call::ChatArchive { chat_id: id },
-                            "chat.stop" => Call::ChatStop { chat_id: id },
-                            _ => Call::ChatStart { chat_id: id },
-                        },
-                        cx,
-                    );
+                    match name {
+                        "chat.archive" => self.mutate(
+                            Call::ChatArchive { chat_id: id.clone() },
+                            crate::optimistic::Mutation::ChatArchive { chat_id: id },
+                            true,
+                            15.0,
+                            cx,
+                        ),
+                        "chat.stop" => self.mutate(
+                            Call::ChatStop { chat_id: id.clone() },
+                            crate::optimistic::Mutation::ChatState { chat_id: id, state: "stopped".into(), clear_waiting: true, alive: Some(false) },
+                            true,
+                            15.0,
+                            cx,
+                        ),
+                        _ => self.mutate(
+                            Call::ChatStart { chat_id: id.clone() },
+                            crate::optimistic::Mutation::ChatState { chat_id: id, state: "idle".into(), clear_waiting: false, alive: Some(true) },
+                            true,
+                            20.0,
+                            cx,
+                        ),
+                    }
                 }
             }
             "chat.attach" => {
@@ -621,6 +1283,11 @@ impl Workspace {
             "composer.send" => {
                 if let Some(id) = chat() {
                     self.send_composer(&id, window, cx);
+                }
+            }
+            "composer.queue" => {
+                if let Some(id) = chat() {
+                    self.queue_composer(&id, window, cx);
                 }
             }
             "chat.move" => {
@@ -645,12 +1312,24 @@ impl Workspace {
             "section.rename" => {
                 if let Some(id) = s("id") {
                     match s("name") {
-                        Some(n) => self.call(Call::SectionRename { id, name: n }, cx),
+                        Some(n) => self.mutate(
+                            Call::SectionRename { id: id.clone(), name: n.clone() },
+                            crate::optimistic::Mutation::SectionRename { id, name: n },
+                            true,
+                            15.0,
+                            cx,
+                        ),
                         None => {
                             let current = self.model.sections.iter().find(|x| x.id == id).map(|x| x.name.clone()).unwrap_or_default();
                             let title = self.tr("rename_section_title", "Rename section", &[]);
                             self.name_dialog(&title, &current, window, cx, move |ws, n, cx| {
-                                ws.call(Call::SectionRename { id: id.clone(), name: n }, cx)
+                                ws.mutate(
+                                    Call::SectionRename { id: id.clone(), name: n.clone() },
+                                    crate::optimistic::Mutation::SectionRename { id: id.clone(), name: n },
+                                    true,
+                                    15.0,
+                                    cx,
+                                )
                             });
                         }
                     }
@@ -659,12 +1338,24 @@ impl Workspace {
             "chat.rename" => {
                 if let Some(id) = chat() {
                     match s("name") {
-                        Some(n) => self.call(Call::ChatRename { chat_id: id, name: n }, cx),
+                        Some(n) => self.mutate(
+                            Call::ChatRename { chat_id: id.clone(), name: n.clone() },
+                            crate::optimistic::Mutation::ChatRename { chat_id: id, name: n },
+                            true,
+                            15.0,
+                            cx,
+                        ),
                         None => {
                             let current = self.chat(&id).map(|c| c.name.clone()).unwrap_or_default();
                             let title = self.tr("rename_chat_title", "Rename chat", &[]);
                             self.name_dialog(&title, &current, window, cx, move |ws, n, cx| {
-                                ws.call(Call::ChatRename { chat_id: id.clone(), name: n }, cx)
+                                ws.mutate(
+                                    Call::ChatRename { chat_id: id.clone(), name: n.clone() },
+                                    crate::optimistic::Mutation::ChatRename { chat_id: id.clone(), name: n },
+                                    true,
+                                    15.0,
+                                    cx,
+                                )
                             });
                         }
                     }
@@ -672,12 +1363,25 @@ impl Workspace {
             }
             "section.delete" => {
                 if let Some(id) = s("id") {
-                    self.call(Call::SectionDelete { id }, cx);
+                    self.mutate(
+                        Call::SectionDelete { id: id.clone() },
+                        crate::optimistic::Mutation::SectionDelete { id },
+                        true,
+                        15.0,
+                        cx,
+                    );
                 }
             }
             "section.assign" => {
                 if let Some(path) = s("path") {
-                    self.call(Call::SectionAssign { path, section: s("section") }, cx);
+                    let section = s("section");
+                    self.mutate(
+                        Call::SectionAssign { path: path.clone(), section: section.clone() },
+                        crate::optimistic::Mutation::SectionAssign { path, section },
+                        true,
+                        15.0,
+                        cx,
+                    );
                 }
             }
             "worktree.label" => {
@@ -690,69 +1394,6 @@ impl Workspace {
                             self.name_dialog(&title, &current, window, cx, move |ws, l, cx| ws.label_worktree(path.clone(), l, cx));
                         }
                     }
-                }
-            }
-            "terminal.new" => {
-                if let Some(path) = s("path").or_else(|| self.selected.clone()) {
-                    let mut tabs = self.term_tabs(&path);
-                    let id = s("id").unwrap_or_else(|| {
-                        let n = tabs.iter().filter_map(|t| t["id"].as_str()?.parse::<u32>().ok()).max().unwrap_or(1) + 1;
-                        n.to_string()
-                    });
-                    if !tabs.iter().any(|t| t["id"].as_str() == Some(id.as_str())) {
-                        let n = tabs.len() + 1;
-                        let mut tab = json!({"id": id, "label": s("label").unwrap_or_else(|| self.tr("terminal_n", "Terminal {n}", &[("n", &n.to_string())]))});
-                        // Its own folder and machine instead of the worktree's.
-                        for k in ["command", "cwd", "host"] {
-                            if let Some(v) = s(k) {
-                                tab[k] = Value::String(v);
-                            }
-                        }
-                        tabs.push(tab);
-                        self.set_state(format!("terms:{path}"), Value::Array(tabs));
-                    }
-                    self.set_state(format!("term_active:{path}"), Value::String(id));
-                    self.set_state("bottom_tab".into(), Value::String("terminal".into()));
-                    self.set_state("terminal_open".into(), Value::Bool(true));
-                }
-            }
-            "terminal.select" => {
-                if let (Some(path), Some(id)) = (s("path").or_else(|| self.selected.clone()), s("id")) {
-                    self.set_state(format!("term_active:{path}"), Value::String(id));
-                    self.set_state("bottom_tab".into(), Value::String("terminal".into()));
-                }
-            }
-            "terminal.close" => {
-                if let (Some(path), Some(id)) = (s("path").or_else(|| self.selected.clone()), s("id")) {
-                    let mut tabs = self.term_tabs(&path);
-                    let at = tabs.iter().position(|t| t["id"].as_str() == Some(id.as_str()));
-                    // A shell drawn by a `terminal` node with this id (a tile) ends too, tab or not.
-                    if at.is_none() || tabs.len() > 1 {
-                        if let Some(t) = self.terminals.remove(&Workspace::term_key(&path, &id)) {
-                            t.read(cx).kill();
-                            self.term_by_id.retain(|_, v| v.entity_id() != t.entity_id());
-                        }
-                    }
-                    if tabs.len() > 1 {
-                        if let Some(i) = at {
-                            tabs.remove(i);
-                            if self.term_active(&path) == id {
-                                let next = tabs[i.min(tabs.len() - 1)]["id"].as_str().unwrap_or("1").to_string();
-                                self.set_state(format!("term_active:{path}"), Value::String(next));
-                            }
-                            self.set_state(format!("terms:{path}"), Value::Array(tabs));
-                        }
-                    }
-                }
-            }
-            "shell.open" => {
-                if let (Some(task), Some(output)) = (s("task"), s("output")) {
-                    let path = s("path").or_else(|| self.selected.clone());
-                    let label = s("label").unwrap_or_else(|| self.tr("background_shell", "Background shell", &[]));
-                    let quoted = format!("'{}'", output.replace('\'', "'\\''"));
-                    let open = json!({"do": "terminal.new", "path": path, "id": format!("task-{task}"), "label": label,
-                                      "command": format!("tail -n +1 -F {quoted}")});
-                    self.run_action(&open, window, cx);
                 }
             }
             "subagent.open" => {
@@ -807,7 +1448,10 @@ impl Workspace {
                 }
             }
             "worktree.new" => {
-                let repo = s("repo").unwrap_or_else(|| self.settings.text_at("worktree.default_repo", "redo"));
+                let Some(repo) = s("repo").or_else(|| self.default_repo()) else {
+                    self.need_project(None, window, cx);
+                    return;
+                };
                 let host = s("host").or_else(|| self.settings.get("worktree.default_host").and_then(Value::as_str).map(str::to_string)).unwrap_or_else(|| self.default_host());
                 let select = a.get("select").and_then(Value::as_bool).or_else(|| self.settings.get("worktree.select").and_then(Value::as_bool)).unwrap_or(true);
                 let then = a.get("then").cloned();
@@ -819,6 +1463,10 @@ impl Workspace {
                         self.name_dialog(&title, "", window, cx, move |ws, b, cx| ws.new_worktree(repo.clone(), host.clone(), b, base.clone(), folder.clone(), select, then.clone(), cx));
                     }
                 }
+            }
+            "project.add" => {
+                let host = s("host").unwrap_or_else(|| self.default_host());
+                self.add_project(s("path"), host, a.get("then").filter(|t| !t.is_null()).cloned(), window, cx);
             }
             "project.settings" => {
                 if let Some(repo) = s("repo") {
@@ -899,6 +1547,10 @@ impl Workspace {
                         let order = self.model.sections.iter().map(|x| Value::String(x.id.clone())).collect();
                         self.set_state("section_order".into(), Value::Array(order));
                     }
+                    let order = self.model.sections.iter().map(|x| x.id.clone()).collect();
+                    if let Some(host) = host {
+                        self.pending_section_move = Some(crate::workspace::PendingSectionMove { id: id.clone(), host, index, order, at: std::time::Instant::now() });
+                    }
                     self.call(Call::SectionMove { id, index }, cx);
                 }
             }
@@ -908,16 +1560,24 @@ impl Workspace {
                     let after = s("zone").as_deref() == Some("after");
                     let target = s("target").or_else(|| s("before"));
                     let index = a.get("index").and_then(Value::as_u64).map(|i| i as usize).or_else(|| target.and_then(|b| repos.iter().position(|x| *x == b)).map(|i| i + after as usize)).unwrap_or(repos.len());
-                    if let Some(from) = self.model.projects.iter().position(|p| p.repo == repo) {
-                        let p = self.model.projects.remove(from);
-                        self.model.projects.insert(index.min(self.model.projects.len()), p);
-                    }
-                    self.call(Call::ProjectMove { repo, index }, cx);
+                    self.mutate(
+                        Call::ProjectMove { repo: repo.clone(), index },
+                        crate::optimistic::Mutation::ProjectMove { repo, index },
+                        true,
+                        15.0,
+                        cx,
+                    );
                 }
             }
             "worktree.delete" => {
                 if let Some(path) = s("path") {
-                    self.call(Call::WorktreeDelete { path }, cx);
+                    self.mutate(
+                        Call::WorktreeDelete { path: path.clone() },
+                        crate::optimistic::Mutation::WorktreeDelete { path },
+                        true,
+                        30.0,
+                        cx,
+                    );
                 }
             }
             "worktree.test_local" => {
@@ -948,7 +1608,7 @@ impl Workspace {
                         o => (o.get("label").map(super::render::value_text).unwrap_or_default(), o.get("value").map(super::render::value_text).unwrap_or_default()),
                     }).collect())
                     .unwrap_or_default();
-                self.fields_dialog(&title, fields, window, cx, move |ws, vals, cx| {
+                self.fields_dialog_button(&title, fields, s("button"), window, cx, move |ws, vals, cx| {
                     let first = vals.first().cloned().unwrap_or_default();
                     let ctx = with(&ws.context(), vec![("inputs".into(), to_val(&json!(vals))), ("input".into(), to_val(&Value::String(first)))]);
                     let resolved = ws.exprs.resolve_action(&then, &ctx);
@@ -1061,14 +1721,19 @@ impl Workspace {
                         Some(i) if sdk && (i == -1 || (i >= 0 && (i as usize) < options.len())) => self.sdk_answer(&id, &w, i, window, cx),
                         Some(-1) => {
                             let keys = self.agent_keys(&agent, "cancel_keys");
-                            self.call(Call::ChatKeys { chat_id: id, keys }, cx)
+                            self.answer_waiting(&id, keys, cx);
                         }
                         Some(i) if i >= 0 && (i as usize) < options.len() => {
                             let key = self.answer_key(&agent, i as usize + 1);
-                            self.call(Call::ChatKeys { chat_id: id, keys: vec![key] }, cx)
+                            self.answer_waiting(&id, vec![key], cx);
                         }
                         _ => self.exprs.note(format!("chat.answer: no option {:?}; options: {}", a.get("option"), options.join(", "))),
                     }
+                }
+            }
+            "transcript.watch" => {
+                if let Some(id) = chat() {
+                    self.watch_chat(&id, cx);
                 }
             }
             "transcript.scroll" => {
@@ -1080,19 +1745,76 @@ impl Workspace {
                     }
                 }
             }
+            "image.copy" | "image.save" | "image.save_as" | "image.open" => {
+                let index = a.get("index").and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok())).map(|i| i as usize);
+                let found = match s("path") {
+                    // A file you attached: its own bytes, under the name it showed with.
+                    Some(p) => std::fs::read(&p).ok().map(|d| {
+                        let file = std::path::Path::new(&p).file_name().map(|n| n.to_string_lossy().into_owned());
+                        (media_type_of(&p).to_string(), std::sync::Arc::<[u8]>::from(d), s("name").or(file))
+                    }),
+                    None => chat().zip(index).and_then(|(c, i)| match self.transcripts.get(&c)?.items.get(i)? {
+                        crate::transcript::Item::Image { media_type, data, name, .. } => Some((media_type.clone(), data.clone(), name.clone())),
+                        _ => None,
+                    }),
+                };
+                let Some((media_type, data, sent_name)) = found else { return };
+                let ext = match media_type.as_str() {
+                    "image/jpeg" => "jpg",
+                    "image/gif" => "gif",
+                    "image/webp" => "webp",
+                    _ => "png",
+                };
+                let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                let file_name = sent_name.unwrap_or_else(|| format!("a.box image {secs}.{ext}"));
+                let downloads = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Downloads");
+                match name {
+                    "image.copy" => {
+                        if let Some(img) = crate::workspace::image_of(&media_type, &data) {
+                            cx.write_to_clipboard(ClipboardItem::new_image(&img));
+                            let note = self.tr("image_copied", "Image copied", &[]);
+                            self.toast(note, window, cx);
+                        }
+                    }
+                    "image.save" => {
+                        let path = free_path(&downloads, &file_name);
+                        match std::fs::write(&path, &data[..]) {
+                            Ok(()) => cx.reveal_path(&path),
+                            Err(e) => self.toast(format!("Couldn't save the image: {e}"), window, cx),
+                        }
+                    }
+                    "image.open" => {
+                        let dir = std::env::temp_dir().join("a.box-images");
+                        let path = dir.join(&file_name);
+                        match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &data[..])) {
+                            Ok(()) => cx.open_with_system(&path),
+                            Err(e) => self.toast(format!("Couldn't open the image: {e}"), window, cx),
+                        }
+                    }
+                    _ => {
+                        let picked = cx.prompt_for_new_path(&downloads, Some(file_name.as_str()));
+                        cx.spawn_in(window, async move |this, cx| {
+                            let Ok(Ok(Some(path))) = picked.await else { return };
+                            if let Err(e) = std::fs::write(&path, &data[..]) {
+                                let _ = this.update_in(cx, |ws, window, cx| ws.toast(format!("Couldn't save the image: {e}"), window, cx));
+                            }
+                        })
+                        .detach();
+                    }
+                }
+            }
             "image.view" => {
                 let path = s("path");
-                let index = a.get("index").and_then(Value::as_u64);
+                let index = a.get("index").and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
                 let shown = match (&path, chat(), index) {
                     (Some(p), _, _) => {
                         // From its bytes, so closing it can let go of the full-size copy (see image.close).
-                        let kind = if p.to_lowercase().ends_with(".jpg") || p.to_lowercase().ends_with(".jpeg") { "image/jpeg" } else if p.to_lowercase().ends_with(".gif") { "image/gif" } else if p.to_lowercase().ends_with(".webp") { "image/webp" } else { "image/png" };
-                        std::fs::read(p).ok().and_then(|b| crate::workspace::image_of(kind, &b)).map(|img| (p.clone(), ImageSource::from(img)))
+                        std::fs::read(p).ok().and_then(|b| crate::workspace::image_of(media_type_of(p), &b)).map(|img| (p.clone(), ImageSource::from(img)))
                     }
                     (None, Some(c), Some(i)) => {
                         let key = format!("{c}:{i}");
                         match self.transcripts.get(&c).and_then(|t| t.items.get(i as usize)) {
-                            Some(crate::transcript::Item::Image { media_type, data }) => crate::workspace::image_of(media_type, data).map(|img| (key, ImageSource::from(img))),
+                            Some(crate::transcript::Item::Image { media_type, data, .. }) => crate::workspace::image_of(media_type, data).map(|img| (key, ImageSource::from(img))),
                             _ => None,
                         }
                     }
@@ -1126,6 +1848,7 @@ impl Workspace {
             }
             "completion.close" => self.completion = None,
             "ui.click" => {
+                rebuild = false;
                 let (id, label) = (s("id"), s("label").map(|l| l.to_lowercase()));
                 let suffix = if a.get("double").and_then(Value::as_bool) == Some(true) { ":double" } else if a.get("press").and_then(Value::as_bool) == Some(true) { ":press" } else { "" };
                 let id = id.map(|i| format!("{i}{suffix}"));
@@ -1143,9 +1866,20 @@ impl Workspace {
                         let l = label.as_deref()?;
                         all.iter().find(|(nid, tip, _)| (nid.to_lowercase().contains(l) || tip.to_lowercase().contains(l)) && nid.ends_with(suffix))
                     })
-                    .map(|(_, _, a)| a.clone());
+                    .map(|(nid, _, a)| (nid.clone(), a.clone()));
                 match hit {
-                    Some(action) => self.run_action(&action, window, cx),
+                    Some((nid, action)) => {
+                        // `mods` {cmd, shift, alt, ctrl}: clicked with those held (`.event.mods`).
+                        let action = match (a.get("mods"), self.late_clicks.get(&nid)) {
+                            (Some(m), Some((drawn, late))) if *drawn == action => {
+                                let on = |k: &str| m.get(k).and_then(Value::as_bool) == Some(true);
+                                let mods = crate::ui::mods::Mods { cmd: on("cmd"), shift: on("shift"), alt: on("alt"), ctrl: on("ctrl") };
+                                crate::ui::render::late_action(self, &late.0, &late.1, mods)
+                            }
+                            _ => action,
+                        };
+                        self.run_action(&action, window, cx)
+                    }
                     None if crate::ui::drive::reveal_and_click(self, id.as_deref(), a) => {}
                     None => self.exprs.note(format!("ui.click: nothing clickable matches {}", id.or(label).unwrap_or_default())),
                 }
@@ -1175,14 +1909,14 @@ impl Workspace {
             }
             "designer.send" => {
                 if let Some(t) = s("text") {
-                    self.designer_send(t, cx);
+                    self.designer_send(t, window, cx);
                 }
             }
             "designer.reset" => self.designer_reset(cx),
-            "designer.history" => {
-                self.designer_sessions = crate::designer::sessions();
-                self.ctx_rev += 1;
-            }
+            "designer.history" => self.designer_history(cx),
+            "agent.find" => self.find_agents(cx),
+            "agent.connect" => self.change_agent(true, &Value::Object(a.clone()), cx),
+            "agent.disconnect" => self.change_agent(false, &Value::Object(a.clone()), cx),
             "designer.open" => {
                 if let Some(id) = s("id") {
                     self.designer_open(&id, cx);
@@ -1210,7 +1944,7 @@ impl Workspace {
             }
             "settings.save" => {
                 if let Some(text) = a.get("text").and_then(Value::as_str) {
-                    let _ = std::fs::write(crate::settings::path(), text);
+                    let _ = crate::workspace::OwnWrite::during(|| std::fs::write(crate::settings::path(), text));
                     self.reload_settings(cx);
                 }
             }
@@ -1226,7 +1960,9 @@ impl Workspace {
                 if let Some(Value::Object(m)) = a.get("values") {
                     writes.extend(m.iter().map(|(k, v)| (keys(&Value::String(k.clone())), v.clone())));
                 }
-                let failed: Vec<String> = writes.iter().filter_map(|(k, v)| crate::settings::set_value(k, v).err().map(|e| format!("settings.set {}: {e:#}", k.join(".")))).collect();
+                let failed: Vec<String> = crate::workspace::OwnWrite::during(|| {
+                    writes.iter().filter_map(|(k, v)| crate::settings::set_value(k, v).err().map(|e| format!("settings.set {}: {e:#}", k.join(".")))).collect()
+                });
                 for e in &failed {
                     self.exprs.note(e.clone());
                 }
@@ -1237,7 +1973,16 @@ impl Workspace {
                 let _ = std::process::Command::new("open").arg(crate::settings::dir().join("SETTINGS.md")).spawn();
             }
             "notify" => {
-                self.toast(s("text").unwrap_or_default(), window, cx);
+                let actions = a.get("actions").and_then(Value::as_array).cloned().unwrap_or_default();
+                self.toast_with(s("text").unwrap_or_default(), s("title"), s("kind"), actions, window, cx);
+            }
+            "notify.dismiss" => {
+                // No id: all of them. An id that isn't a number matches none.
+                let id = a.get("id").filter(|v| !v.is_null()).map(|v| v.as_u64().or_else(|| v.as_str().and_then(|t| t.trim().parse().ok())));
+                for n in self.notices.iter_mut().filter(|n| id.is_none_or(|want| want.is_some() && n.get("id").and_then(Value::as_u64) == want)) {
+                    n["dismissed"] = Value::Bool(true);
+                }
+                self.ctx_rev += 1;
             }
             "notify.system" => {
                 self.notify_count += 1;
@@ -1271,7 +2016,12 @@ impl Workspace {
             }
             "open" => {
                 if let Some(u) = s("url") {
-                    cx.open_url(&u);
+                    open_web(&u, cx);
+                }
+            }
+            "app.open_url" => {
+                if let Some(u) = s("url") {
+                    self.open_system_url(&u, window, cx);
                 }
             }
             "shell" => {
@@ -1372,6 +2122,16 @@ impl Workspace {
                 })
                 .detach();
             }
+            "script.suspend" => {
+                if let Some(name) = s("name") {
+                    self.suspend_script(&name);
+                }
+            }
+            "script.resume" => {
+                if let Some(name) = s("name") {
+                    self.resume_script(&name, window, cx);
+                }
+            }
             "emit" => {
                 if let Some(event) = s("event") {
                     let payload = a.get("payload").cloned().unwrap_or(Value::Null);
@@ -1380,10 +2140,7 @@ impl Workspace {
             }
             "settings.agent" => {
                 if let Some(req) = s("request") {
-                    let claude = crate::script::expand(&self.settings.text_at("designer.claude", "claude"));
-                    let template = self.settings.get("settings_agent.command").and_then(Value::as_str).unwrap_or(SETTINGS_AGENT).to_string();
-                    let script = template.replace("{dir}", &crate::behavior::sh_quote(&crate::settings::dir().to_string_lossy())).replace("{claude}", &crate::behavior::sh_quote(&claude));
-                    self.run_shell(script, vec![("REQUEST".into(), req)], true, window, cx);
+                    self.settings_agent(req, window, cx);
                 }
             }
             "window.move" => window.start_window_move(),
@@ -1402,12 +2159,13 @@ impl Workspace {
                 window.activate_window();
             }
             "app.quit" => cx.quit(),
+            "app.restart" => self.restart_into_update(cx),
             "chat.show" => {
                 if let Some(id) = chat() {
                     self.show_chat(&id, window, cx);
                 }
             }
-            "focus" => self.focus_area_action(s("area").as_deref().unwrap_or("composer"), chat(), window, cx),
+            "focus" => self.focus_area_action(s("area").as_deref().unwrap_or("composer"), chat(), s("path"), window, cx),
             "composer.accept_suggestion" => {
                 if let Some(id) = chat() {
                     self.ensure_composer(&id, window, cx);
@@ -1425,6 +2183,18 @@ impl Workspace {
             "composer.edit" => {
                 if let (Some(id), Some(op)) = (chat(), s("op")) {
                     self.composer_edit(&id, &op, window, cx);
+                }
+            }
+            "dictation.toggle" => {
+                if let Some(id) = chat() {
+                    self.dictation_toggle(&id, s("wav"), window, cx);
+                }
+            }
+            "dictation.cancel" => self.dictation_cancel(cx),
+            "system.refresh" => self.refresh_system(a.get("detail").and_then(Value::as_bool).unwrap_or(true), cx),
+            "composer.dictate" => {
+                if let Some(id) = chat() {
+                    self.composer_dictate(&id, window, cx);
                 }
             }
             "composer.menu" => {
@@ -1448,6 +2218,12 @@ impl Workspace {
                     self.spelling_accept(&word, name == "spelling.learn", cx);
                 }
             }
+            "composer.insert" => {
+                if let Some(c) = chat().and_then(|id| self.composers.get(&id).cloned()) {
+                    let text = a.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+                    c.update(cx, |s, cx| s.insert(text, window, cx));
+                }
+            }
             "composer.recall" => {
                 if let Some(id) = chat() {
                     self.recall_sent(&id, a.get("by").and_then(Value::as_i64).unwrap_or(-1), window, cx);
@@ -1456,17 +2232,31 @@ impl Workspace {
             other if self.scripts.as_ref().is_some_and(|sc| sc.has_action(other)) => {
                 let msg = crate::script::action_message(other, a);
                 self.script_deliver(msg, window, cx);
+                rebuild = false;
             }
-            // Actions that live with the views they drive (transcript steps, the diff, terminals).
+            // Actions that live with the views they drive (transcript steps, the diff).
             other if crate::ui::trace_view::dispatch(self, other, a, window, cx) => {}
             other if crate::ui::quote_view::dispatch(self, other, a, window, cx) => {}
             other if crate::ui::diff_view::dispatch(self, other, a, window, cx) => {}
-            other if crate::terminal::dispatch(self, other, a, window, cx) => {}
-            other if crate::ui::drive::dispatch(self, other, a, window, cx) => {}
-            other => self.exprs.note(format!("unknown action `{other}`")),
+            other if crate::ui::drive::dispatch(self, other, a, window, cx) => rebuild = false,
+            other if self.ext_action(other, a, abox_ext::Caller::App, window, cx) => rebuild = false,
+            // A script still building may register it: keep it for that script rather than drop it.
+            other if self.scripts.as_ref().is_some_and(|sc| !sc.building.is_empty()) => {
+                let msg = crate::script::action_message(other, a);
+                if let Some(sc) = self.scripts.as_mut() {
+                    sc.hold(msg);
+                }
+            }
+            other => self.exprs.note(match crate::ext::offered(other) {
+                Some(ext) => crate::ext::needs(other, ext),
+                None => format!("unknown action `{other}`"),
+            }),
         }
         self.pending_motion = true;
-        self.ctx_rev += 1;
+        // A problem one of them noted shows in `.app.errors`, which is in there too.
+        if rebuild || self.exprs.errors.borrow().len() != noted {
+            self.ctx_rev += 1;
+        }
         cx.notify();
     }
 }
@@ -1529,5 +2319,52 @@ mod tests {
         assert_eq!(super::web_url("https://gitlab.com/tj15/a.box.git", t).as_deref(), Some("https://gitlab.com/tj15/a.box"));
         assert_eq!(super::web_url("git@git.corp:team/app.git", "https://code.corp/{path}/-/tree/main").as_deref(), Some("https://code.corp/team/app/-/tree/main"));
         assert_eq!(super::web_url("", t), None);
+    }
+
+    /** A folder that is listed keeps its project; another of the same name gets a number, not the first one's place. */
+    #[test]
+    fn a_picked_folder_becomes_a_project_once() {
+        let repos = serde_json::json!({ "app": { "primary": "~/dev/app" }, "site": { "primary": "/srv/www/" } });
+        let entry = |folder: &str| super::project_entry(repos.as_object().unwrap(), folder, "/home/me");
+        assert_eq!(entry("/home/me/dev/app"), ("app".into(), "~/dev/app".into()));
+        assert_eq!(entry("/srv/www"), ("site".into(), "/srv/www".into()));
+        assert_eq!(entry("/home/me/old/app"), ("app-2".into(), "~/old/app".into()));
+        assert_eq!(entry("/home/meg/tool"), ("tool".into(), "/home/meg/tool".into()));
+    }
+}
+
+/** An image file's media type, from its extension (PNG when it's none of the others). */
+fn media_type_of(path: &str) -> &'static str {
+    match path.rsplit('.').next().map(str::to_lowercase).as_deref() {
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        _ => "image/png",
+    }
+}
+
+/** `name` in `dir`, or `name 2`, `name 3`… when it's taken, so a save never overwrites a file. */
+fn free_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let first = dir.join(name);
+    if !first.exists() {
+        return first;
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
+        _ => (name, String::new()),
+    };
+    (2..).map(|n| dir.join(format!("{stem} {n}{ext}"))).find(|p| !p.exists()).unwrap_or(first)
+}
+
+/** Opens a web page; `AGENT_BOX_BROWSER` (a command given the URL) replaces the system browser, so a test
+instance can send pages to a headless browser instead of the person's screen. */
+fn open_web(url: &str, cx: &mut App) {
+    match std::env::var("AGENT_BOX_BROWSER").ok().filter(|b| !b.trim().is_empty()) {
+        Some(cmd) => {
+            if let Ok(mut child) = std::process::Command::new("/bin/sh").arg("-c").arg(format!("{cmd} \"$1\"")).arg("sh").arg(url).spawn() {
+                std::thread::spawn(move || child.wait());
+            }
+        }
+        None => cx.open_url(url),
     }
 }

@@ -20,6 +20,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -85,9 +86,14 @@ AGENTS = {
         "sdk_new": ["{bin}", "--session-id", "{id}", *SDK_FLAGS],
         "sdk_resume": ["{bin}", "--resume", "{session}", *SDK_FLAGS],
         "sdk_fork": ["{bin}", "--resume", "{from}", "--fork-session", "--session-id", "{id}", *SDK_FLAGS],
+        "skip_permissions_args": ["--permission-mode", "bypassPermissions"],
+        "ask_permissions_args": ["--permission-mode", "manual"],
         "rc_url_pattern": r"https://claude\.ai/code/session_[A-Za-z0-9]+",
         "transcripts_root": "~/.claude/projects", "backup_dir": "projects",
         "process_names": ["claude"], "process_session_pattern": r"--(?:resume|session-id)[ =]([0-9a-f]{8}-[0-9a-f-]{27})",
+        # idle_stop_secs: transcript entries of these types are conversation (a resume's bridge_status
+        # lines are not), and a process under the chat matching busy_process_pattern is a running shell.
+        "turn_entry_types": ["user", "assistant"], "busy_process_pattern": r"shell-snapshots/snapshot-",
         "hooks_file": "~/.claude/settings.json", "hooks_installer": "claude-hooks", "provider": "anthropic",
         "hook_events": ["UserPromptSubmit", "PreToolUse", "PostToolUse", "Notification", "PermissionRequest", "Stop",
                         "SubagentStop", "SessionStart", "SessionEnd"],
@@ -101,6 +107,7 @@ AGENTS = {
     },
     "codex": {
         "bin": "codex", "session": "discovered", "sessions_dir": "~/.codex/sessions",
+        "skip_permissions_args": ["--dangerously-bypass-approvals-and-sandbox"],
         "transcripts_root": "~/.codex/sessions", "backup_dir": "codex-sessions",
         "hooks_file": "~/.codex/hooks.json", "hooks_home_env": "CODEX_HOME", "provider": "openai",
         "hook_events": ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PermissionRequest", "Stop",
@@ -126,6 +133,26 @@ def agent_def(chat):
     return agents().get(chat.get("agent") or "claude", {})
 
 
+def default_skip_permissions(agent_name, host=None, agent_cfg=None):
+    a = agent_cfg if agent_cfg is not None else agents().get(agent_name, {})
+    if not a.get("skip_permissions_args"):
+        return False
+    if "skip_permissions_default" in a:
+        return bool(a["skip_permissions_default"])
+    return bool(option("skip_permissions_default", True))
+
+
+def permission_args(agent, chat):
+    skip = chat.get("skip_permissions")
+    if skip is None:
+        skip = default_skip_permissions(chat.get("agent") or "claude", agent_cfg=agent)
+    if skip is True:
+        return list(agent.get("skip_permissions_args") or [])
+    if skip is False:
+        return list(agent.get("ask_permissions_args") or [])
+    return []
+
+
 def session_of(chat):
     """The agent's own id for the chat's conversation (Claude: the chat id), None until Codex has one."""
     return chat["id"] if agent_def(chat).get("session") == "assigned" else chat.get("session_id")
@@ -140,14 +167,15 @@ repo_of = abxcfg.repo_of
 
 def primary_of(repo):
     """A repo's primary checkout (`repos.REPO.primary`)."""
+    if not repo:
+        sys.exit("no project yet: add its folder in Turtwig (Add a project…), or start the chat with --dir")
     path = abxcfg.primary(repo)
     if not path:
         sys.exit(f"unknown repo {repo!r} (known: {', '.join(abxcfg.repos())})")
     return path
 
 
-def default_repo():
-    return abxcfg.default_repo() or "redo"
+default_repo = abxcfg.default_repo
 
 
 def now():
@@ -207,14 +235,84 @@ def pull_state(force=False):
         return
     if not force and time.time() - PULLED["at"] < option("state_pull_reuse_secs", 20):
         return
-    git_state("pull", "-q", "--rebase", "--autostash", "origin", abxcfg.state_branch(), check=False)
+    branch = abxcfg.state_branch()
     unstick_state()
+    if git_state("fetch", "-q", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}", check=False).returncode == 0:
+        merge_state(f"refs/remotes/origin/{branch}")
     PULLED["at"] = time.time()
 
 
+# The app's own folder in the state repo. Where the app runs, it is the only one that writes it.
+APP_FOLDER = "settings"
+
+
+def app_runs_here():
+    return sys.platform == "darwin"
+
+
+def merge_state(theirs):
+    """Merge the pulled commit without checking anything else out: the app reads this folder as it changes, so
+    a rebase (older files for a moment, then these again) showed its old settings. Only files that differ in
+    the result are written. A change both sides made takes the pulled copy; the app's folder stays as it is
+    where the app runs."""
+    for last in (False, True):
+        if git_state("merge-base", "--is-ancestor", theirs, "HEAD", check=False).returncode == 0:
+            return True
+        ours = git_state("rev-parse", "HEAD").stdout.strip()
+        new = merged_commit(ours, git_state("rev-parse", theirs).stdout.strip())
+        git_state("update-index", "-q", "--refresh", check=False)
+        if new:
+            untrack_ignored(ours, new)
+        done = new and git_state("read-tree", "-m", "-u", ours, new, check=False).returncode == 0
+        if done:
+            return git_state("update-ref", "-m", "merge the pulled state", "HEAD", new, ours, check=False).returncode == 0
+        if not last:
+            commit_changes("this machine's changes before a pull")
+    move_log("couldn't merge the pulled state; trying again at the next pull", tag="state")
+    return False
+
+
+def untrack_ignored(ours, new):
+    """Files the other machine stopped tracking because they're ignored now (caches) stay on this disk."""
+    git = lambda text, *args: run(["git", "-C", str(STATE_DIR), *args], capture_output=True, check=False, input=text).stdout  # noqa: E731
+    gone = git(None, "diff", "--name-only", "--no-renames", "--diff-filter=D", "-z", ours, new)
+    kept = gone and git(gone, "check-ignore", "--no-index", "-z", "--stdin")
+    if kept:
+        git(kept, "update-index", "--force-remove", "-z", "--stdin")
+
+
+def merged_commit(ours, theirs):
+    """The commit that merges `theirs` into `ours`, built in an index of its own."""
+    r = git_state("merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", ours, theirs, check=False)
+    if r.returncode not in (0, 1):
+        return None
+    tree, *taken = [x for x in r.stdout.split("\0") if x]
+    with tempfile.TemporaryDirectory(dir=AGENT_HOME) as tmp:
+        git = lambda *args, **kw: run(["git", "-C", str(STATE_DIR), *args], capture_output=True, check=False,  # noqa: E731
+                                      env={**git_net_env(), "GIT_INDEX_FILE": str(Path(tmp) / "index")}, **kw)
+        git("read-tree", tree)
+        keep = APP_FOLDER if app_runs_here() else None
+        for path in taken:
+            if keep and path.startswith(f"{keep}/"):
+                continue
+            git("rm", "-f", "-q", "--cached", "--ignore-unmatch", "--", path)
+            git("update-index", "-z", "--index-info", input=git("ls-tree", "-z", theirs, "--", path).stdout)
+        if keep:
+            git("rm", "-r", "-f", "-q", "--cached", "--ignore-unmatch", "--", keep)
+            git("update-index", "-z", "--index-info", input=git("ls-tree", "-r", "-z", ours, "--", keep).stdout)
+        tree = git("write-tree").stdout.strip()
+    if not tree:
+        return None
+    if tree == git_state("rev-parse", f"{theirs}^{{tree}}").stdout.strip() \
+            and git_state("merge-base", "--is-ancestor", ours, theirs, check=False).returncode == 0:
+        return theirs
+    made = git_state("commit-tree", tree, "-p", ours, "-p", theirs, "-m", "merge the pulled state", check=False)
+    return made.stdout.strip() or None
+
+
 def unstick_state():
-    """A pull whose rebase or autostash doesn't apply cleanly leaves conflicted files, and every later pull
-    and push fails on them: take the pulled copy of each, finish the rebase (or call off one that still
+    """A rebase or autostash that didn't apply cleanly (pulls were rebases once) leaves conflicted files, and
+    every later pull and push fails on them: take the pulled copy of each, finish the rebase (or call off one that still
     can't go on), and say so in agent-box.log."""
     git_dir = STATE_DIR / ".git"
     rebasing = lambda: (git_dir / "rebase-merge").exists() or (git_dir / "rebase-apply").exists()
@@ -248,13 +346,18 @@ def remote_called():
     PULLED["at"] = 0.0
 
 
+def commit_changes(message):
+    abxcfg.ignore_store_files(STATE_DIR, shared=True)
+    git_state("add", "-A")
+    if git_state("diff", "--cached", "--quiet", check=False).returncode != 0:
+        git_state("commit", "-q", "-m", message)
+
+
 def commit_state(message):
     """Commit and push the state branch (`state_push_tries` tries, `state_push_wait_secs` apart); a failed
     push retries next write."""
     unstick_state()
-    git_state("add", "-A")
-    if git_state("diff", "--cached", "--quiet", check=False).returncode != 0:
-        git_state("commit", "-q", "-m", message)
+    commit_changes(message)
     if not abxcfg.state_repo_url():
         return
     # Push first: a pull is only needed when another machine pushed since this one last pulled.
@@ -348,14 +451,23 @@ def trust_folder(agent, path):
     file = Path(abxcfg.expand(spec["file"]))
     keys = [abxcfg.subst(k, {"dir": str(path)}) for k in spec["path"]]
     value = spec.get("value", True)
+    if isinstance(value, str):
+        value = abxcfg.subst(value, {"dir": str(path), "realdir": os.path.realpath(str(path))})
     with StateLock():
         cfg = json.loads(file.read_text()) if file.exists() else {}
         node = cfg
         for k in keys[:-1]:
             node = node.setdefault(k, {})
-        if node.get(keys[-1]) == value:
+        if spec.get("append"):
+            # `append`: the key holds a list (Antigravity's trustedWorkspaces) that value joins.
+            have = node.get(keys[-1]) if isinstance(node.get(keys[-1]), list) else []
+            if value in have:
+                return
+            node[keys[-1]] = have + [value]
+        elif node.get(keys[-1]) == value:
             return
-        node[keys[-1]] = value
+        else:
+            node[keys[-1]] = value
         file.parent.mkdir(parents=True, exist_ok=True)
         tmp = file.with_suffix(file.suffix + ".agent-box")
         tmp.write_text(json.dumps(cfg, indent=2))
@@ -419,7 +531,7 @@ def make_worktree(repo, branch, wt_dir, base=None, fetched=False, serial=None):
         base = base or abxcfg.default_base(primary)
         if not fetched:
             fetch_branch(primary, base)
-        run(["git", "-C", str(primary), "branch", "-q", "--no-track", branch, f"origin/{base}"])
+        run(["git", "-C", str(primary), "branch", "-q", "--no-track", branch, abxcfg.start_point(primary, base)])
     tool = abxcfg.worktree_tool(repo) or {}
     adopt = bool(tool.get("adopt"))
     if adopt or not tool.get("create"):
@@ -609,9 +721,13 @@ def launch(chat, resume, restore_from=None, wait_rc=True, fork_from=None):
                           "session": session, "from": fork_from, "name": chat["name"], "model": chat.get("model"),
                           "prompt": None if resume else chat.get("prompt"), "dir": str(directory),
                           "realdir": os.path.realpath(str(directory))})
+    perm = permission_args(agent, chat)
+    if perm and cmd:
+        cmd = [cmd[0], *perm, *cmd[1:]]
     cmd = [str(Path(__file__).parent / "agent-env")] + cmd
     run(["tmux", "new-session", "-d", "-s", name, "-x", str(option("chat_tmux_cols", 220)), "-y", str(option("chat_tmux_rows", 60)), "-c", str(directory),
          shlex.join(cmd)])
+    chat.pop("restart_when_idle", None)  # it starts on the settings saved by now
     chat["dir"] = str(directory)
     if wait_rc and agent.get("remote_control"):
         chat["rc_url"] = wait_for_rc_url(name, pattern=agent.get("rc_url_pattern")) or chat.get("rc_url")
@@ -649,7 +765,7 @@ def transcript(chat):
         return Path(path) if path else None
     if not chat.get("dir"):
         return None
-    # Claude Code files a session under its resolved cwd: a symlinked dir's (~/dev/redo's) target.
+    # Claude Code files a session under its resolved cwd: a symlinked dir's target.
     paths = [PROJECTS / project_slug(d) / f"{chat['id']}.jsonl" for d in dict.fromkeys([os.path.realpath(chat["dir"]), chat["dir"]])]
     return next((p for p in paths if p.exists()), paths[0])
 
@@ -712,6 +828,53 @@ def find_session(chat):
     return best[1:] if best else None
 
 
+def find_session_by_hooks(chat):
+    """An agent that names its session only in its hooks (`discover`: "hooks", Antigravity): the first
+    SessionStart agent-boxd's hook log saw since the chat's launch, in its folder (and under its
+    `transcripts_root`, when set, so Antigravity IDE or another agent's hooks can't match), that's no
+    other chat's. (session id, transcript path or None) or None."""
+    import sqlite3
+    since = chat.get("launched_at") or stamp(chat.get("created_at"))
+    want = os.path.realpath(chat["dir"]) if chat.get("dir") else None
+    claimed = {session_of(c) for c in all_chats() if c["id"] != chat["id"]} - {None}
+    root = agent_def(chat).get("transcripts_root")
+    want_root = os.path.realpath(abxcfg.expand(root)) if root else None
+    try:
+        db = sqlite3.connect(f"file:{AGENT_HOME / 'boxd.db'}?mode=ro", uri=True, timeout=3)
+        rows = db.execute("SELECT session_id, payload FROM events WHERE event = 'SessionStart' AND at >= ? AND session_id IS NOT NULL ORDER BY seq",
+                          (since - 5,)).fetchall()
+    except sqlite3.Error:
+        return None
+    fallback = None
+    for sid, payload in rows:
+        if sid in claimed:
+            continue
+        try:
+            p = json.loads(payload)
+        except ValueError:
+            continue
+        # Subagent sessions report a different rootConversationId; never steal one for a top-level chat.
+        if p.get("rootConversationId") and p["rootConversationId"] != sid:
+            continue
+        if want_root:
+            tpath = p.get("transcriptPath") or p.get("transcript_path") or p.get("artifactDirectoryPath")
+            if not (isinstance(tpath, str) and tpath and os.path.realpath(tpath).startswith(want_root + os.sep)):
+                continue
+        # A handoff prompt names this chat's own id in handoffs/<id>.md: exact match even if cwd is empty.
+        last_in = p.get("lastUserInput") or ""
+        if isinstance(last_in, str) and chat["id"] in last_in:
+            return sid, p.get("transcriptPath")
+        dirs = [p.get("cwd")] + list(p.get("workspacePaths") or [])
+        resolved = {os.path.realpath(d.removeprefix("file://")) for d in dirs if isinstance(d, str) and d}
+        if want and resolved and want not in resolved:
+            continue
+        if want and not resolved:
+            fallback = fallback or (sid, p.get("transcriptPath"))
+            continue
+        return sid, p.get("transcriptPath")
+    return fallback
+
+
 def record_session(chat_id, wait=0):
     """Find and save a Codex chat's session, polling up to `wait` seconds; True once it's known."""
     deadline = time.time() + wait
@@ -719,9 +882,11 @@ def record_session(chat_id, wait=0):
         chat = load(chat_id)
         if not chat or chat.get("session_id") or agent_def(chat).get("session") != "discovered":
             return bool(chat and chat.get("session_id"))
-        found = find_session(chat)
+        found = find_session_by_hooks(chat) if agent_def(chat).get("discover") == "hooks" else find_session(chat)
         if found:
             chat["session_id"], chat["transcript"] = found
+            if not chat["transcript"]:
+                chat.pop("transcript")
             save(chat, f"chat session: {chat['name']}")
             return True
         if time.time() >= deadline:
@@ -770,48 +935,134 @@ def chat_kinds():
     return list(option("chat_kinds", ["orchestrator", "feature", "primary"]))
 
 
+def _factory_orch_ids():
+    """Return orch_chat_id values from local boxd.db so idempotent scope lookup never reuses an orchestrator."""
+    db_path = AGENT_HOME / "boxd.db"
+    if not db_path.exists():
+        return set()
+    try:
+        import sqlite3
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
+        try:
+            rows = conn.execute("SELECT orch_chat_id FROM factory_features WHERE orch_chat_id IS NOT NULL AND orch_chat_id != ''").fetchall()
+            return {r[0] for r in rows if r and r[0]}
+        finally:
+            conn.close()
+    except Exception:
+        return set()
+
+
+def _is_feature_orch(chat, orch_ids):
+    if chat.get("kind") == "orchestrator":
+        return True
+    cid = chat.get("id") or ""
+    if cid not in orch_ids:
+        return False
+    name = chat.get("name") or ""
+    return name.startswith("Orchestrator · ") or (chat.get("kind") != "primary" and not name.startswith("Main · "))
+
+
+def find_existing_scoped_chat(scope):
+    """Find an existing non-orchestrator chat on this host subscribed to `scope` (for idempotent creation)."""
+    want = (scope or "").strip()
+    if not want:
+        return None
+    orch_ids = _factory_orch_ids()
+    matches = []
+    for c in all_chats():
+        if c.get("host") != HOST or _is_feature_orch(c, orch_ids):
+            continue
+        parts = [p.strip() for p in (c.get("scope") or "").split(",") if p.strip()]
+        if want in parts:
+            alive = tmux_alive(tmux_name(c))
+            not_archived = c.get("status") != "archived"
+            created = str(c.get("created_at") or "")
+            matches.append((alive, not_archived, created, c))
+    if not matches:
+        return None
+    matches.sort(key=lambda t: (t[0], t[1], t[2]), reverse=True)
+    return matches[0][3]
+
+
 def cmd_new(args):
-    chat_id = str(uuid.uuid4())
-    if args.kind not in chat_kinds():
-        sys.exit(f"unknown kind {args.kind!r} (known: {', '.join(chat_kinds())})")
-    if args.dir and not args.repo:
-        args.repo = repo_of(args.dir)
-    args.repo = args.repo or default_repo()
-    if args.kind in option("branch_kinds", ["orchestrator"]) and not args.branch:
-        # Like super.engineering, an orchestrator gets a blank worktree of its own (`orchestrator_branch`:
-        # {slug} of its name, {id4} of its id); /ship-feature renames its branch when it takes it over.
-        args.branch = abxcfg.subst(option("orchestrator_branch", "sc-{slug}-{id4}"),
-                                   {"slug": slug(args.name), "id4": chat_id[:4], "id": chat_id})
-    if args.branch:
-        directory = None
-    else:
-        directory = Path(args.dir).expanduser().resolve() if args.dir else primary_of(args.repo)
-    chat = {
-        "id": chat_id,
-        "name": args.name,
-        "name_source": "auto" if args.auto_name else "creator",
-        "kind": args.kind,
-        "parent": args.parent,
-        "feature": args.feature,
-        "repo": args.repo,
-        "branch": args.branch,
-        "base": args.base,
-        "dir": str(directory) if directory else None,
-        "model": args.model,
-        "prompt": args.prompt,
-        "agent": args.agent or option("default_agent", "claude"),
-        "host": HOST,
-        "status": "running",
-        "created_at": now(),
-    }
-    if chat["agent"] not in agents():
-        sys.exit(f"unknown agent {chat['agent']!r} (known: {', '.join(agents())})")
-    launch(chat, resume=False, wait_rc=False)
-    if chat.get("transport") != "sdk":
-        chat.pop("prompt", None)
-    save(chat, f"chat new: {args.name}")
-    after_launch(chat)
-    print(f"{chat_id}  {args.name}  {chat['dir']}")
+    import fcntl
+    lock_fh = None
+    idempotent_scope = getattr(args, "idempotent_scope", False) and bool(getattr(args, "scope", None))
+    if idempotent_scope:
+        lock_fh = open("/tmp/agent-box-chat-new.lock", "w")
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+    try:
+        if idempotent_scope:
+            existing = find_existing_scoped_chat(args.scope)
+            if existing is not None:
+                if not tmux_alive(tmux_name(existing)) or existing.get("status") != "running":
+                    stop_elsewhere(existing)
+                    launch(existing, resume=True, wait_rc=False)
+                    existing["status"], existing["started_at"] = "running", time.time()
+                    existing.pop("paused", None)
+                    existing.pop("archived_at", None)
+                    save(existing, f"chat start (idempotent scope): {existing['name']}")
+                    after_launch(existing)
+                print(f"{existing['id']}  {existing['name']}  {existing['dir']}")
+                return
+        chat_id = getattr(args, "id", None) or str(uuid.uuid4())
+        if args.kind not in chat_kinds():
+            sys.exit(f"unknown kind {args.kind!r} (known: {', '.join(chat_kinds())})")
+        if args.repo:
+            args.repo = abxcfg.repo_for_folder(args.repo)
+            primary_of(args.repo)
+        elif args.dir:
+            # A folder of no listed repo: the chat opens there, with no repo of its own.
+            top, key = abxcfg.checkout_of(args.dir)
+            args.repo = key if key in abxcfg.repos() else None
+        else:
+            args.repo = default_repo()
+        if args.kind in option("branch_kinds", ["orchestrator"]) and not args.branch:
+            # Like super.engineering, an orchestrator gets a blank worktree of its own (`orchestrator_branch`:
+            # {slug} of its name, {id4} of its id); /ship-feature renames its branch when it takes it over.
+            args.branch = abxcfg.subst(option("orchestrator_branch", "sc-{slug}-{id4}"),
+                                       {"slug": slug(args.name), "id4": chat_id[:4], "id": chat_id})
+        if args.branch:
+            if args.dir and not args.repo:
+                sys.exit(f"{top or args.dir} isn't one of your projects, so it can't get a worktree: add it in Turtwig (Add a project…) first")
+            directory = None
+        else:
+            directory = Path(args.dir).expanduser().resolve() if args.dir else primary_of(args.repo)
+        chat = {
+            "id": chat_id,
+            "name": args.name,
+            "name_source": "auto" if args.auto_name else "creator",
+            "kind": args.kind,
+            "parent": args.parent,
+            "feature": args.feature,
+            "scope": getattr(args, "scope", None),
+            "repo": args.repo,
+            "branch": args.branch,
+            "base": args.base,
+            "dir": str(directory) if directory else None,
+            "model": args.model,
+            "prompt": args.prompt,
+            "agent": args.agent or option("default_agent", "claude"),
+            "host": HOST,
+            "status": "running",
+            "created_at": now(),
+        }
+        if chat["agent"] not in agents():
+            sys.exit(f"unknown agent {chat['agent']!r} (known: {', '.join(agents())})")
+        chat["skip_permissions"] = (
+            args.skip_permissions if getattr(args, "skip_permissions", None) is not None
+            else default_skip_permissions(chat["agent"])
+        )
+        launch(chat, resume=bool(getattr(args, "resume", False)), wait_rc=False)
+        if chat.get("transport") != "sdk":
+            chat.pop("prompt", None)
+        save(chat, f"chat new: {args.name}")
+        after_launch(chat)
+        print(f"{chat_id}  {args.name}  {chat['dir']}")
+    finally:
+        if lock_fh is not None:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            lock_fh.close()
 
 
 def cmd__sdk_launch(args):
@@ -857,6 +1108,11 @@ def cmd__set(args):
 def after_launch(chat):
     """In the background: the Remote Control link, or a new Codex session's id."""
     agent = agent_def(chat)
+
+
+def after_launch(chat):
+    """In the background: the Remote Control link, or a new Codex session's id."""
+    agent = agent_def(chat)
     if agent.get("remote_control"):
         background("_rc", chat["id"])
     if agent.get("session") == "discovered" and not chat.get("session_id"):
@@ -869,15 +1125,209 @@ def cmd_fork(args):
     if src["host"] != HOST:
         sys.exit(f"{src['name']} lives on {src['host']}; fork it there")
     chat_id = str(uuid.uuid4())
-    chat = {k: src.get(k) for k in ("kind", "parent", "feature", "repo", "branch", "base", "dir", "model", "agent")}
+    chat = {k: src.get(k) for k in ("kind", "parent", "feature", "scope", "repo", "branch", "base", "dir", "model", "agent", "skip_permissions")}
+    if chat.get("skip_permissions") is None:
+        chat["skip_permissions"] = default_skip_permissions(chat.get("agent") or "claude")
     chat.update({"id": chat_id, "name": args.name or f"{src['name']} (fork)", "host": HOST, "status": "running",
                  "name_source": "creator" if args.name else "auto", "created_at": now(), "forked_from": src["id"]})
     chat["kind"] = (option("fork_kinds", {"orchestrator": "feature"}) or {}).get(chat["kind"], chat["kind"])
     if not session_of(src):
         sys.exit(f"{src['name']} has no conversation to fork yet")
+    if not agent_def(src).get("fork"):
+        sys.exit(f"{agent_def(src).get('name') or src.get('agent')} can't fork a conversation; switch the chat to another agent instead")
     launch(chat, resume=False, wait_rc=False, fork_from=session_of(src))
     save(chat, f"chat fork: {chat['name']}")
     after_launch(chat)
+    print(f"{chat_id}  {chat['name']}  {chat['dir']}")
+
+
+def has_conversation(chat):
+    """Whether anything was said in the chat yet: an agent that picks its own session id has one once
+    the first message makes it; Claude Code's session file has a user entry."""
+    if agent_def(chat).get("session") == "discovered" and not session_of(chat):
+        return False
+    path = transcript(chat)
+    if not path or not path.exists() or path.stat().st_size == 0:
+        return False
+    if agent_def(chat).get("session") == "discovered":
+        return True
+    with open(path, "rb") as f:
+        return any(b'"type":"user"' in line.replace(b'": "', b'":"') for line in f)
+
+
+def cmd_model(args):
+    """Run the chat on another model of its agent: saved, and a running chat restarts on it, resumed."""
+    chat = find(args.chat)
+    if chat["host"] != HOST:
+        sys.exit(f"{chat['name']} lives on {chat['host']}; change it there")
+    chat["model"] = args.model or None
+    running = tmux_alive(tmux_name(chat))
+    if running:
+        run(["tmux", "kill-session", "-t", tmux_name(chat)], check=False)
+        # A chat with no session yet (Codex's before its first message) starts new; launch knows.
+        launch(chat, resume=True, wait_rc=False)
+    save(chat, f"chat model: {chat['name']} -> {args.model or 'default'}")
+    if running:
+        after_launch(chat)
+    print(f"{chat['id']}  {chat['name']}  {chat.get('dir')}")
+
+
+def cmd_scope(args):
+    """Set or clear a Main Session chat's subscription scope (`leg:<id>`, `feature:<id>`, `*`)."""
+    chat = find(args.chat)
+    if chat["host"] != HOST:
+        sys.exit(f"{chat['name']} lives on {chat['host']}; change it there")
+    val = (args.scope or "").strip() or None
+    chat["scope"] = val
+    save(chat, f"chat scope: {chat['name']} -> {val or 'none'}")
+    print(f"{chat['id']}  {chat['name']}  scope={val or ''}")
+
+
+def last_turn_event(chat):
+    """(event, payload) of the newest hook of the chat's own turns, or None. A subagent's hooks carry its
+    parent's session id, and a compaction's SessionStart comes in the middle of a turn."""
+    import sqlite3
+    try:
+        db = sqlite3.connect(f"file:{AGENT_HOME / 'boxd.db'}?mode=ro", uri=True, timeout=3)
+        row = db.execute("SELECT event, payload FROM events WHERE session_id = ? AND event NOT IN ('Notification', 'SubagentStop')"
+                         " AND json_extract(payload, '$.agent_id') IS NULL"
+                         " AND NOT (event = 'SessionStart' AND json_extract(payload, '$.source') IS 'compact')"
+                         " ORDER BY seq DESC LIMIT 1", (session_of(chat),)).fetchone()
+        return row and (row[0], json.loads(row[1]))
+    except (sqlite3.Error, ValueError):
+        return None
+
+
+def interrupted(chat):
+    """Whether you stopped the chat's last turn (Esc), which no hook reports."""
+    t = transcript(chat)
+    if not (t and t.exists()):
+        return False
+    with open(t, "rb") as f:
+        f.seek(max(0, f.seek(0, os.SEEK_END) - int(option("idle_tail_bytes", 262144))))
+        lines = f.read().decode("utf-8", "replace").splitlines()
+    for line in reversed(lines):
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(entry, dict) and entry.get("type") in ("user", "assistant"):
+            return entry["type"] == "user" and "[Request interrupted by user" in json.dumps(entry.get("message"))
+    return False
+
+
+QUIET_SECS = 120
+
+
+def working(chat):
+    """Whether a restart now would cut something off: a turn, or an agent or command it left in the background.
+    From the chat's hooks; with none, or after an interrupt, from what still moves."""
+    event, payload = last_turn_event(chat) or (None, {})
+    if event in ("SessionStart", "SessionEnd"):
+        return False
+    if event == "Stop":
+        if not payload.get("background_tasks"):
+            return False
+        # The daemon's check (rust/daemon/src/background.rs), the one Turtwig shows: what was stopped by hand is over.
+        boxd = Path(__file__).resolve().parent.parent / "rust" / "target" / "release" / "agent-boxd"
+        left = run([str(boxd), "background", chat["id"]], check=False, capture_output=True)
+        return left.returncode != 0 or any(json.loads(left.stdout).values())
+    if event and not interrupted(chat):
+        return True
+    table = run(["ps", "-A", "-o", "pid=,ppid=,command="], check=False, capture_output=True).stdout.splitlines()
+    return bool(busy_shells(chat, table)) or time.time() - (last_turn(chat) or 0) < QUIET_SECS
+
+
+def restart(chat, message):
+    """Stop a running chat and resume it on its saved settings."""
+    run(["tmux", "kill-session", "-t", "=" + tmux_name(chat)], check=False)
+    launch(chat, resume=True, wait_rc=False)
+    save(chat, message)
+    after_launch(chat)
+
+
+def cmd_permissions(args):
+    """Set whether the chat skips tool permission prompts: saved, and a running chat restarts on it, resumed,
+    once nothing it runs would be cut off. Setting it back before then leaves the chat alone."""
+    chat = find(args.chat)
+    if chat["host"] != HOST:
+        sys.exit(f"{chat['name']} lives on {chat['host']}; change it there")
+    # What the running process was started with: a change that still waits hasn't reached it.
+    started_with = (chat.pop("restart_when_idle", None) or {}).get("args", permission_args(agent_def(chat), chat))
+    chat["skip_permissions"] = args.mode == "skip"
+    message = f"chat permissions: {chat['name']} -> {args.mode}"
+    if not tmux_alive(tmux_name(chat)) or permission_args(agent_def(chat), chat) == started_with:
+        save(chat, message)
+    elif working(chat):
+        chat["restart_when_idle"] = {"args": started_with, "at": time.time()}
+        save(chat, message)
+        background("_restart_when_idle", chat["id"], repr(chat["restart_when_idle"]["at"]))
+        print("it's working: this applies when it finishes", file=sys.stderr)
+    else:
+        restart(chat, message)
+    print(f"{chat['id']}  {chat['name']}  {chat.get('dir')}")
+
+
+def cmd__restart_when_idle(args, poll=5):
+    """Restart a chat on its saved permissions once it's idle two looks in a row (a queued message starts the next
+    turn right after one ends). Ends when the chat stopped, restarted or got another change meanwhile."""
+    idle = 0
+    while True:
+        chat = load(args.chat)
+        if not chat or (chat.get("restart_when_idle") or {}).get("at") != args.at or not tmux_alive(tmux_name(chat)):
+            return
+        idle = 0 if working(chat) else idle + 1
+        if idle == 2:
+            return restart(chat, f"chat permissions applied: {chat['name']}")
+        time.sleep(poll)
+
+
+HANDOFF_PROMPT = ("This conversation started in {from_agent}{from_model}, and you're taking it over. The "
+                  "transcript so far (my messages and its replies, without its tool calls) is in {path}. Read all "
+                  "of it, then carry on from where it left off: if my last message there has no answer yet, answer "
+                  "it; otherwise reply in one line that you're caught up, and wait for me.")
+
+
+def cmd_handoff(args):
+    """Switch a chat to another agent: a new chat in its folder that carries the conversation over (an
+    empty chat is just replaced, keeping its name), then the old one stops. Prints the new chat's id."""
+    src = find(args.chat)
+    if src["host"] != HOST:
+        sys.exit(f"{src['name']} lives on {src['host']}; switch it there")
+    every = agents()
+    if args.agent not in every:
+        sys.exit(f"unknown agent {args.agent!r} (known: {', '.join(every)})")
+    chat_id = str(uuid.uuid4())
+    chat = {k: src.get(k) for k in ("kind", "parent", "feature", "scope", "repo", "branch", "base", "dir")}
+    chat.update({"id": chat_id, "agent": args.agent, "model": args.model or None, "host": HOST, "status": "running",
+                 "created_at": now(), "handed_off_from": src["id"],
+                 "skip_permissions": src["skip_permissions"] if src.get("skip_permissions") is not None else default_skip_permissions(args.agent)})
+    talked = has_conversation(src)
+    if talked:
+        md = run([str(Path(__file__).resolve().parent.parent / "rust" / "target" / "release" / "agent-boxd"), "export", src["id"]],
+                 check=False, capture_output=True)
+        if md.returncode != 0:
+            sys.exit(f"couldn't read {src['name']}'s conversation: {md.stderr.strip()}")
+        path = AGENT_HOME / "handoffs" / f"{chat_id}.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(md.stdout)
+        old = agent_def(src)
+        chat["prompt"] = abxcfg.subst(option("handoff_prompt", HANDOFF_PROMPT), {
+            "from_agent": old.get("name") or src.get("agent") or "claude",
+            "from_model": f" ({src['model']})" if src.get("model") else "", "path": str(path)})
+        target = every[args.agent]
+        shown = next((m.get("label") for m in target.get("models") or [] if m.get("id") == args.model and m.get("label")), args.model)
+        chat["name"] = f"{src['name']} → {shown or target.get('name') or args.agent}"
+        chat["name_source"] = "creator"
+    else:
+        chat["name"], chat["name_source"] = src["name"], src.get("name_source") or "auto"
+    launch(chat, resume=bool(getattr(args, "resume", False)), wait_rc=False)
+    chat.pop("prompt", None)
+    save(chat, f"chat handoff: {src['name']} -> {chat['name']} ({args.agent})")
+    after_launch(chat)
+    src["handed_off_to"] = chat_id
+    # An empty chat has nothing to come back to; one with a conversation stays under the clock.
+    set_status(src, "stopped" if talked else "archived")
     print(f"{chat_id}  {chat['name']}  {chat['dir']}")
 
 
@@ -898,11 +1348,16 @@ def cmd_list(args):
         print(f"{c['id'][:8]}  {alive}  {c['host']:3}  {c['status']:8}  {c['kind']:12}  {c['name']}  [{c.get('branch') or c.get('dir')}]")
 
 
-def set_status(chat, status):
+def set_status(chat, status, paused=False):
+    """paused: stopped for sitting idle, so the app keeps its tab (any other change clears it)."""
     if status != "running" and tmux_alive(tmux_name(chat)):
         run(["tmux", "kill-session", "-t", tmux_name(chat)], check=False)
     chat["status"] = status
-    save(chat, f"chat {status}: {chat['name']}")
+    if paused:
+        chat["paused"] = True
+    else:
+        chat.pop("paused", None)
+    save(chat, f"chat {'paused' if paused else status}: {chat['name']}")
 
 
 def cmd_stop(args):
@@ -944,7 +1399,8 @@ def cmd_start(args):
     if not tmux_alive(tmux_name(chat)):
         stop_elsewhere(chat)
     launch(chat, resume=True, wait_rc=False)
-    chat["status"] = "running"
+    chat["status"], chat["started_at"] = "running", time.time()
+    chat.pop("paused", None)
     save(chat, f"chat start: {chat['name']}")
     after_launch(chat)
 
@@ -1463,7 +1919,7 @@ def sync_files(src, dst, moved):
     """Copy the `move_sync_paths` folders (the factory skills' ledgers) to dst, newer files winning, and
     point the copies at dst's folders: each moved worktree's new path, then `path_aliases`, then dst's home
     for src's."""
-    roots = [r for r in option("move_sync_paths", ["~/.local/state/redo/", "~/.factory/", "~/.config/redo/"]) if r]
+    roots = [r for r in option("move_sync_paths", []) if r]
     if not roots:
         return
     local_end(src, dst)
@@ -1914,7 +2370,7 @@ def dispatcher_parent(session):
     """The /ship-feature parent this Claude session dispatches: the stem of the newest <PARENT>.lock it
     owns in option dispatcher_ledger. None when it owns none, or that parent's ledger is missing or its
     latest digest (events.printed or events.paused, `LEG=stage ... | notes`) has every leg done."""
-    folder = Path(abxcfg.expand(option("dispatcher_ledger", "~/.local/state/redo/ship-feature")))
+    folder = Path(abxcfg.expand(option("dispatcher_ledger") or abxcfg.factory_dir() / "ship-feature"))
     owned = []
     for lock in folder.glob("*.lock") if session and folder.is_dir() else ():
         if lock.name.endswith((".feature.lock", ".watch.lock")):
@@ -1983,13 +2439,97 @@ def give_up(chat, why):
           "--chat", chat["id"], "--source", "supervisor", "--key", f"supervisor:{chat['id']}")
 
 
+def last_turn_at(path, types):
+    """When the newest entry of one of `types` in a transcript was written, from its tail; the file's mtime
+    when the agent names no types or the tail holds none."""
+    if not types:
+        return path.stat().st_mtime
+    with open(path, "rb") as f:
+        f.seek(max(0, f.seek(0, os.SEEK_END) - int(option("idle_tail_bytes", 262144))))
+        lines = f.read().decode("utf-8", "replace").splitlines()
+    for line in reversed(lines):
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(entry, dict) and entry.get("type") in types and entry.get("timestamp"):
+            return datetime.datetime.fromisoformat(entry["timestamp"].replace("Z", "+00:00")).timestamp()
+    return path.stat().st_mtime
+
+
+def last_turn(chat):
+    """When the chat's conversation, or one of its subagents', last moved (None: no transcript yet)."""
+    t = transcript(chat)
+    if not (t and t.exists()):
+        return None
+    types = agent_def(chat).get("turn_entry_types")
+    return max(last_turn_at(p, types) for p in [t, *(t.parent / t.stem / "subagents").glob("*.jsonl")])
+
+
+def busy_shells(chat, table):
+    """Processes under the chat's tmux pane matching its agent's `busy_process_pattern`: a shell a tool
+    started, in the foreground or background. table: `ps` lines (pid ppid command)."""
+    pattern = agent_def(chat).get("busy_process_pattern")
+    pane = run(["tmux", "list-panes", "-t", "=" + tmux_name(chat), "-F", "#{pane_pid}"],
+               check=False, capture_output=True).stdout.split()
+    if not (pattern and pane):
+        return []
+    children, commands = {}, {}
+    for line in table:
+        pid, ppid, command = (line.split(None, 2) + ["", "", ""])[:3]
+        children.setdefault(ppid, []).append(pid)
+        commands[pid] = command
+    found, todo = [], list(pane)
+    while todo:
+        pid = todo.pop()
+        if re.search(pattern, commands.get(pid, "")):
+            found.append(pid)
+        todo += children.get(pid, [])
+    return found
+
+
+def idle_for(chat, table):
+    """Seconds since the chat's last turn once that's past `idle_stop_secs` (0 or null: never) and nothing
+    still runs: no tool shell under it and no /ship-feature it dispatches. None while it should keep running.
+    A `chat start` restarts the clock, so a chat opened to read isn't stopped again before it's used."""
+    limit = option("idle_stop_secs", 7200)
+    last = last_turn(chat) if limit else None
+    if last is not None:
+        last = max(last, chat.get("started_at") or 0)
+    if last is None or time.time() - last < limit:
+        return None
+    if busy_shells(chat, table) or dispatcher_parent(session_of(chat)):
+        return None
+    return time.time() - last
+
+
 def cmd_supervise(args):
     """Keep every running chat on this host alive; runs forever. A chat whose folder is gone, or that keeps
-    exiting (`supervise_crash_limit` relaunches within `supervise_crash_window_secs`), is stopped instead."""
+    exiting (`supervise_crash_limit` relaunches within `supervise_crash_window_secs`), is stopped instead.
+    One idle past `idle_stop_secs` (see idle_for) is paused instead, relaunched or not: stopped with its tab
+    kept, and sending to it resumes it."""
     while True:
         pull_state()
+        # Services marked "restart": true (the factory sync) come back if their tmux session is gone.
+        try:
+            run([str(Path(__file__).resolve().parent / "boot"), "--services"], check=False, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as err:  # never let it stop the supervisor
+            print(f"{now()} service check failed: {one_line(err)}", flush=True)
+        table = None
         for chat in all_chats():
             if chat["host"] != HOST or chat["status"] != "running":
+                continue
+            if table is None:
+                table = run(["ps", "-A", "-o", "pid=,ppid=,command="], check=False, capture_output=True).stdout.splitlines()
+            try:
+                idle = idle_for(chat, table)
+            except (OSError, ValueError) as err:  # an unreadable transcript never stops the supervisor
+                print(f"{now()} idle check failed for {chat['name']}: {one_line(err)}", flush=True)
+                idle = None
+            if idle is not None:
+                set_status(chat, "stopped", paused=True)
+                RELAUNCHES.pop(chat["id"], None)
+                print(f"{now()} paused {chat['name']}: idle {idle / 3600:.1f}h", flush=True)
                 continue
             if agent_def(chat).get("transport") == "sdk" and not tmux_alive(tmux_name(chat)):
                 continue  # the daemon keeps SDK chats' processes
@@ -2035,23 +2575,50 @@ def main():
 
     n = sub.add_parser("new", help="start a chat")
     n.add_argument("name")
+    n.add_argument("--id", help="explicit chat/session UUID (e.g. attaching a dormant orchestrator session)")
+    n.add_argument("--resume", action="store_true", help="resume an existing agent session with --id")
     n.add_argument("--auto-name", action="store_true", help="name is a placeholder: follow the agent's own title")
     n.add_argument("--kind", default="feature", help=f"one of option chat_kinds ({', '.join(chat_kinds())})")
     n.add_argument("--branch", help="run in this branch's worktree (made by the repo's worktree_tool)")
     n.add_argument("--base", help="new branch starts from origin/<base> instead of the default branch")
-    n.add_argument("--repo", choices=list(abxcfg.repos()), help="default: the --dir's repo, else option default_repo")
+    n.add_argument("--repo", help="default: the --dir's repo, else option default_repo")
     n.add_argument("--dir", help="no branch: run here (default: the primary checkout)")
     n.add_argument("--parent", help="orchestrator chat id")
     n.add_argument("--feature", help="feature slug for grouping")
+    n.add_argument("--scope", help="Main Session scope subscription (leg:<id>, feature:<id>, or *)")
+    n.add_argument("--idempotent-scope", action="store_true", help="reuse/restart an existing non-orchestrator chat with the same --scope instead of creating a duplicate")
     n.add_argument("--model")
     n.add_argument("--agent", help="agent CLI: claude (default: option default_agent), codex, or one in `agents`")
     n.add_argument("--prompt", help="first message")
+    n.add_argument("--skip-permissions", action="store_true", default=None, help="skip tool permission prompts")
+    n.add_argument("--ask-permissions", dest="skip_permissions", action="store_false", help="prompt for tool permissions")
     n.set_defaults(fn=cmd_new)
 
     fk = sub.add_parser("fork", help="start a new chat from a copy of this one's conversation")
     fk.add_argument("chat")
     fk.add_argument("--name")
     fk.set_defaults(fn=cmd_fork)
+
+    md = sub.add_parser("model", help="run a chat on another model of its agent (restarts it if running)")
+    md.add_argument("chat")
+    md.add_argument("model", help="empty: the agent's default")
+    md.set_defaults(fn=cmd_model)
+
+    pm = sub.add_parser("permissions", help="set whether a chat skips permission prompts (a running chat restarts on it once it's idle)")
+    pm.add_argument("chat")
+    pm.add_argument("mode", choices=["skip", "ask"])
+    pm.set_defaults(fn=cmd_permissions)
+
+    sc = sub.add_parser("scope", help="set or clear a Main Session chat's subscription scope")
+    sc.add_argument("chat")
+    sc.add_argument("scope", nargs="?", default="", help="leg:<id>, feature:<id>, *, or empty to clear")
+    sc.set_defaults(fn=cmd_scope)
+
+    ho = sub.add_parser("handoff", help="switch a chat to another agent, carrying the conversation over")
+    ho.add_argument("chat")
+    ho.add_argument("--agent", required=True)
+    ho.add_argument("--model")
+    ho.set_defaults(fn=cmd_handoff)
 
     ls = sub.add_parser("list")
     ls.add_argument("--json", action="store_true")
@@ -2163,6 +2730,10 @@ def main():
     h = sub.add_parser("_rc")
     h.add_argument("chat")
     h.set_defaults(fn=cmd__rc)
+    h = sub.add_parser("_restart_when_idle", help="apply a chat's new permissions once it's idle")
+    h.add_argument("chat")
+    h.add_argument("at", type=float)
+    h.set_defaults(fn=cmd__restart_when_idle)
     h = sub.add_parser("_session", help="record a Codex chat's session id once its rollout exists")
     h.add_argument("chat")
     h.add_argument("--background", action="store_true")
