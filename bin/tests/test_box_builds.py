@@ -1,4 +1,4 @@
-"""Every way the a.box a person runs gets built: each must compile in what the box's layers need, or an update takes their
+"""Every way the Turtwig a person runs gets built: each must compile in what the box's layers need, or an update takes their
 terminal away. Each runs for real in a small checkout, with a cargo that writes down which extensions the build had."""
 import json
 import os
@@ -100,10 +100,10 @@ class BoxBuilds(unittest.TestCase):
     def test_the_bundle(self):
         self.sh(self.repo / "rust/app/bundle.sh")
         self.assert_built("agent-box-app agent-boxd")
-        self.assertTrue((self.home / "Applications/a.box.app/Contents/MacOS/AgentBox").exists())
+        self.assertTrue((self.home / "Applications/Turtwig.app/Contents/MacOS/Turtwig").exists())
 
     def test_an_app_that_does_not_build_still_leaves_a_daemon_with_terminals(self):
-        """a.box's updater from before extensions builds the daemon itself, without them, and then runs this."""
+        """Turtwig's updater from before extensions builds the daemon itself, without them, and then runs this."""
         self.tool("cargo", CARGO.replace("@DID@", str(self.did_file)) + 'case "$p" in *app*) exit 101 ;; esac\n')
         home, old = self.home / ".agent-box", subprocess.Popen(["sleep", "60"])
         self.addCleanup(old.wait)

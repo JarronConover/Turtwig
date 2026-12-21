@@ -1,4 +1,4 @@
-"""bin/install with stand-ins for the Mac's tools: what it asks for, and that it leaves an a.box that is here alone."""
+"""bin/install with stand-ins for the Mac's tools: what it asks for, and that it leaves a Turtwig that is here alone."""
 import json
 import os
 import shutil
@@ -70,7 +70,7 @@ class Install(unittest.TestCase):
         self.assertEqual(self.run_it()[0], 0, "again, to rebuild")
 
     def test_a_new_box_at_the_usual_place_needs_no_settings(self):
-        usual = self.home / "dev/agent-box"
+        usual = self.home / "dev/turtwig"
         usual.parent.mkdir()
         shutil.copytree(self.repo, usual)
         code, out = self.run_it(repo=usual)
@@ -81,7 +81,7 @@ class Install(unittest.TestCase):
         (self.settings / "settings.jsonc").write_text('{ "theme": {} } // mine\n')
         code, out = self.run_it()
         self.assertEqual((code, self.did()), (1, []), out)
-        self.assertIn(f"core move plan --from {self.home}/dev/agent-box", out)
+        self.assertIn(f"core move plan --from {self.home}/dev/turtwig", out)
         self.assertEqual((self.settings / "settings.jsonc").read_text(), '{ "theme": {} } // mine\n')
         code, out = self.run_it("--yes")
         self.assertEqual((code, self.did()), (0, ["built", "opened"]), out)
@@ -89,10 +89,10 @@ class Install(unittest.TestCase):
 
     def test_an_a_box_built_somewhere_its_settings_do_not_say(self):
         """Core cloned to the usual place, next to a fork that is kept elsewhere."""
-        usual = self.home / "dev/agent-box"
+        usual = self.home / "dev/turtwig"
         usual.parent.mkdir()
         shutil.copytree(self.repo, usual)
-        (self.home / "Applications/a.box.app").mkdir(parents=True)
+        (self.home / "Applications/Turtwig.app").mkdir(parents=True)
         code, out = self.run_it(repo=usual)
         self.assertEqual((code, self.did()), (1, []), out)
         self.assertIn("built from another folder", out)
